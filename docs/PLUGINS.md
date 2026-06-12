@@ -1,0 +1,128 @@
+# tsnes plugins
+
+Plugins are user-supplied JavaScript that runs alongside the emulator:
+memory watchers, randomizer auto-trackers, TAS bots, practice tools.
+Each plugin gets a panel in a column beside the screen and a small,
+stable API into the running console.
+
+**Trust model:** plugins execute as ordinary page JavaScript with full
+page privileges — the same deal as Lua scripts in desktop emulators.
+Load only code you trust.
+
+## Anatomy
+
+A plugin is an ES module whose default export is an object:
+
+```js
+export default {
+  name: "My Tracker",            // required, also the storage namespace
+  description: "what it does",   // optional tooltip
+
+  onLoad(api)    {},  // activated: build your panel here
+  onRomLoad(api) {},  // a ROM was (re)loaded (also fires on activate if one is running)
+  onFrame(api)   {},  // after EVERY emulated frame (~60/s; more in fast-forward)
+  onUnload(api)  {},  // disabled or removed: tidy up
+};
+```
+
+Load it via **Plugins → Load .js…** (or click an example). Plugins
+persist in IndexedDB and reload with the page; a thrown exception
+disables the plugin and shows the error on its card — the emulator
+keeps running.
+
+## The API (v1)
+
+### Emulator state
+```js
+api.frame()      // frames since power-on
+api.romName(); api.romHash(); api.isPaused()
+```
+
+### Memory — reads never disturb emulation
+```js
+api.mem.read(0x075A)          // side-effect-free CPU bus peek
+api.mem.read16(addr)          // little-endian word
+api.mem.readRange(addr, len)  // Uint8Array
+api.mem.write(addr, value)    // RAM ($0000-$1FFF) and PRG-RAM ($6000-$7FFF) only
+```
+Reads use the same peek path as the debugger: polling $2002 from a
+plugin will never clear the vblank flag, reading $4016 won't clock the
+controller. Writes deliberately can't touch registers or ROM — use
+cheats for patches.
+
+### Input — drive the game
+```js
+api.input.get(0)                          // current pad byte
+api.input.setNext(0, B.Right | B.A)       // one-shot: applies to the NEXT frame
+const B = api.input.BUTTON                // A,B,Select,Start,Up,Down,Left,Right bits
+```
+`setNext` is consumed once; re-assert it every `onFrame` to hold.
+Overrides are applied **before movie recording**, so a bot driving the
+game while you record produces a legitimate .fm2.
+
+### TAS
+```js
+api.tas.mode()        // "idle" | "recording" | "playing"
+api.tas.movieFrame(); api.tas.movieLength(); api.tas.rerecords()
+api.tas.record()      // start recording from power-on
+api.tas.stop()
+api.tas.playFm2(text); api.tas.exportFm2()
+```
+
+### Savestates — instant, in-memory, movie-aware
+```js
+const h = api.state.save();   // snapshot + movie position
+api.state.load(h);            // restore; during recording this is a re-record
+```
+This is the TAS-search primitive: save, try inputs for N frames,
+measure RAM, load, repeat — the movie stays consistent throughout.
+
+### Cheats
+```js
+const i = api.cheats.add("GOSSIP", "label");   // Game Genie or "AAAA:VV" / "AAAA?CC:VV"
+api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
+```
+
+### Emulator control
+```js
+api.emu.pause(); api.emu.resume(); api.emu.frameAdvance()
+api.emu.setSpeed(8); api.emu.reset()
+```
+
+### Panel UI
+```js
+api.ui.panel                          // your own DOM element — do anything
+api.ui.el("div", {className: "plugin-kv"}, "text")   // tiny builder
+api.ui.log("msg")                     // appendable log area (capped)
+```
+The stylesheet ships helper classes for plugin UIs: `plugin-kv`
+(label/value grid), `plugin-big`, `plugin-log`. If your panel has text
+inputs, call `e.stopPropagation()` on their keydown so typing doesn't
+hit the emulator's hotkeys.
+
+### Persistence & cleanup
+```js
+api.storage.get("key"); api.storage.set("key", value)  // per-plugin JSON kv
+api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
+```
+
+## Recipes
+
+**Tracker** (see [smb-tracker.js](../public/plugins/smb-tracker.js)):
+read your game's RAM map in `onFrame`, render to the panel, throttle
+DOM updates with `api.frame() % 10`.
+
+**Memory watch** (see [memory-watch.js](../public/plugins/memory-watch.js)):
+a watch list persisted with `api.storage`, values flashed on change.
+
+**Bot / TAS automation** (see [input-bot.js](../public/plugins/input-bot.js)):
+decide a pad byte per frame and `setNext` it. For search bots, wrap
+attempts in `state.save()`/`state.load()` and read the outcome from RAM.
+
+## Frame-rate notes
+
+`onFrame` runs on the main thread once per **emulated** frame — that's
+~60/s normally and several hundred/s during fast-forward. Keep it lean:
+read the handful of bytes you need, and batch DOM writes (the examples
+throttle to every 10th frame). A plugin that throws is auto-disabled;
+re-enable it from its card after fixing the script.

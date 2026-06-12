@@ -8,7 +8,7 @@
  */
 
 const DB_NAME = "tsnes";
-const DB_VERSION = 1;
+const DB_VERSION = 2; // v2: plugins store
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -18,6 +18,7 @@ function openDb(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains("states")) db.createObjectStore("states");
       if (!db.objectStoreNames.contains("battery")) db.createObjectStore("battery");
       if (!db.objectStoreNames.contains("settings")) db.createObjectStore("settings");
+      if (!db.objectStoreNames.contains("plugins")) db.createObjectStore("plugins");
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -40,6 +41,25 @@ async function idbPut(store: string, key: string, value: unknown): Promise<void>
     tx.objectStore(store).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbDelete(store: string, key: string): Promise<void> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readwrite");
+    tx.objectStore(store).delete(key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbGetAll<T>(store: string): Promise<T[]> {
+  const db = await openDb();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(store, "readonly").objectStore(store).getAll();
+    req.onsuccess = () => resolve(req.result as T[]);
+    req.onerror = () => reject(req.error);
   });
 }
 
@@ -71,5 +91,16 @@ export const Storage = {
   },
   async loadSetting<T>(name: string): Promise<T | undefined> {
     return idbGet<T>("settings", name);
+  },
+
+  // Plugins persist as their source text so they survive reloads.
+  async savePlugin(rec: { name: string; source: string; enabled: boolean }): Promise<void> {
+    await idbPut("plugins", rec.name, rec);
+  },
+  async deletePlugin(name: string): Promise<void> {
+    await idbDelete("plugins", name);
+  },
+  async loadPlugins(): Promise<{ name: string; source: string; enabled: boolean }[]> {
+    return idbGetAll("plugins");
   },
 };

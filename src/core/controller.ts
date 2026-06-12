@@ -23,16 +23,19 @@
 
 import type { StateReader, StateWriter, Serializable } from "./serialize";
 
-export const enum Button {
-  A = 0x01,
-  B = 0x02,
-  Select = 0x04,
-  Start = 0x08,
-  Up = 0x10,
-  Down = 0x20,
-  Left = 0x40,
-  Right = 0x80,
-}
+/** Button bit values — a runtime object (not a const enum) so the
+ *  plugin API can hand the table to user scripts. */
+export const Button = {
+  A: 0x01,
+  B: 0x02,
+  Select: 0x04,
+  Start: 0x08,
+  Up: 0x10,
+  Down: 0x20,
+  Left: 0x40,
+  Right: 0x80,
+} as const;
+export type Button = (typeof Button)[keyof typeof Button];
 
 export class Controller implements Serializable {
   /** Live button state, set by the frontend (or TAS playback) per frame. */

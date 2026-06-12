@@ -43,3 +43,80 @@ canvas.screen {
   image-rendering: pixelated;
   width: min(100%, calc((100vh - 8rem) * 256 / 240));
 }
+
+/*
+ * Plugin cards live OUTSIDE the Preact tree (plugins own their DOM), so
+ * they're styled with plain classes rather than inline utilities — and
+ * example plugins can reuse them.
+ */
+.plugin-card {
+  background: var(--color-panel);
+  border: 1px solid #000;
+  border-radius: 6px;
+  margin: 0.5rem;
+  overflow: hidden;
+}
+
+.plugin-card-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.35rem 0.5rem;
+  background: var(--color-panel-2);
+  border-bottom: 1px solid #000;
+}
+
+.plugin-card-title {
+  flex: 1;
+  font-weight: 700;
+  color: var(--color-accent-2);
+}
+
+.plugin-card-remove {
+  padding: 0 0.4rem;
+}
+
+.plugin-card-error {
+  color: var(--color-accent);
+  font-size: 0.8rem;
+  padding: 0 0.5rem;
+}
+
+.plugin-card-error:not(:empty) {
+  padding: 0.25rem 0.5rem;
+}
+
+.plugin-card-body {
+  padding: 0.5rem;
+  font-size: 0.85rem;
+}
+
+.plugin-log {
+  margin-top: 0.4rem;
+  max-height: 8rem;
+  overflow-y: auto;
+  font-size: 0.75rem;
+  color: var(--color-ink-dim);
+  border-top: 1px solid #00000066;
+  padding-top: 0.25rem;
+}
+
+/* Handy building blocks for plugin UIs (used by the examples). */
+.plugin-kv {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 0.1rem 0.75rem;
+}
+
+.plugin-kv .k {
+  color: var(--color-ink-dim);
+}
+
+.plugin-kv .v {
+  font-variant-numeric: tabular-nums;
+}
+
+.plugin-big {
+  font-size: 1.3rem;
+  font-weight: 700;
+}

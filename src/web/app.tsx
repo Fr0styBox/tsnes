@@ -7,6 +7,10 @@ import { useEffect, useRef, useState } from "preact/hooks";
 import { parseCheat } from "../core/cheats";
 import { EmuHost } from "./emu-host";
 import { BUTTON_ORDER, Input } from "./input";
+import { PluginManager } from "./plugins/manager";
+
+/** Example plugins served from public/plugins/ — one-click loadable. */
+const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "input-bot"];
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -23,6 +27,10 @@ export function App() {
   const [cheatLabel, setCheatLabel] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [capturing, setCapturing] = useState<string | null>(null);
+  const [showPlugins, setShowPlugins] = useState(false);
+  const pluginsRef = useRef<PluginManager | null>(null);
+  const pluginColRef = useRef<HTMLDivElement>(null);
+  const pluginFileRef = useRef<HTMLInputElement>(null);
   const slotRef = useRef(1);
   slotRef.current = slot;
 
@@ -63,7 +71,43 @@ export function App() {
       }
     };
     hostRef.current = host;
+
+    // Plugins: the manager owns its column's DOM; the host just calls
+    // its hooks.
+    const plugins = new PluginManager(host.pluginBridge());
+    plugins.onChange = () => setTick((t) => t + 1);
+    host.onPluginFrame = () => plugins.dispatchFrame();
+    host.onPluginRomLoad = () => plugins.dispatchRomLoad();
+    pluginsRef.current = plugins;
+    void plugins.restore().then(() => {
+      if (plugins.plugins.length > 0) setShowPlugins(true);
+    });
   }, []);
+
+  // Hand the (Preact-rendered) column container to the manager once.
+  useEffect(() => {
+    if (showPlugins && pluginColRef.current) {
+      pluginsRef.current?.attachColumn(pluginColRef.current);
+    }
+  }, [showPlugins]);
+
+  const loadPluginSource = async (source: string, name: string) => {
+    try {
+      await pluginsRef.current!.loadFromSource(source, name);
+      setError("");
+    } catch (e) {
+      setError(`plugin: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const loadExample = async (name: string) => {
+    const res = await fetch(`${import.meta.env.BASE_URL}plugins/${name}.js`);
+    if (!res.ok) {
+      setError(`couldn't fetch example "${name}"`);
+      return;
+    }
+    await loadPluginSource(await res.text(), name);
+  };
 
   const loadFile = async (file: File) => {
     try {
@@ -175,6 +219,15 @@ export function App() {
           onClick={() => setShowSettings((s) => !s)}
         >
           Settings
+        </button>
+        <button
+          class={`btn ${showPlugins ? "btn-active" : ""}`}
+          onClick={() => setShowPlugins((s) => !s)}
+        >
+          Plugins
+          {pluginsRef.current && pluginsRef.current.activeCount > 0
+            ? ` (${pluginsRef.current.activeCount})`
+            : ""}
         </button>
 
         {/* ---- TAS controls ---- */}
@@ -387,19 +440,59 @@ export function App() {
         </div>
       )}
 
-      <div class="relative flex flex-1 items-center justify-center p-4">
-        <canvas ref={canvasRef} class="screen bg-black outline outline-black" />
-        {!host?.nes && (
-          <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-            <div class="text-ink text-xl">Drop a .nes ROM here</div>
-            <div>
-              arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
-              holds fast-forward · P pauses · \ steps a frame · F1-F4
-              save · F5-F8 load
+      <div class="flex min-h-0 flex-1">
+        <div class="relative flex flex-1 items-center justify-center p-4">
+          <canvas
+            ref={canvasRef}
+            class="screen bg-black outline outline-black"
+          />
+          {!host?.nes && (
+            <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
+              <div class="text-ink text-xl">Drop a .nes ROM here</div>
+              <div>
+                arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
+                holds fast-forward · P pauses · \ steps a frame · F1-F4
+                save · F5-F8 load
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Plugins column — lives beside the screen; card DOM is owned
+            by the PluginManager, not Preact. */}
+        {showPlugins && (
+          <div class="bg-bg flex w-96 shrink-0 flex-col overflow-y-auto border-l border-black">
+            <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-2 py-2">
+              <button class="btn" onClick={() => pluginFileRef.current?.click()}>
+                Load .js…
+              </button>
+              <span class="text-ink-dim text-sm">examples:</span>
+              {EXAMPLE_PLUGINS.map((name) => (
+                <button class="btn text-sm" onClick={() => void loadExample(name)}>
+                  {name}
+                </button>
+              ))}
+            </div>
+            <div ref={pluginColRef} class="min-h-0 flex-1" />
+            <div class="text-ink-dim border-t border-black px-2 py-1 text-xs">
+              Plugins run with full page access — load only code you trust.
+              API docs: docs/PLUGINS.md
             </div>
           </div>
         )}
       </div>
+
+      <input
+        ref={pluginFileRef}
+        type="file"
+        accept=".js,.mjs"
+        class="hidden"
+        onChange={async (e) => {
+          const f = e.currentTarget.files?.[0];
+          if (f) await loadPluginSource(await f.text(), f.name.replace(/\.m?js$/i, ""));
+          e.currentTarget.value = "";
+        }}
+      />
 
       <div class="bg-panel text-ink-dim flex min-h-7 items-center gap-4 border-t border-black px-3 py-1 text-sm">
         {host?.nes ? (

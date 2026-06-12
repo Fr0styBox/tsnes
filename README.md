@@ -43,6 +43,12 @@ npm run dev             # then drop a .nes file onto the page
   PAR-style RAM freezes.
 - **Input** — remappable keyboard + standard-layout gamepads (two
   players).
+- **Plugins** — load JavaScript modules that read memory (side-effect
+  free), drive input, take instant savestates, control TAS recording,
+  and render their own panel beside the screen: memory watchers,
+  randomizer auto-trackers, TAS bots. Three examples ship in
+  [public/plugins/](public/plugins/); API docs in
+  [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Test matrix (`npm test`)
 

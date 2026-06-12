@@ -29,14 +29,23 @@ import {
 import { Nes } from "../core/nes";
 import { AudioPlayer } from "./audio";
 import { Input, type KeyBindings } from "./input";
+import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 
 /** NTSC frame rate (the PPU grid: 341x262 dots at 21.477272/4 MHz). */
 export const NTSC_FPS = 60.0988;
 
-/** Audio lead the loop tries to hold, in seconds. */
-const AUDIO_TARGET = 0.06;
+/**
+ * Audio-buffer hysteresis band (seconds). The loop runs exactly ONE
+ * emulated frame per display tick while the buffer sits inside the
+ * band — the smoothest possible cadence — and only corrects (2 frames,
+ * or 0) when drift pushes the buffer outside it. On a 60 Hz display
+ * the NES's 60.0988 fps drains ~1.6 ms/s, so the double-frame
+ * correction happens roughly every 15-20 s instead of oscillating.
+ */
+const AUDIO_LOW = 0.03;
+const AUDIO_HIGH = 0.09;
 /** Most emulated frames per rAF tick (spiral-of-death guard). */
 const MAX_FRAMES_PER_TICK = 5;
 
@@ -55,6 +64,13 @@ export class EmuHost {
 
   /** TAS recording/playback state. */
   readonly movieSession = new MovieSession();
+
+  /** Plugin integration: one-shot input overrides + frame/ROM hooks
+   *  (set by the PluginManager; no-ops when absent). */
+  readonly pluginOverrides = new InputOverrides();
+  onPluginFrame: () => void = () => {};
+  onPluginRomLoad: () => void = () => {};
+
   private romBytes: Uint8Array | null = null;
   private pendingMovieCmd = MovieCommand.None;
   /** Savestate bookmarks taken during a TAS session (in-memory: they
@@ -151,7 +167,33 @@ export class EmuHost {
     });
     if (this.audio.ready) this.nes.apu.setSampleRate(this.audio.sampleRate);
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
+    this.onPluginRomLoad();
     this.onChange();
+  }
+
+  /** The capability bundle handed to plugins (see plugins/api.ts). */
+  pluginBridge(): PluginHostBridge {
+    return {
+      getNes: () => this.nes,
+      romName: () => this.romName,
+      romHash: () => this.romHash,
+      isPaused: () => this.state === "paused",
+      pause: () => {
+        if (this.state === "running") this.togglePause();
+      },
+      resume: () => {
+        if (this.state === "paused") this.togglePause();
+      },
+      frameAdvance: () => this.frameAdvance(),
+      setSpeed: (s) => this.setSpeed(s),
+      reset: () => this.reset(),
+      movieSession: () => this.movieSession,
+      tasRecord: () => this.startRecording(),
+      tasStop: () => this.stopMovie(),
+      tasPlayFm2: (text) => this.importMovie(text),
+      tasExportFm2: () => exportFm2(this.movieSession.movie),
+      overrides: this.pluginOverrides,
+    };
   }
 
   async flushBattery(): Promise<void> {
@@ -275,8 +317,10 @@ export class EmuHost {
 
   private runOneFrame(pushAudio: boolean): void {
     const nes = this.nes!;
-    let p1 = this.input.poll(0);
-    let p2 = this.input.poll(1);
+    // Plugin overrides land BEFORE recording: a bot's inputs are real
+    // movie inputs (and during playback the movie still wins below).
+    let p1 = this.pluginOverrides.consume(0, this.input.poll(0));
+    let p2 = this.pluginOverrides.consume(1, this.input.poll(1));
 
     const session = this.movieSession;
     if (session.mode === "recording") {
@@ -301,6 +345,7 @@ export class EmuHost {
     this.frameCounter++;
     const n = nes.apu.drainSamples(this.drainBuf);
     if (pushAudio && this.audio.ready) this.audio.push(this.drainBuf, n);
+    this.onPluginFrame();
   }
 
   // ---- TAS ---------------------------------------------------------------------
@@ -361,11 +406,12 @@ export class EmuHost {
 
     let ran = 0;
     if (this.audio.ready && this.speed === 1) {
-      // Audio-paced: top the buffer up to the target lead.
-      while (
-        this.audio.bufferedSeconds() < AUDIO_TARGET &&
-        ran < MAX_FRAMES_PER_TICK
-      ) {
+      // Audio-paced with hysteresis: 1 frame per tick inside the band,
+      // 2 when the buffer runs low (incl. initial fill), 0 when over-
+      // full (e.g. a 120 Hz display ticking twice per NES frame).
+      const buffered = this.audio.bufferedSeconds();
+      const frames = buffered < AUDIO_LOW ? 2 : buffered > AUDIO_HIGH ? 0 : 1;
+      for (let i = 0; i < frames; i++) {
         this.runOneFrame(true);
         ran++;
       }

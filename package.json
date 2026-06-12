@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
-    "download-roms": "bash scripts/download-test-roms.sh"
+    "download-roms": "bash scripts/download-test-roms.sh",
+    "download-65816": "bash scripts/download-65816-tests.sh"
   },
   "dependencies": {
     "preact": "^10.24.0"

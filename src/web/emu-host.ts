@@ -21,6 +21,7 @@ import { parseInes, type RomImage } from "../core/cart/ines";
 import { Nes } from "../core/nes";
 import { AudioPlayer } from "./audio";
 import { Input } from "./input";
+import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 
 /** NTSC frame rate (the PPU grid: 341x262 dots at 21.477272/4 MHz). */
@@ -36,9 +37,13 @@ export type HostState = "empty" | "running" | "paused";
 export class EmuHost {
   nes: Nes | null = null;
   romName = "";
+  romHash = "";
   state: HostState = "empty";
   /** Multiplier for fast-forward (1 = realtime). */
   speed = 1;
+  /** Transient status line for the UI ("State 2 saved", ...). */
+  notice = "";
+  private batteryTimer: ReturnType<typeof setInterval> | null = null;
 
   readonly audio = new AudioPlayer();
   private video: Video;
@@ -60,15 +65,40 @@ export class EmuHost {
   ) {
     this.video = new Video(canvas);
     this.loop = this.loop.bind(this);
+    // Don't lose battery saves to a closed tab.
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) void this.flushBattery();
+    });
   }
 
-  loadRom(bytes: Uint8Array, name: string): void {
+  async loadRom(bytes: Uint8Array, name: string): Promise<void> {
     const rom: RomImage = parseInes(bytes);
-    this.nes = new Nes(rom);
+    // Saves are keyed by content hash, so renamed files keep their data.
+    const hash = await sha256Hex(bytes);
+    const nes = new Nes(rom);
+
+    if (rom.battery) {
+      // Battery-backed games expect their save RAM present from boot.
+      const saved = await Storage.loadBattery(hash);
+      if (saved && saved.length === nes.mapper.prgRam.length) {
+        nes.mapper.prgRam.set(saved);
+      }
+    }
+
+    this.nes = nes;
     this.romName = name;
+    this.romHash = hash;
     this.state = "running";
     this.timeDebt = 0;
     this.lastTime = 0;
+    this.notice = "";
+
+    // Flush battery RAM on a timer + when the tab goes to background.
+    if (this.batteryTimer) clearInterval(this.batteryTimer);
+    this.batteryTimer = rom.battery
+      ? setInterval(() => void this.flushBattery(), 5000)
+      : null;
+
     // ROM loading is always a user gesture → safe moment to unlock audio.
     void this.audio.init().then(() => {
       this.nes?.apu.setSampleRate(this.audio.sampleRate);
@@ -76,6 +106,65 @@ export class EmuHost {
     if (this.audio.ready) this.nes.apu.setSampleRate(this.audio.sampleRate);
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
     this.onChange();
+  }
+
+  async flushBattery(): Promise<void> {
+    if (this.nes?.rom.battery && this.romHash) {
+      await Storage.saveBattery(this.romHash, this.nes.mapper.prgRam);
+    }
+  }
+
+  // ---- savestates ------------------------------------------------------------
+
+  async saveStateSlot(slot: number): Promise<void> {
+    if (!this.nes) return;
+    await Storage.saveState(this.romHash, slot, this.nes.saveState());
+    this.setNotice(`state ${slot} saved`);
+  }
+
+  async loadStateSlot(slot: number): Promise<void> {
+    if (!this.nes) return;
+    const data = await Storage.loadState(this.romHash, slot);
+    if (!data) {
+      this.setNotice(`state ${slot} is empty`);
+      return;
+    }
+    this.nes.loadState(data);
+    this.audio.flush();
+    this.present();
+    this.setNotice(`state ${slot} loaded`);
+  }
+
+  /** Download the current state as a file (cross-browser archival). */
+  exportState(): void {
+    if (!this.nes) return;
+    const blob = new Blob([this.nes.saveState() as BlobPart], {
+      type: "application/octet-stream",
+    });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${this.romName.replace(/\.nes$/i, "")}.tsnes-state`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }
+
+  importState(bytes: Uint8Array): void {
+    if (!this.nes) return;
+    this.nes.loadState(bytes);
+    this.audio.flush();
+    this.present();
+    this.setNotice("state imported");
+  }
+
+  private setNotice(text: string): void {
+    this.notice = text;
+    this.onChange();
+    setTimeout(() => {
+      if (this.notice === text) {
+        this.notice = "";
+        this.onChange();
+      }
+    }, 2500);
   }
 
   togglePause(): void {

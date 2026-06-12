@@ -11,9 +11,13 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<EmuHost | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
+  const stateFileRef = useRef<HTMLInputElement>(null);
   // Bumped by EmuHost whenever display state changes.
   const [, setTick] = useState(0);
   const [error, setError] = useState("");
+  const [slot, setSlot] = useState(1);
+  const slotRef = useRef(1);
+  slotRef.current = slot;
 
   useEffect(() => {
     const input = new Input();
@@ -21,6 +25,11 @@ export function App() {
     const host = new EmuHost(canvasRef.current!, input);
     host.onChange = () => setTick((t) => t + 1);
     input.onHotkey = (code, down) => {
+      // Hold Tab to fast-forward.
+      if (code === "Tab") {
+        host.setSpeed(down ? 8 : 1);
+        return true;
+      }
       if (!down) return false;
       switch (code) {
         case "KeyP":
@@ -28,6 +37,19 @@ export function App() {
           return true;
         case "Backslash":
           host.frameAdvance();
+          return true;
+        // F1-F4 save slots 1-4; F5-F8 load slots 1-4.
+        case "F1":
+        case "F2":
+        case "F3":
+        case "F4":
+          void host.saveStateSlot(Number(code[1]));
+          return true;
+        case "F5":
+        case "F6":
+        case "F7":
+        case "F8":
+          void host.loadStateSlot(Number(code[1]) - 4);
           return true;
         default:
           return false;
@@ -39,7 +61,7 @@ export function App() {
   const loadFile = async (file: File) => {
     try {
       const bytes = new Uint8Array(await file.arrayBuffer());
-      hostRef.current!.loadRom(bytes, file.name);
+      await hostRef.current!.loadRom(bytes, file.name);
       setError("");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -81,6 +103,47 @@ export function App() {
         <button class="btn" disabled={!host?.nes} onClick={() => host?.reset()}>
           Reset
         </button>
+
+        <span class="text-ink-dim ml-2">slot</span>
+        <select
+          class="btn"
+          value={slot}
+          onChange={(e) => setSlot(Number(e.currentTarget.value))}
+        >
+          {[1, 2, 3, 4].map((n) => (
+            <option value={n}>{n}</option>
+          ))}
+        </select>
+        <button
+          class="btn"
+          disabled={!host?.nes}
+          onClick={() => void host?.saveStateSlot(slotRef.current)}
+        >
+          Save
+        </button>
+        <button
+          class="btn"
+          disabled={!host?.nes}
+          onClick={() => void host?.loadStateSlot(slotRef.current)}
+        >
+          Load
+        </button>
+        <button
+          class="btn"
+          disabled={!host?.nes}
+          onClick={() => host?.exportState()}
+          title="Download the current state as a file"
+        >
+          Export
+        </button>
+        <button
+          class="btn"
+          disabled={!host?.nes}
+          onClick={() => stateFileRef.current?.click()}
+        >
+          Import
+        </button>
+
         <input
           ref={fileRef}
           type="file"
@@ -92,6 +155,26 @@ export function App() {
             e.currentTarget.value = "";
           }}
         />
+        <input
+          ref={stateFileRef}
+          type="file"
+          accept=".tsnes-state"
+          class="hidden"
+          onChange={async (e) => {
+            const f = e.currentTarget.files?.[0];
+            if (f) {
+              try {
+                hostRef.current?.importState(
+                  new Uint8Array(await f.arrayBuffer()),
+                );
+                setError("");
+              } catch (err) {
+                setError(err instanceof Error ? err.message : String(err));
+              }
+            }
+            e.currentTarget.value = "";
+          }}
+        />
       </div>
 
       <div class="relative flex flex-1 items-center justify-center p-4">
@@ -99,7 +182,11 @@ export function App() {
         {!host?.nes && (
           <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
             <div class="text-ink text-xl">Drop a .nes ROM here</div>
-            <div>or use Open ROM… — arrows move, Z=B, X=A, Enter=Start</div>
+            <div>
+              arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
+              holds fast-forward · P pauses · \ steps a frame · F1-F4
+              save · F5-F8 load
+            </div>
           </div>
         )}
       </div>
@@ -109,8 +196,13 @@ export function App() {
           <>
             <span class="text-ink">{host.romName}</span>
             <span>mapper {host.nes.rom.mapperId}</span>
-            <span class={host.fps >= 59 ? "ok" : "warn"}>{host.fps} fps</span>
+            {host.nes.rom.battery && <span title="battery save">🔋</span>}
+            <span class={host.fps >= 59 ? "text-ok" : "text-warn"}>
+              {host.fps} fps
+            </span>
             <span>{host.state}</span>
+            {host.speed !== 1 && <span class="text-accent-2">{host.speed}x</span>}
+            {host.notice && <span class="text-ok">{host.notice}</span>}
           </>
         ) : (
           <span>no ROM loaded</span>

@@ -1,1 +1,1 @@
-{"root":["./src/web/app.tsx","./src/web/main.tsx"],"version":"5.9.3"}
+{"root":["./src/core/bus.ts","./src/core/controller.ts","./src/core/nes.ts","./src/core/serialize.ts","./src/core/apu/apu.ts","./src/core/cart/factory.ts","./src/core/cart/ines.ts","./src/core/cart/mapper.ts","./src/core/cart/mappers/nrom.ts","./src/core/cpu/cpu.ts","./src/core/cpu/trace.ts","./src/core/ppu/ppu.ts","./src/web/app.tsx","./src/web/main.tsx","./tests/blargg.spec.ts","./tests/helpers.ts","./tests/nestest.spec.ts"],"version":"5.9.3"}

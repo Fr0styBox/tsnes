@@ -317,10 +317,16 @@ export class Ppu implements Serializable {
           this.atBits = (at >> quad) & 3;
           break;
         }
-        case 5:
+        // Pattern reads happen here on the dot the ADDRESS first hits
+        // the bus (the tail of the previous fetch slot) — one dot ahead
+        // of the documented 2-dot data windows (5-6 and 7-8). The data
+        // is identical; what moves is the A12 edge MMC3 listens to, and
+        // blargg's 4-scanline_timing measures it to the cycle for both
+        // $2000=$08 and $2000=$10 configurations.
+        case 4:
           this.ptLowByte = this.fetch(this.bgPatternAddr());
           break;
-        case 7:
+        case 6:
           this.ptHighByte = this.fetch(this.bgPatternAddr() + 8);
           break;
         case 0:
@@ -544,18 +550,20 @@ export class Ppu implements Serializable {
         // Garbage nametable fetches (the bus does them; MMC3 listens).
         this.fetch(0x2000 | (this.v & 0x0fff));
         break;
-      case 4:
+      // The pattern ADDRESS hits the bus at the tail of the garbage AT
+      // fetch — one dot before the data transfer — which is where the
+      // MMC3's A12 watcher sees it. First unit's low fetch lands on dot
+      // 260, the classic "MMC3 clocks at 260" constant; blargg's
+      // 4-scanline_timing brackets it to the cycle.
+      case 3:
         this.sprPatLo[unit] = this.fetchSpritePattern(line, unit, 0);
-        break;
-      case 6:
-        this.sprPatHi[unit] = this.fetchSpritePattern(line, unit, 8);
-        break;
-      case 3: {
         // Latch attributes & X while the fetches grind on.
         this.sprAttr[unit] = this.secondaryOam[unit * 4 + 2];
         this.sprX[unit] = this.secondaryOam[unit * 4 + 3];
         break;
-      }
+      case 5:
+        this.sprPatHi[unit] = this.fetchSpritePattern(line, unit, 8);
+        break;
     }
   }
 
@@ -803,6 +811,10 @@ export class Ppu implements Serializable {
           this.readBuffer = this.busRead(addr);
         }
         this.incrementV();
+        // After the access the idle PPU address bus follows the NEW v —
+        // the increment itself can be the A12 rise (mmc3 3-A12_clocking
+        // checks "$0FFF +1 → $1000" clocks the counter).
+        this.watchA12(this.v & 0x3fff);
         this.ioBus = value;
         return value;
       }
@@ -902,6 +914,7 @@ export class Ppu implements Serializable {
           this.busWrite(addr, value);
         }
         this.incrementV();
+        this.watchA12(this.v & 0x3fff); // bus follows the incremented v
         break;
       }
     }

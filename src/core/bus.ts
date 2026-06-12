@@ -162,9 +162,10 @@ export class Bus implements Serializable {
 
     // Halt cycle: the CPU's intended read happens anyway, result unused.
     this.dmaRead(stalledAddr);
-    if ((this.clock.cpuCycles & 1) !== 0) {
-      // DMA reads must start on an even "get" cycle; burn one to align.
-      // This is the difference between 513- and 514-cycle DMAs.
+    if ((this.clock.cpuCycles & 1) === 0) {
+      // DMA reads must start on a "get" cycle; burn one to align. This
+      // is the difference between 513- and 514-cycle DMAs (parity
+      // calibrated against blargg's 4-irq_and_dma window width).
       this.dmaRead(stalledAddr);
     }
     for (let i = 0; i < 256; i++) {

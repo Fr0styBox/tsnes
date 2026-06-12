@@ -21,8 +21,12 @@ function suiteRoms(dir: string): string[] {
     .map((f) => join(dir, f));
 }
 
-function runSuite(title: string, dir: string, opts?: { maxSeconds?: number }) {
-  const roms = suiteRoms(dir);
+function runSuite(
+  title: string,
+  dir: string,
+  opts?: { maxSeconds?: number; exclude?: RegExp },
+) {
+  const roms = suiteRoms(dir).filter((r) => !opts?.exclude?.test(r));
   describe.skipIf(roms.length === 0)(title, () => {
     it.each(roms.map((r) => [r.split("/").pop()!, r]))(
       "%s",
@@ -55,6 +59,22 @@ function runScreenSuite(title: string, dir: string) {
 runSuite("instr_test-v5 (singles)", "nes-test-roms/instr_test-v5/rom_singles");
 runSuite("instr_timing (singles)", "nes-test-roms/instr_timing/rom_singles", {
   maxSeconds: 60,
+});
+
+// ---- M4: mapper-dependent CPU suites (MMC1 combined ROMs) + MMC3 ------------
+
+runSuite("instr_test-v5 (combined)", "nes-test-roms/instr_test-v5", {
+  maxSeconds: 300,
+});
+runSuite("instr_misc (singles)", "nes-test-roms/instr_misc/rom_singles");
+runSuite(
+  "cpu_interrupts_v2 (singles)",
+  "nes-test-roms/cpu_interrupts_v2/rom_singles",
+);
+// 6-MMC6.nes targets the MMC6 chip (StarTropics' RAM-protect variant),
+// which we don't implement — sibling hardware, not an accuracy gap.
+runSuite("mmc3_test", "nes-test-roms/mmc3_test", {
+  exclude: /6-MMC6/,
 });
 
 // ---- M2: PPU ----------------------------------------------------------------

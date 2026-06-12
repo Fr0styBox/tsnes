@@ -168,7 +168,11 @@ export class Cpu implements Serializable {
     this.push(this.pc >> 8);
     this.push(this.pc & 0xff);
     this.push(this.composeP(0)); // B clear: hardware interrupt
-    const useNmi = this.nmiPending;
+    // Hijack check: the vector is chosen from the one-cycle-delayed NMI
+    // view (the internal signal lags the edge), so an edge landing in
+    // the last pre-vector cycle is too late and waits for the handler's
+    // first instruction. blargg's 3-nmi_and_irq measures the window.
+    const useNmi = this.pollPrevNmi;
     if (useNmi) this.nmiPending = false;
     this.fI = 1;
     const vector = useNmi ? NMI_VECTOR : IRQ_VECTOR;
@@ -377,14 +381,27 @@ export class Cpu implements Serializable {
   private branch(taken: boolean): void {
     const off = this.fetch();
     if (!taken) return;
-    // Cycle 3: dummy read at the not-yet-redirected PC while the adder
-    // computes the new low byte. NOTE: this instruction's interrupt poll
-    // happened at the end of cycle 2, which is exactly why a late IRQ
-    // gets ignored by taken branches.
-    this.read(this.pc);
     const target = (this.pc + ((off << 24) >> 24)) & 0xffff;
-    if ((target & 0xff00) !== (this.pc & 0xff00)) {
+    const crossed = (target & 0xff00) !== (this.pc & 0xff00);
+
+    if (!crossed) {
+      // THE branch quirk (blargg 5-branch_delays_irq): a taken branch
+      // that stays in-page suppresses the interrupt poll of its final
+      // cycle. Operationally: an interrupt whose first positive sample
+      // was the end of cycle 2 gets erased from the poll pipeline here,
+      // between cycle 2 and the final cycle — so the next instruction
+      // runs first. (An NMI isn't lost: its edge latch stays set and
+      // re-enters the pipeline on the next cycle's poll.)
+      if (this.pollNowIrq && !this.pollPrevIrq) this.pollNowIrq = false;
+      if (this.pollNowNmi && !this.pollPrevNmi) this.pollNowNmi = false;
+    }
+
+    // Cycle 3: dummy read at the not-yet-redirected PC while the adder
+    // computes the new low byte.
+    this.read(this.pc);
+    if (crossed) {
       // Cycle 4 (page cross only): read at the half-fixed address.
+      // Page-crossing branches poll normally — no quirk.
       this.read((this.pc & 0xff00) | (target & 0xff));
     }
     this.pc = target;
@@ -544,7 +561,9 @@ export class Cpu implements Serializable {
         this.push(this.pc >> 8);
         this.push(this.pc & 0xff);
         this.push(this.composeP(1));
-        const useNmi = this.nmiPending;
+        // Same delayed-view hijack window as interruptSequence() —
+        // 2-nmi_and_brk counts exactly how many alignments hijack.
+        const useNmi = this.pollPrevNmi;
         if (useNmi) this.nmiPending = false;
         this.fI = 1;
         const vector = useNmi ? NMI_VECTOR : IRQ_VECTOR;

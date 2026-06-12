@@ -1,17 +1,46 @@
 import type { RomImage } from "./ines";
 import type { Clock, Mapper } from "./mapper";
+import { Axrom } from "./mappers/axrom";
+import { Cnrom } from "./mappers/cnrom";
+import { Mmc1 } from "./mappers/mmc1";
+import { Mmc3 } from "./mappers/mmc3";
 import { Nrom } from "./mappers/nrom";
+import { Uxrom } from "./mappers/uxrom";
+
+export interface MapperOptions {
+  /** Use the old-revision MMC3 IRQ semantics (1→0 transitions only). */
+  mmc3AltIrq?: boolean;
+}
 
 /**
  * Instantiates the right mapper for a parsed ROM. The mapper number is
  * just a community-assigned index (iNES convention) for the cart board's
  * banking hardware.
  */
-export function createMapper(rom: RomImage, clock: Clock): Mapper {
+export function createMapper(
+  rom: RomImage,
+  clock: Clock,
+  opts: MapperOptions = {},
+): Mapper {
   let mapper: Mapper;
   switch (rom.mapperId) {
     case 0:
       mapper = new Nrom(rom, clock);
+      break;
+    case 1:
+      mapper = new Mmc1(rom, clock);
+      break;
+    case 2:
+      mapper = new Uxrom(rom, clock);
+      break;
+    case 3:
+      mapper = new Cnrom(rom, clock);
+      break;
+    case 4:
+      mapper = new Mmc3(rom, clock, opts.mmc3AltIrq);
+      break;
+    case 7:
+      mapper = new Axrom(rom, clock);
       break;
     default:
       throw new Error(`mapper ${rom.mapperId} not supported (yet)`);
@@ -21,4 +50,4 @@ export function createMapper(rom: RomImage, clock: Clock): Mapper {
 }
 
 /** Mapper ids the emulator can run — used by the UI for friendly errors. */
-export const SUPPORTED_MAPPERS: ReadonlyArray<number> = [0];
+export const SUPPORTED_MAPPERS: ReadonlyArray<number> = [0, 1, 2, 3, 4, 7];

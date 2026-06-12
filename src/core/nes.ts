@@ -11,7 +11,7 @@
 
 import { Apu } from "./apu/apu";
 import { Bus } from "./bus";
-import { createMapper } from "./cart/factory";
+import { createMapper, type MapperOptions } from "./cart/factory";
 import type { RomImage } from "./cart/ines";
 import type { Clock, Mapper } from "./cart/mapper";
 import { Controller } from "./controller";
@@ -33,8 +33,11 @@ export class Nes {
   readonly bus: Bus;
   readonly cpu: Cpu;
 
-  constructor(readonly rom: RomImage) {
-    this.mapper = createMapper(rom, this.clock);
+  constructor(
+    readonly rom: RomImage,
+    opts: MapperOptions = {},
+  ) {
+    this.mapper = createMapper(rom, this.clock, opts);
     this.ppu = new Ppu(this.mapper);
     this.apu = new Apu();
     this.controllers = [new Controller(), new Controller()];

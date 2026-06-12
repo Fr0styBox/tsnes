@@ -12,6 +12,7 @@ export function App() {
   const hostRef = useRef<EmuHost | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const stateFileRef = useRef<HTMLInputElement>(null);
+  const movieFileRef = useRef<HTMLInputElement>(null);
   // Bumped by EmuHost whenever display state changes.
   const [, setTick] = useState(0);
   const [error, setError] = useState("");
@@ -69,6 +70,7 @@ export function App() {
   };
 
   const host = hostRef.current;
+  const session = host?.movieSession;
 
   return (
     <div
@@ -152,6 +154,59 @@ export function App() {
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
             if (f) void loadFile(f);
+            e.currentTarget.value = "";
+          }}
+        />
+        {/* ---- TAS controls ---- */}
+        <span class="mx-1 h-5 w-px bg-black" />
+        {session?.mode === "idle" ? (
+          <>
+            <button
+              class="btn"
+              disabled={!host?.nes}
+              onClick={() => host?.startRecording()}
+              title="Record a movie from power-on"
+            >
+              ● Rec
+            </button>
+            <button
+              class="btn"
+              disabled={!host?.nes}
+              onClick={() => movieFileRef.current?.click()}
+              title="Play an .fm2 movie"
+            >
+              ▶ Movie…
+            </button>
+          </>
+        ) : (
+          <>
+            <span
+              class={
+                session?.mode === "recording" ? "text-accent" : "text-accent-2"
+              }
+            >
+              {session?.mode === "recording" ? "● REC" : "▶ PLAY"} f
+              {session?.frameIndex}
+              {session?.mode === "recording" &&
+                ` · rr ${session.movie.meta.rerecordCount}`}
+            </span>
+            <button class="btn" onClick={() => host?.stopMovie()}>
+              Stop
+            </button>
+            <button class="btn" onClick={() => host?.exportMovie()}>
+              Export .fm2
+            </button>
+          </>
+        )}
+
+        <input
+          ref={movieFileRef}
+          type="file"
+          accept=".fm2"
+          class="hidden"
+          onChange={async (e) => {
+            const f = e.currentTarget.files?.[0];
+            if (f) hostRef.current?.importMovie(await f.text());
             e.currentTarget.value = "";
           }}
         />

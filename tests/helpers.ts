@@ -88,3 +88,46 @@ export function blarggText(nes: Nes): string {
   }
   return s.trim();
 }
+
+/**
+ * Read the text a ROM has drawn into the first nametable. blargg's
+ * pre-2007 test ROMs report on screen instead of via $6000, but their
+ * font is arranged so tile index == ASCII code, so the nametable IS the
+ * text. (This is also far more robust headless than hashing pixels.)
+ */
+export function nametableText(nes: Nes): string {
+  let out = "";
+  for (let row = 0; row < 30; row++) {
+    let line = "";
+    for (let col = 0; col < 32; col++) {
+      const tile = nes.mapper.ppuRead(0x2000 + row * 32 + col);
+      line += tile >= 0x20 && tile < 0x7f ? String.fromCharCode(tile) : " ";
+    }
+    out += line.trimEnd() + "\n";
+  }
+  return out.replace(/\n{2,}/g, "\n").trim();
+}
+
+/**
+ * Run a screen-reporting test ROM until a verdict appears in the
+ * nametable (checked once per frame), or the time budget runs out.
+ *
+ * Two reporting dialects exist: the 2005.10 sprite suites print
+ * PASSED/FAILED, while the 2005.09 PPU suite prints a result code as
+ * "$NN" — $01 means pass, anything else is that test's failure number.
+ */
+export function runScreenTest(
+  nes: Nes,
+  maxSeconds = 30,
+): { passed: boolean; text: string } {
+  const maxFrames = Math.ceil(maxSeconds * 60.1);
+  for (let f = 0; f < maxFrames; f++) {
+    nes.runFrame();
+    const text = nametableText(nes);
+    if (/PASSED/.test(text)) return { passed: true, text };
+    if (/FAILED|ERROR/.test(text)) return { passed: false, text };
+    const code = /^\$([0-9A-F]{2})/m.exec(text);
+    if (code) return { passed: code[1] === "01", text };
+  }
+  return { passed: false, text: "(timeout)\n" + nametableText(nes) };
+}

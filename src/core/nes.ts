@@ -88,6 +88,11 @@ export class Nes {
     this.controllers[player].buttons = buttons & 0xff;
   }
 
+  /** The PPU's 256x240 ABGR output, updated as each frame renders. */
+  get framebuffer(): Uint32Array {
+    return this.ppu.framebuffer;
+  }
+
   // ---- savestates -----------------------------------------------------------
 
   saveState(): Uint8Array {

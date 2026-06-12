@@ -94,6 +94,8 @@ export class Bus implements Serializable {
     // A queued OAM DMA halts the CPU at its next read cycle — all the
     // stall cycles happen first, then the read it wanted goes through.
     if (this.pendingOamDma >= 0) this.runOamDma(addr);
+    // Same for a DMC sample fetch (RDY drops on read cycles only).
+    if (this.apu.dmc.wantsFetch()) this.runDmcDma(addr);
 
     this.tickPre();
     const v = this.rawRead(addr);
@@ -127,6 +129,31 @@ export class Bus implements Serializable {
     this.rawWrite(addr, value);
     this.openBus = value;
     this.tickPost();
+  }
+
+  /** A cycle where the bus carries no externally-visible transfer. */
+  private idleTick(): void {
+    this.tickPre();
+    this.tickPost();
+  }
+
+  /**
+   * DMC sample-byte DMA: halt + alignment cycles, then the fetch.
+   *
+   * The halt cycle *re-executes the CPU's stalled read* — THE hardware
+   * glitch behind double-clocked $4016 controller reads and double-
+   * incremented $2007 reads during DMC playback (blargg's
+   * dmc_dma_during_read4 measures exactly one extra read, so only the
+   * halt cycle repeats it; the remaining stall cycles are internal).
+   */
+  private runDmcDma(stalledAddr: number): void {
+    this.dmaRead(stalledAddr); // halt: the duplicated read
+    this.idleTick(); // dummy
+    if ((this.clock.cpuCycles & 1) !== 0) {
+      this.idleTick(); // alignment to a "get" cycle
+    }
+    const v = this.dmaRead(this.apu.dmc.fetchAddress());
+    this.apu.dmc.completeFetch(v);
   }
 
   private runOamDma(stalledAddr: number): void {

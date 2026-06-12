@@ -1,0 +1,565 @@
+/**
+ * The 2A03's five sound generators.
+ *
+ * Hardware mental model: each channel is a little clockwork of counters.
+ * A *timer* divides the CPU clock down to an audio-rate tick that steps
+ * a sequencer (the waveform shape); an *envelope* (pulses, noise) or
+ * fixed volume scales it; a *length counter* auto-silences the channel
+ * after a programmed time (that's how a note "ends" without the CPU
+ * babysitting it); pulses add a *sweep* unit that bends the period for
+ * portamento/siren effects. The frame counter (apu.ts) supplies the
+ * slow quarter/half-frame clocks that drive envelopes/sweeps/lengths.
+ *
+ * Reference: https://www.nesdev.org/wiki/APU
+ */
+
+import type { StateReader, StateWriter } from "../serialize";
+
+/** $4003-style length index → frames-ish duration. Baked-in ROM table. */
+// prettier-ignore
+export const LENGTH_TABLE = [
+  10, 254, 20, 2, 40, 4, 80, 6, 160, 8, 60, 10, 14, 12, 26, 14,
+  12, 16, 24, 18, 48, 20, 96, 22, 192, 24, 72, 26, 16, 28, 32, 30,
+];
+
+/** The four pulse duty cycles (12.5%, 25%, 50%, 75%-ish/negated 25%). */
+const DUTY: readonly number[][] = [
+  [0, 1, 0, 0, 0, 0, 0, 0],
+  [0, 1, 1, 0, 0, 0, 0, 0],
+  [0, 1, 1, 1, 1, 0, 0, 0],
+  [1, 0, 0, 1, 1, 1, 1, 1],
+];
+
+/** Triangle's 32-step staircase: 15..0 then 0..15. */
+// prettier-ignore
+const TRIANGLE_SEQ = [
+  15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+];
+
+/** Noise timer periods (NTSC), CPU cycles per LFSR clock x2 table. */
+// prettier-ignore
+const NOISE_PERIODS = [
+  4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
+];
+
+/** DMC byte-fetch rates (NTSC), in CPU cycles per output bit. */
+// prettier-ignore
+const DMC_RATES = [
+  428, 380, 340, 320, 286, 254, 226, 214, 190, 160, 142, 128, 106, 84, 72, 54,
+];
+
+/**
+ * Envelope generator (pulses & noise): either a constant volume or a
+ * 15→0 decay restarted by the "start" flag, clocked each quarter frame.
+ */
+class Envelope {
+  start = false;
+  loop = false;
+  constant = false;
+  param = 0; // volume when constant, divider period otherwise
+  private divider = 0;
+  private decay = 0;
+
+  clockQuarter(): void {
+    if (this.start) {
+      this.start = false;
+      this.decay = 15;
+      this.divider = this.param;
+      return;
+    }
+    if (this.divider > 0) {
+      this.divider--;
+      return;
+    }
+    this.divider = this.param;
+    if (this.decay > 0) this.decay--;
+    else if (this.loop) this.decay = 15;
+  }
+
+  volume(): number {
+    return this.constant ? this.param : this.decay;
+  }
+
+  save(w: StateWriter): void {
+    w.bool(this.start);
+    w.bool(this.loop);
+    w.bool(this.constant);
+    w.u8(this.param);
+    w.u8(this.divider);
+    w.u8(this.decay);
+  }
+
+  load(r: StateReader): void {
+    this.start = r.bool();
+    this.loop = r.bool();
+    this.constant = r.bool();
+    this.param = r.u8();
+    this.divider = r.u8();
+    this.decay = r.u8();
+  }
+}
+
+export class Pulse {
+  /** Pulse 1 and 2 differ in one gate: sweep negate is one's-complement
+   *  on pulse 1 (-change-1) and two's-complement on pulse 2 (-change). */
+  constructor(private isPulse1: boolean) {}
+
+  enabled = false;
+  lengthCounter = 0;
+  private lengthHalt = false;
+  private envelope = new Envelope();
+
+  private duty = 0;
+  private seqStep = 0;
+  private timer = 0; // 11-bit period
+  private timerCount = 0;
+
+  private sweepEnabled = false;
+  private sweepPeriod = 0;
+  private sweepNegate = false;
+  private sweepShift = 0;
+  private sweepDivider = 0;
+  private sweepReload = false;
+
+  write(reg: number, v: number): void {
+    switch (reg) {
+      case 0:
+        this.duty = v >> 6;
+        this.lengthHalt = (v & 0x20) !== 0;
+        this.envelope.loop = this.lengthHalt; // shared bit
+        this.envelope.constant = (v & 0x10) !== 0;
+        this.envelope.param = v & 0x0f;
+        break;
+      case 1:
+        this.sweepEnabled = (v & 0x80) !== 0;
+        this.sweepPeriod = (v >> 4) & 7;
+        this.sweepNegate = (v & 0x08) !== 0;
+        this.sweepShift = v & 7;
+        this.sweepReload = true;
+        break;
+      case 2:
+        this.timer = (this.timer & 0x700) | v;
+        break;
+      case 3:
+        this.timer = (this.timer & 0xff) | ((v & 7) << 8);
+        if (this.enabled) this.lengthCounter = LENGTH_TABLE[v >> 3];
+        // Writing the high byte restarts the waveform & envelope.
+        this.seqStep = 0;
+        this.envelope.start = true;
+        break;
+    }
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+    if (!on) this.lengthCounter = 0;
+  }
+
+  /** Timers tick every OTHER cpu cycle (APU cycles). */
+  clockTimer(): void {
+    if (this.timerCount === 0) {
+      this.timerCount = this.timer;
+      this.seqStep = (this.seqStep + 1) & 7;
+    } else {
+      this.timerCount--;
+    }
+  }
+
+  clockQuarter(): void {
+    this.envelope.clockQuarter();
+  }
+
+  clockHalf(): void {
+    // Sweep unit: continuously computes a target period; on its divider
+    // hitting zero (and not muted) the period snaps to the target.
+    const target = this.sweepTarget();
+    if (
+      this.sweepDivider === 0 &&
+      this.sweepEnabled &&
+      this.sweepShift > 0 &&
+      !this.sweepMuted(target)
+    ) {
+      this.timer = target;
+    }
+    if (this.sweepDivider === 0 || this.sweepReload) {
+      this.sweepDivider = this.sweepPeriod;
+      this.sweepReload = false;
+    } else {
+      this.sweepDivider--;
+    }
+
+    if (!this.lengthHalt && this.lengthCounter > 0) this.lengthCounter--;
+  }
+
+  private sweepTarget(): number {
+    const change = this.timer >> this.sweepShift;
+    if (!this.sweepNegate) return this.timer + change;
+    return this.isPulse1 ? this.timer - change - 1 : this.timer - change;
+  }
+
+  /** The sweep's mute applies even when the sweep is disabled. */
+  private sweepMuted(target: number): boolean {
+    return this.timer < 8 || target > 0x7ff;
+  }
+
+  output(): number {
+    if (this.lengthCounter === 0) return 0;
+    if (this.sweepMuted(this.sweepTarget())) return 0;
+    return DUTY[this.duty][this.seqStep] ? this.envelope.volume() : 0;
+  }
+
+  save(w: StateWriter): void {
+    w.bool(this.enabled);
+    w.i32(this.lengthCounter);
+    w.bool(this.lengthHalt);
+    this.envelope.save(w);
+    w.u8(this.duty);
+    w.u8(this.seqStep);
+    w.u16(this.timer);
+    w.u16(this.timerCount);
+    w.bool(this.sweepEnabled);
+    w.u8(this.sweepPeriod);
+    w.bool(this.sweepNegate);
+    w.u8(this.sweepShift);
+    w.u8(this.sweepDivider);
+    w.bool(this.sweepReload);
+  }
+
+  load(r: StateReader): void {
+    this.enabled = r.bool();
+    this.lengthCounter = r.i32();
+    this.lengthHalt = r.bool();
+    this.envelope.load(r);
+    this.duty = r.u8();
+    this.seqStep = r.u8();
+    this.timer = r.u16();
+    this.timerCount = r.u16();
+    this.sweepEnabled = r.bool();
+    this.sweepPeriod = r.u8();
+    this.sweepNegate = r.bool();
+    this.sweepShift = r.u8();
+    this.sweepDivider = r.u8();
+    this.sweepReload = r.bool();
+  }
+}
+
+export class Triangle {
+  enabled = false;
+  lengthCounter = 0;
+  private control = false; // halts length AND linear counter reload mode
+  private linearReloadValue = 0;
+  private linearCounter = 0;
+  private linearReload = false;
+  private timer = 0;
+  private timerCount = 0;
+  private seqStep = 0;
+
+  write(reg: number, v: number): void {
+    switch (reg) {
+      case 0:
+        this.control = (v & 0x80) !== 0;
+        this.linearReloadValue = v & 0x7f;
+        break;
+      case 2:
+        this.timer = (this.timer & 0x700) | v;
+        break;
+      case 3:
+        this.timer = (this.timer & 0xff) | ((v & 7) << 8);
+        if (this.enabled) this.lengthCounter = LENGTH_TABLE[v >> 3];
+        this.linearReload = true;
+        break;
+    }
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+    if (!on) this.lengthCounter = 0;
+  }
+
+  /** Triangle's timer runs at FULL cpu rate (hence one octave lower
+   *  than a pulse with the same period value). */
+  clockTimer(): void {
+    if (this.timerCount === 0) {
+      this.timerCount = this.timer;
+      // Gating stops the *sequencer*, not the output: a silenced
+      // triangle holds its last level instead of popping to zero.
+      if (this.lengthCounter > 0 && this.linearCounter > 0) {
+        this.seqStep = (this.seqStep + 1) & 31;
+      }
+    } else {
+      this.timerCount--;
+    }
+  }
+
+  clockQuarter(): void {
+    if (this.linearReload) {
+      this.linearCounter = this.linearReloadValue;
+    } else if (this.linearCounter > 0) {
+      this.linearCounter--;
+    }
+    if (!this.control) this.linearReload = false;
+  }
+
+  clockHalf(): void {
+    if (!this.control && this.lengthCounter > 0) this.lengthCounter--;
+  }
+
+  output(): number {
+    return TRIANGLE_SEQ[this.seqStep];
+  }
+
+  save(w: StateWriter): void {
+    w.bool(this.enabled);
+    w.i32(this.lengthCounter);
+    w.bool(this.control);
+    w.u8(this.linearReloadValue);
+    w.u8(this.linearCounter);
+    w.bool(this.linearReload);
+    w.u16(this.timer);
+    w.u16(this.timerCount);
+    w.u8(this.seqStep);
+  }
+
+  load(r: StateReader): void {
+    this.enabled = r.bool();
+    this.lengthCounter = r.i32();
+    this.control = r.bool();
+    this.linearReloadValue = r.u8();
+    this.linearCounter = r.u8();
+    this.linearReload = r.bool();
+    this.timer = r.u16();
+    this.timerCount = r.u16();
+    this.seqStep = r.u8();
+  }
+}
+
+export class Noise {
+  enabled = false;
+  lengthCounter = 0;
+  private lengthHalt = false;
+  private envelope = new Envelope();
+  private mode = false; // "tone" mode: feedback taps bit 6 instead of 1
+  private timer = 0;
+  private timerCount = 0;
+  /** 15-bit LFSR, seeded to 1 at power (all-zero would lock up). */
+  private lfsr = 1;
+
+  write(reg: number, v: number): void {
+    switch (reg) {
+      case 0:
+        this.lengthHalt = (v & 0x20) !== 0;
+        this.envelope.loop = this.lengthHalt;
+        this.envelope.constant = (v & 0x10) !== 0;
+        this.envelope.param = v & 0x0f;
+        break;
+      case 2:
+        this.mode = (v & 0x80) !== 0;
+        this.timer = NOISE_PERIODS[v & 0x0f];
+        break;
+      case 3:
+        if (this.enabled) this.lengthCounter = LENGTH_TABLE[v >> 3];
+        this.envelope.start = true;
+        break;
+    }
+  }
+
+  setEnabled(on: boolean): void {
+    this.enabled = on;
+    if (!on) this.lengthCounter = 0;
+  }
+
+  clockTimer(): void {
+    if (this.timerCount === 0) {
+      this.timerCount = this.timer;
+      const tap = this.mode ? (this.lfsr >> 6) & 1 : (this.lfsr >> 1) & 1;
+      const feedback = (this.lfsr & 1) ^ tap;
+      this.lfsr = (this.lfsr >> 1) | (feedback << 14);
+    } else {
+      this.timerCount--;
+    }
+  }
+
+  clockQuarter(): void {
+    this.envelope.clockQuarter();
+  }
+
+  clockHalf(): void {
+    if (!this.lengthHalt && this.lengthCounter > 0) this.lengthCounter--;
+  }
+
+  output(): number {
+    if (this.lengthCounter === 0) return 0;
+    return (this.lfsr & 1) === 0 ? this.envelope.volume() : 0;
+  }
+
+  save(w: StateWriter): void {
+    w.bool(this.enabled);
+    w.i32(this.lengthCounter);
+    w.bool(this.lengthHalt);
+    this.envelope.save(w);
+    w.bool(this.mode);
+    w.u16(this.timer);
+    w.u16(this.timerCount);
+    w.u16(this.lfsr);
+  }
+
+  load(r: StateReader): void {
+    this.enabled = r.bool();
+    this.lengthCounter = r.i32();
+    this.lengthHalt = r.bool();
+    this.envelope.load(r);
+    this.mode = r.bool();
+    this.timer = r.u16();
+    this.timerCount = r.u16();
+    this.lfsr = r.u16();
+  }
+}
+
+/**
+ * The delta modulation channel: plays 1-bit delta-encoded samples
+ * fetched from CPU memory by a tiny DMA engine that *stalls the CPU*
+ * for each byte — the source of famous controller-misread glitches.
+ * The fetch itself is performed by the Bus (which owns timing); the
+ * channel just raises `wantsFetch`.
+ */
+export class Dmc {
+  irqEnabled = false;
+  irqFlag = false;
+  loop = false;
+  private rate = DMC_RATES[0];
+  private timerCount = 0;
+
+  /** 7-bit DAC level — also directly writable via $4011. */
+  private outputLevel = 0;
+
+  private sampleAddress = 0xc000;
+  private sampleLength = 1;
+  private currentAddress = 0xc000;
+  bytesRemaining = 0;
+
+  private sampleBuffer = -1; // -1 = empty
+  private shiftReg = 0;
+  private bitsRemaining = 8;
+  private silence = true;
+
+  write(reg: number, v: number): void {
+    switch (reg) {
+      case 0:
+        this.irqEnabled = (v & 0x80) !== 0;
+        if (!this.irqEnabled) this.irqFlag = false;
+        this.loop = (v & 0x40) !== 0;
+        this.rate = DMC_RATES[v & 0x0f];
+        break;
+      case 1:
+        this.outputLevel = v & 0x7f;
+        break;
+      case 2:
+        this.sampleAddress = 0xc000 | ((v & 0xff) << 6);
+        break;
+      case 3:
+        this.sampleLength = ((v & 0xff) << 4) | 1;
+        break;
+    }
+  }
+
+  setEnabled(on: boolean): void {
+    if (!on) {
+      this.bytesRemaining = 0;
+    } else if (this.bytesRemaining === 0) {
+      this.restart();
+    }
+    this.irqFlag = false;
+  }
+
+  private restart(): void {
+    this.currentAddress = this.sampleAddress;
+    this.bytesRemaining = this.sampleLength;
+  }
+
+  /** Bus asks every read cycle: does the DMA engine need a byte? */
+  wantsFetch(): boolean {
+    return this.sampleBuffer < 0 && this.bytesRemaining > 0;
+  }
+
+  fetchAddress(): number {
+    return this.currentAddress;
+  }
+
+  /** Bus delivers the DMA'd byte (after stalling the CPU). */
+  completeFetch(value: number): void {
+    this.sampleBuffer = value;
+    this.currentAddress = this.currentAddress === 0xffff ? 0x8000 : this.currentAddress + 1;
+    if (--this.bytesRemaining === 0) {
+      if (this.loop) this.restart();
+      else if (this.irqEnabled) this.irqFlag = true;
+    }
+  }
+
+  clockTimer(): void {
+    if (this.timerCount > 0) {
+      this.timerCount--;
+      return;
+    }
+    this.timerCount = this.rate - 1;
+
+    // Output unit: shift one delta bit, nudging the DAC +-2.
+    if (!this.silence) {
+      if ((this.shiftReg & 1) !== 0) {
+        if (this.outputLevel <= 125) this.outputLevel += 2;
+      } else if (this.outputLevel >= 2) {
+        this.outputLevel -= 2;
+      }
+    }
+    this.shiftReg >>= 1;
+
+    if (--this.bitsRemaining === 0) {
+      this.bitsRemaining = 8;
+      if (this.sampleBuffer < 0) {
+        this.silence = true;
+      } else {
+        this.silence = false;
+        this.shiftReg = this.sampleBuffer;
+        this.sampleBuffer = -1;
+      }
+    }
+  }
+
+  output(): number {
+    return this.outputLevel;
+  }
+
+  save(w: StateWriter): void {
+    w.bool(this.irqEnabled);
+    w.bool(this.irqFlag);
+    w.bool(this.loop);
+    w.u16(this.rate);
+    w.u16(this.timerCount);
+    w.u8(this.outputLevel);
+    w.u16(this.sampleAddress);
+    w.u16(this.sampleLength);
+    w.u16(this.currentAddress);
+    w.i32(this.bytesRemaining);
+    w.i32(this.sampleBuffer);
+    w.u8(this.shiftReg);
+    w.u8(this.bitsRemaining);
+    w.bool(this.silence);
+  }
+
+  load(r: StateReader): void {
+    this.irqEnabled = r.bool();
+    this.irqFlag = r.bool();
+    this.loop = r.bool();
+    this.rate = r.u16();
+    this.timerCount = r.u16();
+    this.outputLevel = r.u8();
+    this.sampleAddress = r.u16();
+    this.sampleLength = r.u16();
+    this.currentAddress = r.u16();
+    this.bytesRemaining = r.i32();
+    this.sampleBuffer = r.i32();
+    this.shiftReg = r.u8();
+    this.bitsRemaining = r.u8();
+    this.silence = r.bool();
+  }
+}

@@ -60,6 +60,7 @@ runSuite("instr_timing (singles)", "nes-test-roms/instr_timing/rom_singles", {
 // ---- M2: PPU ----------------------------------------------------------------
 
 runSuite("ppu_vbl_nmi (singles)", "nes-test-roms/ppu_vbl_nmi/rom_singles");
+runSuite("apu_test (singles)", "nes-test-roms/apu_test/rom_singles");
 runSuite("oam_read", "nes-test-roms/oam_read");
 runSuite("oam_stress", "nes-test-roms/oam_stress");
 runScreenSuite("sprite_hit_tests", "nes-test-roms/sprite_hit_tests_2005.10.05");

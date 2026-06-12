@@ -58,9 +58,9 @@ export class Nes {
 
   /** Soft reset (the console's RESET button). RAM survives. */
   reset(): void {
+    this.ppu.reset();
+    this.apu.reset();
     this.cpu.reset();
-    // PPU: rendering flags clear but VRAM survives; APU resets its frame
-    // counter via a $4017-style write. (Refined alongside M3/M5 tests.)
   }
 
   /** Execute one CPU instruction (or interrupt sequence). */

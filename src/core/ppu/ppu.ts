@@ -636,6 +636,30 @@ export class Ppu implements Serializable {
     }
   }
 
+  /** Soft reset (RESET button): control/mask/scroll latches clear, but
+   *  VRAM, OAM, palettes and even v survive — warm-boot screens rely
+   *  on leftover video memory. */
+  reset(): void {
+    this.nmiEnable = false;
+    this.sprite8x16 = false;
+    this.bgPatternHi = false;
+    this.sprPatternHi = false;
+    this.vramIncrement32 = false;
+    this.grayscale = false;
+    this.showBgLeft = false;
+    this.showSprLeft = false;
+    this.showBg = false;
+    this.showSpr = false;
+    this.emphasis = 0;
+    this.w = false;
+    this.t = 0;
+    this.x = 0;
+    this.readBuffer = 0;
+    this.oddFrame = false;
+    this.dot = 0;
+    this.scanline = 0;
+  }
+
   renderingEnabled(): boolean {
     return this.showBg || this.showSpr;
   }

@@ -14,6 +14,7 @@ import {
   StateWriter,
   writeEnvelope,
 } from "../shared/serialize";
+import { SnesApu } from "./apu/apu";
 import { parseSnesRom, type SnesCart } from "./cart";
 import { SBus } from "./bus";
 import { W65816 } from "./cpu/cpu65816";
@@ -34,8 +35,6 @@ export const SnesButton = {
   R: 0x0010,
 } as const;
 
-const MASTER_HZ = 21477272;
-
 export class Snes implements Machine {
   readonly system = "snes" as const;
   readonly screenWidth = 256;
@@ -46,20 +45,37 @@ export class Snes implements Machine {
   readonly cart: SnesCart;
   readonly bus: SBus;
   readonly cpu: W65816;
+  readonly apu: SnesApu;
 
-  // Until the S-DSP exists (S3), audio is silence generated at the
-  // correct rate from master-clock progress, so the host's audio-paced
-  // loop times frames properly.
   private sampleRate = 48000;
-  private sampleCarry = 0;
-  private pendingSilence = 0;
-  private lastSampleMaster = 0;
+  /** 32 kHz → host-rate linear resampler position. */
+  private resamplePos = 0;
+  private apuLastMaster = 0;
 
   constructor(romBytes: Uint8Array) {
     this.cart = parseSnesRom(romBytes);
     this.bus = new SBus(this.cart);
     this.cpu = new W65816(this.bus);
     this.bus.attachCpu(this.cpu);
+    this.apu = new SnesApu();
+
+    // The APU is its own clock domain; it catches up to the master
+    // clock whenever the CPU touches the ports and at every scanline,
+    // keeping slices small and replay deterministic.
+    const sync = () => {
+      this.apu.catchUp(this.bus.master - this.apuLastMaster);
+      this.apuLastMaster = this.bus.master;
+    };
+    this.bus.apuRead = (addr) => {
+      sync();
+      return this.apu.cpuPortRead(addr);
+    };
+    this.bus.apuWrite = (addr, v) => {
+      sync();
+      this.apu.cpuPortWrite(addr, v);
+    };
+    this.bus.onScanline = () => sync();
+
     this.framebuffer = new Uint32Array(this.screenWidth * this.screenHeight);
     this.framebuffer.fill(0xff000000);
     this.cpu.reset();
@@ -74,11 +90,11 @@ export class Snes implements Machine {
     while (this.bus.frame === frame) {
       if (!this.cpu.serviceInterrupts()) this.cpu.step();
     }
-    this.accountSilence();
     this.cheats.applyRamFreezes((addr, value) => this.pokeRam(addr, value));
   }
 
   reset(): void {
+    this.apu.reset();
     this.cpu.reset();
   }
 
@@ -116,19 +132,28 @@ export class Snes implements Machine {
     this.sampleRate = hz;
   }
 
-  private accountSilence(): void {
-    const masters = this.bus.master - this.lastSampleMaster;
-    this.lastSampleMaster = this.bus.master;
-    const exact = (masters * this.sampleRate) / MASTER_HZ + this.sampleCarry;
-    const n = Math.floor(exact);
-    this.sampleCarry = exact - n;
-    this.pendingSilence += n;
-  }
-
+  /** Drain the DSP's 32 kHz stereo stream as host-rate mono (linear
+   *  resample; stereo host output is a future frontend upgrade). */
   drainSamples(out: Float32Array): number {
-    const n = Math.min(this.pendingSilence, out.length);
-    out.fill(0, 0, n);
-    this.pendingSilence = 0;
+    const src = this.apu.dsp.out;
+    const frames = this.apu.dsp.outWrite >> 1;
+    if (frames === 0) return 0;
+    const step = 32000 / this.sampleRate;
+    let n = 0;
+    let pos = this.resamplePos;
+    while (pos < frames - 1 && n < out.length) {
+      const i = Math.floor(pos);
+      const f = pos - i;
+      const mono0 = (src[i * 2] + src[i * 2 + 1]) * 0.5;
+      const mono1 = (src[i * 2 + 2] + src[i * 2 + 3]) * 0.5;
+      out[n++] = mono0 + (mono1 - mono0) * f;
+      pos += step;
+    }
+    this.resamplePos = pos - (frames - 1);
+    // Keep the last frame for interpolation continuity.
+    src[0] = src[(frames - 1) * 2];
+    src[1] = src[(frames - 1) * 2 + 1];
+    this.apu.dsp.outWrite = 2;
     return n;
   }
 
@@ -167,6 +192,8 @@ export class Snes implements Machine {
     writeEnvelope(w);
     this.saveCpu(w);
     this.bus.saveState(w);
+    this.apu.saveState(w);
+    w.f64(this.apuLastMaster);
     this.cheats.saveState(w);
     return w.finish();
   }
@@ -176,10 +203,12 @@ export class Snes implements Machine {
     readEnvelope(r);
     this.loadCpu(r);
     this.bus.loadState(r);
+    this.apu.loadState(r);
+    this.apuLastMaster = r.f64();
     this.cheats.loadState(r);
     r.expectEnd();
-    this.lastSampleMaster = this.bus.master;
-    this.pendingSilence = 0;
+    this.resamplePos = 0;
+    this.apu.dsp.outWrite = 0;
   }
 
   private saveCpu(w: StateWriter): void {

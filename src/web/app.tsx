@@ -6,7 +6,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { parseCheat } from "../core/cheats";
 import { EmuHost } from "./emu-host";
-import { Input } from "./input";
+import { BUTTON_ORDER, Input } from "./input";
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -21,6 +21,8 @@ export function App() {
   const [showCheats, setShowCheats] = useState(false);
   const [cheatInput, setCheatInput] = useState("");
   const [cheatLabel, setCheatLabel] = useState("");
+  const [showSettings, setShowSettings] = useState(false);
+  const [capturing, setCapturing] = useState<string | null>(null);
   const slotRef = useRef(1);
   slotRef.current = slot;
 
@@ -168,6 +170,12 @@ export function App() {
         >
           Cheats
         </button>
+        <button
+          class={`btn ${showSettings ? "btn-active" : ""}`}
+          onClick={() => setShowSettings((s) => !s)}
+        >
+          Settings
+        </button>
 
         {/* ---- TAS controls ---- */}
         <span class="mx-1 h-5 w-px bg-black" />
@@ -243,6 +251,74 @@ export function App() {
           }}
         />
       </div>
+
+      {showSettings && host && (
+        <div class="bg-panel-2 flex flex-col gap-3 border-b border-black px-3 py-2">
+          <div class="flex flex-wrap items-center gap-4">
+            <label class="flex items-center gap-2">
+              <span class="text-ink-dim">volume</span>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.05"
+                value={host.audio.volume}
+                onInput={(e) => {
+                  host.audio.setVolume(Number(e.currentTarget.value));
+                  host.persistSettings();
+                }}
+              />
+            </label>
+            <label class="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={host.audio.muted}
+                onChange={(e) => {
+                  host.audio.setMuted(e.currentTarget.checked);
+                  host.persistSettings();
+                }}
+              />
+              <span class="text-ink-dim">mute</span>
+            </label>
+            <label class="flex items-center gap-2">
+              <input
+                type="checkbox"
+                checked={host.video.overscan}
+                onChange={(e) => {
+                  host.video.setOverscan(e.currentTarget.checked);
+                  host.persistSettings();
+                }}
+              />
+              <span class="text-ink-dim">crop overscan</span>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-ink-dim mr-1">P1 keys:</span>
+            {BUTTON_ORDER.map(({ name, button }) => {
+              const id = `0:${button}`;
+              return (
+                <button
+                  class={`btn text-sm ${capturing === id ? "btn-active" : ""}`}
+                  onClick={() => {
+                    setCapturing(id);
+                    host.input.captureNext = (code) => {
+                      host.input.rebind(0, button, code);
+                      host.persistSettings();
+                      setCapturing(null);
+                    };
+                  }}
+                >
+                  {name}:{" "}
+                  {capturing === id ? "press a key…" : host.input.keyFor(0, button)}
+                </button>
+              );
+            })}
+            <span class="text-ink-dim text-sm">
+              · gamepads: standard layout, auto-detected
+            </span>
+          </div>
+        </div>
+      )}
 
       {showCheats && host?.nes && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">

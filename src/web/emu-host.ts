@@ -28,7 +28,7 @@ import {
 } from "../core/movie";
 import { Nes } from "../core/nes";
 import { AudioPlayer } from "./audio";
-import { Input } from "./input";
+import { Input, type KeyBindings } from "./input";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 
@@ -62,7 +62,7 @@ export class EmuHost {
   private tasSlots = new Map<number, { state: Uint8Array; frame: number }>();
 
   readonly audio = new AudioPlayer();
-  private video: Video;
+  readonly video: Video;
   private rafId = 0;
   private timeDebt = 0;
   private lastTime = 0;
@@ -84,6 +84,33 @@ export class EmuHost {
     // Don't lose battery saves to a closed tab.
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) void this.flushBattery();
+    });
+    void this.restoreSettings();
+  }
+
+  // ---- settings ------------------------------------------------------------
+
+  private async restoreSettings(): Promise<void> {
+    const s = await Storage.loadSetting<{
+      bindings?: KeyBindings;
+      volume?: number;
+      muted?: boolean;
+      overscan?: boolean;
+    }>("prefs");
+    if (!s) return;
+    if (s.bindings) this.input.bindings = s.bindings;
+    if (s.volume !== undefined) this.audio.setVolume(s.volume);
+    if (s.muted !== undefined) this.audio.setMuted(s.muted);
+    if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
+    this.onChange();
+  }
+
+  persistSettings(): void {
+    void Storage.saveSetting("prefs", {
+      bindings: this.input.bindings,
+      volume: this.audio.volume,
+      muted: this.audio.muted,
+      overscan: this.video.overscan,
     });
   }
 
@@ -328,6 +355,8 @@ export class EmuHost {
 
   private loop(timeMs: number): void {
     this.rafId = requestAnimationFrame(this.loop);
+    // Gamepads are polled, not evented — refresh once per display tick.
+    this.input.pollGamepads();
     if (!this.nes || this.state !== "running") return;
 
     let ran = 0;

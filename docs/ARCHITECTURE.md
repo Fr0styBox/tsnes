@@ -1,0 +1,146 @@
+# How tsnes works — a tour of the NES through its emulator
+
+This document reads the machine in the same order the code does. Every
+section names the file that implements it; the files carry the detailed
+commentary. NESDev wiki terminology is used throughout so you can cross-
+reference: https://www.nesdev.org/wiki/
+
+## The one idea everything hangs on
+
+A 6502 touches the memory bus on **every single cycle** — there are no
+idle cycles, only reads nobody cares about. tsnes turns that into its
+timing model:
+
+> Every CPU memory access costs exactly one CPU cycle, and inside each
+> access the rest of the machine advances: 3 PPU dots (two before the
+> data transfer, one after) and 1 APU cycle.
+
+That single rule, in [bus.ts](../src/core/bus.ts), is why there is no
+scheduler, no event queue, and no "catch-up" logic anywhere: if the CPU
+performs the hardware's exact sequence of reads and writes, every
+timing-sensitive behavior — mid-instruction NMIs, sprite-0 hits read
+through $2002, MMC3 IRQs landing on the right pixel, DMC DMA corrupting
+a controller read — falls out by construction. The accuracy test ROMs
+in `npm test` exist to prove that sentence.
+
+## The console (src/core/nes.ts)
+
+`Nes` wires the parts together and exposes `runFrame()`. Two contracts
+matter:
+
+- **Determinism**: no wall-clock, no randomness; same ROM + same
+  per-frame inputs ⇒ bit-identical execution forever. TAS replay
+  (movie.ts) is nothing more than this contract plus a list of inputs.
+- **Serializability**: every mutable field of every component is
+  written by `saveState()` ([serialize.ts](../src/core/serialize.ts)).
+  The determinism specs catch any field someone forgets.
+
+## CPU — the 2A03's 6502 core (src/core/cpu/cpu.ts)
+
+The dispatch is one `switch` over all 256 opcodes; each case spells out
+its bus traffic. The interesting machinery:
+
+- **Dummy accesses.** Indexed reads that cross a page read the
+  un-carried address first; indexed writes and read-modify-writes
+  always do; RMW instructions write the old value back before the new
+  one. Games and tests observe these through registers with side
+  effects.
+- **The interrupt poll pipeline.** Hardware polls interrupts with
+  one-cycle-stale signals at the end of each instruction. We model it
+  with a two-deep shift register (`pollNow*` → `pollPrev*`) updated
+  every cycle by the bus. CLI/SEI/PLP "delayed I" behavior, RTI's
+  immediate effect, the taken-branch IRQ-ignore quirk, and NMI
+  hijacking of BRK all come out of this one mechanism (plus one
+  explicit erase in `branch()` — see blargg's 5-branch_delays_irq).
+- **Reset** is an interrupt sequence with the stack writes turned into
+  reads — which is why SP lands at $FD and the first instruction
+  executes at cycle 7 (nestest's `CYC:7`).
+
+The tracer ([trace.ts](../src/core/cpu/trace.ts)) prints Nintendulator-
+format lines so the whole CPU can be diffed against the canonical
+nestest golden log — our strictest single test.
+
+## PPU — a television chase (src/core/ppu/ppu.ts)
+
+The PPU renders 341 dots × 262 scanlines, three dots per CPU cycle.
+`step()` is one dot of work; the file's sections mirror the hardware:
+
+- **Loopy v/t/x/w**: one 15-bit register (`v`) is simultaneously the
+  $2007 pointer and the live scroll position; `t` is the staged copy,
+  reloaded into `v` at dot 257 (horizontal) and dots 280-304 of the
+  pre-render line (vertical). Split-screen scrolling tricks are just
+  games exploiting this shared plumbing mid-frame.
+- **Background pipeline**: an 8-dot fetch ritual (nametable byte,
+  attribute byte, two pattern planes) feeding 16-bit shift registers;
+  the pixel is bit `15 - fineX` — free sub-tile scrolling.
+- **Sprite evaluation**: dots 65-256 run a small state machine copying
+  in-range OAM entries to secondary OAM — including the silicon bug
+  where, after 8 sprites, the scan walks OAM *diagonally* (the sprite
+  overflow flag's false positives/negatives are faithfully wrong).
+- **Sprite 0 hit, $2002 races, the odd-frame skipped dot**: each is a
+  few lines with a comment explaining which test ROM pins it down.
+- **A12 watching**: every PPU bus address flows through `watchA12()`,
+  with the low-pass filter MMC3 needs. Pattern fetches are issued on
+  the dot the *address* appears (one before the data), which is exactly
+  where blargg's scanline-timing test says the MMC3 hears them.
+
+Color is a 512-entry lookup (64 colors × 8 emphasis states) built in
+[palette.ts](../src/core/ppu/palette.ts).
+
+## APU — clockwork sound (src/core/apu/)
+
+[channels.ts](../src/core/apu/channels.ts) implements the five voices
+as the counters they are (timer → sequencer → envelope/length gates);
+[apu.ts](../src/core/apu/apu.ts) holds the frame counter — quarter/half
+clocks and the frame IRQ at cycle positions calibrated against blargg's
+jitter tests — and the nonlinear mixer (lookup tables of the measured
+DAC curves). Output is decimated from 1.79 MHz to the audio device rate
+with a box filter plus the console's approximate analog chain (90 Hz,
+440 Hz high-pass; 14 kHz low-pass).
+
+The DMC channel's DMA fetches stall the CPU via the bus — including the
+halt-cycle re-read that double-clocks $4016, the bug that makes real
+games drop inputs during sample playback.
+
+## Cartridges (src/core/cart/)
+
+`Mapper` precomputes banking into offset tables (four 8 KiB PRG slots,
+eight 1 KiB CHR slots) so a banked access costs a shift and an add.
+Nametable mirroring is a 4-entry layout table — including AxROM's
+single-screen page flip. Each mapper file's header explains what the
+board was *for*: NROM (nothing), UxROM (fixed-bank + switchable),
+CNROM (CHR switching), MMC1 (serial 5-bit port), AxROM (32K + screen
+flip), MMC3 (fine banking + the A12 scanline counter).
+
+## The frontend (src/web/)
+
+- [emu-host.ts](../src/web/emu-host.ts): the real-time loop. Audio is
+  the clock — each animation frame, emulate until the audio buffer
+  holds ~60 ms. Video can't drift because it never had its own clock.
+- [audio.ts](../src/web/audio.ts) + `public/audio-worklet.js`: a
+  lock-free SharedArrayBuffer ring into the audio thread (postMessage
+  fallback when the page isn't cross-origin isolated).
+- [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
+  already ImageData's memory layout — presenting is one copy.
+- [movie.ts](../src/core/movie.ts): TAS recording = one byte per
+  controller per frame; FM2 import/export for FCEUX interop.
+- [cheats.ts](../src/core/cheats.ts): the Game Genie's bit-transposed
+  letter cipher and its read-intercept model, plus RAM freezes.
+
+## Knowing it's right
+
+Three layers of proof, all in `npm test`:
+
+1. **nestest golden log** — the CPU diffed line-by-line against a
+   known-good emulator, cycle counts included.
+2. **The blargg matrix** — ~100 hardware test ROMs across CPU timing,
+   PPU races, sprites, APU, resets and MMC3 IRQs, run headless via the
+   $6000 protocol or by reading the verdict out of the nametable.
+3. **Determinism specs** — fresh-run equivalence, savestate-roundtrip
+   exact-future, TAS replay with a re-record, byte-identical re-saves.
+
+When a behavior is "weird on purpose" (the sprite overflow bug, the
+$2002 race, MMC3 revision differences), the comment at the
+implementation site names the test ROM that demanded it. If you want
+to understand the NES, those comments — and the failing diffs you get
+by breaking them — are the curriculum.

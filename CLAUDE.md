@@ -1,12 +1,22 @@
 # tsnes
 
-Cycle-accurate NES emulator in TypeScript. Browser frontend (Preact + Vite),
-DOM-free core, node-based accuracy tests.
+Cycle-accurate NES emulator in TypeScript. Browser frontend (Preact + Vite +
+Tailwind v4), DOM-free core, node-based accuracy tests. Architecture tour:
+docs/ARCHITECTURE.md.
 
 ## Commands
 - `npm run dev` — Vite dev server (COOP/COEP headers enabled for SharedArrayBuffer audio)
 - `npm test` — vitest accuracy suites (requires `npm run download-roms` once)
 - `npm run download-roms` — fetch test ROMs + nestest golden log into `roms/` (gitignored)
+- `BENCH=1 npx vitest run tests/bench.spec.ts` — headless throughput probe
+- `SHOT_ROM=<rel path under roms/> npx vitest run tests/screenshot.spec.ts` — dump a frame to /tmp/tsnes-shot.bmp
+
+## Debugging accuracy failures
+- nestest divergence: the failing line number IS the cursor — disassemble around it.
+- blargg failures print the ROM's own report; the matching `source/*.s` in the
+  test ROM tree documents expected tables and failure-code meanings.
+- Timing constants calibrated empirically against test ROMs are commented at
+  the site with the ROM's name — don't "fix" them from the wiki without rerunning.
 
 ## Architecture rules
 - `src/core/` is pure TypeScript: **no DOM, no Date/Math.random, no imports from src/web**.

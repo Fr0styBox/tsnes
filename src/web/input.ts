@@ -8,7 +8,7 @@
  * boundaries, which is also exactly what TAS recording needs.
  */
 
-import { Button } from "../core/controller";
+import { Button } from "../cores/nes/controller";
 
 export type KeyBindings = Record<string, { player: 0 | 1; button: Button }>;
 

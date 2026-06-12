@@ -13,7 +13,7 @@
  * Reference: https://www.nesdev.org/wiki/APU
  */
 
-import type { StateReader, StateWriter } from "../serialize";
+import type { StateReader, StateWriter } from "../../shared/serialize";
 
 /** $4003-style length index → frames-ish duration. Baked-in ROM table. */
 // prettier-ignore

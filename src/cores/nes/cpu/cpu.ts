@@ -48,7 +48,7 @@
  */
 
 import type { Bus } from "../bus";
-import type { StateReader, StateWriter, Serializable } from "../serialize";
+import type { StateReader, StateWriter, Serializable } from "../../shared/serialize";
 
 const NMI_VECTOR = 0xfffa;
 const RESET_VECTOR = 0xfffc;

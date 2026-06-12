@@ -21,7 +21,7 @@
  * bit 0=A, 1=B, 2=Select, 3=Start, 4=Up, 5=Down, 6=Left, 7=Right.
  */
 
-import type { StateReader, StateWriter, Serializable } from "./serialize";
+import type { StateReader, StateWriter, Serializable } from "../shared/serialize";
 
 /** Button bit values — a runtime object (not a const enum) so the
  *  plugin API can hand the table to user scripts. */

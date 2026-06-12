@@ -9,8 +9,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { parseInes } from "../src/core/cart/ines";
-import { Nes } from "../src/core/nes";
+import { parseInes } from "../src/cores/nes/cart/ines";
+import { Nes } from "../src/cores/nes/nes";
 
 export const ROMS_DIR = join(
   dirname(fileURLToPath(import.meta.url)),

@@ -6,7 +6,8 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { decodeGameGenie, parseCheat, CheatEngine } from "../src/core/cheats";
+import { CheatEngine } from "../src/cores/shared/cheats";
+import { decodeGameGenie, parseCheat } from "../src/cores/nes/cheats";
 
 describe("Game Genie decoding", () => {
   it("decodes the canonical GOSSIP example", () => {

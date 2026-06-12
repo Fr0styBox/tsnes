@@ -139,7 +139,7 @@ export class PluginManager {
       await this.guard(plugin, async () => {
         await plugin.instance.onLoad?.(plugin.api);
         // Convenience: if a ROM is already running, tell the plugin now.
-        if (this.bridge.getNes()) plugin.instance.onRomLoad?.(plugin.api);
+        if (this.bridge.getMachine()) plugin.instance.onRomLoad?.(plugin.api);
       });
     } else {
       this.guardSync(plugin, () => plugin.instance.onUnload?.(plugin.api));

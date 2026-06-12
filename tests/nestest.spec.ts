@@ -7,7 +7,7 @@
 
 import { describe, expect, it } from "vitest";
 import { readFileSync } from "node:fs";
-import { traceLine } from "../src/core/cpu/trace";
+import { traceLine } from "../src/cores/nes/cpu/trace";
 import { haveRom, loadNes, romPath } from "./helpers";
 
 const ROM = "nes-test-roms/other/nestest.nes";

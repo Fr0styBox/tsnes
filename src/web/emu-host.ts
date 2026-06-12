@@ -17,7 +17,8 @@
  * a plain time accumulator paces us instead.
  */
 
-import { parseInes, type RomImage } from "../core/cart/ines";
+import { createMachine } from "../cores/factory";
+import type { Machine } from "../cores/machine";
 import {
   exportFm2,
   fm2Checksum,
@@ -25,8 +26,7 @@ import {
   Movie,
   MovieCommand,
   MovieSession,
-} from "../core/movie";
-import { Nes } from "../core/nes";
+} from "../cores/shared/movie";
 import { AudioPlayer } from "./audio";
 import { Input, type KeyBindings } from "./input";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
@@ -52,7 +52,7 @@ const MAX_FRAMES_PER_TICK = 5;
 export type HostState = "empty" | "running" | "paused";
 
 export class EmuHost {
-  nes: Nes | null = null;
+  machine: Machine | null = null;
   romName = "";
   romHash = "";
   state: HostState = "empty";
@@ -131,20 +131,19 @@ export class EmuHost {
   }
 
   async loadRom(bytes: Uint8Array, name: string): Promise<void> {
-    const rom: RomImage = parseInes(bytes);
+    const machine = createMachine(bytes, name);
     // Saves are keyed by content hash, so renamed files keep their data.
     const hash = await sha256Hex(bytes);
-    const nes = new Nes(rom);
 
-    if (rom.battery) {
+    const battery = machine.batteryRam();
+    if (battery) {
       // Battery-backed games expect their save RAM present from boot.
       const saved = await Storage.loadBattery(hash);
-      if (saved && saved.length === nes.mapper.prgRam.length) {
-        nes.mapper.prgRam.set(saved);
-      }
+      if (saved && saved.length === battery.length) battery.set(saved);
     }
 
-    this.nes = nes;
+    this.machine = machine;
+    this.video.configure(machine.screenWidth, machine.screenHeight);
     this.romBytes = bytes;
     this.romName = name;
     this.romHash = hash;
@@ -157,15 +156,15 @@ export class EmuHost {
 
     // Flush battery RAM on a timer + when the tab goes to background.
     if (this.batteryTimer) clearInterval(this.batteryTimer);
-    this.batteryTimer = rom.battery
+    this.batteryTimer = battery
       ? setInterval(() => void this.flushBattery(), 5000)
       : null;
 
     // ROM loading is always a user gesture → safe moment to unlock audio.
     void this.audio.init().then(() => {
-      this.nes?.apu.setSampleRate(this.audio.sampleRate);
+      this.machine?.setSampleRate(this.audio.sampleRate);
     });
-    if (this.audio.ready) this.nes.apu.setSampleRate(this.audio.sampleRate);
+    if (this.audio.ready) machine.setSampleRate(this.audio.sampleRate);
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
     this.onPluginRomLoad();
     this.onChange();
@@ -174,7 +173,7 @@ export class EmuHost {
   /** The capability bundle handed to plugins (see plugins/api.ts). */
   pluginBridge(): PluginHostBridge {
     return {
-      getNes: () => this.nes,
+      getMachine: () => this.machine,
       romName: () => this.romName,
       romHash: () => this.romHash,
       isPaused: () => this.state === "paused",
@@ -197,37 +196,38 @@ export class EmuHost {
   }
 
   async flushBattery(): Promise<void> {
-    if (this.nes?.rom.battery && this.romHash) {
-      await Storage.saveBattery(this.romHash, this.nes.mapper.prgRam);
+    const battery = this.machine?.batteryRam();
+    if (battery && this.romHash) {
+      await Storage.saveBattery(this.romHash, battery);
     }
   }
 
   // ---- savestates ------------------------------------------------------------
 
   async saveStateSlot(slot: number): Promise<void> {
-    if (!this.nes) return;
+    if (!this.machine) return;
     if (this.movieSession.mode !== "idle") {
       // TAS bookmarks live in memory and remember their movie frame.
       this.tasSlots.set(slot, {
-        state: this.nes.saveState(),
+        state: this.machine.saveState(),
         frame: this.movieSession.frameIndex,
       });
       this.setNotice(`bookmark ${slot} @ frame ${this.movieSession.frameIndex}`);
       return;
     }
-    await Storage.saveState(this.romHash, slot, this.nes.saveState());
+    await Storage.saveState(this.romHash, slot, this.machine.saveState());
     this.setNotice(`state ${slot} saved`);
   }
 
   async loadStateSlot(slot: number): Promise<void> {
-    if (!this.nes) return;
+    if (!this.machine) return;
     if (this.movieSession.mode !== "idle") {
       const entry = this.tasSlots.get(slot);
       if (!entry) {
         this.setNotice(`bookmark ${slot} is empty`);
         return;
       }
-      this.nes.loadState(entry.state);
+      this.machine.loadState(entry.state);
       // Recording: this truncates the future = a re-record.
       this.movieSession.rewindTo(entry.frame);
       this.audio.flush();
@@ -244,7 +244,7 @@ export class EmuHost {
       this.setNotice(`state ${slot} is empty`);
       return;
     }
-    this.nes.loadState(data);
+    this.machine.loadState(data);
     this.audio.flush();
     this.present();
     this.setNotice(`state ${slot} loaded`);
@@ -252,8 +252,8 @@ export class EmuHost {
 
   /** Download the current state as a file (cross-browser archival). */
   exportState(): void {
-    if (!this.nes) return;
-    const blob = new Blob([this.nes.saveState() as BlobPart], {
+    if (!this.machine) return;
+    const blob = new Blob([this.machine.saveState() as BlobPart], {
       type: "application/octet-stream",
     });
     const a = document.createElement("a");
@@ -264,8 +264,8 @@ export class EmuHost {
   }
 
   importState(bytes: Uint8Array): void {
-    if (!this.nes) return;
-    this.nes.loadState(bytes);
+    if (!this.machine) return;
+    this.machine.loadState(bytes);
     this.audio.flush();
     this.present();
     this.setNotice("state imported");
@@ -283,7 +283,7 @@ export class EmuHost {
   }
 
   togglePause(): void {
-    if (!this.nes) return;
+    if (!this.machine) return;
     this.state = this.state === "paused" ? "running" : "paused";
     this.timeDebt = 0;
     this.lastTime = 0;
@@ -298,17 +298,17 @@ export class EmuHost {
   }
 
   reset(): void {
-    if (!this.nes) return;
+    if (!this.machine) return;
     if (this.movieSession.mode === "recording") {
       // The press belongs to the movie: replay must reset here too.
       this.pendingMovieCmd |= MovieCommand.SoftReset;
     }
-    this.nes.reset();
+    this.machine.reset();
   }
 
   /** Single-step one frame while paused (the TAS workhorse). */
   frameAdvance(): void {
-    if (!this.nes) return;
+    if (!this.machine) return;
     this.state = "paused";
     this.runOneFrame(true);
     this.present();
@@ -316,7 +316,7 @@ export class EmuHost {
   }
 
   private runOneFrame(pushAudio: boolean): void {
-    const nes = this.nes!;
+    const machine = this.machine!;
     // Plugin overrides land BEFORE recording: a bot's inputs are real
     // movie inputs (and during playback the movie still wins below).
     let p1 = this.pluginOverrides.consume(0, this.input.poll(0));
@@ -331,7 +331,7 @@ export class EmuHost {
       if (rec) {
         p1 = rec.p1;
         p2 = rec.p2;
-        if (rec.cmd & MovieCommand.SoftReset) nes.reset();
+        if (rec.cmd & MovieCommand.SoftReset) machine.reset();
       } else {
         // Movie over: the player seizes the controls seamlessly.
         session.stop();
@@ -339,11 +339,11 @@ export class EmuHost {
       }
     }
 
-    nes.setButtons(0, p1);
-    nes.setButtons(1, p2);
-    nes.runFrame();
+    machine.setButtons(0, p1);
+    machine.setButtons(1, p2);
+    machine.runFrame();
     this.frameCounter++;
-    const n = nes.apu.drainSamples(this.drainBuf);
+    const n = machine.drainSamples(this.drainBuf);
     if (pushAudio && this.audio.ready) this.audio.push(this.drainBuf, n);
     this.onPluginFrame();
   }
@@ -354,8 +354,8 @@ export class EmuHost {
    *  no battery restore — replays must not depend on prior saves). */
   startRecording(): void {
     if (!this.romBytes) return;
-    this.nes = new Nes(parseInes(this.romBytes));
-    if (this.audio.ready) this.nes.apu.setSampleRate(this.audio.sampleRate);
+    this.machine = createMachine(this.romBytes, this.romName);
+    if (this.audio.ready) this.machine.setSampleRate(this.audio.sampleRate);
     this.tasSlots.clear();
     this.movieSession.startRecording({
       romFilename: this.romName,
@@ -367,8 +367,8 @@ export class EmuHost {
 
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
-    this.nes = new Nes(parseInes(this.romBytes));
-    if (this.audio.ready) this.nes.apu.setSampleRate(this.audio.sampleRate);
+    this.machine = createMachine(this.romBytes, this.romName);
+    if (this.audio.ready) this.machine.setSampleRate(this.audio.sampleRate);
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";
@@ -395,14 +395,14 @@ export class EmuHost {
   }
 
   private present(): void {
-    if (this.nes) this.video.present(this.nes.framebuffer);
+    if (this.machine) this.video.present(this.machine.framebuffer);
   }
 
   private loop(timeMs: number): void {
     this.rafId = requestAnimationFrame(this.loop);
     // Gamepads are polled, not evented — refresh once per display tick.
     this.input.pollGamepads();
-    if (!this.nes || this.state !== "running") return;
+    if (!this.machine || this.state !== "running") return;
 
     let ran = 0;
     if (this.audio.ready && this.speed === 1) {

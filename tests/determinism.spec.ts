@@ -17,8 +17,8 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { Button } from "../src/core/controller";
-import type { Nes } from "../src/core/nes";
+import { Button } from "../src/cores/nes/controller";
+import type { Nes } from "../src/cores/nes/nes";
 import { haveRom, loadNes } from "./helpers";
 
 const ROM = "nes-test-roms/mmc3_test/4-scanline_timing.nes";

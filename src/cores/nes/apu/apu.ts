@@ -36,7 +36,7 @@
  * Reference: https://www.nesdev.org/wiki/APU_Frame_Counter, /wiki/APU_Mixer
  */
 
-import type { StateReader, StateWriter, Serializable } from "../serialize";
+import type { StateReader, StateWriter, Serializable } from "../../shared/serialize";
 import { Dmc, Noise, Pulse, Triangle } from "./channels";
 
 const CPU_HZ = 1789773;

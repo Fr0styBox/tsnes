@@ -44,7 +44,7 @@ import type { Mapper, Clock } from "./cart/mapper";
 import type { Controller } from "./controller";
 import type { Cpu } from "./cpu/cpu";
 import type { Ppu } from "./ppu/ppu";
-import type { StateReader, StateWriter, Serializable } from "./serialize";
+import type { StateReader, StateWriter, Serializable } from "../shared/serialize";
 
 export class Bus implements Serializable {
   readonly ram = new Uint8Array(0x800);
@@ -199,7 +199,7 @@ export class Bus implements Serializable {
   }
 
   /** Wired by Nes (optional — null means zero overhead). */
-  cheats: import("./cheats").CheatEngine | null = null;
+  cheats: import("../shared/cheats").CheatEngine | null = null;
 
   private rawWrite(addr: number, value: number): void {
     if (addr < 0x2000) {

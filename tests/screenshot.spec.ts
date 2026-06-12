@@ -9,7 +9,7 @@
 
 import { it } from "vitest";
 import { writeFileSync } from "node:fs";
-import { SCREEN_H, SCREEN_W } from "../src/core/ppu/ppu";
+import { SCREEN_H, SCREEN_W } from "../src/cores/nes/ppu/ppu";
 import { loadNes } from "./helpers";
 
 const rom = process.env.SHOT_ROM;

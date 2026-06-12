@@ -17,7 +17,7 @@
  */
 
 import type { RomImage } from "./ines";
-import type { StateReader, StateWriter, Serializable } from "../serialize";
+import type { StateReader, StateWriter, Serializable } from "../../shared/serialize";
 
 export const enum MirrorMode {
   Vertical,

@@ -11,21 +11,26 @@
 
 import { Apu } from "./apu/apu";
 import { Bus } from "./bus";
-import { CheatEngine } from "./cheats";
+import { CheatEngine, type Cheat } from "../shared/cheats";
+import { parseCheat } from "./cheats";
 import { createMapper, type MapperOptions } from "./cart/factory";
 import type { RomImage } from "./cart/ines";
 import type { Clock, Mapper } from "./cart/mapper";
-import { Controller } from "./controller";
+import { Button, Controller } from "./controller";
 import { Cpu } from "./cpu/cpu";
+import type { Machine } from "../machine";
 import { Ppu } from "./ppu/ppu";
 import {
   readEnvelope,
   StateReader,
   StateWriter,
   writeEnvelope,
-} from "./serialize";
+} from "../shared/serialize";
 
-export class Nes {
+export class Nes implements Machine {
+  readonly system = "nes" as const;
+  readonly screenWidth = 256;
+  readonly screenHeight = 240;
   readonly clock: Clock = { cpuCycles: 0 };
   readonly mapper: Mapper;
   readonly ppu: Ppu;
@@ -94,13 +99,60 @@ export class Nes {
     }
   }
 
-  setButtons(player: 0 | 1, buttons: number): void {
-    this.controllers[player].buttons = buttons & 0xff;
+  setButtons(player: number, buttons: number): void {
+    this.controllers[player & 1].buttons = buttons & 0xff;
+  }
+
+  getButtons(player: number): number {
+    return this.controllers[player & 1].buttons;
+  }
+
+  buttonTable(): Readonly<Record<string, number>> {
+    return Button;
   }
 
   /** The PPU's 256x240 ABGR output, updated as each frame renders. */
   get framebuffer(): Uint32Array {
     return this.ppu.framebuffer;
+  }
+
+  // ---- Machine façade ---------------------------------------------------
+
+  frameCount(): number {
+    return this.ppu.frame;
+  }
+
+  peek(addr: number): number {
+    return this.bus.peek(addr & 0xffff);
+  }
+
+  /** Plugin-facing write: internal RAM and cartridge PRG-RAM only. */
+  pokeRam(addr: number, value: number): void {
+    addr &= 0xffff;
+    if (addr < 0x2000) this.bus.ram[addr & 0x7ff] = value & 0xff;
+    else if (addr >= 0x6000 && addr < 0x8000) {
+      this.mapper.prgRam[addr & 0x1fff] = value & 0xff;
+    }
+  }
+
+  setSampleRate(hz: number): void {
+    this.apu.setSampleRate(hz);
+  }
+
+  drainSamples(out: Float32Array): number {
+    return this.apu.drainSamples(out);
+  }
+
+  batteryRam(): Uint8Array | null {
+    return this.rom.battery ? this.mapper.prgRam : null;
+  }
+
+  parseCheatInput(input: string, label?: string): Cheat {
+    return parseCheat(input, label);
+  }
+
+  statusText(): string {
+    return `mapper ${this.rom.mapperId}`;
   }
 
   // ---- savestates -----------------------------------------------------------

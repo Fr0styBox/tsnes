@@ -55,7 +55,7 @@
  */
 
 import type { Mapper } from "../cart/mapper";
-import type { StateReader, StateWriter, Serializable } from "../serialize";
+import type { StateReader, StateWriter, Serializable } from "../../shared/serialize";
 import { PALETTE_ABGR } from "./palette";
 
 export const SCREEN_W = 256;

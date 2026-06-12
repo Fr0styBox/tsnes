@@ -4,7 +4,6 @@
  */
 
 import { useEffect, useRef, useState } from "preact/hooks";
-import { parseCheat } from "../core/cheats";
 import { EmuHost } from "./emu-host";
 import { BUTTON_ORDER, Input } from "./input";
 import { PluginManager } from "./plugins/manager";
@@ -139,20 +138,20 @@ export function App() {
         </button>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => host?.togglePause()}
         >
           {host?.state === "paused" ? "Resume (P)" : "Pause (P)"}
         </button>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => host?.frameAdvance()}
           title="Frame advance (\\)"
         >
           Step
         </button>
-        <button class="btn" disabled={!host?.nes} onClick={() => host?.reset()}>
+        <button class="btn" disabled={!host?.machine} onClick={() => host?.reset()}>
           Reset
         </button>
 
@@ -168,21 +167,21 @@ export function App() {
         </select>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => void host?.saveStateSlot(slotRef.current)}
         >
           Save
         </button>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => void host?.loadStateSlot(slotRef.current)}
         >
           Load
         </button>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => host?.exportState()}
           title="Download the current state as a file"
         >
@@ -190,7 +189,7 @@ export function App() {
         </button>
         <button
           class="btn"
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => stateFileRef.current?.click()}
         >
           Import
@@ -199,7 +198,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes"
+          accept=".nes,.sfc,.smc"
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -209,7 +208,7 @@ export function App() {
         />
         <button
           class={`btn ${showCheats ? "btn-active" : ""}`}
-          disabled={!host?.nes}
+          disabled={!host?.machine}
           onClick={() => setShowCheats((s) => !s)}
         >
           Cheats
@@ -236,7 +235,7 @@ export function App() {
           <>
             <button
               class="btn"
-              disabled={!host?.nes}
+              disabled={!host?.machine}
               onClick={() => host?.startRecording()}
               title="Record a movie from power-on"
             >
@@ -244,7 +243,7 @@ export function App() {
             </button>
             <button
               class="btn"
-              disabled={!host?.nes}
+              disabled={!host?.machine}
               onClick={() => movieFileRef.current?.click()}
               title="Play an .fm2 movie"
             >
@@ -373,7 +372,7 @@ export function App() {
         </div>
       )}
 
-      {showCheats && host?.nes && (
+      {showCheats && host?.machine && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-2">
             <input
@@ -392,7 +391,9 @@ export function App() {
               class="btn"
               onClick={() => {
                 try {
-                  host.nes!.cheats.add(parseCheat(cheatInput, cheatLabel));
+                  host.machine!.cheats.add(
+                    host.machine!.parseCheatInput(cheatInput, cheatLabel),
+                  );
                   setCheatInput("");
                   setCheatLabel("");
                   setError("");
@@ -408,13 +409,13 @@ export function App() {
               Game Genie (6/8 letters) or hex addr:value / addr?compare:value
             </span>
           </div>
-          {host.nes.cheats.cheats.map((c, i) => (
+          {host.machine.cheats.cheats.map((c, i) => (
             <label class="flex items-center gap-2 text-sm">
               <input
                 type="checkbox"
                 checked={c.enabled}
                 onChange={(e) => {
-                  host.nes!.cheats.toggle(i, e.currentTarget.checked);
+                  host.machine!.cheats.toggle(i, e.currentTarget.checked);
                   setTick((t) => t + 1);
                 }}
               />
@@ -429,7 +430,7 @@ export function App() {
               <button
                 class="btn px-1.5 py-0"
                 onClick={() => {
-                  host.nes!.cheats.remove(i);
+                  host.machine!.cheats.remove(i);
                   setTick((t) => t + 1);
                 }}
               >
@@ -446,7 +447,7 @@ export function App() {
             ref={canvasRef}
             class="screen bg-black outline outline-black"
           />
-          {!host?.nes && (
+          {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
               <div class="text-ink text-xl">Drop a .nes ROM here</div>
               <div>
@@ -495,11 +496,11 @@ export function App() {
       />
 
       <div class="bg-panel text-ink-dim flex min-h-7 items-center gap-4 border-t border-black px-3 py-1 text-sm">
-        {host?.nes ? (
+        {host?.machine ? (
           <>
             <span class="text-ink">{host.romName}</span>
-            <span>mapper {host.nes.rom.mapperId}</span>
-            {host.nes.rom.battery && <span title="battery save">🔋</span>}
+            <span>{host.machine.statusText()}</span>
+            {host.machine.batteryRam() && <span title="battery save">🔋</span>}
             <span class={host.fps >= 59 ? "text-ok" : "text-warn"}>
               {host.fps} fps
             </span>

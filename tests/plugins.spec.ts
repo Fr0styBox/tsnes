@@ -5,9 +5,9 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { Button } from "../src/core/controller";
-import { MovieSession } from "../src/core/movie";
-import type { Nes } from "../src/core/nes";
+import { Button } from "../src/cores/nes/controller";
+import { MovieSession } from "../src/cores/shared/movie";
+import type { Nes } from "../src/cores/nes/nes";
 import {
   createPluginApi,
   InputOverrides,
@@ -20,7 +20,7 @@ const ROM = "nes-test-roms/instr_test-v5/rom_singles/01-basics.nes";
 function makeBridge(nes: Nes) {
   const session = new MovieSession();
   const bridge: PluginHostBridge = {
-    getNes: () => nes,
+    getMachine: () => nes,
     romName: () => "test.nes",
     romHash: () => "cafebabe",
     isPaused: () => false,

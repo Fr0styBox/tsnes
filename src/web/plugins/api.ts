@@ -29,11 +29,9 @@
  * Load only code you trust.
  */
 
-import { Button } from "../../core/controller";
-import type { Cheat } from "../../core/cheats";
-import { parseCheat } from "../../core/cheats";
-import type { MovieMode, MovieSession } from "../../core/movie";
-import type { Nes } from "../../core/nes";
+import type { Cheat } from "../../cores/shared/cheats";
+import type { MovieMode, MovieSession } from "../../cores/shared/movie";
+import type { Machine } from "../../cores/machine";
 
 /** What a plugin module's default export must look like. */
 export interface TsnesPlugin {
@@ -50,7 +48,7 @@ export interface TsnesPlugin {
  * fake it around a bare Nes.
  */
 export interface PluginHostBridge {
-  getNes(): Nes | null;
+  getMachine(): Machine | null;
   romName(): string;
   romHash(): string;
   isPaused(): boolean;
@@ -137,8 +135,9 @@ export interface PluginApi {
     /** Override the NEXT frame's input for a pad (one-shot; re-assert
      *  every onFrame to hold). Recorded into movies when recording. */
     setNext(player: 0 | 1, buttons: number): void;
-    /** Bit constants: A, B, Select, Start, Up, Down, Left, Right. */
-    BUTTON: typeof Button;
+    /** This system's button-name → bit table (NES: A..Right; SNES adds
+     *  X, Y, L, R). Empty before a ROM loads. */
+    readonly BUTTON: Readonly<Record<string, number>>;
   };
 
   cheats: {
@@ -196,70 +195,66 @@ export function createPluginApi(
   ui: PluginUi | null,
   cleanups: Array<() => void>,
 ): PluginApi {
-  const nes = () => bridge.getNes();
+  const machine = () => bridge.getMachine();
 
   return {
     version: 1,
-    frame: () => nes()?.ppu.frame ?? 0,
+    frame: () => machine()?.frameCount() ?? 0,
     romName: () => bridge.romName(),
     romHash: () => bridge.romHash(),
     isPaused: () => bridge.isPaused(),
 
     mem: {
       read(addr) {
-        return nes()?.bus.peek(addr & 0xffff) ?? 0;
+        return machine()?.peek(addr) ?? 0;
       },
       read16(addr) {
-        const n = nes();
-        if (!n) return 0;
-        return n.bus.peek(addr & 0xffff) | (n.bus.peek((addr + 1) & 0xffff) << 8);
+        const m = machine();
+        if (!m) return 0;
+        return m.peek(addr) | (m.peek(addr + 1) << 8);
       },
       readRange(addr, length) {
         const out = new Uint8Array(length);
-        const n = nes();
-        if (n) {
-          for (let i = 0; i < length; i++) out[i] = n.bus.peek((addr + i) & 0xffff);
+        const m = machine();
+        if (m) {
+          for (let i = 0; i < length; i++) out[i] = m.peek(addr + i);
         }
         return out;
       },
       write(addr, value) {
-        const n = nes();
-        if (!n) return;
-        addr &= 0xffff;
-        if (addr < 0x2000) {
-          n.bus.ram[addr & 0x7ff] = value & 0xff;
-        } else if (addr >= 0x6000 && addr < 0x8000) {
-          n.mapper.prgRam[addr & 0x1fff] = value & 0xff;
-        }
-        // Registers/ROM: deliberately a no-op (see API contract above).
+        // Each machine confines this to its safe RAM regions (see the
+        // API contract above); registers/ROM are no-ops by design.
+        machine()?.pokeRam(addr, value);
       },
     },
 
     input: {
       get(player) {
-        return nes()?.controllers[player].buttons ?? 0;
+        return machine()?.getButtons(player) ?? 0;
       },
       setNext(player, buttons) {
         bridge.overrides.setNext(player, buttons);
       },
-      BUTTON: Button,
+      get BUTTON() {
+        return machine()?.buttonTable() ?? {};
+      },
     },
 
     cheats: {
       add(code, label) {
-        const n = nes();
-        if (!n) throw new Error("no ROM loaded");
-        n.cheats.add(parseCheat(code, label ?? `${pluginName}: ${code}`));
-        return n.cheats.cheats.length - 1;
+        const m = machine();
+        if (!m) throw new Error("no ROM loaded");
+        m.cheats.add(m.parseCheatInput(code, label ?? `${pluginName}: ${code}`));
+        return m.cheats.cheats.length - 1;
       },
       removeAt(index) {
-        nes()?.cheats.remove(index);
+        machine()?.cheats.remove(index);
       },
       toggle(index, enabled) {
-        nes()?.cheats.toggle(index, enabled);
+        machine()?.cheats.toggle(index, enabled);
       },
       list() {
-        return nes()?.cheats.cheats ?? [];
+        return machine()?.cheats.cheats ?? [];
       },
     },
 
@@ -276,14 +271,14 @@ export function createPluginApi(
 
     state: {
       save() {
-        const n = nes();
-        if (!n) throw new Error("no ROM loaded");
-        return { data: n.saveState(), movieFrame: bridge.movieSession().frameIndex };
+        const m = machine();
+        if (!m) throw new Error("no ROM loaded");
+        return { data: m.saveState(), movieFrame: bridge.movieSession().frameIndex };
       },
       load(handle) {
-        const n = nes();
-        if (!n) throw new Error("no ROM loaded");
-        n.loadState(handle.data);
+        const m = machine();
+        if (!m) throw new Error("no ROM loaded");
+        m.loadState(handle.data);
         const session = bridge.movieSession();
         if (session.mode !== "idle") session.rewindTo(handle.movieFrame);
       },

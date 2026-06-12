@@ -77,6 +77,20 @@ runSuite("mmc3_test", "nes-test-roms/mmc3_test", {
   exclude: /6-MMC6/,
 });
 
+// ---- M5: hardening sweep ------------------------------------------------------
+
+// cpu_dummy_reads predates the $6000 protocol — it reports on screen.
+runScreenSuite("cpu_dummy_reads", "nes-test-roms/cpu_dummy_reads");
+runSuite("cpu_dummy_writes", "nes-test-roms/cpu_dummy_writes");
+runSuite("cpu_exec_space", "nes-test-roms/cpu_exec_space");
+runSuite("ppu_open_bus", "nes-test-roms/ppu_open_bus");
+runSuite("ppu_read_buffer", "nes-test-roms/ppu_read_buffer");
+runSuite("cpu_reset", "nes-test-roms/cpu_reset");
+runSuite("apu_reset", "nes-test-roms/apu_reset");
+runScreenSuite("branch_timing_tests", "nes-test-roms/branch_timing_tests");
+runScreenSuite("cpu_timing_test6", "nes-test-roms/cpu_timing_test6");
+runScreenSuite("vbl_nmi_timing (2005)", "nes-test-roms/vbl_nmi_timing");
+
 // ---- M2: PPU ----------------------------------------------------------------
 
 runSuite("ppu_vbl_nmi (singles)", "nes-test-roms/ppu_vbl_nmi/rom_singles");

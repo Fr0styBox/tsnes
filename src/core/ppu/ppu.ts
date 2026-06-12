@@ -183,11 +183,39 @@ export class Ppu implements Serializable {
   ]);
 
   /**
-   * PPU I/O bus latch ("open bus"): the 8-bit data bus between CPU and PPU
-   * retains the last value driven over it. Reads of write-only registers
-   * return it; even $2002 only drives bits 7-5. (Per-bit decay: M5.)
+   * PPU I/O bus latch ("open bus"): the 8-bit data bus between CPU and
+   * PPU retains the last value driven over it — reads of write-only
+   * registers return it, and even $2002 only drives bits 7-5. The
+   * charge leaks away in roughly 600 ms, bit by bit: a bit only stays
+   * fresh if something drives it again. We keep a per-bit timestamp (in
+   * dots) and zero stale bits on read; ppu_open_bus measures both the
+   * refresh patterns and the decay-to-zero.
    */
   private ioBus = 0;
+  private ioBusStamp = new Float64Array(8);
+
+  /** ~600 ms of PPU dots. */
+  private static readonly IO_DECAY_DOTS = 0.6 * 5369318;
+
+  /** Drive the masked bits of the I/O bus with fresh charge. */
+  private ioBusDrive(mask: number, value: number): void {
+    this.ioBus = (this.ioBus & ~mask) | (value & mask);
+    for (let b = 0; b < 8; b++) {
+      if (mask & (1 << b)) this.ioBusStamp[b] = this.dotClock;
+    }
+  }
+
+  /** Read the latch, decaying bits nothing has driven lately. */
+  private ioBusRead(): number {
+    let v = this.ioBus;
+    for (let b = 0; b < 8; b++) {
+      if (this.dotClock - this.ioBusStamp[b] > Ppu.IO_DECAY_DOTS) {
+        v &= ~(1 << b);
+      }
+    }
+    this.ioBus = v;
+    return v;
+  }
 
   // ---- A12 watcher (MMC3 IRQ clocking) ---------------------------------------
   private prevA12 = 0;
@@ -785,13 +813,13 @@ export class Ppu implements Serializable {
 
         this.vblankFlag = false;
         this.w = false;
-        // Only bits 7-5 are driven; 4-0 ride the open bus.
-        this.ioBus = (this.ioBus & 0x1f) | flags;
-        return this.ioBus;
+        // Only bits 7-5 are driven; 4-0 ride the (decaying) open bus.
+        this.ioBusDrive(0xe0, flags);
+        return flags | (this.ioBusRead() & 0x1f);
       }
       case 4: {
         const v = this.oamDataRead();
-        this.ioBus = v;
+        this.ioBusDrive(0xff, v);
         return v;
       }
       case 7: {
@@ -804,23 +832,25 @@ export class Ppu implements Serializable {
         this.watchA12(addr);
         let value: number;
         if (addr >= 0x3f00) {
-          value = this.readPalette(addr) | (this.ioBus & 0xc0);
+          // Palette entries are 6 bits: only 5-0 are driven, 7-6 float.
+          value = this.readPalette(addr) | (this.ioBusRead() & 0xc0);
           this.readBuffer = this.busRead(addr & 0x2fff);
+          this.ioBusDrive(0x3f, value);
         } else {
           value = this.readBuffer;
           this.readBuffer = this.busRead(addr);
+          this.ioBusDrive(0xff, value);
         }
         this.incrementV();
         // After the access the idle PPU address bus follows the NEW v —
         // the increment itself can be the A12 rise (mmc3 3-A12_clocking
         // checks "$0FFF +1 → $1000" clocks the counter).
         this.watchA12(this.v & 0x3fff);
-        this.ioBus = value;
         return value;
       }
       default:
-        // Write-only registers: the CPU sees whatever the bus last held.
-        return this.ioBus;
+        // Write-only registers: the CPU sees whatever charge remains.
+        return this.ioBusRead();
     }
   }
 
@@ -844,7 +874,7 @@ export class Ppu implements Serializable {
   }
 
   writeRegister(reg: number, value: number): void {
-    this.ioBus = value;
+    this.ioBusDrive(0xff, value);
     switch (reg) {
       case 0: {
         // PPUCTRL. Bits 0-1 select the nametable — they land in t, the
@@ -1003,6 +1033,7 @@ export class Ppu implements Serializable {
     w.bool(this.sprite0Next);
     w.bytes(this.paletteRam);
     w.u8(this.ioBus);
+    for (let b = 0; b < 8; b++) w.f64(this.ioBusStamp[b]);
     w.u8(this.prevA12);
     w.f64(this.a12FellAt);
     w.bool(this.suppressVbl);
@@ -1067,6 +1098,7 @@ export class Ppu implements Serializable {
     this.sprite0Next = r.bool();
     r.bytes(this.paletteRam);
     this.ioBus = r.u8();
+    for (let b = 0; b < 8; b++) this.ioBusStamp[b] = r.f64();
     this.prevA12 = r.u8();
     this.a12FellAt = r.f64();
     this.suppressVbl = r.bool();

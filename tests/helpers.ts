@@ -54,6 +54,9 @@ export interface BlarggResult {
 export function runBlargg(nes: Nes, maxSeconds = 120): BlarggResult {
   const maxCycles = maxSeconds * CPU_HZ;
   let resetAt = -1;
+  // A pressed reset leaves the stale $81 in $6000 while the ROM reboots
+  // (~100 ms) — don't mistake it for a fresh request and double-press.
+  let handled81 = false;
 
   while (nes.clock.cpuCycles < maxCycles) {
     nes.runCycles(10_000);
@@ -65,12 +68,18 @@ export function runBlargg(nes: Nes, maxSeconds = 120): BlarggResult {
     if (!sigOk) continue;
 
     const status = nes.bus.peek(0x6000);
+    if (status !== 0x81) handled81 = false;
     if (status === 0x80) continue; // still running
     if (status === 0x81) {
-      if (resetAt < 0) resetAt = nes.clock.cpuCycles + Math.round(0.12 * CPU_HZ);
-      if (nes.clock.cpuCycles >= resetAt) {
+      // ROM asks for the RESET button; oblige ~120 ms later (the docs
+      // ask for "at least 100 ms"), once per request.
+      if (!handled81 && resetAt < 0) {
+        resetAt = nes.clock.cpuCycles + Math.round(0.12 * CPU_HZ);
+      }
+      if (resetAt > 0 && nes.clock.cpuCycles >= resetAt) {
         nes.reset();
         resetAt = -1;
+        handled81 = true;
       }
       continue;
     }
@@ -124,8 +133,8 @@ export function runScreenTest(
   for (let f = 0; f < maxFrames; f++) {
     nes.runFrame();
     const text = nametableText(nes);
-    if (/PASSED/.test(text)) return { passed: true, text };
-    if (/FAILED|ERROR/.test(text)) return { passed: false, text };
+    if (/PASSED|Passed/.test(text)) return { passed: true, text };
+    if (/FAILED|Failed|ERROR/.test(text)) return { passed: false, text };
     const code = /^\$([0-9A-F]{2})/m.exec(text);
     if (code) return { passed: code[1] === "01", text };
   }

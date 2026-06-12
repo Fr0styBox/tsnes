@@ -83,6 +83,10 @@ export class Apu implements Serializable {
   /** Parity for the $4017 delay and DMA alignment, maintained by Bus. */
   cycleParityOdd = false;
 
+  /** Last $4017 value — a RESET re-writes it to the frame counter
+   *  (whereas power acts like a $00 write). apu_reset/4017_written. */
+  private last4017 = 0;
+
   /** Pulses/noise tick at APU rate = every other CPU cycle. */
   private apuCycleToggle = false;
 
@@ -298,6 +302,7 @@ export class Apu implements Serializable {
         this.dmc.setEnabled((value & 0x10) !== 0);
         break;
       case 0x17:
+        this.last4017 = value;
         this.pendingMode = value;
         this.irqInhibit = (value & 0x40) !== 0;
         if (this.irqInhibit) this.frameIrqFlag = false;
@@ -308,12 +313,12 @@ export class Apu implements Serializable {
     }
   }
 
-  /** Soft reset: silence everything, restart the frame counter. */
+  /** Soft reset: silence everything; the frame counter behaves as if
+   *  the LAST $4017 value were written again (power acts like $00). */
   reset(): void {
     this.write(0x4015, 0);
     this.frameIrqFlag = false;
-    this.resetDelay = this.cycleParityOdd ? 3 : 4;
-    this.pendingMode = this.fiveStep ? 0x80 : 0;
+    this.write(0x4017, this.last4017);
   }
 
   /** Level of the 2A03's internal IRQ sources (frame + DMC). */
@@ -330,6 +335,7 @@ export class Apu implements Serializable {
     w.bool(this.frameIrqFlag);
     w.u8(this.resetDelay);
     w.u8(this.pendingMode);
+    w.u8(this.last4017);
     w.bool(this.wrapIrqPending);
     w.bool(this.cycleParityOdd);
     w.bool(this.apuCycleToggle);
@@ -349,6 +355,7 @@ export class Apu implements Serializable {
     this.frameIrqFlag = r.bool();
     this.resetDelay = r.u8();
     this.pendingMode = r.u8();
+    this.last4017 = r.u8();
     this.wrapIrqPending = r.bool();
     this.cycleParityOdd = r.bool();
     this.apuCycleToggle = r.bool();

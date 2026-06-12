@@ -6,6 +6,7 @@
 import type { Machine } from "./machine";
 import { parseInes } from "./nes/cart/ines";
 import { Nes } from "./nes/nes";
+import { Snes } from "./snes/snes";
 
 export function createMachine(bytes: Uint8Array, fileName: string): Machine {
   // iNES magic: "NES<EOF>".
@@ -20,9 +21,7 @@ export function createMachine(bytes: Uint8Array, fileName: string): Machine {
   }
 
   if (/\.(sfc|smc)$/i.test(fileName)) {
-    // The SNES core arrives over milestones S1-S6; the loader routes
-    // here already so nothing else changes when it does.
-    throw new Error("SNES core not wired up yet (in progress)");
+    return new Snes(bytes);
   }
 
   throw new Error("unrecognized ROM format (expected .nes or .sfc/.smc)");

@@ -11,6 +11,7 @@
 
 import { Apu } from "./apu/apu";
 import { Bus } from "./bus";
+import { CheatEngine } from "./cheats";
 import { createMapper, type MapperOptions } from "./cart/factory";
 import type { RomImage } from "./cart/ines";
 import type { Clock, Mapper } from "./cart/mapper";
@@ -32,6 +33,7 @@ export class Nes {
   readonly controllers: readonly [Controller, Controller];
   readonly bus: Bus;
   readonly cpu: Cpu;
+  readonly cheats = new CheatEngine();
 
   constructor(
     readonly rom: RomImage,
@@ -50,6 +52,7 @@ export class Nes {
     );
     this.cpu = new Cpu(this.bus);
     this.bus.attachCpu(this.cpu);
+    this.bus.cheats = this.cheats;
     // The $2002-read NMI race reaches from the PPU into the CPU's edge
     // latch; wire that one narrow channel explicitly.
     this.ppu.cancelNmi = () => this.cpu.cancelNmi();
@@ -77,6 +80,10 @@ export class Nes {
     while (this.ppu.frame === frame) {
       this.cpu.step();
     }
+    // PAR-style RAM freezes re-assert their bytes once per frame.
+    this.cheats.applyRamFreezes((addr, value) => {
+      this.bus.ram[addr & 0x7ff] = value;
+    });
   }
 
   /** Convenience for tests: run approximately n CPU cycles. */
@@ -109,6 +116,7 @@ export class Nes {
     this.mapper.saveState(w);
     this.controllers[0].saveState(w);
     this.controllers[1].saveState(w);
+    this.cheats.saveState(w);
     return w.finish();
   }
 
@@ -123,6 +131,7 @@ export class Nes {
     this.mapper.loadState(r);
     this.controllers[0].loadState(r);
     this.controllers[1].loadState(r);
+    this.cheats.loadState(r);
     r.expectEnd();
   }
 }

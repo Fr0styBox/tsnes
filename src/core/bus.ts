@@ -193,8 +193,13 @@ export class Bus implements Serializable {
     }
     if (addr < 0x4020) return this.openBus; // write-only/disabled regs
     const v = this.mapper.cpuRead(addr);
-    return v < 0 ? this.openBus : v;
+    if (v < 0) return this.openBus;
+    // Game Genie sits between cart and CPU: last word on every byte.
+    return this.cheats ? this.cheats.filterRead(addr, v) : v;
   }
+
+  /** Wired by Nes (optional — null means zero overhead). */
+  cheats: import("./cheats").CheatEngine | null = null;
 
   private rawWrite(addr: number, value: number): void {
     if (addr < 0x2000) {

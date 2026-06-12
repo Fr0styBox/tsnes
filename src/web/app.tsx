@@ -4,6 +4,7 @@
  */
 
 import { useEffect, useRef, useState } from "preact/hooks";
+import { parseCheat } from "../core/cheats";
 import { EmuHost } from "./emu-host";
 import { Input } from "./input";
 
@@ -17,6 +18,9 @@ export function App() {
   const [, setTick] = useState(0);
   const [error, setError] = useState("");
   const [slot, setSlot] = useState(1);
+  const [showCheats, setShowCheats] = useState(false);
+  const [cheatInput, setCheatInput] = useState("");
+  const [cheatLabel, setCheatLabel] = useState("");
   const slotRef = useRef(1);
   slotRef.current = slot;
 
@@ -157,6 +161,14 @@ export function App() {
             e.currentTarget.value = "";
           }}
         />
+        <button
+          class={`btn ${showCheats ? "btn-active" : ""}`}
+          disabled={!host?.nes}
+          onClick={() => setShowCheats((s) => !s)}
+        >
+          Cheats
+        </button>
+
         {/* ---- TAS controls ---- */}
         <span class="mx-1 h-5 w-px bg-black" />
         {session?.mode === "idle" ? (
@@ -231,6 +243,73 @@ export function App() {
           }}
         />
       </div>
+
+      {showCheats && host?.nes && (
+        <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <input
+              class="btn w-44"
+              placeholder="GOSSIP or 04A7:09"
+              value={cheatInput}
+              onInput={(e) => setCheatInput(e.currentTarget.value)}
+            />
+            <input
+              class="btn w-44"
+              placeholder="label (optional)"
+              value={cheatLabel}
+              onInput={(e) => setCheatLabel(e.currentTarget.value)}
+            />
+            <button
+              class="btn"
+              onClick={() => {
+                try {
+                  host.nes!.cheats.add(parseCheat(cheatInput, cheatLabel));
+                  setCheatInput("");
+                  setCheatLabel("");
+                  setError("");
+                  setTick((t) => t + 1);
+                } catch (e) {
+                  setError(e instanceof Error ? e.message : String(e));
+                }
+              }}
+            >
+              Add
+            </button>
+            <span class="text-ink-dim text-sm">
+              Game Genie (6/8 letters) or hex addr:value / addr?compare:value
+            </span>
+          </div>
+          {host.nes.cheats.cheats.map((c, i) => (
+            <label class="flex items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                checked={c.enabled}
+                onChange={(e) => {
+                  host.nes!.cheats.toggle(i, e.currentTarget.checked);
+                  setTick((t) => t + 1);
+                }}
+              />
+              <span class="text-ink">{c.label}</span>
+              <span class="text-ink-dim">
+                ${c.address.toString(16).toUpperCase().padStart(4, "0")} ←{" "}
+                {c.value.toString(16).toUpperCase().padStart(2, "0")}
+                {c.compare !== null &&
+                  ` (if ${c.compare.toString(16).toUpperCase().padStart(2, "0")})`}
+                {c.isRamFreeze && " · RAM freeze"}
+              </span>
+              <button
+                class="btn px-1.5 py-0"
+                onClick={() => {
+                  host.nes!.cheats.remove(i);
+                  setTick((t) => t + 1);
+                }}
+              >
+                ✕
+              </button>
+            </label>
+          ))}
+        </div>
+      )}
 
       <div class="relative flex flex-1 items-center justify-center p-4">
         <canvas ref={canvasRef} class="screen bg-black outline outline-black" />

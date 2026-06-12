@@ -1,0 +1,12 @@
+# Dependencies / build output
+node_modules/
+dist/
+
+# Test ROMs and golden logs are downloaded by scripts/download-test-roms.sh,
+# not vendored. Game ROMs never belong in the repo.
+roms/
+*.nes
+
+# Editor/OS noise
+.DS_Store
+*.local

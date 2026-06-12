@@ -1,0 +1,45 @@
+@import "tailwindcss";
+
+/* Design tokens — referenced from Tailwind utilities as e.g. bg-panel,
+ * text-accent, border-edge. */
+@theme {
+  --color-bg: #16161d;
+  --color-panel: #1f1f29;
+  --color-panel-2: #2a2a38;
+  --color-edge: #00000088;
+  --color-ink: #e8e8f0;
+  --color-ink-dim: #9a9aae;
+  --color-accent: #e63946;
+  --color-accent-2: #4cc9f0;
+  --color-ok: #57cc99;
+  --color-warn: #ffb703;
+  --font-mono:
+    ui-monospace, "SF Mono", "Cascadia Code", Menlo, Consolas, monospace;
+}
+
+@layer base {
+  body {
+    @apply bg-bg text-ink font-mono m-0;
+  }
+}
+
+@layer components {
+  /* Shared chrome pieces used across the toolbar and panels. */
+  .btn {
+    @apply bg-panel-2 text-ink border border-edge rounded px-2.5 py-1 cursor-pointer
+      hover:brightness-120 disabled:opacity-40 disabled:cursor-default;
+  }
+  .btn-active {
+    @apply outline-2 outline-accent-2;
+  }
+}
+
+/*
+ * The NES outputs 256x240 pixels. We draw into the canvas at native
+ * resolution and let CSS scale it up; image-rendering: pixelated keeps
+ * the chunky pixels crisp instead of bilinear-smearing them.
+ */
+canvas.screen {
+  image-rendering: pixelated;
+  width: min(100%, calc((100vh - 8rem) * 256 / 240));
+}

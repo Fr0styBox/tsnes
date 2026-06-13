@@ -119,7 +119,8 @@ export interface PluginApi {
   isPaused(): boolean;
 
   mem: {
-    /** Side-effect-free CPU-bus read ($0000-$FFFF). 0 before a ROM loads. */
+    /** Side-effect-free CPU-bus read (NES: 16-bit address; SNES:
+     *  24-bit, e.g. 0x7E0010 = WRAM). 0 before a ROM loads. */
     read(addr: number): number;
     /** Little-endian 16-bit convenience (pointers, scores). */
     read16(addr: number): number;

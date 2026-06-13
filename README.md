@@ -52,8 +52,9 @@ npm run dev                  # then drop a .nes or .sfc file onto the page
 - **Plugins** — load JavaScript modules that read memory (side-effect
   free), drive input, take instant savestates, control TAS recording,
   and render their own panel beside the screen: memory watchers,
-  randomizer auto-trackers, TAS bots. Three examples ship in
-  [public/plugins/](public/plugins/); API docs in
+  randomizer auto-trackers, TAS bots. Four examples ship in
+  [public/plugins/](public/plugins/) — including an EmoTracker-style
+  ALTTP randomizer auto-tracker — with API docs in
   [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Test matrix (`npm test`)

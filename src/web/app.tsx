@@ -9,7 +9,7 @@ import { BUTTON_ORDER, Input } from "./input";
 import { PluginManager } from "./plugins/manager";
 
 /** Example plugins served from public/plugins/ — one-click loadable. */
-const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "input-bot"];
+const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);

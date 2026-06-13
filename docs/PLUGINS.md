@@ -43,12 +43,15 @@ api.romName(); api.romHash(); api.isPaused()
 api.mem.read(0x075A)          // side-effect-free CPU bus peek
 api.mem.read16(addr)          // little-endian word
 api.mem.readRange(addr, len)  // Uint8Array
-api.mem.write(addr, value)    // RAM ($0000-$1FFF) and PRG-RAM ($6000-$7FFF) only
+api.mem.write(addr, value)    // RAM / battery SRAM only
 ```
-Reads use the same peek path as the debugger: polling $2002 from a
-plugin will never clear the vblank flag, reading $4016 won't clock the
-controller. Writes deliberately can't touch registers or ROM — use
-cheats for patches.
+Addresses are whatever the system's CPU sees: 16-bit on NES, 24-bit on
+SNES (`0x7E0010` is WRAM, `0x7EF340` is ALTTP's save mirror). Reads use
+the same peek path as the debugger: polling $2002 from a plugin will
+never clear a vblank flag, reading $4016 won't clock the controller.
+Writes are confined to work RAM and cartridge save RAM (NES: $0000-
+$1FFF and $6000-$7FFF; SNES: WRAM and SRAM) — registers and ROM are
+deliberately untouchable from here; use cheats for patches.
 
 ### Input — drive the game
 ```js
@@ -110,7 +113,12 @@ api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
 
 **Tracker** (see [smb-tracker.js](../public/plugins/smb-tracker.js)):
 read your game's RAM map in `onFrame`, render to the panel, throttle
-DOM updates with `api.frame() % 10`.
+DOM updates with `api.frame() % 10`. The full-size version of the
+pattern is [alttp-tracker.js](../public/plugins/alttp-tracker.js) — an
+EmoTracker-style item grid for ALTTP randomizers that decodes the save
+mirror at $7EF000, holds its state on the file-select screen, and keeps
+its decode layer pure so the address map has its own spec
+(tests/plugins-alttp.spec.ts).
 
 **Memory watch** (see [memory-watch.js](../public/plugins/memory-watch.js)):
 a watch list persisted with `api.storage`, values flashed on change.

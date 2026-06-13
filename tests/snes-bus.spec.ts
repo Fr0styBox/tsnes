@@ -17,7 +17,7 @@ import {
  * NMI handler at $8100 (INC $10 / RTI), IRQ handler at $8200
  * (INC $11 / RTI), reset → $8000.
  */
-function buildRom(code: number[]): Uint8Array {
+function buildRom(code: number[], opts: { sram?: boolean } = {}): Uint8Array {
   const rom = new Uint8Array(0x8000); // one 32 KiB bank
   rom.set(code, 0);
   // NMI handler: INC $10; RTI
@@ -30,9 +30,9 @@ function buildRom(code: number[]): Uint8Array {
   const title = "TSNES BUS TEST       ";
   for (let i = 0; i < 21; i++) rom[h + 0x10 + i] = title.charCodeAt(i);
   rom[h + 0x25] = 0x20; // mode: LoROM, slow
-  rom[h + 0x26] = 0x00; // chipset: ROM only
+  rom[h + 0x26] = opts.sram ? 0x02 : 0x00; // chipset: ROM+RAM+battery / ROM only
   rom[h + 0x27] = 0x08; // size
-  rom[h + 0x28] = 0x00; // no SRAM
+  rom[h + 0x28] = opts.sram ? 0x03 : 0x00; // 1 KiB << 3 = 8 KiB (ALTTP-sized)
   rom[h + 0x2c] = 0xff; // checksum complement
   rom[h + 0x2d] = 0xff;
   rom[h + 0x2e] = 0x00; // checksum
@@ -166,5 +166,45 @@ describe("SNES S-bus", () => {
     snes.loadState(s1);
     const s2 = snes.saveState();
     expect(Buffer.from(s2).equals(Buffer.from(s1))).toBe(true);
+  });
+});
+
+describe("LoROM SRAM mapping", () => {
+  // Save-RAM round trips are how games decide a save file EXISTS: ALTTP
+  // writes the new file to $70:0000+, reads it back, and silently
+  // deletes it when the checksum doesn't verify. A bus that maps the
+  // writes but lets reads fall through to the ROM mirror reproduces
+  // exactly "file creation bounces back to the file select screen".
+  it("reads back what was written through banks $70-$7D", () => {
+    const snes = new Snes(buildRom(SPIN, { sram: true }));
+    snes.bus.write(0x700000, 0x5a);
+    snes.bus.write(0x700001, 0xa5);
+    snes.bus.write(0x7012ff, 0x42);
+    expect(snes.bus.read(0x700000)).toBe(0x5a);
+    expect(snes.bus.read(0x700001)).toBe(0xa5);
+    expect(snes.bus.read(0x7012ff)).toBe(0x42);
+    // peek (debugger/plugin path) sees the same chip.
+    expect(snes.peek(0x700000)).toBe(0x5a);
+  });
+
+  it("an 8 KiB chip mirrors through the 32 KiB window and bank $F0", () => {
+    const snes = new Snes(buildRom(SPIN, { sram: true }));
+    snes.bus.write(0x700123, 0x77);
+    expect(snes.bus.read(0x702123)).toBe(0x77); // +0x2000: same cell
+    expect(snes.bus.read(0xf00123)).toBe(0x77); // $F0 mirrors $70
+  });
+
+  it("upper halves of SRAM banks still map ROM", () => {
+    const snes = new Snes(buildRom(SPIN, { sram: true }));
+    // $70:8000 mirrors ROM (A15 page math), not the save chip.
+    expect(snes.bus.read(0x708000)).toBe(SPIN[0]);
+  });
+
+  it("without a chip, the SRAM window is open bus — not ROM", () => {
+    const snes = new Snes(buildRom(SPIN)); // no SRAM
+    snes.bus.write(0x000010, 0x42); // park a value on the data bus
+    // The broken decode returned ROM here (SPIN[0]); open bus holds
+    // the last bus value instead.
+    expect(snes.bus.read(0x700000)).toBe(0x42);
   });
 });

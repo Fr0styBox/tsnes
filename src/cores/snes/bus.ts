@@ -240,18 +240,21 @@ export class SBus implements Bus65816 {
   private cartRead(bank: number, off: number): number {
     const cart = this.cart;
     if (cart.mapping === "lorom") {
-      if (off >= 0x8000 || (bank & 0x7f) >= 0x40) {
-        // 32 KiB pages: bank picks the page, A15 ignored.
-        const page = bank & 0x7f;
-        return cart.rom[((page << 15) | (off & 0x7fff)) % cart.rom.length];
+      const b = bank & 0x7f;
+      // SRAM window first: banks $70-$7D (mirrored at $F0-$FD), lower
+      // halves. This must be decoded BEFORE the ROM mirror below —
+      // these banks also satisfy its "A15 ignored above $40" test, and
+      // a save chip whose reads land in ROM is exactly how a game's
+      // create-file checksum verification fails (ALTTP writes the save
+      // to $70:0000, reads it back, and deletes it when the sum is
+      // wrong).
+      if (b >= 0x70 && b <= 0x7d && off < 0x8000) {
+        if (cart.sramSize === 0) return -1; // no chip wired: open bus
+        return cart.sram[(((b & 0x0f) << 15) | off) % cart.sramSize];
       }
-      if (
-        cart.sramSize > 0 &&
-        (bank & 0x7f) >= 0x70 &&
-        (bank & 0x7f) <= 0x7d &&
-        off < 0x8000
-      ) {
-        return cart.sram[(((bank & 0x0f) << 15) | off) % cart.sramSize];
+      if (off >= 0x8000 || b >= 0x40) {
+        // 32 KiB pages: bank picks the page, A15 ignored.
+        return cart.rom[((b << 15) | (off & 0x7fff)) % cart.rom.length];
       }
       return -1;
     }

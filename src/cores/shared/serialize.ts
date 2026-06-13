@@ -16,7 +16,7 @@
  */
 
 /** Bump on ANY change to any component's serialized layout. */
-export const STATE_VERSION = 1;
+export const STATE_VERSION = 2; // 2: S-DSP echo FIR history added
 
 const MAGIC = 0x54534e53; // "TSNS"
 

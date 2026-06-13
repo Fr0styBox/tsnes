@@ -55,6 +55,11 @@ export class SDsp {
   private counter = 0;
   private noise = 0x4000;
   private echoPos = 0;
+  /** FIR history: the last 8 delay-line reads per channel (each already
+   *  halved, as the hardware reads them). histPos marks the newest. */
+  private echoHistL = new Int32Array(8);
+  private echoHistR = new Int32Array(8);
+  private echoHistPos = 0;
   /** Stereo 32 kHz output ring, drained by the APU. */
   readonly out = new Float32Array(16384);
   outWrite = 0;
@@ -91,12 +96,20 @@ export class SDsp {
 
   // ---- BRR decoding ------------------------------------------------------------
 
-  private decodeBrrBlock(v: Voice): void {
+  /**
+   * Decode the next BRR group: 2 data bytes → 4 samples into the ring.
+   * Group size is the pacing contract with sample(): the pitch counter
+   * spends 0x1000 per output sample and triggers a decode every 0x4000,
+   * so decoding exactly 4 samples per trigger is what makes pitch
+   * 0x1000 play the source at 32 kHz. Decoding more per trigger
+   * transposes everything sharp (8 samples = a full octave up).
+   */
+  private decodeBrrGroup(v: Voice): void {
     const header = this.ram[v.brrAddr];
     const shift = header >> 4;
     const filter = (header >> 2) & 3;
 
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 2; i++) {
       const byte = this.ram[(v.brrAddr + v.brrOffset) & 0xffff];
       for (const nib of [byte >> 4, byte & 0x0f]) {
         let s = nib < 8 ? nib : nib - 16;
@@ -275,9 +288,9 @@ export class SDsp {
       // Advance the sample position; decode blocks as we cross them.
       v.interp += pitch;
       while (v.interp >= 0x4000) {
-        // Consumed 4 samples' worth: decode the next BRR quartet...
+        // Consumed 4 samples' worth: decode the next BRR group of 4.
         v.interp -= 0x4000;
-        this.decodeBrrBlock(v);
+        this.decodeBrrGroup(v);
       }
     }
 
@@ -290,10 +303,29 @@ export class SDsp {
     const oldL = (((this.ram[addr] | (this.ram[(addr + 1) & 0xffff] << 8)) << 16) >> 16) >> 1;
     const oldR = (((this.ram[(addr + 2) & 0xffff] | (this.ram[(addr + 3) & 0xffff] << 8)) << 16) >> 16) >> 1;
 
-    // (FIR collapsed to its first tap for v1 — full 8-tap is a follow-up;
-    // most games ship FIR = simple low-pass where this is close.)
-    const firL = oldL;
-    const firR = oldR;
+    // 8-tap FIR over the delay-line reads. Coefficients live at $0F,
+    // $1F, ..., $7F (signed); FIR7 weights the NEWEST sample, FIR0 the
+    // one from 7 ticks ago. With inputs pre-halved, Σ(sample×coef) >> 6
+    // is the hardware's /128 — an identity program (FIR7=$7F) passes
+    // 127/128 of the signal. Games ship low-pass sets whose energy is
+    // spread across ALL taps (ALTTP's first tap is ~9%), which is why
+    // this can't be approximated by tap 0: the echo all but vanishes.
+    // (Hardware wraps the running sum to 16 bits between taps and
+    // clamps after the last; we only clamp — audible solely under
+    // deliberately overdriven FIR programs.)
+    this.echoHistPos = (this.echoHistPos + 1) & 7;
+    this.echoHistL[this.echoHistPos] = oldL;
+    this.echoHistR[this.echoHistPos] = oldR;
+    let firL = 0;
+    let firR = 0;
+    for (let t = 0; t < 8; t++) {
+      const coef = (this.regs[(t << 4) | 0x0f] << 24) >> 24;
+      const idx = (this.echoHistPos + 1 + t) & 7; // t=0 → oldest
+      firL += this.echoHistL[idx] * coef;
+      firR += this.echoHistR[idx] * coef;
+    }
+    firL = Math.max(-32768, Math.min(32767, firL >> 6));
+    firR = Math.max(-32768, Math.min(32767, firR >> 6));
 
     const evolL = (this.regs[R.EVOLL] << 24) >> 24;
     const evolR = (this.regs[R.EVOLR] << 24) >> 24;
@@ -342,6 +374,9 @@ export class SDsp {
     w.u32(this.counter);
     w.u16(this.noise);
     w.u32(this.echoPos);
+    for (let i = 0; i < 8; i++) w.i32(this.echoHistL[i]);
+    for (let i = 0; i < 8; i++) w.i32(this.echoHistR[i]);
+    w.u8(this.echoHistPos);
   }
 
   loadState(r: StateReader): void {
@@ -360,6 +395,9 @@ export class SDsp {
     this.counter = r.u32();
     this.noise = r.u16();
     this.echoPos = r.u32();
+    for (let i = 0; i < 8; i++) this.echoHistL[i] = r.i32();
+    for (let i = 0; i < 8; i++) this.echoHistR[i] = r.i32();
+    this.echoHistPos = r.u8();
     this.outWrite = 0;
   }
 }

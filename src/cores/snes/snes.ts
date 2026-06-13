@@ -16,6 +16,7 @@ import {
 import { SnesApu } from "./apu/apu";
 import { parseSnesRom, type SnesCart } from "./cart";
 import { SBus, VBLANK_LINE } from "./bus";
+import { parseSnesCheat } from "./cheats";
 import { SPpu } from "./ppu/ppu";
 import { W65816 } from "./cpu/cpu65816";
 
@@ -88,6 +89,7 @@ export class Snes implements Machine {
       if (line >= 1 && line < VBLANK_LINE) this.ppu.renderLine(line);
     };
 
+    this.bus.cheats = this.cheats;
     this.cpu.reset();
   }
 
@@ -172,25 +174,7 @@ export class Snes implements Machine {
   }
 
   parseCheatInput(input: string, label?: string): Cheat {
-    // SNES Game Genie arrives with S6; raw hex codes work today:
-    // "7E0019:63" (WRAM freeze) or "808123?5A:42" (ROM patch w/ compare).
-    const m = /^([0-9a-fA-F]{6})(?:\?([0-9a-fA-F]{1,2}))?:([0-9a-fA-F]{1,2})$/.exec(
-      input.trim(),
-    );
-    if (!m) throw new Error(`unrecognized SNES cheat: "${input}"`);
-    const address = parseInt(m[1], 16);
-    const bank = address >> 16;
-    const isRam =
-      bank === 0x7e || bank === 0x7f || (address & 0xffff) < 0x2000;
-    return {
-      source: input.trim().toUpperCase(),
-      label: label || input.trim().toUpperCase(),
-      enabled: true,
-      address,
-      value: parseInt(m[3], 16),
-      compare: m[2] !== undefined ? parseInt(m[2], 16) : null,
-      isRamFreeze: isRam,
-    };
+    return parseSnesCheat(input, label);
   }
 
   statusText(): string {

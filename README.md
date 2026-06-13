@@ -1,16 +1,22 @@
 # tsnes
 
-A cycle-accurate NES emulator in TypeScript, running in the browser —
-written to be **read**: the source doubles as a guided tour of how the
-NES actually works, with the test ROMs to prove it's telling the truth.
+A multi-system emulator in TypeScript, running in the browser — written
+to be **read**: the source doubles as a guided tour of how these
+consoles actually work, with test ROMs and CPU vector suites to prove
+it's telling the truth. Cores: **NES** (cycle-accurate, certified
+against the full blargg matrix) and **SNES** (in active development —
+CPUs vector-certified, full system boots real programs).
 
 ## Quick start
 
 ```sh
 npm install
-npm run download-roms   # fetch the accuracy test ROMs (gitignored)
-npm test                # 116 accuracy/determinism tests, headless
-npm run dev             # then drop a .nes file onto the page
+npm run download-roms        # NES accuracy test ROMs (gitignored)
+npm run download-65816       # SNES CPU vectors (~700 MB gz)
+npm run download-spc700      # SNES audio-CPU vectors
+npm run download-snes-tests  # PeterLemon on-console test ROMs
+npm test                     # ~940 accuracy/determinism tests, headless
+npm run dev                  # then drop a .nes or .sfc file onto the page
 ```
 
 ## What's here
@@ -19,20 +25,20 @@ npm run dev             # then drop a .nes file onto the page
   unofficial ones, every dummy read/write, interrupt-poll pipeline with
   the taken-branch quirk and NMI hijacking. Verified against the
   Nintendulator golden log **byte-for-byte, all 8,991 lines**, cycle
-  counts included ([cpu.ts](src/core/cpu/cpu.ts)).
+  counts included ([cpu.ts](src/cores/nes/cpu/cpu.ts)).
 - **PPU** — dot-by-dot 2C02: loopy v/t/x/w scrolling, the 8-dot fetch
   cadence, cycle-faithful sprite evaluation *including the sprite
   overflow hardware bug*, sprite-0 hit, $2002/NMI races, odd-frame dot
-  skip, open-bus decay ([ppu.ts](src/core/ppu/ppu.ts)).
+  skip, open-bus decay ([ppu.ts](src/cores/nes/ppu/ppu.ts)).
 - **APU** — all five channels with the nonlinear mixer, frame counter
   calibrated to the cycle, DMC DMA that stalls the CPU and double-clocks
   $4016 like real silicon. Audio reaches the speaker through an
   AudioWorklet fed from a SharedArrayBuffer ring; the emulation loop is
   paced by audio-buffer fill, so it can't drift or crackle
-  ([apu.ts](src/core/apu/apu.ts), [audio.ts](src/web/audio.ts)).
+  ([apu.ts](src/cores/nes/apu/apu.ts), [audio.ts](src/web/audio.ts)).
 - **Mappers** — NROM, MMC1, UxROM, CNROM, MMC3 (A12-filtered IRQ
   counter), AxROM: ~85-90% of the licensed library
-  ([src/core/cart/mappers/](src/core/cart/mappers/)).
+  ([src/cores/nes/cart/mappers/](src/cores/nes/cart/mappers/)).
 - **Savestates** — full machine serialization, 4 slots in IndexedDB +
   file export, battery saves keyed by ROM hash. Guarded by determinism
   tests: save → run → load → run must be **bit-identical**.
@@ -77,6 +83,27 @@ npm run dev             # then drop a .nes file onto the page
 arrows = d-pad · Z = B · X = A · Enter = Start · RShift = Select ·
 P = pause · `\` = frame advance · Tab (hold) = fast-forward ·
 F1-F4 = save state · F5-F8 = load state
+
+## SNES core (in development — see docs/SNES-PLAN.md)
+
+Sharing every feature above the `Machine` interface (savestates, TAS,
+cheats, plugins, gamepads) by construction:
+
+- **65C816** — all 256 opcodes, native+emulation modes, working decimal
+  mode, verified cycle-by-cycle against **512/512 SingleStepTests
+  vector files (5.12M cases)**.
+- **S-bus** — 6/8/12 master-clock access costs, DRAM refresh, 8-channel
+  DMA + HDMA, H/V IRQ timers, NMI races, auto-joypad, LoROM/HiROM.
+- **APU** — SPC700 (256/256 vector files) + S-DSP (BRR voices, ADSR,
+  echo, gaussian tables from snes_spc); games boot through the real
+  IPL mailbox handshake.
+- **PPU** — scanline compositor: modes 0-4 + Mode 7, 128 sprites,
+  windows, color math, mosaic, HDMA-driven effects. PeterLemon's
+  on-console CPU battery passes 23/23 with results rendered by the
+  emulated PPU. Hires modes 5/6 and cartridge co-processors (SuperFX,
+  SA-1, DSP-1) are out of v1 scope.
+- **Cheats** — SNES Game Genie (canonical transposition) + PAR codes;
+  **TAS** — same session machinery, native `.tsm` movie format.
 
 ## Reading the code
 

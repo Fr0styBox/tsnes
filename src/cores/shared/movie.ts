@@ -257,3 +257,56 @@ export class MovieSession {
     }
   }
 }
+
+// ---- The native .tsm movie format ------------------------------------------
+//
+// FM2 carries NES interop; for other systems (and as a self-describing
+// archival format) we use a similar text shape with 16-bit hex pads:
+//
+//   tsm 1
+//   system snes
+//   rerecordCount 12
+//   romFilename smw
+//   |0|0080|0000|
+//
+// One line per frame: |commands|p1hex|p2hex|.
+
+export function exportTsm(movie: Movie, system: string): string {
+  const m = movie.meta;
+  const lines = [
+    "tsm 1",
+    `system ${system}`,
+    `rerecordCount ${m.rerecordCount}`,
+    `romFilename ${m.romFilename}`,
+  ];
+  for (let f = 0; f < movie.length; f++) {
+    const cmd = movie.commands.get(f) ?? 0;
+    const p1 = movie.p1[f].toString(16).padStart(4, "0");
+    const p2 = movie.p2[f].toString(16).padStart(4, "0");
+    lines.push(`|${cmd}|${p1}|${p2}|`);
+  }
+  return lines.join("\n") + "\n";
+}
+
+export function importTsm(text: string): { movie: Movie; system: string } {
+  const movie = new Movie();
+  let system = "nes";
+  let frame = 0;
+  for (const raw of text.split(/\r?\n/)) {
+    if (raw.startsWith("|")) {
+      const parts = raw.split("|");
+      movie.setFrame(
+        frame++,
+        parseInt(parts[2] ?? "0", 16),
+        parseInt(parts[3] ?? "0", 16),
+        Number(parts[1] ?? "0"),
+      );
+    } else if (raw.startsWith("system ")) system = raw.slice(7).trim();
+    else if (raw.startsWith("rerecordCount ")) {
+      movie.meta.rerecordCount = Number(raw.slice(14)) || 0;
+    } else if (raw.startsWith("romFilename ")) {
+      movie.meta.romFilename = raw.slice(12).trim();
+    }
+  }
+  return { movie, system };
+}

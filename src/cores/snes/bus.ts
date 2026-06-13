@@ -101,6 +101,9 @@ export class SBus implements Bus65816 {
   private hdmaDone = false;
   private irqHDone = false;
 
+  /** Game Genie / patch intercept (wired by Snes; null = zero cost). */
+  cheats: import("../shared/cheats").CheatEngine | null = null;
+
   /** PPU/APU register windows — wired in S3/S4; stubs read open bus. */
   ppuRead: (addr: number) => number = () => -1;
   ppuWrite: (addr: number, v: number) => void = () => {};
@@ -299,7 +302,9 @@ export class SBus implements Bus65816 {
       if (off === 0x4016 || off === 0x4017) return this.joySerialRead(off);
       if (off >= 0x4200 && off < 0x4380) return this.cpuRegRead(off);
     }
-    return this.cartRead(bank, off);
+    const v = this.cartRead(bank, off);
+    if (v < 0 || !this.cheats) return v;
+    return this.cheats.filterRead(addr, v);
   }
 
   private dispatchWrite(addr: number, v: number): void {

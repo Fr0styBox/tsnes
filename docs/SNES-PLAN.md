@@ -1,5 +1,12 @@
 # SNES support — implementation plan
 
+> **Status (2026-06-13):** S0-S6 complete — Machine refactor, 65816
+> (512/512 vector files), S-bus, SPC700 (256/256) + S-DSP, PPU
+> (23/23 on-console CPU ROMs render PASS tables), determinism/TAS/
+> cheat parity specs green. Remaining: real-game verification (needs
+> game ROMs), hires modes 5/6, full echo FIR, mid-line raster
+> catch-up, co-processors.
+
 Decision (2026-06-12): extend THIS repo as a multi-system emulator.
 The tooling the project is actually about — TAS, savestates, plugins,
 cheats, the web shell — is system-agnostic and already isolated from

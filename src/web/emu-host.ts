@@ -21,14 +21,16 @@ import { createMachine } from "../cores/factory";
 import type { Machine } from "../cores/machine";
 import {
   exportFm2,
+  exportTsm,
   fm2Checksum,
   importFm2,
+  importTsm,
   Movie,
   MovieCommand,
   MovieSession,
 } from "../cores/shared/movie";
 import { AudioPlayer } from "./audio";
-import { Input, type KeyBindings } from "./input";
+import { DEFAULT_BINDINGS, Input, type AllBindings } from "./input";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
@@ -108,13 +110,23 @@ export class EmuHost {
 
   private async restoreSettings(): Promise<void> {
     const s = await Storage.loadSetting<{
-      bindings?: KeyBindings;
+      bindings?: AllBindings | Record<string, { player: 0 | 1; button: number }>;
       volume?: number;
       muted?: boolean;
       overscan?: boolean;
     }>("prefs");
     if (!s) return;
-    if (s.bindings) this.input.bindings = s.bindings;
+    if (s.bindings) {
+      if ("nes" in s.bindings && "snes" in s.bindings) {
+        this.input.bindings = s.bindings as AllBindings;
+      } else {
+        // Pre-multisystem prefs stored a flat NES map — migrate it.
+        this.input.bindings = {
+          ...structuredClone(DEFAULT_BINDINGS),
+          nes: s.bindings as AllBindings["nes"],
+        };
+      }
+    }
     if (s.volume !== undefined) this.audio.setVolume(s.volume);
     if (s.muted !== undefined) this.audio.setMuted(s.muted);
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
@@ -143,6 +155,7 @@ export class EmuHost {
     }
 
     this.machine = machine;
+    this.input.setSystem(machine.system);
     this.video.configure(machine.screenWidth, machine.screenHeight);
     this.romBytes = bytes;
     this.romName = name;
@@ -381,17 +394,23 @@ export class EmuHost {
   }
 
   exportMovie(): void {
-    const text = exportFm2(this.movieSession.movie);
+    // NES exports FM2 for FCEUX interop; everything else (and anyone
+    // preferring a self-describing format) gets native .tsm.
+    const nes = this.machine?.system === "nes";
+    const text = nes
+      ? exportFm2(this.movieSession.movie)
+      : exportTsm(this.movieSession.movie, this.machine?.system ?? "nes");
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.nes$/i, "")}.fm2`;
+    a.download = `${this.romName.replace(/\.(nes|sfc|smc)$/i, "")}.${nes ? "fm2" : "tsm"}`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
 
   importMovie(text: string): void {
-    this.playMovie(importFm2(text));
+    if (text.startsWith("tsm ")) this.playMovie(importTsm(text).movie);
+    else this.playMovie(importFm2(text));
   }
 
   private present(): void {

@@ -1,43 +1,79 @@
 /**
- * Input: keyboard + Gamepad API → NES controller bytes.
- *
- * The emulator core wants one byte per controller per frame (bit 0=A,
- * 1=B, 2=Select, 3=Start, 4=Up, 5=Down, 6=Left, 7=Right — see
- * controller.ts). This module tracks held keys, polls gamepads once a
- * frame, and ORs the two sources; the host samples the result at frame
+ * Input: keyboard + Gamepad API → controller words for the active
+ * machine. Bit layouts are per system (NES: 8 buttons in a byte; SNES:
+ * 12 buttons in the $4218 word) — see each core's button table. This
+ * module tracks held keys per system, polls gamepads once per display
+ * tick, and ORs the two sources; the host samples the result at frame
  * boundaries, which is also exactly what TAS recording needs.
  */
 
-import { Button } from "../cores/nes/controller";
+import { Button as NesButton } from "../cores/nes/controller";
+import { SnesButton } from "../cores/snes/snes";
+import type { SystemId } from "../cores/machine";
 
-export type KeyBindings = Record<string, { player: 0 | 1; button: Button }>;
+export type KeyBindings = Record<string, { player: 0 | 1; button: number }>;
+export type AllBindings = Record<SystemId, KeyBindings>;
 
 /** Default bindings (KeyboardEvent.code values — layout-independent). */
-export const DEFAULT_BINDINGS: KeyBindings = {
-  ArrowUp: { player: 0, button: Button.Up },
-  ArrowDown: { player: 0, button: Button.Down },
-  ArrowLeft: { player: 0, button: Button.Left },
-  ArrowRight: { player: 0, button: Button.Right },
-  KeyZ: { player: 0, button: Button.B },
-  KeyX: { player: 0, button: Button.A },
-  ShiftRight: { player: 0, button: Button.Select },
-  Enter: { player: 0, button: Button.Start },
+export const DEFAULT_BINDINGS: AllBindings = {
+  nes: {
+    ArrowUp: { player: 0, button: NesButton.Up },
+    ArrowDown: { player: 0, button: NesButton.Down },
+    ArrowLeft: { player: 0, button: NesButton.Left },
+    ArrowRight: { player: 0, button: NesButton.Right },
+    KeyZ: { player: 0, button: NesButton.B },
+    KeyX: { player: 0, button: NesButton.A },
+    ShiftRight: { player: 0, button: NesButton.Select },
+    Enter: { player: 0, button: NesButton.Start },
+  },
+  snes: {
+    ArrowUp: { player: 0, button: SnesButton.Up },
+    ArrowDown: { player: 0, button: SnesButton.Down },
+    ArrowLeft: { player: 0, button: SnesButton.Left },
+    ArrowRight: { player: 0, button: SnesButton.Right },
+    KeyZ: { player: 0, button: SnesButton.B },
+    KeyX: { player: 0, button: SnesButton.A },
+    KeyA: { player: 0, button: SnesButton.Y },
+    KeyS: { player: 0, button: SnesButton.X },
+    KeyQ: { player: 0, button: SnesButton.L },
+    KeyW: { player: 0, button: SnesButton.R },
+    ShiftRight: { player: 0, button: SnesButton.Select },
+    Enter: { player: 0, button: SnesButton.Start },
+  },
 };
 
-/** Order used by remapping UIs. */
-export const BUTTON_ORDER: { name: string; button: Button }[] = [
-  { name: "Up", button: Button.Up },
-  { name: "Down", button: Button.Down },
-  { name: "Left", button: Button.Left },
-  { name: "Right", button: Button.Right },
-  { name: "B", button: Button.B },
-  { name: "A", button: Button.A },
-  { name: "Select", button: Button.Select },
-  { name: "Start", button: Button.Start },
-];
+/** Button display order for remap UIs. */
+export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> = {
+  nes: [
+    { name: "Up", button: NesButton.Up },
+    { name: "Down", button: NesButton.Down },
+    { name: "Left", button: NesButton.Left },
+    { name: "Right", button: NesButton.Right },
+    { name: "B", button: NesButton.B },
+    { name: "A", button: NesButton.A },
+    { name: "Select", button: NesButton.Select },
+    { name: "Start", button: NesButton.Start },
+  ],
+  snes: [
+    { name: "Up", button: SnesButton.Up },
+    { name: "Down", button: SnesButton.Down },
+    { name: "Left", button: SnesButton.Left },
+    { name: "Right", button: SnesButton.Right },
+    { name: "B", button: SnesButton.B },
+    { name: "A", button: SnesButton.A },
+    { name: "Y", button: SnesButton.Y },
+    { name: "X", button: SnesButton.X },
+    { name: "L", button: SnesButton.L },
+    { name: "R", button: SnesButton.R },
+    { name: "Select", button: SnesButton.Select },
+    { name: "Start", button: SnesButton.Start },
+  ],
+};
 
 export class Input {
-  bindings: KeyBindings = { ...DEFAULT_BINDINGS };
+  /** Which system's bindings/layout are live (set by the host on load). */
+  system: SystemId = "nes";
+  bindings: AllBindings = structuredClone(DEFAULT_BINDINGS);
   private held = [0, 0];
   private padState = [0, 0];
 
@@ -49,6 +85,13 @@ export class Input {
   attach(target: HTMLElement | Window): void {
     target.addEventListener("keydown", this.onKey as EventListener);
     target.addEventListener("keyup", this.onKey as EventListener);
+  }
+
+  setSystem(system: SystemId): void {
+    if (this.system !== system) {
+      this.system = system;
+      this.releaseAll();
+    }
   }
 
   private onKey = (e: KeyboardEvent): void => {
@@ -65,37 +108,38 @@ export class Input {
       e.preventDefault();
       return;
     }
-    const bind = this.bindings[e.code];
+    const bind = this.bindings[this.system][e.code];
     if (!bind) return;
     e.preventDefault();
     if (down) this.held[bind.player] |= bind.button;
     else this.held[bind.player] &= ~bind.button;
   };
 
-  /** Rebind a NES button to a key (clearing the key's old use). */
-  rebind(player: 0 | 1, button: Button, code: string): void {
-    for (const k of Object.keys(this.bindings)) {
-      const b = this.bindings[k];
-      if (b.player === player && b.button === button) delete this.bindings[k];
-      else if (k === code) delete this.bindings[k];
+  /** Rebind a button to a key (clearing the key's old use). */
+  rebind(player: 0 | 1, button: number, code: string): void {
+    const map = this.bindings[this.system];
+    for (const k of Object.keys(map)) {
+      const b = map[k];
+      if (b.player === player && b.button === button) delete map[k];
+      else if (k === code) delete map[k];
     }
-    this.bindings[code] = { player, button };
+    map[code] = { player, button };
     this.releaseAll();
   }
 
   /** UI helper: which key currently drives a button? */
-  keyFor(player: 0 | 1, button: Button): string {
-    for (const [code, b] of Object.entries(this.bindings)) {
+  keyFor(player: 0 | 1, button: number): string {
+    for (const [code, b] of Object.entries(this.bindings[this.system])) {
       if (b.player === player && b.button === button) return code;
     }
     return "—";
   }
 
   /**
-   * Poll connected gamepads (call once per frame — the Gamepad API is
-   * snapshot-based, not event-based). Pad 0 → player 1, pad 1 → player
-   * 2, "standard" layout: both right-hand button columns work (bottom/
-   * left = B-ish A-ish), dpad on 12-15, stick as fallback dpad.
+   * Poll connected gamepads (snapshot API — once per display tick).
+   * Pad 0 → player 1, pad 1 → player 2. The "standard" layout maps
+   * 1:1 onto a SNES pad (bottom/right/left/top = B/A/Y/X, shoulders =
+   * L/R); for NES both right-hand columns act as B/A.
    */
   pollGamepads(): void {
     this.padState[0] = this.padState[1] = 0;
@@ -104,30 +148,44 @@ export class Input {
     let player = 0;
     for (const pad of pads) {
       if (!pad || player > 1) continue;
-      let b = 0;
       const pressed = (i: number) => pad.buttons[i]?.pressed ?? false;
-      if (pressed(0)) b |= Button.A; // bottom face
-      if (pressed(1)) b |= Button.A; // right face
-      if (pressed(2)) b |= Button.B; // left face
-      if (pressed(3)) b |= Button.B; // top face
-      if (pressed(8)) b |= Button.Select;
-      if (pressed(9)) b |= Button.Start;
-      if (pressed(12)) b |= Button.Up;
-      if (pressed(13)) b |= Button.Down;
-      if (pressed(14)) b |= Button.Left;
-      if (pressed(15)) b |= Button.Right;
+      let b = 0;
+      if (this.system === "nes") {
+        if (pressed(0) || pressed(1)) b |= NesButton.A;
+        if (pressed(2) || pressed(3)) b |= NesButton.B;
+        if (pressed(8)) b |= NesButton.Select;
+        if (pressed(9)) b |= NesButton.Start;
+        if (pressed(12)) b |= NesButton.Up;
+        if (pressed(13)) b |= NesButton.Down;
+        if (pressed(14)) b |= NesButton.Left;
+        if (pressed(15)) b |= NesButton.Right;
+      } else {
+        if (pressed(0)) b |= SnesButton.B;
+        if (pressed(1)) b |= SnesButton.A;
+        if (pressed(2)) b |= SnesButton.Y;
+        if (pressed(3)) b |= SnesButton.X;
+        if (pressed(4)) b |= SnesButton.L;
+        if (pressed(5)) b |= SnesButton.R;
+        if (pressed(8)) b |= SnesButton.Select;
+        if (pressed(9)) b |= SnesButton.Start;
+        if (pressed(12)) b |= SnesButton.Up;
+        if (pressed(13)) b |= SnesButton.Down;
+        if (pressed(14)) b |= SnesButton.Left;
+        if (pressed(15)) b |= SnesButton.Right;
+      }
       const x = pad.axes[0] ?? 0;
       const y = pad.axes[1] ?? 0;
-      if (x < -0.5) b |= Button.Left;
-      if (x > 0.5) b |= Button.Right;
-      if (y < -0.5) b |= Button.Up;
-      if (y > 0.5) b |= Button.Down;
+      const dir = this.system === "nes" ? NesButton : SnesButton;
+      if (x < -0.5) b |= dir.Left;
+      if (x > 0.5) b |= dir.Right;
+      if (y < -0.5) b |= dir.Up;
+      if (y > 0.5) b |= dir.Down;
       this.padState[player] = b;
       player++;
     }
   }
 
-  /** Controller byte for the coming frame (keyboard OR gamepad). */
+  /** Controller word for the coming frame (keyboard OR gamepad). */
   poll(player: 0 | 1): number {
     return this.held[player] | this.padState[player];
   }

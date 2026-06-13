@@ -7,7 +7,9 @@ docs/ARCHITECTURE.md.
 ## Commands
 - `npm run dev` — Vite dev server (COOP/COEP headers enabled for SharedArrayBuffer audio)
 - `npm test` — vitest accuracy suites (requires `npm run download-roms` once)
-- `npm run download-roms` — fetch test ROMs + nestest golden log into `roms/` (gitignored)
+- `npm run download-roms` — NES test ROMs + nestest golden log into `roms/` (gitignored)
+- `npm run download-65816` / `download-spc700` — SNES CPU vector suites (SingleStepTests)
+- `npm run download-snes-tests` — PeterLemon on-console SNES test ROMs
 - `BENCH=1 npx vitest run tests/bench.spec.ts` — headless throughput probe
 - `SHOT_ROM=<rel path under roms/> npx vitest run tests/screenshot.spec.ts` — dump a frame to /tmp/tsnes-shot.bmp
 

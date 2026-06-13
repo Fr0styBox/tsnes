@@ -266,7 +266,7 @@ export function App() {
               Stop
             </button>
             <button class="btn" onClick={() => host?.exportMovie()}>
-              Export .fm2
+              Export movie
             </button>
           </>
         )}
@@ -274,7 +274,7 @@ export function App() {
         <input
           ref={movieFileRef}
           type="file"
-          accept=".fm2"
+          accept=".fm2,.tsm"
           class="hidden"
           onChange={async (e) => {
             const f = e.currentTarget.files?.[0];
@@ -345,8 +345,8 @@ export function App() {
             </label>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <span class="text-ink-dim mr-1">P1 keys:</span>
-            {BUTTON_ORDER.map(({ name, button }) => {
+            <span class="text-ink-dim mr-1">P1 keys ({host.input.system}):</span>
+            {BUTTON_ORDER[host.input.system].map(({ name, button }) => {
               const id = `0:${button}`;
               return (
                 <button

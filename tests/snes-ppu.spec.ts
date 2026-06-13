@@ -131,3 +131,110 @@ describe("SNES PPU", () => {
     expect(Buffer.from(s2).equals(Buffer.from(s1))).toBe(true);
   });
 });
+
+describe("SNES PPU layering & multiply", () => {
+  let snes: Snes;
+  const w = (addr: number, v: number) => snes.bus.write(addr, v);
+  const r = (addr: number) => snes.bus.read(addr);
+
+  function vramWrite(wordAddr: number, value: number): void {
+    w(0x2115, 0x80);
+    w(0x2116, wordAddr & 0xff);
+    w(0x2117, (wordAddr >> 8) & 0x7f);
+    w(0x2118, value & 0xff);
+    w(0x2119, (value >> 8) & 0xff);
+  }
+
+  function cgramWrite(index: number, color: number): void {
+    w(0x2121, index);
+    w(0x2122, color & 0xff);
+    w(0x2122, (color >> 8) & 0x7f);
+  }
+
+  const pixel = (x: number, y: number) => snes.framebuffer[y * 256 + x];
+  const isRed = (p: number) => (p & 0xff) > 200 && ((p >> 8) & 0xff) < 50;
+  const isGreen = (p: number) => ((p >> 8) & 0xff) > 200 && (p & 0xff) < 50;
+
+  /** A solid RED priority-3 sprite (tile 1, 8x8) at the top-left, and
+   *  a solid GREEN tile for whichever BG the test enables. */
+  function placeSprite(): void {
+    for (let row = 0; row < 8; row++) {
+      vramWrite(1 * 16 + row, 0x00ff); // OBJ tile 1: color 1 everywhere
+      vramWrite(1 * 16 + 8 + row, 0x0000);
+    }
+    cgramWrite(129, RED); // sprite palette 0, color 1
+    w(0x2102, 0x00);
+    w(0x2103, 0x00);
+    for (const b of [0, 0, 1, 0x30]) w(0x2104, b); // x=0 y=0 tile=1 prio=3
+  }
+
+  beforeEach(() => {
+    snes = new Snes(buildRom());
+  });
+
+  it("$2134-6 multiply M7A by the LATEST $211C byte, not the stale latch", () => {
+    // The canonical sequence: M7A written twice, M7B once. The shared
+    // write-twice latch then holds M7A's high byte where M7B's low
+    // byte would assemble — the multiplier must be the fresh byte.
+    w(0x211b, 0x23);
+    w(0x211b, 0x01); // M7A = $0123
+    w(0x211c, 0x05); // multiplier = 5
+    expect(r(0x2134)).toBe(0xaf); // $0123 * 5 = $0005AF
+    expect(r(0x2135)).toBe(0x05);
+    expect(r(0x2136)).toBe(0x00);
+
+    w(0x211b, 0xd4);
+    w(0x211b, 0xfe); // M7A = -300
+    w(0x211c, 0xfb); // × -5
+    expect(r(0x2134)).toBe(0xdc); // 1500 = $0005DC
+    expect(r(0x2135)).toBe(0x05);
+    expect(r(0x2136)).toBe(0x00);
+
+    w(0x211c, 0x05); // -300 × 5 = -1500 = $FFFA24 (24-bit two's compl.)
+    expect(r(0x2134)).toBe(0x24);
+    expect(r(0x2135)).toBe(0xfa);
+    expect(r(0x2136)).toBe(0xff);
+  });
+
+  it("mode 1 BG3-priority tiles render in front of priority-3 sprites", () => {
+    // ALTTP's HUD: BG3 high-priority tiles + $2105 bit 3 must beat
+    // every sprite, OBJ priority 3 included.
+    w(0x2109, 0x00); // BG3 map at word 0
+    w(0x210c, 0x01); // BG3 chr at word $1000
+    for (let row = 0; row < 8; row++) {
+      vramWrite(0x1000 + 1 * 8 + row, 0x00ff); // 2bpp tile 1: color 1
+    }
+    vramWrite(0x0000, 0x2001); // map (0,0): tile 1, priority bit
+    cgramWrite(1, GREEN);
+    placeSprite();
+    w(0x212c, 0x14); // main: BG3 + OBJ
+    w(0x2100, 0x0f);
+
+    w(0x2105, 0x09); // mode 1 + BG3 priority
+    snes.runFrame();
+    expect(isGreen(pixel(2, 2))).toBe(true); // HUD over the sprite
+
+    w(0x2105, 0x01); // bit off: BG3.1 drops below OBJ1
+    snes.runFrame();
+    expect(isRed(pixel(2, 2))).toBe(true); // sprite covers it again
+  });
+
+  it("priority-3 sprites cover BG1 high-priority tiles", () => {
+    // Mode 1 order is OBJ3 > BG1h — a score tie that resolves the
+    // wrong way puts every actor behind high-priority scenery.
+    w(0x2105, 0x01);
+    w(0x2107, 0x04); // BG1 map at word $0400
+    w(0x210b, 0x01); // BG1 chr at word $1000
+    for (let row = 0; row < 8; row++) {
+      vramWrite(0x1000 + 2 * 16 + row, 0x00ff); // 4bpp tile 2: color 1
+      vramWrite(0x1000 + 2 * 16 + 8 + row, 0x0000);
+    }
+    vramWrite(0x0400, 0x2002); // map (0,0): tile 2, priority bit
+    cgramWrite(1, GREEN);
+    placeSprite();
+    w(0x212c, 0x11); // main: BG1 + OBJ
+    w(0x2100, 0x0f);
+    snes.runFrame();
+    expect(isRed(pixel(2, 2))).toBe(true);
+  });
+});

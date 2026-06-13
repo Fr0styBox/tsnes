@@ -63,6 +63,8 @@ export class SPpu {
   private oamLatch = 0;
   private bgMode = 0;
   private bg3Priority = false;
+  /** Last byte written to $211C — the live multiplier for $2134-6. */
+  private m7bLatest = 0;
   private bigTiles = 0; // BGMODE bits 4-7
   private mosaic = 0;
   private bgSc = new Uint8Array(4); // tilemap base/size
@@ -135,9 +137,15 @@ export class SPpu {
   read(addr: number): number {
     switch (addr) {
       case 0x2134: case 0x2135: case 0x2136: {
-        // Mode 7 multiply: A (16-bit signed) * B's high byte (signed 8).
+        // Mode 7 multiply: M7A (16-bit signed) × the most recent BYTE
+        // written to $211C (signed 8) — not the assembled 16-bit M7B!
+        // After the usual "M7A lo, M7A hi, M7B once" sequence the
+        // write-twice latch leaves M7B's low byte holding M7A's high
+        // byte, so using m7[1] multiplies by garbage. Games (ALTTP
+        // among them) use this as a free 16×8 multiplier for ordinary
+        // game math, far from mode 7 rendering.
         const a = (this.m7[0] << 16) >> 16;
-        const b = (this.m7[1] << 24) >> 24;
+        const b = (this.m7bLatest << 24) >> 24;
         const r = (a * b) & 0xffffff;
         this.ppu1Mdr = (r >> ((addr - 0x2134) * 8)) & 0xff;
         return this.ppu1Mdr;
@@ -288,6 +296,9 @@ export class SPpu {
         const i = addr - 0x211b;
         this.m7[i] = ((v << 8) | this.m7Prev) << 16 >> 16;
         this.m7Prev = v;
+        // $211C doubles as the multiplier port: every byte written is
+        // the new 8-bit operand for $2134-$2136 (see the read side).
+        if (addr === 0x211c) this.m7bLatest = v;
         break;
       }
       case 0x211f:
@@ -476,16 +487,27 @@ export class SPpu {
     }
   }
 
-  /** Priority value for a BG pixel: mode-dependent base + tile bit. */
+  /**
+   * Priority score for a BG pixel. Sprites score 3/6/9/12 (OBJ0-3);
+   * these tables interleave the BGs to reproduce the hardware layering
+   * exactly (fullsnes "Priority" table, front to back):
+   *
+   *   modes 0/1: OBJ3 BG1h BG2h OBJ2 BG1l BG2l OBJ1 BG3h BG4h OBJ0 BG3l BG4l
+   *   modes 2-6: OBJ3 BG1h OBJ2 BG2h OBJ1 BG1l OBJ0 BG2l
+   *
+   * Mode 1's BG3-priority bit ($2105.3) hoists BG3 high-priority tiles
+   * to the very FRONT — above OBJ3 too. That's the standard "HUD on
+   * BG3" trick (ALTTP's hearts/rupees, Secret of Mana's menus): the
+   * status bar must beat every sprite that wanders under it.
+   */
   private bgPriority(bg: number, tilePrio: boolean): number {
-    // A simple monotone scheme reproducing the documented orders:
-    // priority = base[mode][bg][tilePrio]. Values only need correct
-    // ORDERING within a line.
     if (this.bgMode === 1 && bg === 2 && this.bg3Priority && tilePrio) {
-      return 10; // BG3 high-priority floats above everything but OBJ3
+      return 13; // in front of OBJ3's 12
     }
-    const base = [8, 7, 2, 1][bg] ?? 1;
-    return base + (tilePrio ? 4 : 0);
+    if (this.bgMode <= 1) {
+      return [8, 7, 2, 1][bg] + (tilePrio ? 3 : 0);
+    }
+    return (bg === 0 ? 5 : 2) + (tilePrio ? 6 : 0);
   }
 
   private composeBgLayer(bg: number, bpp: number, y: number): void {
@@ -644,7 +666,9 @@ export class SPpu {
       }
       if (colorIdx === 0) continue;
       const color = this.cgram[colorIdx];
-      const prio = 8;
+      // Mode 7's single BG sits between OBJ1 and OBJ0 — only
+      // priority-0 sprites go behind the plane.
+      const prio = 5;
       if (onMain && !(maskMain && win[x]) && prio > this.mainPrio[x]) {
         this.mainColor[x] = color;
         this.mainPrio[x] = prio;
@@ -823,6 +847,7 @@ export class SPpu {
     w.i32(this.m7x);
     w.i32(this.m7y);
     w.u8(this.m7Prev);
+    w.u8(this.m7bLatest);
     w.i32(this.m7hofs);
     w.i32(this.m7vofs);
     w.u8(this.cgAdd);
@@ -880,6 +905,7 @@ export class SPpu {
     this.m7x = r.i32();
     this.m7y = r.i32();
     this.m7Prev = r.u8();
+    this.m7bLatest = r.u8();
     this.m7hofs = r.i32();
     this.m7vofs = r.i32();
     this.cgAdd = r.u8();

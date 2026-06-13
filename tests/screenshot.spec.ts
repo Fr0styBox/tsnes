@@ -9,17 +9,18 @@
 
 import { it } from "vitest";
 import { writeFileSync } from "node:fs";
-import { SCREEN_H, SCREEN_W } from "../src/cores/nes/ppu/ppu";
-import { loadNes } from "./helpers";
+import { loadMachine } from "./helpers";
 
 const rom = process.env.SHOT_ROM;
 
 it.skipIf(!rom)("screenshot", () => {
-  const nes = loadNes(rom!);
+  const machine = loadMachine(rom!);
   const frames = Number(process.env.SHOT_FRAMES ?? 120);
-  for (let i = 0; i < frames; i++) nes.runFrame();
+  for (let i = 0; i < frames; i++) machine.runFrame();
 
-  const fb = nes.framebuffer;
+  const fb = machine.framebuffer;
+  const SCREEN_W = machine.screenWidth;
+  const SCREEN_H = machine.screenHeight;
   const rowSize = SCREEN_W * 3;
   const dataSize = rowSize * SCREEN_H;
   const buf = Buffer.alloc(54 + dataSize);

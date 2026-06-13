@@ -9,6 +9,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createMachine } from "../src/cores/factory";
+import type { Machine } from "../src/cores/machine";
 import { parseInes } from "../src/cores/nes/cart/ines";
 import { Nes } from "../src/cores/nes/nes";
 
@@ -29,6 +31,11 @@ export function haveRom(rel: string): boolean {
 export function loadNes(rel: string): Nes {
   const rom = parseInes(new Uint8Array(readFileSync(romPath(rel))));
   return new Nes(rom);
+}
+
+/** Load any supported ROM through the system-sniffing factory. */
+export function loadMachine(rel: string): Machine {
+  return createMachine(new Uint8Array(readFileSync(romPath(rel))), rel);
 }
 
 /** NTSC CPU frequency: 21.477272 MHz master clock / 12. */
@@ -139,4 +146,27 @@ export function runScreenTest(
     if (code) return { passed: code[1] === "01", text };
   }
   return { passed: false, text: "(timeout)\n" + nametableText(nes) };
+}
+
+/**
+ * Scrape BG1's tilemap as text (PeterLemon's test ROMs load an ASCII
+ * font where tile number == character code — the SNES sibling of the
+ * NES nametableText trick).
+ */
+export function snesScreenText(machine: Machine): string {
+  const snes = machine as unknown as {
+    ppu: { vram: Uint16Array; bgSc?: Uint8Array };
+  };
+  const bgSc = (snes.ppu as unknown as { bgSc: Uint8Array }).bgSc;
+  const base = ((bgSc[0] & 0xfc) << 8) & 0x7fff;
+  let out = "";
+  for (let row = 0; row < 28; row++) {
+    let line = "";
+    for (let x = 0; x < 32; x++) {
+      const t = snes.ppu.vram[(base + row * 32 + x) & 0x7fff] & 0x3ff;
+      line += t >= 0x20 && t < 0x7f ? String.fromCharCode(t) : " ";
+    }
+    out += line.trimEnd() + "\n";
+  }
+  return out.replace(/\n{2,}/g, "\n").trim();
 }

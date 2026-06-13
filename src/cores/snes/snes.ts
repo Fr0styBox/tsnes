@@ -1,6 +1,5 @@
 /**
- * The SNES console (in progress — S2 stage: CPU + S-bus are real;
- * PPU renders black and the APU is silent until S3/S4).
+ * The SNES console: 65816 + S-bus + S-PPU + the APU computer.
  *
  * Same contracts as the NES core: deterministic, fully serializable,
  * peek never perturbs. The frame atom is the V counter wrapping.
@@ -16,7 +15,8 @@ import {
 } from "../shared/serialize";
 import { SnesApu } from "./apu/apu";
 import { parseSnesRom, type SnesCart } from "./cart";
-import { SBus } from "./bus";
+import { SBus, VBLANK_LINE } from "./bus";
+import { SPpu } from "./ppu/ppu";
 import { W65816 } from "./cpu/cpu65816";
 
 /** SNES pad bit layout (matches the $4218 auto-read word). */
@@ -46,6 +46,7 @@ export class Snes implements Machine {
   readonly bus: SBus;
   readonly cpu: W65816;
   readonly apu: SnesApu;
+  readonly ppu: SPpu;
 
   private sampleRate = 48000;
   /** 32 kHz → host-rate linear resampler position. */
@@ -74,10 +75,19 @@ export class Snes implements Machine {
       sync();
       this.apu.cpuPortWrite(addr, v);
     };
-    this.bus.onScanline = () => sync();
-
     this.framebuffer = new Uint32Array(this.screenWidth * this.screenHeight);
     this.framebuffer.fill(0xff000000);
+
+    this.ppu = new SPpu(this.framebuffer);
+    this.ppu.getCounters = () => ({ h: this.bus.hPos >> 2, v: this.bus.vLine });
+    this.bus.ppuRead = (addr) => this.ppu.read(addr);
+    this.bus.ppuWrite = (addr, v) => this.ppu.write(addr, v);
+    this.bus.onScanline = (line) => {
+      sync();
+      if (line === 0) this.ppu.frameStart();
+      if (line >= 1 && line < VBLANK_LINE) this.ppu.renderLine(line);
+    };
+
     this.cpu.reset();
   }
 
@@ -192,6 +202,7 @@ export class Snes implements Machine {
     writeEnvelope(w);
     this.saveCpu(w);
     this.bus.saveState(w);
+    this.ppu.saveState(w);
     this.apu.saveState(w);
     w.f64(this.apuLastMaster);
     this.cheats.saveState(w);
@@ -203,6 +214,7 @@ export class Snes implements Machine {
     readEnvelope(r);
     this.loadCpu(r);
     this.bus.loadState(r);
+    this.ppu.loadState(r);
     this.apu.loadState(r);
     this.apuLastMaster = r.f64();
     this.cheats.loadState(r);

@@ -12,7 +12,8 @@
     "test:watch": "vitest",
     "download-roms": "bash scripts/download-test-roms.sh",
     "download-65816": "bash scripts/download-65816-tests.sh",
-    "download-spc700": "bash scripts/download-spc700-tests.sh"
+    "download-spc700": "bash scripts/download-spc700-tests.sh",
+    "download-snes-tests": "bash scripts/download-snes-tests.sh"
   },
   "dependencies": {
     "preact": "^10.24.0"

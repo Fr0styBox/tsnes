@@ -141,6 +141,20 @@ export interface PluginApi {
     readonly BUTTON: Readonly<Record<string, number>>;
   };
 
+  /**
+   * Read-only PPU graphics memory — the tiles and palette the game
+   * itself decompressed. Lets a tracker draw the game's own art
+   * (icons ripped from VRAM) instead of bundling assets. `available`
+   * is false on the NES and before a ROM loads; reads then return 0.
+   */
+  gfx: {
+    readonly available: boolean;
+    /** SNES VRAM word at a 15-bit word address (two bitplane bytes). */
+    vram(wordAddr: number): number;
+    /** Palette entry (SNES: CGRAM, 15-bit BGR555). */
+    cgram(index: number): number;
+  };
+
   cheats: {
     /** Game Genie code or hex "AAAA:VV" / "AAAA?CC:VV". Returns index. */
     add(code: string, label?: string): number;
@@ -238,6 +252,20 @@ export function createPluginApi(
       },
       get BUTTON() {
         return machine()?.buttonTable() ?? {};
+      },
+    },
+
+    gfx: {
+      get available() {
+        return machine()?.gfxView() != null;
+      },
+      vram(wordAddr) {
+        const g = machine()?.gfxView();
+        return g ? g.vram[wordAddr & 0x7fff] : 0;
+      },
+      cgram(index) {
+        const g = machine()?.gfxView();
+        return g ? g.cgram[index & 0xff] : 0;
       },
     },
 

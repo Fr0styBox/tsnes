@@ -19,6 +19,19 @@ import type { Cheat, CheatEngine } from "./shared/cheats";
 
 export type SystemId = "nes" | "snes";
 
+/**
+ * Read-only views into PPU graphics memory, for plugins that render the
+ * game's OWN tiles (e.g. an auto-tracker that rips item icons straight
+ * out of VRAM instead of shipping copyrighted art). The shape is the
+ * SNES PPU's; systems without an equivalent return null from gfxView().
+ */
+export interface GfxView {
+  /** SNES VRAM — 0x8000 16-bit words (two bitplane bytes per word). */
+  readonly vram: Uint16Array;
+  /** SNES CGRAM — 256 BGR555 palette entries. */
+  readonly cgram: Uint16Array;
+}
+
 export interface Machine {
   readonly system: SystemId;
 
@@ -48,6 +61,10 @@ export interface Machine {
   peek(addr: number): number;
   /** Plugin-facing write, restricted to "safe" RAM regions per system. */
   pokeRam(addr: number, value: number): void;
+
+  /** Read-only PPU graphics memory for plugins, or null when the system
+   *  doesn't expose it (NES). The arrays are live — read, never write. */
+  gfxView(): GfxView | null;
 
   saveState(): Uint8Array;
   loadState(data: Uint8Array): void;

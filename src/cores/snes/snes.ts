@@ -126,6 +126,14 @@ export class Snes implements Machine {
     return this.bus.peek(addr & 0xffffff);
   }
 
+  /** Expose VRAM/CGRAM for plugins (auto-tracker icon extraction). The
+   *  game decompresses its HUD/menu tiles into VRAM itself, so reading
+   *  them here works for any ROM — vanilla or a randomizer that
+   *  relocated its graphics. */
+  gfxView(): { vram: Uint16Array; cgram: Uint16Array } {
+    return { vram: this.ppu.vram, cgram: this.ppu.cgram };
+  }
+
   pokeRam(addr: number, value: number): void {
     addr &= 0xffffff;
     const bank = addr >> 16;

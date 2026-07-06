@@ -63,6 +63,17 @@ const B = api.input.BUTTON                // A,B,Select,Start,Up,Down,Left,Right
 Overrides are applied **before movie recording**, so a bot driving the
 game while you record produces a legitimate .fm2.
 
+### Graphics — the game's own tiles (SNES)
+```js
+api.gfx.available           // true on SNES with a ROM, false otherwise
+api.gfx.vram(0x7000)        // a VRAM word (two bitplane bytes)
+api.gfx.cgram(index)        // a CGRAM palette entry (BGR555)
+```
+Read-only views into the PPU's live VRAM and CGRAM. Because the game
+decompresses its own tiles into VRAM, a tracker can render the game's
+real art — see the icon recipe below. `available` is false on the NES
+(no equivalent), so guard on it and fall back to text.
+
 ### TAS
 ```js
 api.tas.mode()        // "idle" | "recording" | "playing"
@@ -115,10 +126,24 @@ api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
 read your game's RAM map in `onFrame`, render to the panel, throttle
 DOM updates with `api.frame() % 10`. The full-size version of the
 pattern is [alttp-tracker.js](../public/plugins/alttp-tracker.js) — an
-EmoTracker-style item grid for ALTTP randomizers that decodes the save
-mirror at $7EF000, holds its state on the file-select screen, and keeps
-its decode layer pure so the address map has its own spec
-(tests/plugins-alttp.spec.ts).
+EmoTracker-style auto-tracker for ALTTP randomizers: an item grid from
+the save mirror at $7EF000, each dungeon's prize read out of the
+randomizer's own tables in ROM (through the same `api.mem.read`, since
+the cartridge is on the bus), boss kills from the room-data flags, and
+light/dark world maps whose ~70 check markers are colored by open-mode
+logic and auto-cleared as you pick things up. Icons and map art are
+hotlinked from an MIT-licensed tracker repo at runtime (nothing
+bundled), with emoji fallbacks offline. Every decode layer is a pure
+export with its own spec (tests/plugins-alttp.spec.ts), and
+tests/alttp-rom.spec.ts re-verifies the ROM constants against a real
+seed when one sits in the repo root.
+
+**Reading the game's graphics** (`api.gfx`, SNES): a plugin can also
+render the game's own art instead of linking any — the game
+decompresses its tile sheets into VRAM (ALTTP's HUD sheet lands at word
+$7000, char C → word `$7000 + C*8`, 2bpp), and CGRAM holds the live
+palette. Reading them via `api.gfx.vram`/`cgram` gets pixels that match
+whatever ROM is loaded.
 
 **Memory watch** (see [memory-watch.js](../public/plugins/memory-watch.js)):
 a watch list persisted with `api.storage`, values flashed on change.

@@ -1,16 +1,18 @@
 # SNES support — implementation plan
 
-> **Status (2026-06-13):** S0-S6 complete — Machine refactor, 65816
+> **Status (2026-06-25):** S0-S6 complete — Machine refactor, 65816
 > (512/512 vector files), S-bus, SPC700 (256/256) + S-DSP, PPU
 > (23/23 on-console CPU ROMs render PASS tables), determinism/TAS/
 > cheat parity specs green. ALTTP bring-up fixes so far: LoROM SRAM
 > reads shadowed by the ROM mirror (saves couldn't verify), BRR
 > decode pacing one octave sharp, full 8-tap echo FIR, exact per-mode
 > layer priority tables (mode-1 BG3-priority now in front of OBJ3 —
-> HUDs), $2134-6 PPU multiply uses the latest $211C byte. Remaining:
-> more game verification, hires modes 5/6, mid-line raster catch-up,
-> co-processors, stereo host output (the DSP renders stereo; the web
-> audio path is mono).
+> HUDs), $2134-6 PPU multiply uses the latest $211C byte, CGWSEL
+> color-window force-black + math-enable regions (ALTTP's spotlight
+> door-wipe now blacks instead of showing the green backdrop).
+> Remaining: more game verification, hires modes 5/6, mid-line raster
+> catch-up, co-processors, stereo host output (the DSP renders
+> stereo; the web audio path is mono).
 
 Decision (2026-06-12): extend THIS repo as a multi-system emulator.
 The tooling the project is actually about — TAS, savestates, plugins,

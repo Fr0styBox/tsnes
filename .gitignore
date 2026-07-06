@@ -6,6 +6,8 @@ dist/
 # not vendored. Game ROMs never belong in the repo.
 roms/
 *.nes
+*.sfc
+*.smc
 
 # Editor/OS noise
 .DS_Store

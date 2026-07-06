@@ -135,6 +135,12 @@ export class Nes implements Machine {
     }
   }
 
+  /** The plugin graphics view is a SNES-shaped (VRAM/CGRAM) capability;
+   *  the NES PPU has no equivalent, so trackers fall back to text. */
+  gfxView(): null {
+    return null;
+  }
+
   setSampleRate(hz: number): void {
     this.apu.setSampleRate(hz);
   }

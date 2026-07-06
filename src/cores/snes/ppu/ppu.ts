@@ -122,6 +122,9 @@ export class SPpu {
   private objPrio = new Int8Array(W);
   private objPal = new Uint8Array(W);
   private winBuf = new Uint8Array(W);
+  /** Color window membership per pixel (copied out of winBuf each line;
+   *  transient like the other scanline scratch — never serialized). */
+  private colorWin = new Uint8Array(W);
 
   /** Current H/V for the latch ($2137) — provided by the bus. */
   getCounters: () => { h: number; v: number } = () => ({ h: 0, v: 0 });
@@ -411,6 +414,10 @@ export class SPpu {
     // Layer compositing, lowest priority first so later wins.
     this.composeBackgrounds(y);
     this.composeSprites(y);
+
+    // The color window ($2130 bits 4-7 consult it per pixel). buildWindow
+    // returns the SHARED winBuf scratch, so copy it out.
+    this.colorWin.set(this.buildWindow(5));
 
     // Color math + brightness → RGBA out.
     const bright = this.brightness;
@@ -778,27 +785,43 @@ export class SPpu {
   // ---- color math ------------------------------------------------------------------------
 
   private colorMath(x: number): number {
-    const mainColor = this.mainColor[x];
-    const layer = this.mainLayer[x];
+    // CGWSEL $2130 bits 4-7 gate everything on the COLOR WINDOW. Note the
+    // two fields' value orderings run in opposite directions (the classic
+    // trap — ALTTP's spotlight wipe pinned the polarity empirically: it
+    // plays with $2130=$82, so force-black value 2 must mean "inside"):
+    //   bits 7-6 force main black: 0=never 1=outside 2=inside 3=always
+    //   bits 5-4 math enable:      0=always 1=inside 2=outside 3=never
+    const win = this.colorWin[x];
+    const fb = (this.cgwsel >> 6) & 3;
+    const forceBlack =
+      fb === 3 || (fb === 2 && win !== 0) || (fb === 1 && win === 0);
+    // Force-black replaces the main pixel BEFORE math, so an enabled math
+    // layer still adds the sub screen onto black (the spotlight/fade path:
+    // black outside the circle, cross-dissolves still work).
+    const main = forceBlack ? 0 : this.mainColor[x];
+    const me = (this.cgwsel >> 4) & 3;
+    const mathAllowed =
+      me === 0 || (me === 1 && win !== 0) || (me === 2 && win === 0);
+    if (!mathAllowed) return main;
 
+    const layer = this.mainLayer[x];
     // Which layers participate ($2131 bits; bit5 = backdrop).
     const enableBit =
       layer === 5 ? 0x20 : layer === 4 ? 0x10 : 1 << layer;
-    if ((this.cgadsub & enableBit) === 0) return mainColor;
+    if ((this.cgadsub & enableBit) === 0) return main;
     // Sprites with palettes 0-3 never participate.
-    if (layer === 4 && this.objPal[x] < 4) return mainColor;
+    if (layer === 4 && this.objPal[x] < 4) return main;
 
-    // CGWSEL clip windows skipped in v1 (rarely load-bearing for the
-    // target library); "add subscreen" vs fixed color honored:
+    // "Add subscreen" vs fixed color:
     const useSub = (this.cgwsel & 0x02) !== 0;
     const operand =
       useSub && this.subLayer[x] !== 5 ? this.subColor[x] : this.fixedColor;
     const halve =
       (this.cgadsub & 0x40) !== 0 && !(useSub && this.subLayer[x] === 5);
 
-    let r = mainColor & 0x1f;
-    let g = (mainColor >> 5) & 0x1f;
-    let b = (mainColor >> 10) & 0x1f;
+    let r = main & 0x1f;
+    let g = (main >> 5) & 0x1f;
+    let b = (main >> 10) & 0x1f;
     const or = operand & 0x1f;
     const og = (operand >> 5) & 0x1f;
     const ob = (operand >> 10) & 0x1f;

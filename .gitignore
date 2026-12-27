@@ -8,6 +8,9 @@ roms/
 *.nes
 *.sfc
 *.smc
+*.z64
+*.n64
+*.v64
 
 # Editor/OS noise
 .DS_Store
@@ -15,4 +18,8 @@ roms/
 
 # Local work
 research
-tests
+
+# Tests that need a commercial game ROM: local only
+tests/smb1_*
+tests/zelda_*
+tests/alttp-rom.spec.ts

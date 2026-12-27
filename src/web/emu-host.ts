@@ -35,8 +35,8 @@ import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 
-/** NTSC frame rate (the PPU grid: 341x262 dots at 21.477272/4 MHz). */
-export const NTSC_FPS = 60.0988;
+// Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
+// NES/SNES, 60 for N64 — only the time-paced fallback loop needs it.
 
 /**
  * Audio-buffer hysteresis band (seconds). The loop runs exactly ONE
@@ -101,7 +101,12 @@ export class EmuHost {
     this.loop = this.loop.bind(this);
     // Don't lose battery saves to a closed tab.
     document.addEventListener("visibilitychange", () => {
-      if (document.hidden) void this.flushBattery();
+      if (document.hidden) {
+        void this.flushBattery();
+        void this.snapshotSession();
+      } else {
+        this.audio.resume();
+      }
     });
     void this.restoreSettings();
   }
@@ -118,7 +123,12 @@ export class EmuHost {
     if (!s) return;
     if (s.bindings) {
       if ("nes" in s.bindings && "snes" in s.bindings) {
-        this.input.bindings = s.bindings as AllBindings;
+        // Merge over defaults so systems added since the prefs were
+        // saved (n64) keep their default maps.
+        this.input.bindings = {
+          ...structuredClone(DEFAULT_BINDINGS),
+          ...(s.bindings as Partial<AllBindings>),
+        };
       } else {
         // Pre-multisystem prefs stored a flat NES map — migrate it.
         this.input.bindings = {
@@ -170,7 +180,13 @@ export class EmuHost {
     // Flush battery RAM on a timer + when the tab goes to background.
     if (this.batteryTimer) clearInterval(this.batteryTimer);
     this.batteryTimer = battery
-      ? setInterval(() => void this.flushBattery(), 5000)
+      ? setInterval(() => {
+          void this.flushBattery();
+          // Keep the two in step, or continuing could bring back an old
+          // state and overwrite a newer in-game save with it. (N64
+          // states are too big to write every few seconds.)
+          if (machine.system !== "n64") void this.snapshotSession();
+        }, 5000)
       : null;
 
     // ROM loading is always a user gesture → safe moment to unlock audio.
@@ -179,6 +195,7 @@ export class EmuHost {
     });
     if (this.audio.ready) machine.setSampleRate(this.audio.sampleRate);
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
+    if (this.rememberSession) void Storage.saveSetting("lastRom", { name, bytes });
     this.onPluginRomLoad();
     this.onChange();
   }
@@ -212,6 +229,36 @@ export class EmuHost {
     const battery = this.machine?.batteryRam();
     if (battery && this.romHash) {
       await Storage.saveBattery(this.romHash, battery);
+    }
+  }
+
+  // ---- continue where you left off (phone UI) --------------------------------
+
+  /** Phones discard background tabs at will. When set, keep the ROM and
+   *  a running snapshot (state slot 0) so the session can be continued. */
+  rememberSession = false;
+
+  private async snapshotSession(): Promise<void> {
+    if (!this.rememberSession || !this.machine || this.movieSession.mode !== "idle") return;
+    await Storage.saveState(this.romHash, 0, this.machine.saveState());
+  }
+
+  /** Name of the ROM that continueSession() would load. */
+  async lastSession(): Promise<string | null> {
+    return (await Storage.loadSetting<{ name: string }>("lastRom"))?.name ?? null;
+  }
+
+  async continueSession(): Promise<void> {
+    const rom = await Storage.loadSetting<{ name: string; bytes: Uint8Array }>("lastRom");
+    if (!rom) return;
+    const state = await Storage.loadState(await sha256Hex(rom.bytes), 0);
+    await this.loadRom(rom.bytes, rom.name);
+    if (!state) return;
+    try {
+      this.machine!.loadState(state);
+    } catch {
+      // Saved by an older version of the emulator: start from power-on.
+      await this.loadRom(rom.bytes, rom.name);
     }
   }
 
@@ -271,7 +318,7 @@ export class EmuHost {
     });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.nes$/i, "")}.tsnes-state`;
+    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.tsnes-state`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
@@ -357,7 +404,7 @@ export class EmuHost {
     machine.runFrame();
     this.frameCounter++;
     const n = machine.drainSamples(this.drainBuf);
-    if (pushAudio && this.audio.ready) this.audio.push(this.drainBuf, n);
+    if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n);
     this.onPluginFrame();
   }
 
@@ -403,7 +450,7 @@ export class EmuHost {
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.(nes|sfc|smc)$/i, "")}.${nes ? "fm2" : "tsm"}`;
+    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.${nes ? "fm2" : "tsm"}`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
@@ -414,7 +461,11 @@ export class EmuHost {
   }
 
   private present(): void {
-    if (this.machine) this.video.present(this.machine.framebuffer);
+    if (!this.machine) return;
+    // Some machines change output size at runtime (N64 VI mode switch);
+    // configure() is a no-op when the dimensions already match.
+    this.video.configure(this.machine.screenWidth, this.machine.screenHeight);
+    this.video.present(this.machine.framebuffer);
   }
 
   private loop(timeMs: number): void {
@@ -424,7 +475,7 @@ export class EmuHost {
     if (!this.machine || this.state !== "running") return;
 
     let ran = 0;
-    if (this.audio.ready && this.speed === 1) {
+    if (this.audio.running && this.speed === 1) {
       // Audio-paced with hysteresis: 1 frame per tick inside the band,
       // 2 when the buffer runs low (incl. initial fill), 0 when over-
       // full (e.g. a 120 Hz display ticking twice per NES frame).
@@ -439,7 +490,7 @@ export class EmuHost {
       if (this.lastTime === 0) this.lastTime = timeMs;
       this.timeDebt += (timeMs - this.lastTime) * this.speed;
       this.lastTime = timeMs;
-      const msPerFrame = 1000 / NTSC_FPS;
+      const msPerFrame = 1000 / this.machine.nominalFps();
       const cap = msPerFrame * MAX_FRAMES_PER_TICK * this.speed;
       if (this.timeDebt > cap) this.timeDebt = cap;
       while (this.timeDebt >= msPerFrame) {

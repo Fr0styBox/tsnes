@@ -1,7 +1,24 @@
 {
   "permissions": {
     "allow": [
-      "Bash(npx vitest *)"
+      "Bash(npx vitest *)",
+      "WebSearch",
+      "Bash(cd /tmp/zelda3probe && ls *.c *.h 2>/dev/null; echo \"---\"; grep -rln \"hud\" --include=*.c --include=*.h . | head; echo \"---HUD C---\"; find . -iname '*hud*')",
+      "Read(//private/tmp/zelda3probe/**)",
+      "WebFetch(domain:negative-seven.github.io)",
+      "WebFetch(domain:www.mariowiki.com)",
+      "WebFetch(domain:8bitplumber.github.io)",
+      "WebFetch(domain:www.mana3535.com)",
+      "WebFetch(domain:simplistic6502.github.io)",
+      "WebFetch(domain:tasvideos.org)",
+      "Bash(rtk ls *)",
+      "Bash(rtk find *)",
+      "Bash(rtk read *)",
+      "Bash(rtk grep *)",
+      "Bash(rtk curl *)",
+      "Bash(rtk tsc *)",
+      "Bash(rtk vitest *)",
+      "WebFetch(domain:github.com)"
     ]
   }
 }

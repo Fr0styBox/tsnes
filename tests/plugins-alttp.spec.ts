@@ -1,109 +1,241 @@
 /**
- * ALTTP tracker plugin — decode-layer tests. The plugin separates its
- * WRAM decoding (pure, exported) from its panel (DOM), so the part
- * that encodes the ALTTP save-mirror map is testable headlessly: feed
- * a fake memory, assert which tiles light and what the badges say.
+ * ALTTP tracker plugin — tests for its pure layers: save + ROM + clicks
+ * in, tracker model out. The addresses themselves are checked against a
+ * real seed by tests/alttp-rom.spec.ts when one is in the repo root.
  */
 
 import { describe, expect, it } from "vitest";
 // Plugins are plain ES modules — importable directly.
-import { decodeAlttp, ITEMS } from "../public/plugins/alttp-tracker.js";
+import {
+  type AlttpRom,
+  type AlttpUser,
+  compute,
+  decodeRom,
+  DUNGEONS,
+  evalRules,
+  freshUser,
+  GRID,
+  ITEMS,
+  LEVEL,
+  LOCATIONS,
+  moduleInGame,
+  NO_ROM,
+} from "../public/plugins/alttp-tracker.js";
 
-/** Fake console RAM: a sparse map of 24-bit address → byte. */
-function memory(bytes: Record<number, number>): (addr: number) => number {
-  return (addr) => bytes[addr] ?? 0;
+/** A save mirror with the given offsets (from $7EF000) filled in. */
+function save(bytes: Record<number, number> = {}): Uint8Array {
+  const s = new Uint8Array(0x500);
+  for (const [off, v] of Object.entries(bytes)) s[Number(off)] = v;
+  return s;
 }
 
-/** Decode with the module byte set to "overworld" and a sane max HP. */
-function decode(saveBytes: Record<number, number>) {
-  return decodeAlttp(
-    memory({ 0x7e0010: 0x09, 0x7ef36c: 3 * 8, ...saveBytes }),
-  );
-}
+/** Prizes: EP green, DP/TH pendants, PD + SP the red crystals. */
+const ROM: AlttpRom = {
+  ...NO_ROM,
+  valid: true,
+  prizes: {
+    ep: { crystal: false, mask: 4, kind: 3 },
+    dp: { crystal: false, mask: 2, kind: 2 },
+    th: { crystal: false, mask: 1, kind: 4 },
+    pd: { crystal: true, mask: 0x04, kind: 1 },
+    sp: { crystal: true, mask: 0x01, kind: 1 },
+    sw: { crystal: true, mask: 0x40, kind: 0 },
+    tt: { crystal: true, mask: 0x20, kind: 0 },
+    ip: { crystal: true, mask: 0x10, kind: 0 },
+    mm: { crystal: true, mask: 0x08, kind: 0 },
+    tr: { crystal: true, mask: 0x02, kind: 0 },
+  },
+  medallions: ["ether", "quake"],
+};
 
-function item(d: ReturnType<typeof decodeAlttp>, id: string) {
-  const found = d.items.find((i: { id: string }) => i.id === id);
-  if (!found) throw new Error(`no tile ${id}`);
-  return found;
-}
+const run = (bytes: Record<number, number> = {}, user: Partial<AlttpUser> = {}, rom = ROM) =>
+  compute(save(bytes), rom, { ...freshUser(), ...user });
+const at = (m: ReturnType<typeof compute>, name: string) => {
+  const l = m.locations.find((x) => x.name === name);
+  if (!l) throw new Error(`no location ${name}`);
+  return l;
+};
 
-describe("ALTTP tracker decode", () => {
-  it("a fresh save lights nothing but the starting hearts", () => {
-    const d = decode({});
-    expect(d.inGame).toBe(true);
-    for (const i of d.items) {
-      if (i.id === "hearts") continue;
-      expect(i.lit, i.id).toBe(false);
+describe("ALTTP tracker: items", () => {
+  it("a fresh save has nothing", () => {
+    const m = run();
+    for (const it of ITEMS) expect(m.val[it.id], it.id).toBe(0);
+  });
+
+  it("only tracks while a save is loaded", () => {
+    for (const m of [0x07, 0x09, 0x0e, 0x13, 0x15, 0x18]) expect(moduleInGame(m)).toBe(true);
+    for (const m of [0x00, 0x01, 0x04, 0x14, 0x17, 0x1a, 0x1b]) expect(moduleInGame(m)).toBe(false);
+  });
+
+  it("shared slots remember what is not equipped", () => {
+    // Flute equipped, shovel owned; powder equipped, mushroom owned.
+    const m = run({ 0x34c: 2, 0x344: 2, 0x38c: 0x04 | 0x02 | 0x10 | 0x20 | 0x80, 0x341: 2 });
+    expect(m.val).toMatchObject({ flute: 1, shovel: 1, powder: 1, mushroom: 1, boomerangs: 3 });
+    expect(run({ 0x38c: 0x01 }).val.flute).toBe(2);
+  });
+
+  it("silver arrows without a bow don't count as a bow", () => {
+    expect(run({ 0x38e: 0x40 })).toMatchObject({ val: { bow: 3 }, has: { bow: 0 } });
+    expect(run({ 0x38e: 0xc0 })).toMatchObject({ val: { bow: 2 }, has: { bow: 1 } });
+  });
+
+  it("stages, placeholders and the mirror scroll", () => {
+    expect(run({ 0x359: 3, 0x35a: 2, 0x35b: 1, 0x354: 2, 0x37b: 2 }).val)
+      .toMatchObject({ sword: 3, shield: 2, mail: 1, gloves: 2, halfmagic: 2 });
+    expect(run({ 0x359: 0xff }).val.sword).toBe(0);
+    expect(run({ 0x353: 1 }).val.mirror).toBe(0); // the escape-only scroll
+    expect(run({ 0x353: 2 }).val.mirror).toBe(1);
+    expect(run({ 0x35c: 2, 0x35d: 3, 0x35f: 8 }).val.bottle).toBe(3);
+  });
+
+  it("every grid cell resolves to a tile, and every tile is on the grid", () => {
+    const ids = [...ITEMS, ...DUNGEONS].map((x) => x.id);
+    expect(GRID.flat().sort()).toEqual(ids.sort());
+    expect(GRID.every((r) => r.length === 7)).toBe(true);
+  });
+});
+
+describe("ALTTP tracker: dungeons", () => {
+  it("blue and red pendants both count towards the pedestal", () => {
+    const m = run({ 0x374: 0x03 });
+    expect(m.val).toMatchObject({ dp: 1, th: 1, "dp:kind": 2, "th:kind": 4 });
+    expect(m.has).toMatchObject({ pendant: 2, greenpendant: 0 });
+  });
+
+  it("prizes light from the award bit, by kind", () => {
+    const m = run({ 0x374: 0x04, 0x37a: 0x04 | 0x01 | 0x40 });
+    expect(m.val).toMatchObject({ ep: 1, dp: 0, pd: 1, sp: 1, sw: 1, tt: 0, "ep:kind": 3, "pd:kind": 1 });
+    expect(m.has).toMatchObject({ greenpendant: 1, pendant: 0, crystal: 3, crystal56: 2 });
+  });
+
+  it("hides prizes when the seed wants the dungeon map first", () => {
+    const rom = { ...ROM, mapReveals: true };
+    expect(run({}, {}, rom).val["ep:kind"]).toBe(-1);
+    expect(run({ 0x369: 0x20 }, {}, rom).val["ep:kind"]).toBe(3); // EP's map
+    expect(run({ 0x374: 0x04 }, {}, rom).val["ep:kind"]).toBe(3); // already won it
+  });
+
+  it("medallion requirements stay secret until you've been there", () => {
+    expect(run().val).toMatchObject({ "ether:mark": 0, "quake:mark": 0 });
+    expect(run({}, { seen: [true, false] }).val).toMatchObject({ "ether:mark": 1, "quake:mark": 0 });
+    expect(run({}, { seen: [true, true] }, { ...ROM, medallions: ["ether", "ether"] }).val["ether:mark"]).toBe(3);
+  });
+
+  it("counts useful chests only", () => {
+    // A seed where only EP's big chest and boss are worth opening.
+    const rom = { ...ROM, spots: { ep: [[0xa9, 0x10], [0xc8, 0x800, 0]] as Array<[number, number, number?]> } };
+    const left = (b: Record<number, number>) => at(run(b, {}, rom), "Eastern Palace").sections[0].left;
+    expect(left({})).toBe(2);
+    expect(left({ [0xa8 * 2]: 0x10 })).toBe(2); // opened the compass chest
+    expect(left({ [0xa9 * 2]: 0x10 })).toBe(1);
+    expect(left({ [0xa9 * 2]: 0x10, [0xc8 * 2 + 1]: 0x08 })).toBe(0);
+  });
+
+  it("rejects a ROM without a prize table", () => {
+    expect(decodeRom(() => 0).valid).toBe(false);
+    expect(decodeRom(() => 0xff).valid).toBe(false);
+  });
+});
+
+describe("ALTTP tracker: logic", () => {
+  it("evaluates EmoTracker's rule syntax", () => {
+    const has = { hammer: 1, crystal56: 1 };
+    expect(evalRules([], has)).toBe(LEVEL.OK);
+    expect(evalRules(["hammer"], has)).toBe(LEVEL.OK);
+    expect(evalRules(["hammer,[lamp]"], has)).toBe(LEVEL.BREAK);
+    expect(evalRules(["lamp,[hammer]"], has)).toBe(LEVEL.NONE);
+    expect(evalRules(["crystal56:2"], has)).toBe(LEVEL.NONE);
+    expect(evalRules(["lamp", "{hammer}"], has)).toBe(LEVEL.INSPECT);
+    expect(evalRules(["lamp", "{}"], has)).toBe(LEVEL.INSPECT);
+    expect(evalRules(["lamp", "hammer,[lamp]", "hammer"], has)).toBe(LEVEL.OK);
+  });
+
+  it("start of seed", () => {
+    const m = run();
+    const status = (n: string) => at(m, n).status;
+    expect(status("Link's House")).toBe("ok");
+    expect(status("Eastern Palace")).toBe("break"); // dark without the lamp
+    expect(status("Library")).toBe("inspect");
+    expect(status("Sahasrahla's Hut")).toBe("partial"); // chests yes, the man no
+    expect(status("Pyramid Ledge")).toBe("none");
+    expect(status("Ganon's Tower")).toBe("none");
+  });
+
+  it("opens up regions", () => {
+    const mitts = { 0x354: 2, 0x357: 1 };
+    expect(at(run(mitts), "Hype Cave").status).toBe("ok");
+    expect(at(run({ 0x354: 2 }), "Hype Cave").status).toBe("none"); // a bunny
+    expect(at(run({ 0x354: 1 }), "Spectacle Rock").status).toBe("break"); // dark climb
+    expect(at(run({ 0x354: 1, 0x34a: 1 }), "Old Man").status).toBe("ok");
+    expect(at(run(mitts), "Fat Fairy").status).toBe("none");
+    expect(at(run({ ...mitts, 0x34b: 1, 0x37a: 0x05 }), "Fat Fairy").status).toBe("ok");
+  });
+
+  it("Misery Mire wants the right medallion once it is known", () => {
+    const kit = { 0x354: 2, 0x357: 1, 0x34c: 3, 0x342: 1, 0x359: 1, 0x34a: 1, 0x350: 1 };
+    const seen = [true, false];
+    const mire = (b: object, u = {}) => at(run({ ...kit, ...b }, u), "Misery Mire").status;
+    expect(mire({ 0x348: 1 })).toBe("none"); // has ether, doesn't know it's ether
+    expect(mire({ 0x348: 1 }, { seen })).toBe("ok");
+    expect(mire({ 0x347: 1 }, { seen })).toBe("none");
+    expect(mire({ 0x347: 1, 0x348: 1, 0x349: 1 })).toBe("ok"); // any will do
+  });
+
+  it("Ganon's Tower respects the seed's crystal count", () => {
+    const kit = { 0x354: 2, 0x357: 1, 0x34c: 3, 0x342: 1, 0x37a: 0x05 };
+    expect(at(run(kit), "Ganon's Tower").status).toBe("none");
+    expect(at(run(kit, {}, { ...ROM, gtCrystals: 2 }), "Ganon's Tower").status).toBe("break");
+  });
+
+  it("rules only mention codes that exist", () => {
+    const known = run().has;
+    for (const l of LOCATIONS) {
+      for (const rule of [...l.gates, ...l.sections.map((s) => s.rules)].flat()) {
+        for (const term of rule.replace(/[[\]{}]/g, "").split(",").filter(Boolean)) {
+          expect(known, `${l.name}: ${rule}`).toHaveProperty([term.split(":")[0]]);
+        }
+      }
     }
-    expect(item(d, "hearts").badge).toBe("3");
-    expect(d.pendants).toBe(0);
-    expect(d.crystals).toBe(0);
   });
+});
 
-  it("gates on the game module and a plausible save", () => {
-    // File select: module $01.
-    expect(decodeAlttp(memory({ 0x7e0010: 0x01, 0x7ef36c: 24 })).inGame).toBe(false);
-    // Attract demo: module $14 (a demo save IS loaded — still excluded).
-    expect(decodeAlttp(memory({ 0x7e0010: 0x14, 0x7ef36c: 24 })).inGame).toBe(false);
-    // In a dungeon with zeroed save RAM (fresh power-on): not a save.
-    expect(decodeAlttp(memory({ 0x7e0010: 0x07 })).inGame).toBe(false);
-    expect(decodeAlttp(memory({ 0x7e0010: 0x07, 0x7ef36c: 24 })).inGame).toBe(true);
-  });
-
-  it("progressive items report their stage", () => {
-    const d = decode({
-      0x7ef359: 2, // master sword
-      0x7ef354: 1, // power glove
-      0x7ef35a: 3, // mirror shield
-      0x7ef35b: 2, // red mail
-      0x7ef37b: 1, // half magic
+describe("ALTTP tracker: checks and clicks", () => {
+  it("clears overworld, NPC and cave checks from their flags", () => {
+    const m = run({
+      0x2a8: 0x40, // race game
+      0x410: 0x20, // catfish
+      0x411: 0x80, // magic bat
+      [0x106 * 2 + 1]: 0x04, // treasure game
+      [0xef * 2]: 0xf0, // 4 of Paradox Cave's lower 5
     });
-    expect(item(d, "sword")).toMatchObject({ lit: true, badge: "M" });
-    expect(item(d, "glove")).toMatchObject({ lit: true, badge: "1" });
-    expect(item(d, "shield")).toMatchObject({ lit: true, badge: "M" });
-    expect(item(d, "mail")).toMatchObject({ lit: true, badge: "R" });
-    expect(item(d, "magic")).toMatchObject({ lit: true, badge: "½" });
+    for (const n of ["Race Game", "Catfish", "Magic Bat", "Treasure Game"]) {
+      expect(at(m, n).status, n).toBe("cleared");
+    }
+    expect(at(m, "Paradox Cave").sections.map((s) => s.left)).toEqual([1, 2]);
+    expect(at(m, "Hype Cave").sections[0].left).toBe(5);
   });
 
-  it("the sword slot tolerates the randomizer's $FF placeholder", () => {
-    expect(item(decode({ 0x7ef359: 0xff }), "sword").lit).toBe(false);
+  it("a clicked tile holds until the game changes that item", () => {
+    const user = { tiles: { hammer: { v: 1, auto: 0 }, sword: { v: 4, auto: 1 } } };
+    expect(run({ 0x359: 1 }, user).val).toMatchObject({ hammer: 1, sword: 4 });
+    expect(run({ 0x359: 2 }, user).val.sword).toBe(2);
   });
 
-  it("bow goes silver from the slot or the rando bitfield", () => {
-    expect(item(decode({ 0x7ef340: 1 }), "bow")).toMatchObject({ lit: true, badge: "" });
-    expect(item(decode({ 0x7ef340: 3 }), "bow")).toMatchObject({ lit: true, badge: "AG" });
-    // v31+ tracks ownership in $7EF38E even when the slot is empty.
-    expect(item(decode({ 0x7ef38e: 0x40 }), "bow")).toMatchObject({ lit: true, badge: "AG" });
+  it("clicked prizes and sections feed the model", () => {
+    const m = run({}, {
+      tiles: { ep: { v: 1, auto: 0 } },
+      sections: { "Hype Cave/Cave": 0 },
+    });
+    expect(m.has.greenpendant).toBe(1);
+    expect(at(m, "Sahasrahla's Hut").status).toBe("ok");
+    expect(at(m, "Hype Cave").status).toBe("cleared");
   });
 
-  it("boomerangs combine the slot with the rando ownership bits", () => {
-    expect(item(decode({ 0x7ef341: 1 }), "boomerang").badge).toBe("B");
-    expect(item(decode({ 0x7ef341: 2, 0x7ef38c: 0x80 }), "boomerang").badge).toBe("B+R");
-  });
-
-  it("mushroom and powder swap the tile glyph", () => {
-    expect(item(decode({ 0x7ef344: 1 }), "powder").glyph).toBe("🍄");
-    expect(item(decode({ 0x7ef344: 2 }), "powder").glyph).toBe("✨");
-  });
-
-  it("shovel, flute, and the woken bird share a slot", () => {
-    expect(item(decode({ 0x7ef34c: 1 }), "flute").glyph).toBe("⛏️");
-    expect(item(decode({ 0x7ef34c: 3 }), "flute")).toMatchObject({ glyph: "🪈", badge: "♪" });
-  });
-
-  it("bottles count non-empty slots", () => {
-    const d = decode({ 0x7ef35c: 2, 0x7ef35e: 6 }); // two bottles
-    expect(item(d, "bottles")).toMatchObject({ lit: true, badge: "×2" });
-  });
-
-  it("pendants and crystals are popcounts of their bitmasks", () => {
-    const d = decode({ 0x7ef374: 0b101, 0x7ef37a: 0b1011011 });
-    expect(d.pendants).toBe(2);
-    expect(d.crystals).toBe(5);
-  });
-
-  it("every tile id is unique (the panel keys on them)", () => {
-    const ids = ITEMS.map((i: { id: string }) => i.id);
-    expect(new Set(ids).size).toBe(ids.length);
+  it("names are unique (they key saved clicks) and squares are on the map", () => {
+    const names = LOCATIONS.map((l) => l.name);
+    expect(new Set(names).size).toBe(names.length);
+    for (const [, x, y] of LOCATIONS.flatMap((l) => l.at)) {
+      expect(x > 0 && x < 2007 && y > 0 && y < 2007).toBe(true);
+    }
   });
 });

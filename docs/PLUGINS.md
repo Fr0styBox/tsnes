@@ -26,7 +26,8 @@ export default {
 ```
 
 Load it via **Plugins → Load .js…** (or click an example). Plugins
-persist in IndexedDB and reload with the page; a thrown exception
+persist in IndexedDB and reload with the page (the bundled examples are
+re-read from `public/plugins/`, so they stay current); a thrown exception
 disables the plugin and shows the error on its card — the emulator
 keeps running.
 
@@ -46,12 +47,14 @@ api.mem.readRange(addr, len)  // Uint8Array
 api.mem.write(addr, value)    // RAM / battery SRAM only
 ```
 Addresses are whatever the system's CPU sees: 16-bit on NES, 24-bit on
-SNES (`0x7E0010` is WRAM, `0x7EF340` is ALTTP's save mirror). Reads use
+SNES (`0x7E0010` is WRAM, `0x7EF340` is ALTTP's save mirror), 32-bit on
+N64 — KSEG0/KSEG1 virtual addresses straight off a GameShark list
+(`0x8033B21E`) are accepted and mapped to RDRAM. Reads use
 the same peek path as the debugger: polling $2002 from a plugin will
 never clear a vblank flag, reading $4016 won't clock the controller.
 Writes are confined to work RAM and cartridge save RAM (NES: $0000-
-$1FFF and $6000-$7FFF; SNES: WRAM and SRAM) — registers and ROM are
-deliberately untouchable from here; use cheats for patches.
+$1FFF and $6000-$7FFF; SNES: WRAM and SRAM; N64: RDRAM) — registers and
+ROM are deliberately untouchable from here; use cheats for patches.
 
 ### Input — drive the game
 ```js
@@ -109,6 +112,10 @@ api.ui.panel                          // your own DOM element — do anything
 api.ui.el("div", {className: "plugin-kv"}, "text")   // tiny builder
 api.ui.log("msg")                     // appendable log area (capped)
 ```
+`api.ui.compact` is true in the phone UI, where the panel is a small
+fixed box (about 300×370 px) used by touch: fit inside it, and don't rely
+on hover or right-click.
+
 The stylesheet ships helper classes for plugin UIs: `plugin-kv`
 (label/value grid), `plugin-big`, `plugin-log`. If your panel has text
 inputs, call `e.stopPropagation()` on their keydown so typing doesn't
@@ -125,18 +132,8 @@ api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
 **Tracker** (see [smb-tracker.js](../public/plugins/smb-tracker.js)):
 read your game's RAM map in `onFrame`, render to the panel, throttle
 DOM updates with `api.frame() % 10`. The full-size version of the
-pattern is [alttp-tracker.js](../public/plugins/alttp-tracker.js) — an
-EmoTracker-style auto-tracker for ALTTP randomizers: an item grid from
-the save mirror at $7EF000, each dungeon's prize read out of the
-randomizer's own tables in ROM (through the same `api.mem.read`, since
-the cartridge is on the bus), boss kills from the room-data flags, and
-light/dark world maps whose ~70 check markers are colored by open-mode
-logic and auto-cleared as you pick things up. Icons and map art are
-hotlinked from an MIT-licensed tracker repo at runtime (nothing
-bundled), with emoji fallbacks offline. Every decode layer is a pure
-export with its own spec (tests/plugins-alttp.spec.ts), and
-tests/alttp-rom.spec.ts re-verifies the ROM constants against a real
-seed when one sits in the repo root.
+pattern is [alttp-tracker.js](../public/plugins/alttp-tracker.js); see
+[below](#the-alttp-tracker).
 
 **Reading the game's graphics** (`api.gfx`, SNES): a plugin can also
 render the game's own art instead of linking any — the game
@@ -151,6 +148,43 @@ a watch list persisted with `api.storage`, values flashed on change.
 **Bot / TAS automation** (see [input-bot.js](../public/plugins/input-bot.js)):
 decide a pad byte per frame and `setNext` it. For search bots, wrap
 attempts in `state.save()`/`state.load()` and read the outcome from RAM.
+
+## The ALTTP tracker
+
+[alttp-tracker.js](../public/plugins/alttp-tracker.js) auto-tracks the
+standard A Link to the Past randomizer (not inverted, entrance or door
+shuffle), modelled on EmoSaru's official EmoTracker pack: same item
+grid, map squares, colors and logic rules.
+
+All of its pictures (item icons, prizes, chests, both world maps) are
+decoded from the ROM when it loads (`decodeArt`), so the tracker ships
+no game art. If the graphics aren't where the
+randomizer normally keeps them, the tiles fall back to text.
+
+| | left click | right click |
+|---|---|---|
+| item | next stage | previous stage |
+| medallion | have / don't have | mark it for MM, TR or both |
+| dungeon | prize won / not | change which prize it holds |
+| map square | pin it | clear it / back to automatic |
+| chest in a pinned card | one fewer left | one more left |
+
+In the phone UI, hold for a right click. Tapping near a square opens its
+card, which has the chests plus Pin and Clear buttons.
+
+Square colors: green available, yellow possible but out of logic, orange
+partly available, blue visible only, red out of reach. An item you click
+stays that way until the game itself changes it. **Pop out** moves the
+tracker to its own window.
+
+It doesn't spoil the seed: medallion requirements appear once you've
+stood at that dungeon's entrance, and prizes follow the seed's own map
+rules. Dungeon counts leave out maps, compasses and keys, and fall back
+to counting every location if those are shuffled out of their dungeons.
+
+The save → model layers are pure exports with their own spec
+(tests/plugins-alttp.spec.ts). tests/alttp-rom.spec.ts checks every
+address against a real seed when one sits in the repo root.
 
 ## Frame-rate notes
 

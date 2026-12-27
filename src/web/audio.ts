@@ -36,6 +36,18 @@ export class AudioPlayer {
     return this.node !== null;
   }
 
+  /** Actually playing. False while the OS holds audio suspended (phone
+   *  call, screen lock, app switch): nothing drains the buffer then, so
+   *  pacing on it would freeze the game. */
+  get running(): boolean {
+    return this.node !== null && this.ctx?.state === "running";
+  }
+
+  /** Pick up again after an interruption. */
+  resume(): void {
+    if (this.ctx && this.ctx.state !== "running") void this.ctx.resume().catch(() => {});
+  }
+
   /** Must be called from a user gesture (autoplay policy). */
   async init(): Promise<void> {
     if (this.ctx) {

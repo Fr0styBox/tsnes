@@ -120,3 +120,149 @@ canvas.screen {
   font-size: 1.3rem;
   font-weight: 700;
 }
+
+/*
+ * Phone UI (mobile.tsx). Landscape: the game takes the full height and
+ * the side panel gets whatever width is left. Portrait: stacked.
+ */
+.phone {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  background: #000;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right)
+    env(safe-area-inset-bottom) env(safe-area-inset-left);
+  font-size: 0.85rem;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  overscroll-behavior: none;
+}
+.phone-game {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+}
+.phone-game canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  image-rendering: pixelated;
+}
+.phone-panel {
+  display: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.phone-split .phone-panel {
+  display: block;
+  /* Leftover width beside a full-height 8:7 picture, within reason. */
+  width: clamp(
+    270px,
+    calc(
+      100vw - env(safe-area-inset-left) - env(safe-area-inset-right) - 100vh * 8 / 7
+    ),
+    46vw
+  );
+}
+@media (orientation: portrait) {
+  .phone {
+    flex-direction: column;
+  }
+  .phone-split .phone-game {
+    flex: none;
+    height: calc(100vw * 7 / 8);
+  }
+  .phone-split .phone-panel {
+    width: 100%;
+    flex: 1;
+    min-height: 0;
+  }
+}
+.phone-panel .plugin-card {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.phone-panel .plugin-card-header {
+  display: none;
+}
+.phone-panel .plugin-card-body {
+  padding: 0;
+  flex: 1;
+  min-height: 0;
+}
+/* Switched-off plugins disappear, unless they stopped with an error. */
+.phone-panel
+  .plugin-card:has(.plugin-card-header input:not(:checked)):has(
+    .plugin-card-error:empty
+  ) {
+  display: none;
+}
+.phone-menu-btn {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 48px;
+  height: 48px;
+  font-size: 1.2rem;
+  opacity: 0.55;
+  text-shadow: 0 0 4px #000;
+}
+.phone-notice {
+  position: absolute;
+  left: 50%;
+  bottom: 6px;
+  transform: translateX(-50%);
+  background: #000a;
+  padding: 2px 10px;
+  border-radius: 999px;
+  pointer-events: none;
+}
+.phone-sheet {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  background: #16161de6;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.phone-start {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 14px;
+}
+.phone-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.phone-label {
+  color: var(--color-ink-dim);
+  align-self: center;
+}
+.phone-btn {
+  min-height: 40px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  background: var(--color-panel-2);
+  border: 1px solid #000;
+  cursor: pointer;
+}
+.phone-primary {
+  background: var(--color-accent);
+  font-weight: 700;
+}

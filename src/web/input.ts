@@ -8,6 +8,7 @@
  */
 
 import { Button as NesButton } from "../cores/nes/controller";
+import { N64Button, packPad } from "../cores/n64/n64";
 import { SnesButton } from "../cores/snes/snes";
 import type { SystemId } from "../cores/machine";
 
@@ -40,6 +41,25 @@ export const DEFAULT_BINDINGS: AllBindings = {
     ShiftRight: { player: 0, button: SnesButton.Select },
     Enter: { player: 0, button: SnesButton.Start },
   },
+  // Keyboard drives the N64's digital controls; the analog stick needs
+  // a gamepad (a keyboard-as-full-tilt mode is planned for N6 —
+  // docs/N64-PLAN.md).
+  n64: {
+    ArrowUp: { player: 0, button: N64Button.Up },
+    ArrowDown: { player: 0, button: N64Button.Down },
+    ArrowLeft: { player: 0, button: N64Button.Left },
+    ArrowRight: { player: 0, button: N64Button.Right },
+    KeyX: { player: 0, button: N64Button.A },
+    KeyZ: { player: 0, button: N64Button.B },
+    KeyC: { player: 0, button: N64Button.Z },
+    KeyQ: { player: 0, button: N64Button.L },
+    KeyW: { player: 0, button: N64Button.R },
+    KeyI: { player: 0, button: N64Button.CUp },
+    KeyK: { player: 0, button: N64Button.CDown },
+    KeyJ: { player: 0, button: N64Button.CLeft },
+    KeyL: { player: 0, button: N64Button.CRight },
+    Enter: { player: 0, button: N64Button.Start },
+  },
 };
 
 /** Button display order for remap UIs. */
@@ -67,6 +87,22 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "R", button: SnesButton.R },
     { name: "Select", button: SnesButton.Select },
     { name: "Start", button: SnesButton.Start },
+  ],
+  n64: [
+    { name: "D-Up", button: N64Button.Up },
+    { name: "D-Down", button: N64Button.Down },
+    { name: "D-Left", button: N64Button.Left },
+    { name: "D-Right", button: N64Button.Right },
+    { name: "A", button: N64Button.A },
+    { name: "B", button: N64Button.B },
+    { name: "Z", button: N64Button.Z },
+    { name: "L", button: N64Button.L },
+    { name: "R", button: N64Button.R },
+    { name: "C-Up", button: N64Button.CUp },
+    { name: "C-Down", button: N64Button.CDown },
+    { name: "C-Left", button: N64Button.CLeft },
+    { name: "C-Right", button: N64Button.CRight },
+    { name: "Start", button: N64Button.Start },
   ],
 };
 
@@ -159,6 +195,35 @@ export class Input {
         if (pressed(13)) b |= NesButton.Down;
         if (pressed(14)) b |= NesButton.Left;
         if (pressed(15)) b |= NesButton.Right;
+      } else if (this.system === "n64") {
+        // N64 layout on a "standard" pad: face bottom = A, face left =
+        // B (where B sits on the real controller), triggers = Z,
+        // shoulders = L/R, right stick = C buttons, left stick =
+        // the analog stick (raw axes, packed into the word — dead-zone
+        // and calibration UI come with N6).
+        if (pressed(0)) b |= N64Button.A;
+        if (pressed(2)) b |= N64Button.B;
+        if (pressed(6) || pressed(7)) b |= N64Button.Z;
+        if (pressed(4)) b |= N64Button.L;
+        if (pressed(5)) b |= N64Button.R;
+        if (pressed(9)) b |= N64Button.Start;
+        if (pressed(12)) b |= N64Button.Up;
+        if (pressed(13)) b |= N64Button.Down;
+        if (pressed(14)) b |= N64Button.Left;
+        if (pressed(15)) b |= N64Button.Right;
+        const cx = pad.axes[2] ?? 0;
+        const cy = pad.axes[3] ?? 0;
+        if (cy < -0.5 || pressed(3)) b |= N64Button.CUp;
+        if (cy > 0.5 || pressed(1)) b |= N64Button.CDown;
+        if (cx < -0.5) b |= N64Button.CLeft;
+        if (cx > 0.5) b |= N64Button.CRight;
+        // Real sticks report ~±84 at the gates, not the encoding's
+        // ±127 — games calibrated to that (SM64's run threshold).
+        const sx = Math.round((pad.axes[0] ?? 0) * 84);
+        const sy = Math.round(-(pad.axes[1] ?? 0) * 84); // N64 Y is up-positive
+        this.padState[player] = packPad(b, sx, sy);
+        player++;
+        continue;
       } else {
         if (pressed(0)) b |= SnesButton.B;
         if (pressed(1)) b |= SnesButton.A;
@@ -185,9 +250,10 @@ export class Input {
     }
   }
 
-  /** Controller word for the coming frame (keyboard OR gamepad). */
+  /** Controller word for the coming frame (keyboard OR gamepad).
+   *  Unsigned: N64 words use bit 31 (stick Y sign — see packPad). */
   poll(player: 0 | 1): number {
-    return this.held[player] | this.padState[player];
+    return (this.held[player] | this.padState[player]) >>> 0;
   }
 
   releaseAll(): void {

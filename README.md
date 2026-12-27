@@ -54,7 +54,8 @@ npm run dev                  # then drop a .nes or .sfc file onto the page
   and render their own panel beside the screen: memory watchers,
   randomizer auto-trackers, TAS bots. Four examples ship in
   [public/plugins/](public/plugins/) — including an EmoTracker-style
-  ALTTP randomizer auto-tracker — with API docs in
+  ALTTP randomizer auto-tracker that reads its icons and maps from the ROM
+  you load — with API docs in
   [docs/PLUGINS.md](docs/PLUGINS.md).
 
 ## Test matrix (`npm test`)
@@ -85,7 +86,29 @@ arrows = d-pad · Z = B · X = A · Enter = Start · RShift = Select ·
 P = pause · `\` = frame advance · Tab (hold) = fast-forward ·
 F1-F4 = save state · F5-F8 = load state
 
-## SNES core (in development — see docs/SNES-PLAN.md)
+## On a phone
+
+Phones get their own landscape UI: the game on the left, a plugin such as
+the ALTTP tracker on the right, and a ☰ menu for save states, speed and
+the side panel. It's meant for a phone clipped to a Bluetooth controller,
+so there are no on-screen game buttons.
+
+1. Pair the controller in the phone's Bluetooth settings.
+2. Open the site. For full screen, use Share → Add to Home Screen on an
+   iPhone, or Full screen in the menu on Android.
+3. Open a ROM, and pick `alttp-tracker` under Side panel in the menu.
+
+The screen stays awake while a game runs, and Continue picks up where you
+left off if the phone closed the page. `?ui=mobile` and `?ui=desktop`
+force either UI.
+
+## Deploying to GitHub Pages
+
+`.github/workflows/pages.yml` builds and publishes every push to `main`.
+Once per repo, set Settings → Pages → Source to "GitHub Actions". ROMs
+are gitignored and never published; visitors load their own.
+
+## SNES core (see docs/SNES-PLAN.md)
 
 Sharing every feature above the `Machine` interface (savestates, TAS,
 cheats, plugins, gamepads) by construction:
@@ -105,6 +128,32 @@ cheats, plugins, gamepads) by construction:
   SA-1, DSP-1) are out of v1 scope.
 - **Cheats** — SNES Game Genie (canonical transposition) + PAR codes;
   **TAS** — same session machinery, native `.tsm` movie format.
+
+## N64 core (in development — see docs/N64-PLAN.md)
+
+The third core behind the same `Machine` interface — and the first
+fully **LLE** one: the RSP executes real microcode and the RDP is a
+software rasterizer, so every ucode variant works by construction and
+headless tests hash the same bytes a console would scan out.
+
+- **VR4300** — full MIPS III interpreter (64-bit GPRs as split 32-bit
+  halves, COP0 + 32-entry TLB + Count/Compare timer, COP1 FPU with
+  FR pairing), certified against krom's on-console instruction battery
+  (91/91 test ROMs, FPU compares pinned to IEEE truth tables).
+- **RCP** — MI interrupt fabric, VI beam timing/interrupts, PI/SI/AI
+  DMA, PIF joybus (pads with analog + 4Kbit EEPROM), RSP LLE with the
+  complete vector unit (47/47 krom RSP ROMs incl. the SORT and
+  matrix-transpose algorithm tests), RDP LLE (triangles, TMEM formats
+  + TLUT, two-cycle combiner, blender, Z; krom RDP + XBUS + demoscene
+  N64NICCC verified).
+- **Feature parity** — savestates (~8MB, total serialization through
+  TLB/vector/TMEM state), bit-exact determinism + TAS with the analog
+  stick packed into movie words, GameShark codes, plugins.
+- **Honest caveats** — timing is game-accurate, not cycle-accurate
+  (instant DMA, 1 instr/PCLK); no coverage/AA or LOD yet; the
+  interpreter runs ~0.2x realtime on a triangle-heavy demo — the
+  documented N7 escalation (Worker offload + MIPS→JS block compiler)
+  is still open. Commercial-game bring-up needs user-supplied ROMs.
 
 ## Reading the code
 

@@ -73,6 +73,15 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
     .join("");
 }
 
+export interface PluginRecord {
+  name: string;
+  source: string;
+  enabled: boolean;
+  /** Set for plugins we ship: the file under public/plugins/ (no .js).
+   *  Those refresh from there on startup instead of going stale. */
+  bundled?: string;
+}
+
 export const Storage = {
   async saveState(romHash: string, slot: number, data: Uint8Array): Promise<void> {
     await idbPut("states", `${romHash}:${slot}`, data);
@@ -94,13 +103,13 @@ export const Storage = {
   },
 
   // Plugins persist as their source text so they survive reloads.
-  async savePlugin(rec: { name: string; source: string; enabled: boolean }): Promise<void> {
+  async savePlugin(rec: PluginRecord): Promise<void> {
     await idbPut("plugins", rec.name, rec);
   },
   async deletePlugin(name: string): Promise<void> {
     await idbDelete("plugins", name);
   },
-  async loadPlugins(): Promise<{ name: string; source: string; enabled: boolean }[]> {
+  async loadPlugins(): Promise<PluginRecord[]> {
     return idbGetAll("plugins");
   },
 };

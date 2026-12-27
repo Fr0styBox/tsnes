@@ -21,8 +21,11 @@ export class Video {
     this.configure(256, 240);
   }
 
-  /** Called when a machine (re)loads — sizes the canvas to its output. */
+  /** Sizes the canvas to a machine's output. Called on ROM load and
+   *  before every present (machines like the N64 change VI modes at
+   *  runtime) — hence the cheap same-size early-out. */
   configure(width: number, height: number): void {
+    if (width === this.width && height === this.height && this.image) return;
     this.width = width;
     this.height = height;
     this.image = new ImageData(width, height);
@@ -32,8 +35,9 @@ export class Video {
 
   private cropRows(): number {
     // Overscan crop is an NTSC-CRT affordance for the NES's 240 lines;
-    // other systems (SNES outputs 224) already fit.
-    return this.overscan && this.height === 240 ? 8 : 0;
+    // other systems already fit (SNES outputs 224, and the N64's
+    // 320x240 games composed for the full raster).
+    return this.overscan && this.width === 256 && this.height === 240 ? 8 : 0;
   }
 
   private applySize(): void {

@@ -6,14 +6,15 @@
   "description": "A cycle-accurate NES emulator in TypeScript — written as a learning resource about NES hardware",
   "scripts": {
     "dev": "vite",
-    "build": "tsc -b && vite build",
+    "build": "tsc -p tsconfig.build.json && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
     "download-roms": "bash scripts/download-test-roms.sh",
     "download-65816": "bash scripts/download-65816-tests.sh",
     "download-spc700": "bash scripts/download-spc700-tests.sh",
-    "download-snes-tests": "bash scripts/download-snes-tests.sh"
+    "download-snes-tests": "bash scripts/download-snes-tests.sh",
+    "download-n64-tests": "bash scripts/download-n64-tests.sh"
   },
   "dependencies": {
     "preact": "^10.24.0"

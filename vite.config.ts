@@ -16,7 +16,10 @@ const crossOriginIsolation = {
   "Cross-Origin-Embedder-Policy": "require-corp",
 };
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
+  // Relative URLs, so a build works at any path (GitHub Pages serves
+  // project sites from /<repo>/).
+  base: command === "build" ? "./" : "/",
   plugins: [preact(), tailwindcss()],
   server: { headers: crossOriginIsolation },
   preview: { headers: crossOriginIsolation },
@@ -28,4 +31,4 @@ export default defineConfig({
     // Test-ROM suites emulate minutes of NES time; give them headroom.
     testTimeout: 120_000,
   },
-});
+}));

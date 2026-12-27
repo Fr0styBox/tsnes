@@ -12,3 +12,7 @@ roms/
 # Editor/OS noise
 .DS_Store
 *.local
+
+# Local work
+research
+tests

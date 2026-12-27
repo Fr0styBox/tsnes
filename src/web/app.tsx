@@ -6,10 +6,13 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
 import { BUTTON_ORDER, Input } from "./input";
+import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
 
 /** Example plugins served from public/plugins/ — one-click loadable. */
 const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
+
+const PHONE = isPhone();
 
 export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -73,7 +76,7 @@ export function App() {
 
     // Plugins: the manager owns its column's DOM; the host just calls
     // its hooks.
-    const plugins = new PluginManager(host.pluginBridge());
+    const plugins = new PluginManager(host.pluginBridge(), PHONE);
     plugins.onChange = () => setTick((t) => t + 1);
     host.onPluginFrame = () => plugins.dispatchFrame();
     host.onPluginRomLoad = () => plugins.dispatchRomLoad();
@@ -85,7 +88,7 @@ export function App() {
 
   // Hand the (Preact-rendered) column container to the manager once.
   useEffect(() => {
-    if (showPlugins && pluginColRef.current) {
+    if ((PHONE || showPlugins) && pluginColRef.current) {
       pluginsRef.current?.attachColumn(pluginColRef.current);
     }
   }, [showPlugins]);
@@ -100,12 +103,12 @@ export function App() {
   };
 
   const loadExample = async (name: string) => {
-    const res = await fetch(`${import.meta.env.BASE_URL}plugins/${name}.js`);
-    if (!res.ok) {
-      setError(`couldn't fetch example "${name}"`);
-      return;
+    try {
+      await pluginsRef.current!.loadBundled(name);
+      setError("");
+    } catch (e) {
+      setError(`plugin: ${e instanceof Error ? e.message : String(e)}`);
     }
-    await loadPluginSource(await res.text(), name);
   };
 
   const loadFile = async (file: File) => {
@@ -120,6 +123,21 @@ export function App() {
 
   const host = hostRef.current;
   const session = host?.movieSession;
+
+  if (PHONE) {
+    return (
+      <MobileUI
+        canvasRef={canvasRef}
+        columnRef={pluginColRef}
+        host={host}
+        plugins={pluginsRef.current}
+        examples={EXAMPLE_PLUGINS}
+        error={error}
+        onRom={loadFile}
+        onPlugin={loadExample}
+      />
+    );
+  }
 
   return (
     <div
@@ -198,7 +216,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc"
+          accept=".nes,.sfc,.smc,.z64,.n64,.v64"
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -449,7 +467,7 @@ export function App() {
           />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes ROM here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
@@ -462,22 +480,26 @@ export function App() {
         {/* Plugins column — lives beside the screen; card DOM is owned
             by the PluginManager, not Preact. */}
         {showPlugins && (
-          <div class="bg-bg flex w-96 shrink-0 flex-col overflow-y-auto border-l border-black">
-            <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-2 py-2">
-              <button class="btn" onClick={() => pluginFileRef.current?.click()}>
-                Load .js…
-              </button>
-              <span class="text-ink-dim text-sm">examples:</span>
-              {EXAMPLE_PLUGINS.map((name) => (
-                <button class="btn text-sm" onClick={() => void loadExample(name)}>
-                  {name}
+          // Absolute inside a sized box: tall panels scroll instead of
+          // stretching the page and pushing the game off-screen.
+          <div class="relative w-96 shrink-0 border-l border-black">
+            <div class="bg-bg absolute inset-0 flex flex-col overflow-y-auto">
+              <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-2 py-2">
+                <button class="btn" onClick={() => pluginFileRef.current?.click()}>
+                  Load .js…
                 </button>
-              ))}
-            </div>
-            <div ref={pluginColRef} class="min-h-0 flex-1" />
-            <div class="text-ink-dim border-t border-black px-2 py-1 text-xs">
-              Plugins run with full page access — load only code you trust.
-              API docs: docs/PLUGINS.md
+                <span class="text-ink-dim text-sm">examples:</span>
+                {EXAMPLE_PLUGINS.map((name) => (
+                  <button class="btn text-sm" onClick={() => void loadExample(name)}>
+                    {name}
+                  </button>
+                ))}
+              </div>
+              <div ref={pluginColRef} class="shrink-0 grow" />
+              <div class="text-ink-dim border-t border-black px-2 py-1 text-xs">
+                Plugins run with full page access — load only code you trust.
+                API docs: docs/PLUGINS.md
+              </div>
             </div>
           </div>
         )}

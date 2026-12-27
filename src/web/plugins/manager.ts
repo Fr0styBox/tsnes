@@ -35,6 +35,19 @@ interface LoadedPlugin {
   errorEl: HTMLElement;
   toggleEl: HTMLInputElement;
   cleanups: Array<() => void>;
+  bundled?: string;
+}
+
+/** Fetch a plugin we ship (public/plugins/<file>.js). */
+async function fetchBundled(file: string): Promise<string> {
+  const res = await fetch(`${import.meta.env.BASE_URL}plugins/${file}.js`, {
+    cache: "no-cache",
+  });
+  // A missing file may come back as the app's index.html with a 200.
+  if (!res.ok || !res.headers.get("content-type")?.includes("javascript")) {
+    throw new Error(`couldn't fetch example "${file}"`);
+  }
+  return res.text();
 }
 
 export class PluginManager {
@@ -43,7 +56,10 @@ export class PluginManager {
   private column: HTMLElement | null = null;
   onChange: () => void = () => {};
 
-  constructor(private bridge: PluginHostBridge) {}
+  constructor(
+    private bridge: PluginHostBridge,
+    private compact = false,
+  ) {}
 
   attachColumn(el: HTMLElement): void {
     this.column = el;
@@ -58,12 +74,27 @@ export class PluginManager {
   async restore(): Promise<void> {
     for (const rec of await Storage.loadPlugins()) {
       try {
-        await this.loadFromSource(rec.source, rec.name, rec.enabled, false);
+        // The stored source is a snapshot from the day it was added. For
+        // plugins we ship, prefer the current file, or updates would
+        // never reach anyone who had already loaded one. (Records from
+        // before `bundled` existed: only the ALTTP tracker is assumed.)
+        const bundled =
+          rec.bundled ?? (rec.name === "ALTTP Tracker" ? "alttp-tracker" : undefined);
+        const source = bundled
+          ? await fetchBundled(bundled).catch(() => rec.source)
+          : rec.source;
+        const changed = source !== rec.source || bundled !== rec.bundled;
+        await this.loadFromSource(source, rec.name, rec.enabled, changed, bundled);
       } catch (e) {
         console.error(`plugin "${rec.name}" failed to restore:`, e);
       }
     }
     this.onChange();
+  }
+
+  /** Load one of the plugins we ship, by file name. */
+  async loadBundled(file: string): Promise<void> {
+    await this.loadFromSource(await fetchBundled(file), file, true, true, file);
   }
 
   /**
@@ -75,6 +106,7 @@ export class PluginManager {
     fallbackName: string,
     enabled = true,
     persist = true,
+    bundled?: string,
   ): Promise<LoadedPlugin> {
     const url = URL.createObjectURL(
       new Blob([source], { type: "text/javascript" }),
@@ -114,6 +146,7 @@ export class PluginManager {
       errorEl,
       toggleEl,
       cleanups,
+      bundled,
     };
     this.plugins.push(plugin);
     this.column?.appendChild(card);
@@ -124,13 +157,13 @@ export class PluginManager {
 
     if (enabled) await this.setEnabled(plugin, true);
     if (persist) {
-      void Storage.savePlugin({ name, source, enabled: plugin.enabled });
+      void Storage.savePlugin({ name, source, enabled: plugin.enabled, bundled });
     }
     this.onChange();
     return plugin;
   }
 
-  private async setEnabled(plugin: LoadedPlugin, on: boolean): Promise<void> {
+  async setEnabled(plugin: LoadedPlugin, on: boolean): Promise<void> {
     if (plugin.enabled === on) return;
     if (on) {
       plugin.error = null;
@@ -151,6 +184,7 @@ export class PluginManager {
       name: plugin.name,
       source: plugin.source,
       enabled: plugin.enabled,
+      bundled: plugin.bundled,
     });
     this.onChange();
   }
@@ -266,6 +300,7 @@ export class PluginManager {
     let logEl: HTMLElement | null = null;
     return {
       panel: body,
+      compact: this.compact,
       el(tag, attrs, text) {
         const e = document.createElement(tag);
         if (attrs) Object.assign(e, attrs);

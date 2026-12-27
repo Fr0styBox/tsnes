@@ -1,50 +1,38 @@
 /**
- * ALTTP Tracker — an EmoTracker-style auto-tracker for A Link to the
- * Past randomizer (works on vanilla too): an item grid, a dungeon strip
- * showing each dungeon's prize (which one it holds, whether you've won
- * it, boss state), and light/dark world maps with every overworld check
- * colored by open-mode NoGlitches logic and auto-cleared as you pick
- * things up.
+ * ALTTP Tracker — an EmoTracker-style auto-tracker for the standard
+ * A Link to the Past randomizer (open/standard, no glitches; not
+ * inverted, entrance or door shuffle).
  *
- * Art comes from hutchch/ALTTPR-Tracker on GitHub (MIT-licensed
- * tracker; icons and map images are fetched at runtime, so nothing is
- * bundled here). If the images can't load (offline), tiles fall back to
- * text glyphs.
+ * The item grid, map squares, colors and logic follow EmoSaru's official
+ * EmoTracker ALTTPR pack (MIT). The art doesn't: item icons and world
+ * maps are decoded from the loaded ROM (see "Art" below), so nothing of
+ * Nintendo's ships with the tracker.
  *
- * == The decode layers (all pure, all tested) ==
+ * == How it fits together ==
  *
- *  1. Inventory — the save mirror at $7EF000 (decodeAlttp): the same
- *     map every community auto-tracker reads over USB2SNES.
- *  2. Dungeon prizes — WHICH pendant/crystal each dungeon holds, read
- *     from the randomizer's own prize table in ROM (decodePrizes): the
- *     bitmask the boss awards at file offset 0x1209D+i and pendant-vs-
- *     crystal at 0x180052+i, plus the MM/TR medallion requirements at
- *     0x180022/23. These are the write addresses in the randomizer's
- *     generator (Rom.py), byte-verified against a real seed. Vanilla
- *     carries the same prize table (the rando merely rewrites it); a
- *     ROM without a plausible table shows "?" instead of guessing.
- *  3. Boss kills — bit 11 of the boss room's save word (decodeDungeons)
- *     and the game-phase counter $7EF3C5 for Agahnim.
- *  4. Overworld checks — room chest flags ($7EF000+room*2 bit $10..),
- *     overworld pickup flags ($7EF280+screen bit $40), and the rando's
- *     NPC bitfields ($7EF410/411), adapted with the map positions and
- *     availability logic from hutchch/ALTTPR-Tracker (MIT). The
- *     prize-dependent rules (pedestal, pyramid fairy, Sahasrahla) use
- *     exact pendant/crystal bits from $7EF374/$7EF37A instead of that
- *     tracker's hand-marked approximations.
+ *   save mirror ($7EF000, 0x500 bytes) ─┐
+ *   randomizer tables in ROM ───────────┼─► compute() ─► model ─► render
+ *   what you clicked (overrides) ───────┘
+ *
+ * Everything up to the model is pure and exported for
+ * tests/plugins-alttp.spec.ts; tests/alttp-rom.spec.ts checks the
+ * addresses against a real seed.
+ *
+ * == No spoilers ==
+ *
+ * The ROM knows everything, so the tracker only shows what the game has
+ * already told you: dungeon prizes (they're on the in-game map, unless
+ * the seed says you need the dungeon's map first), and the Misery Mire /
+ * Turtle Rock medallions only once you've stood on that screen.
  */
 
 const SAVE = 0x7ef000;
+const SAVE_LEN = 0x500;
 
-/** Where the icons and map images live (fetched at runtime). */
-const ART = "https://raw.githubusercontent.com/hutchch/ALTTPR-Tracker/master";
-
-/** Game module values ($7E0010) during which the save mirror is live. */
+/** Game modules ($7E0010) during which the save mirror is live: not the
+ *  title/file select ($00-$04), attract demo ($14), save-and-quit ($17),
+ *  credits ($1A) or spawn select ($1B). */
 export function moduleInGame(m) {
-  // $05-$13: loading/dungeon/overworld/menus/death/victory;
-  // $15/$16/$18/$19: mirror warp, refill, Ganon emerges, triforce.
-  // Excluded: $00-$04 title & file select, $14 attract demo,
-  // $17 save-and-quit, $1A+ credits, $1B spawn-select.
   return (m >= 0x05 && m <= 0x13) || m === 0x15 || m === 0x16 || m === 0x18 || m === 0x19;
 }
 
@@ -55,848 +43,1280 @@ function popcount(v) {
 }
 
 // ===========================================================================
-// Item grid — save-mirror decode
+// Item grid
 // ===========================================================================
 
 /**
- * The item grid. `state(b)` reads save bytes via `b(offset)` (offset
- * from $7EF000) and returns { lit, img, badge? } — `img` is a path in
- * the art repo for the item's current stage (silver bow, red boomerang,
- * flute vs shovel…), or null for text-only tiles. Unlit tiles reuse the
- * lit image behind a grayscale filter.
- *
- * The rando's "ever owned" bitfield $7EF38C ($80/$40 boomerangs, $20
- * mushroom handed in, $10 powder, $04 shovel, $03 flute) is OR'd in
- * where slots forget items they once held.
+ * Tiles hold a small integer: 0 = don't have it, 1..max = stage.
+ *   read(b)  auto value; b(off) reads the save mirror
+ *   view(v)  what to draw: { img, dim, tag, badge }; img names a picture
+ *            from decodeArt, tag and badge are corner texts. No img = text.
+ * Several slots only remember what is currently *equipped* (flute vs
+ * shovel, mushroom vs powder, blue vs red boomerang), so the
+ * randomizer's "ever owned" bits at $7EF38C/$38E are OR'd in.
  */
+const toggle = (id, name, img, off) => ({
+  id, name, max: 1,
+  read: (b) => (b(off) ? 1 : 0),
+  view: (v) => ({ img, dim: !v }),
+});
+const staged = (id, name, off, imgs) => ({
+  id, name, max: imgs.length,
+  read: (b) => Math.min(b(off), imgs.length),
+  view: (v) => ({ img: imgs[Math.max(v, 1) - 1], dim: !v }),
+});
+/** `marks`: bit 0 = opens Misery Mire, bit 1 = opens Turtle Rock. */
+const medallion = (id, name, off) => ({
+  id, name, max: 1, medallion: true,
+  read: (b) => (b(off) ? 1 : 0),
+  view: (v, marks) => ({ img: id, dim: !v, tag: ["", "MM", "TR", "MM TR"][marks] }),
+});
+
 export const ITEMS = [
-  { id: "bow", name: "Bow", glyph: "🏹",
-    state: (b) => {
-      const slot = b(0x340), bits = b(0x38e);
-      const silver = slot >= 3 || (bits & 0x40) !== 0;
-      return {
-        lit: slot >= 1 || (bits & 0xc0) !== 0,
-        img: silver ? "items/bow12.png" : "items/bow10.png",
-      };
-    } },
-  { id: "boomerang", name: "Boomerang", glyph: "🪃",
-    state: (b) => {
-      const slot = b(0x341), bits = b(0x38c);
-      const blue = slot === 1 || (bits & 0x80) !== 0;
-      const red = slot === 2 || (bits & 0x40) !== 0;
-      return {
-        lit: blue || red,
-        img: blue && red ? "items/boomerang11.png"
-          : red ? "items/boomerang01.png" : "items/boomerang10.png",
-      };
-    } },
-  { id: "hookshot", name: "Hookshot", glyph: "🪝",
-    state: (b) => ({ lit: b(0x342) !== 0, img: "items/hookshot1.png" }) },
-  { id: "bombs", name: "Bombs", glyph: "💣",
-    state: (b) => ({
-      lit: b(0x343) > 0,
-      badge: b(0x343) > 0 ? String(b(0x343)) : "",
-      img: "items/bomb10.png",
+  { id: "bow", name: "Bow", max: 2,
+    read: (b) => {
+      const bow = b(0x340) > 0 || (b(0x38e) & 0x80) !== 0;
+      const silver = b(0x340) >= 3 || (b(0x38e) & 0x40) !== 0;
+      return bow ? (silver ? 2 : 1) : silver ? 3 : 0; // 3: arrows but no bow
+    },
+    view: (v) => ({
+      img: v >= 2 ? "silverbow" : "bow", dim: !v || v === 3, tag: v === 3 && "silvers",
     }) },
-  { id: "powder", name: "Mushroom / Magic Powder", glyph: "✨",
-    state: (b) => {
-      const v = b(0x344), bits = b(0x38c);
-      const powder = v === 2 || (bits & 0x10) !== 0;
-      return {
-        lit: v !== 0 || (bits & 0x38) !== 0,
-        img: powder ? "items/powder10.png" : "items/mushroom1.png",
-      };
-    } },
-  { id: "firerod", name: "Fire Rod", glyph: "🔥",
-    state: (b) => ({ lit: b(0x345) !== 0, img: "items/firerod1.png" }) },
-  { id: "icerod", name: "Ice Rod", glyph: "❄️",
-    state: (b) => ({ lit: b(0x346) !== 0, img: "items/icerod1.png" }) },
-  { id: "bombos", name: "Bombos Medallion", glyph: "💥",
-    state: (b) => ({ lit: b(0x347) !== 0, img: "items/bombos10.png" }) },
-  { id: "ether", name: "Ether Medallion", glyph: "🌀",
-    state: (b) => ({ lit: b(0x348) !== 0, img: "items/ether10.png" }) },
-  { id: "quake", name: "Quake Medallion", glyph: "⚡",
-    state: (b) => ({ lit: b(0x349) !== 0, img: "items/quake10.png" }) },
-  { id: "lamp", name: "Lamp", glyph: "🪔",
-    state: (b) => ({ lit: b(0x34a) !== 0, img: "items/lamp1.png" }) },
-  { id: "hammer", name: "Magic Hammer", glyph: "🔨",
-    state: (b) => ({ lit: b(0x34b) !== 0, img: "items/hammer1.png" }) },
-  { id: "shovel", name: "Shovel", glyph: "⛏️",
-    state: (b) => ({
-      lit: b(0x34c) === 1 || (b(0x38c) & 0x04) !== 0,
-      img: "items/shovel1.png",
+  { id: "boomerangs", name: "Boomerangs", max: 3, // bit 0 blue, bit 1 red
+    read: (b) =>
+      (b(0x341) === 1 || b(0x38c) & 0x80 ? 1 : 0) | (b(0x341) === 2 || b(0x38c) & 0x40 ? 2 : 0),
+    view: (v) => ({
+      img: ["boomerangs", "boomerangblue", "boomerangred", "boomerangs"][v], dim: !v,
     }) },
-  { id: "flute", name: "Flute", glyph: "🪈",
-    state: (b) => {
-      const v = b(0x34c);
-      const woken = v === 3 || (b(0x38c) & 0x01) !== 0;
-      return {
-        lit: v >= 2 || (b(0x38c) & 0x03) !== 0,
-        img: woken ? "items/flute11.png" : "items/flute10.png",
-      };
-    } },
-  { id: "net", name: "Bug-Catching Net", glyph: "🦋",
-    state: (b) => ({ lit: b(0x34d) !== 0, img: "items/net1.png" }) },
-  { id: "book", name: "Book of Mudora", glyph: "📖",
-    state: (b) => ({ lit: b(0x34e) !== 0, img: "items/book1.png" }) },
-  { id: "bottles", name: "Bottles", glyph: "🧪",
-    state: (b) => {
-      let n = 0;
-      for (let i = 0; i < 4; i++) if (b(0x35c + i) !== 0) n++;
-      // The art pack has a dedicated image per bottle count (1-4).
-      return { lit: n > 0, img: `items/bottle${Math.min(n, 4)}.png` };
-    } },
-  { id: "somaria", name: "Cane of Somaria", glyph: "🪄",
-    state: (b) => ({ lit: b(0x350) !== 0, img: "items/caneofsomaria1.png" }) },
-  { id: "byrna", name: "Cane of Byrna", glyph: "🌟",
-    state: (b) => ({ lit: b(0x351) !== 0, img: "items/caneofbyrna1.png" }) },
-  { id: "cape", name: "Magic Cape", glyph: "🧥",
-    state: (b) => ({ lit: b(0x352) !== 0, img: "items/cape1.png" }) },
-  { id: "mirror", name: "Magic Mirror", glyph: "🪞",
-    state: (b) => ({ lit: b(0x353) !== 0, img: "items/mirror1.png" }) },
-  { id: "sword", name: "Sword", glyph: "⚔️",
-    state: (b) => {
-      // 1-4 = fighter/master/tempered/golden; some seeds park $FF in
-      // the slot to mean "none yet" — treat anything out of range as 0.
-      const v = b(0x359);
-      const stage = v >= 1 && v <= 4 ? v : 0;
-      return { lit: stage > 0, img: `items/sword${stage || 1}.png` };
-    } },
-  { id: "shield", name: "Shield", glyph: "🛡️",
-    state: (b) => {
-      const v = Math.min(b(0x35a), 3);
-      return { lit: v > 0, img: `items/shield${v || 1}.png` };
-    } },
-  { id: "mail", name: "Mail", glyph: "👕",
-    state: (b) => {
-      // Green mail is the start state: always lit, color shows the tier.
-      const v = Math.min(b(0x35b), 2);
-      return { lit: true, img: `items/mail${v}.png` };
-    } },
-  { id: "glove", name: "Power Glove / Titan's Mitt", glyph: "🧤",
-    state: (b) => {
-      const v = Math.min(b(0x354), 2);
-      return { lit: v > 0, img: `items/gloves${v || 1}.png` };
-    } },
-  { id: "boots", name: "Pegasus Boots", glyph: "👢",
-    state: (b) => ({ lit: b(0x355) !== 0, img: "items/boots1.png" }) },
-  { id: "flippers", name: "Zora's Flippers", glyph: "🏊",
-    state: (b) => ({ lit: b(0x356) !== 0, img: "items/flippers1.png" }) },
-  { id: "pearl", name: "Moon Pearl", glyph: "🌕",
-    state: (b) => ({ lit: b(0x357) !== 0, img: "items/moonpearl1.png" }) },
-  { id: "aga", name: "Agahnim", glyph: "🧙",
-    state: (b) => ({ lit: b(0x3c5) >= 3, img: "items/aga11.png" }) },
-  { id: "magic", name: "Magic Upgrade", glyph: "🔮",
-    state: (b) => {
-      const v = Math.min(b(0x37b), 2);
-      return { lit: v > 0, badge: v === 2 ? "¼" : "", img: "items/halfmagic1.png" };
-    } },
-  { id: "hearts", name: "Heart Containers", glyph: "❤️",
-    state: (b) => {
-      const n = b(0x36c) >> 3; // max HP, 8 units per heart
-      return { lit: n > 0, badge: n > 0 ? String(n) : "", img: null };
-    } },
+  toggle("hookshot", "Hookshot", "hookshot", 0x342),
+  { id: "bombs", name: "Bombs (✓ = Fat Fairy done)", max: 1,
+    read: (b) => (b(0x343) || b(0x38d) & 0x02 ? 1 : 0),
+    view: (v, _m, done) => ({ img: "bombs", dim: !v, tag: done("Fat Fairy") && "✓" }) },
+  { id: "powder", name: "Magic Powder (✓ = Magic Bat done)", max: 1,
+    read: (b) => (b(0x344) === 2 || b(0x38c) & 0x10 ? 1 : 0),
+    view: (v, _m, done) => ({ img: "powder", dim: !v, tag: done("Magic Bat") && "✓" }) },
+  { id: "mushroom", name: "Mushroom (✓ = turned in)", max: 1,
+    read: (b) => (b(0x344) === 1 || b(0x38c) & 0x20 ? 1 : 0),
+    view: (v, _m, done) => ({ img: "mushroom", dim: !v, tag: done("Witch's Hut") && "✓" }) },
+
+  toggle("firerod", "Fire Rod", "firerod", 0x345),
+  toggle("icerod", "Ice Rod", "icerod", 0x346),
+  medallion("bombos", "Bombos", 0x347),
+  medallion("ether", "Ether", 0x348),
+  medallion("quake", "Quake", 0x349),
+  { id: "shovel", name: "Shovel (✓ = flute spot dug)", max: 1,
+    read: (b) => (b(0x34c) === 1 || b(0x38c) & 0x04 ? 1 : 0),
+    view: (v, _m, done) => ({
+      img: "shovel", dim: !v, tag: done("Grove Digging Spot") && "✓",
+    }) },
+
+  toggle("lamp", "Lamp", "lamp", 0x34a),
+  toggle("hammer", "Hammer", "hammer", 0x34b),
+  { id: "flute", name: "Flute (✓ = activated)", max: 2,
+    read: (b) => (b(0x34c) === 3 || b(0x38c) & 0x01 ? 2 : b(0x34c) === 2 || b(0x38c) & 0x02 ? 1 : 0),
+    view: (v) => ({ img: "flute", dim: !v, tag: v === 2 && "✓" }) },
+  toggle("net", "Bug-Catching Net", "net", 0x34d),
+  toggle("book", "Book of Mudora", "book", 0x34e),
+  toggle("pearl", "Moon Pearl", "pearl", 0x357),
+
+  { id: "bottle", name: "Bottles", max: 4,
+    read: (b) => [0, 1, 2, 3].filter((i) => b(0x35c + i)).length,
+    view: (v) => ({ img: "bottle", dim: !v, badge: v > 1 ? v : undefined }) },
+  toggle("somaria", "Cane of Somaria", "somaria", 0x350),
+  toggle("byrna", "Cane of Byrna", "byrna", 0x351),
+  toggle("cape", "Magic Cape", "cape", 0x352),
+  { id: "mirror", name: "Magic Mirror", max: 1,
+    read: (b) => (b(0x353) === 2 ? 1 : 0), // 1 is the scroll: escape only
+    view: (v) => ({ img: "mirror", dim: !v }) },
+  { id: "gomode", name: "Go Mode! (click it yourself)", max: 1,
+    read: () => 0, view: (v) => ({ text: "GO", dim: !v }) },
+
+  staged("gloves", "Power Glove / Titan's Mitts", 0x354, ["glove", "mitts"]),
+  toggle("boots", "Pegasus Boots", "boots", 0x355),
+  toggle("flippers", "Flippers", "flippers", 0x356),
+  { id: "halfmagic", name: "Half / Quarter Magic", max: 2,
+    read: (b) => Math.min(b(0x37b), 2), view: (v) => ({ text: v === 2 ? "¼" : "½", dim: !v }) },
+  { id: "sword", name: "Sword", max: 4,
+    read: (b) => (b(0x359) <= 4 ? b(0x359) : 0), // $FF = swordless placeholder
+    view: (v, _m, _d, rom) => ({
+      img: `sword${v || 1}`, dim: !v, tag: !v && rom.swordless && "✕",
+    }) },
+  staged("shield", "Shield", 0x35a, ["shield1", "shield2", "shield3"]),
+  { id: "mail", name: "Mail", max: 2,
+    read: (b) => Math.min(b(0x35b), 2),
+    view: (v) => ({ img: `mail${v + 1}` }) },
+  { id: "aga1", name: "Agahnim (Castle Tower)", max: 1,
+    read: (b) => (b(0x3c5) >= 3 ? 1 : 0), view: (v) => ({ text: "AGA", dim: !v }) },
 ];
 
 /**
- * Pure decode of everything RAM-derived: `read(addr)` is any 24-bit
- * byte reader (the plugin passes api.mem.read; tests pass a stub).
- */
-export function decodeAlttp(read) {
-  const b = (off) => read(SAVE + off);
-  const module = read(0x7e0010);
-  // A real save always has max HP ≥ 3 hearts; this catches zeroed RAM
-  // on fresh power-up even if the module byte happens to look in-game.
-  const inGame = moduleInGame(module) && b(0x36c) >= 0x18;
-  return {
-    module,
-    inGame,
-    items: ITEMS.map((it) => {
-      const s = it.state(b);
-      return {
-        id: it.id,
-        name: it.name,
-        glyph: it.glyph,
-        lit: !!s.lit,
-        badge: s.badge ?? "",
-        img: s.img ?? null,
-      };
-    }),
-    pendantBits: b(0x374) & 0x07,
-    crystalBits: b(0x37a) & 0x7f,
-    pendants: popcount(b(0x374) & 0x07),
-    crystals: popcount(b(0x37a) & 0x7f),
-    aga: b(0x3c5) >= 3,
-  };
-}
-
-// ===========================================================================
-// Dungeons: prizes (from ROM) + boss kills (from room flags)
-// ===========================================================================
-
-/**
- * The ten prize dungeons plus Castle Tower and Ganon's Tower.
- *  - prizeIdx: index into the randomizer's prize tables (file offsets
- *    0x1209D+i bitmask / 0x180052+i kind — the addresses Rom.py writes).
- *  - boss: offset into the $7EF000 room-data words of the boss room's
- *    HIGH byte; bit $08 there (bit 11 of the word) is the boss-kill
- *    flag. Offsets = boss room id * 2 + 1 (EP Armos room $C8 → $191...).
- *  - bossImg: this dungeon's boss in the art pack.
- *  - x/y: map position in % of the world map.
+ * The ten prize dungeons, plus where every item inside sits.
+ *   prize  index into the ROM's prize tables
+ *   bit    its bit in the 16-bit map/compass/big-key fields ($7EF368)
+ *   items  non-dungeon items in a standard seed (what EmoTracker counts)
+ *   chests [room, how many]; chest n in a room is save bit $10 << n
+ *   extra  [room, mask, ROM address of its item]: boss drops, torches,
+ *          the Hera cage — items that aren't chests
  */
 export const DUNGEONS = [
-  { id: "ep", name: "Eastern Palace", world: "lw", x: 94.5, y: 38.8, prizeIdx: 0, boss: 0x191, bossImg: "boss/boss0.png" },
-  { id: "dp", name: "Desert Palace", world: "lw", x: 7.6, y: 78.4, prizeIdx: 1, boss: 0x067, bossImg: "boss/boss1.png" },
-  { id: "th", name: "Tower of Hera", world: "lw", x: 57.0, y: 5.0, prizeIdx: 8, boss: 0x00f, bossImg: "boss/boss2.png" },
-  { id: "ct", name: "Castle Tower", world: "lw", x: 50.0, y: 52.6, prizeIdx: -1, boss: -1, bossImg: "map/agahnim0.png" },
-  { id: "pod", name: "Palace of Darkness", world: "dw", x: 94.5, y: 40.0, prizeIdx: 4, boss: 0x0b5, bossImg: "boss/boss3.png" },
-  { id: "sp", name: "Swamp Palace", world: "dw", x: 47.0, y: 91.0, prizeIdx: 3, boss: 0x00d, bossImg: "boss/boss4.png" },
-  { id: "sw", name: "Skull Woods", world: "dw", x: 8.0, y: 7.2, prizeIdx: 6, boss: 0x053, bossImg: "boss/boss5.png" },
-  { id: "tt", name: "Thieves' Town", world: "dw", x: 12.8, y: 47.9, prizeIdx: 9, boss: 0x159, bossImg: "boss/boss6.png" },
-  { id: "ip", name: "Ice Palace", world: "dw", x: 79.6, y: 85.8, prizeIdx: 7, boss: 0x1bd, bossImg: "boss/boss7.png" },
-  { id: "mm", name: "Misery Mire", world: "dw", x: 9.5, y: 82.5, prizeIdx: 5, boss: 0x121, bossImg: "boss/boss8.png" },
-  { id: "tr", name: "Turtle Rock", world: "dw", x: 92.8, y: 7.2, prizeIdx: 10, boss: 0x149, bossImg: "boss/boss9.png" },
-  { id: "gt", name: "Ganon's Tower", world: "dw", x: 57.0, y: 5.0, prizeIdx: -1, boss: 0x01b, bossImg: "boss/boss10.png" },
+  { id: "ep", name: "Eastern Palace", prize: 0, bit: 0x2000, items: 3,
+    chests: [[0xa8, 1], [0xa9, 1], [0xaa, 1], [0xb8, 1], [0xb9, 1]],
+    extra: [[0xc8, 0x800, 0x180150]] },
+  { id: "dp", name: "Desert Palace", prize: 1, bit: 0x1000, items: 2,
+    chests: [[0x73, 1], [0x74, 1], [0x75, 1], [0x85, 1]],
+    extra: [[0x33, 0x800, 0x180151], [0x73, 0x400, 0x180160]] },
+  { id: "th", name: "Tower of Hera", prize: 8, bit: 0x0020, items: 2,
+    chests: [[0x27, 2], [0x77, 1], [0x87, 1]],
+    extra: [[0x07, 0x800, 0x180152], [0x87, 0x400, 0x180162]] },
+  { id: "pd", name: "Palace of Darkness", prize: 4, bit: 0x0200, items: 5,
+    chests: [[0x09, 1], [0x0a, 1], [0x19, 2], [0x1a, 3], [0x2a, 2], [0x2b, 1], [0x3a, 1], [0x6a, 2]],
+    extra: [[0x5a, 0x800, 0x180153]] },
+  { id: "sp", name: "Swamp Palace", prize: 3, bit: 0x0400, items: 6,
+    chests: [[0x28, 1], [0x34, 1], [0x35, 1], [0x36, 1], [0x37, 1], [0x46, 1], [0x66, 1], [0x76, 2]],
+    extra: [[0x06, 0x800, 0x180154]] },
+  { id: "sw", name: "Skull Woods", prize: 6, bit: 0x0080, items: 2,
+    chests: [[0x57, 2], [0x58, 2], [0x59, 1], [0x67, 1], [0x68, 1]],
+    extra: [[0x29, 0x800, 0x180155]] },
+  { id: "tt", name: "Thieves' Town", prize: 9, bit: 0x0010, items: 4,
+    chests: [[0x44, 1], [0x45, 1], [0x65, 1], [0xcb, 1], [0xdb, 2], [0xdc, 1]],
+    extra: [[0xac, 0x800, 0x180156]] },
+  { id: "ip", name: "Ice Palace", prize: 7, bit: 0x0040, items: 3,
+    chests: [[0x1f, 1], [0x2e, 1], [0x3f, 1], [0x5f, 1], [0x7e, 1], [0x9e, 1], [0xae, 1]],
+    extra: [[0xde, 0x800, 0x180157]] },
+  { id: "mm", name: "Misery Mire", prize: 5, bit: 0x0100, items: 2,
+    chests: [[0xa2, 1], [0xb3, 1], [0xc1, 1], [0xc2, 1], [0xc3, 2], [0xd1, 1]],
+    extra: [[0x90, 0x800, 0x180158]] },
+  { id: "tr", name: "Turtle Rock", prize: 10, bit: 0x0008, items: 5,
+    chests: [[0x04, 1], [0x14, 1], [0x24, 1], [0xb6, 1], [0xb7, 2], [0xd5, 4], [0xd6, 1]],
+    extra: [[0xa4, 0x800, 0x180159]] },
+];
+/** Dungeons with items to find but no prize. */
+export const PRIZELESS = [
+  { id: "hc", name: "Hyrule Castle & Sanctuary", items: 6, extra: [],
+    chests: [[0x11, 3], [0x12, 1], [0x32, 1], [0x71, 1], [0x72, 1], [0x80, 1]] },
+  { id: "gt", name: "Ganon's Tower", items: 20, extra: [[0x8c, 0x400, 0x180161]],
+    chests: [[0x1c, 3], [0x3d, 3], [0x4d, 1], [0x7b, 4], [0x7c, 4], [0x7d, 1], [0x8b, 1],
+      [0x8c, 4], [0x8d, 1], [0x9d, 4]] },
+];
+const ALL_DUNGEONS = [...DUNGEONS, ...PRIZELESS];
+
+/** Rows exactly as in the pack's layouts/items.json. */
+export const GRID = [
+  ["bow", "boomerangs", "hookshot", "bombs", "powder", "mushroom", "ep"],
+  ["firerod", "icerod", "bombos", "ether", "quake", "shovel", "dp"],
+  ["lamp", "hammer", "flute", "net", "book", "pearl", "th"],
+  ["bottle", "somaria", "byrna", "cape", "mirror", "gomode", "aga1"],
+  ["gloves", "boots", "flippers", "halfmagic", "sword", "shield", "mail"],
+  ["pd", "sp", "sw", "tt", "ip", "mm", "tr"],
 ];
 
-/** LoROM: headerless file offset → 24-bit bus address. */
-function lorom(fileOff) {
-  return ((fileOff >> 15) << 16) | 0x8000 | (fileOff & 0x7fff);
+// ===========================================================================
+// ROM tables written by the randomizer
+// ===========================================================================
+
+/** LoROM: file offset → 24-bit bus address. */
+const lorom = (off) => ((off >> 15) << 16) | 0x8000 | (off & 0x7fff);
+
+/** Every item location in a dungeon as [room, mask, itemAddress?]. */
+function dungeonSpots(d) {
+  const out = [];
+  for (const [room, n] of d.chests) for (let i = 0; i < n; i++) out.push([room, 0x10 << i]);
+  return [...out, ...d.extra];
 }
 
+/** Maps, compasses and keys: generic ids, or the per-dungeon $70-$AE. */
+const isDungeonItem = (id) =>
+  id === 0x24 || id === 0x25 || id === 0x32 || id === 0x33 || (id >= 0x70 && id <= 0xae);
+
+/** Before a ROM loads, or for one that isn't a randomizer seed. */
+export const NO_ROM = {
+  valid: false, prizes: {}, medallions: [null, null], gtCrystals: 7, ganonCrystals: 7,
+  mapReveals: false, swordless: false, spots: {},
+};
+
 /**
- * Read which prize each dungeon holds from the ROM's own prize table.
- * Returns per-dungeon { kind, mask } where kind is "green"|"blue"|"red"
- * (pendants) or "crystal"|"redCrystal", plus the MM/TR medallion
- * requirements (0 unknown, 1 bombos, 2 ether, 3 quake).
- *
- * The whole table is validated as a permutation (3 distinct pendant
- * masks + 7 distinct crystal bits): a ROM that doesn't carry the table
- * (headered dump, non-ALTTP…) yields valid=false and the panel shows
- * "?" prizes instead of lies.
+ * `read` is any 24-bit byte reader. Addresses are those the randomizer's
+ * generator writes (sporchia/alttp_vt_randomizer, app/Rom.php).
  */
-export function decodePrizes(read) {
+export function decodeRom(read) {
+  const rom = (off) => read(lorom(off));
+
+  // Prizes: award bitmask at 0x1209D+i, pendant ($00) / crystal ($40) at
+  // 0x180052+i. A real seed is a permutation of 3 pendants + 7 crystals;
+  // anything else isn't a seed and we'd be showing noise.
   const prizes = {};
-  let pendantMask = 0, crystalMask = 0, pendantCount = 0, crystalCount = 0;
+  let pendants = 0, crystals = 0, count = 0;
   for (const d of DUNGEONS) {
-    if (d.prizeIdx < 0) continue;
-    const mask = read(lorom(0x1209d + d.prizeIdx));
-    const isCrystal = (read(lorom(0x180052 + d.prizeIdx)) & 0x40) !== 0;
-    if (isCrystal) {
-      crystalMask |= mask;
-      crystalCount++;
-      // Crystals 5 and 6 (the red ones, needed for the pyramid fairy)
-      // carry bits $04 and $01 in $7EF37A — from the item table in the
-      // randomizer source (Crystal 5: [0x04,...], Crystal 6: [0x01,...]).
-      prizes[d.id] = { kind: mask === 0x04 || mask === 0x01 ? "redCrystal" : "crystal", mask };
+    const mask = rom(0x1209d + d.prize);
+    if (rom(0x180052 + d.prize) === 0x40) {
+      crystals |= mask;
+      count++;
+      // Crystals 5 and 6, the red ones the Fat Fairy wants.
+      prizes[d.id] = { crystal: true, mask, kind: mask === 0x04 || mask === 0x01 ? 1 : 0 };
     } else {
-      pendantMask |= mask;
-      pendantCount++;
-      prizes[d.id] = { kind: { 4: "green", 2: "red", 1: "blue" }[mask] ?? "green", mask };
+      pendants |= mask;
+      prizes[d.id] = { crystal: false, mask, kind: { 4: 3, 2: 2, 1: 4 }[mask] };
     }
   }
-  const valid =
-    pendantCount === 3 && crystalCount === 7 &&
-    pendantMask === 0x07 && crystalMask === 0x7f;
-  const med = (v) => (v <= 2 ? v + 1 : 0); // ROM 0/1/2 = bombos/ether/quake
+  if (count !== 7 || pendants !== 0x07 || crystals !== 0x7f) return NO_ROM;
+
+  // The game's chest table: 168 × (room word, item). A room's nth entry
+  // is its nth chest, hence save bit $10 << n.
+  const chestItem = new Map(), seen = new Map();
+  for (let i = 0; i < 168; i++) {
+    const at = 0xe96c + i * 3;
+    const room = (rom(at) | (rom(at + 1) << 8)) & 0x7fff; // bit 15 = big chest
+    const n = seen.get(room) ?? 0;
+    seen.set(room, n + 1);
+    chestItem.set(`${room}:${0x10 << n}`, rom(at + 2));
+  }
+
+  // EmoTracker counts a dungeon's *useful* chests and has you click off
+  // each non-key item. Knowing what an already-opened chest held gives the
+  // same number automatically. If dungeon items are shuffled out (or the
+  // item table is scrambled, as in race ROMs) the totals won't match and
+  // we count every location instead.
+  const spots = {};
+  for (const d of ALL_DUNGEONS) {
+    const all = dungeonSpots(d);
+    const useful = all.filter(([room, mask, at]) =>
+      !isDungeonItem(at ? rom(at) : chestItem.get(`${room}:${mask}`) ?? 0));
+    spots[d.id] = useful.length === d.items ? useful : null;
+  }
+  const standard = ALL_DUNGEONS.every((d) => spots[d.id]);
+  if (!standard) for (const d of ALL_DUNGEONS) spots[d.id] = dungeonSpots(d);
+
+  const med = (v) => (v <= 2 ? ["bombos", "ether", "quake"][v] : null);
+  // Older bases have no configurable crystal counts and always want 7.
+  const need = (mode, v) => (mode && v <= 7 ? v : 7);
   return {
-    valid,
-    prizes: valid ? prizes : {},
-    mmMedallion: valid ? med(read(lorom(0x180022))) : 0,
-    trMedallion: valid ? med(read(lorom(0x180023))) : 0,
+    valid: true, prizes, spots,
+    medallions: [med(rom(0x180022)), med(rom(0x180023))], // Mire, Turtle Rock
+    gtCrystals: need(rom(0x18019c) === 1, rom(0x18019a)),
+    ganonCrystals: need(rom(0x1801a8) === 3 || rom(0x1801a8) === 4, rom(0x1801a6)),
+    mapReveals: (rom(0x18003b) & 1) !== 0,
+    swordless: (rom(0x180041) & 1) !== 0,
   };
 }
 
-/** Boss-kill state per dungeon from the save's room-data words
- *  (CT uses the game-phase counter $7EF3C5 ≥ 3 = Agahnim 1 beaten). */
-export function decodeDungeons(read) {
-  const b = (off) => read(SAVE + off);
-  const out = {};
-  for (const d of DUNGEONS) {
-    out[d.id] = d.id === "ct" ? b(0x3c5) >= 3 : d.boss >= 0 && (b(d.boss) & 0x08) !== 0;
-  }
-  return out;
-}
-
 // ===========================================================================
-// Overworld checks — flag addresses + map positions
-// (adapted from hutchch/ALTTPR-Tracker, MIT license)
+// Art, decoded from the ROM
 // ===========================================================================
 
 /**
- * Each location: save-flag(s) that mark it done (offsets from $7EF000;
- * room chests are bit(s) $10.. of the room word, overworld pickups bit
- * $40 of $7EF280+screen, NPC gifts live in the rando's $7EF410/411
- * bitfields), a map position in %, and a `logic` key evaluated against
- * the item context (missing = always accessible). Multi-flag entries
- * are "done" only when ALL flags are set.
+ * Inventory icons: file offsets into the item menu's tilemap table. Each
+ * entry is four BG tilemap words (top left, top right, bottom left,
+ * bottom right): vhopppcc cccccccc, i.e. flips, palette and tile number.
  */
+const ICONS = {
+  bow: 0x6f651, silverbow: 0x6f669, boomerangblue: 0x6f679, boomerangred: 0x6f681,
+  hookshot: 0x6f691, bombs: 0x6f6a1, mushroom: 0x6f6b1, powder: 0x6f6b9,
+  firerod: 0x6f6c9, icerod: 0x6f6d9, bombos: 0x6f6e9, ether: 0x6f6f9, quake: 0x6f709,
+  lamp: 0x6f719, hammer: 0x6f729, shovel: 0x6f739, flute: 0x6f741, net: 0x6f759,
+  book: 0x6f769, bottle: 0x6f781, somaria: 0x6f7c1, byrna: 0x6f7d1, cape: 0x6f7e1,
+  mirror: 0x6f7f9, glove: 0x6f811, mitts: 0x6f819, boots: 0x6f829, flippers: 0x6f839,
+  pearl: 0x6f849, sword1: 0x6f861, sword2: 0x6f869, sword3: 0x6f871, sword4: 0x6f879,
+  shield1: 0x6f889, shield2: 0x6f891, shield3: 0x6f899,
+  mail1: 0x6f8a1, mail2: 0x6f8a9, mail3: 0x6f8b1,
+  redpendant: 0x6f8f9, bluependant: 0x6f909, greenpendant: 0x6f919,
+};
+
+/** 15-bit BGR → [r, g, b], each 5-bit channel stretched to 8. */
+const bgr = (c) => [c & 31, (c >> 5) & 31, (c >> 10) & 31].map((v) => (v << 3) | (v >> 2));
+
+/**
+ * The game's LZ format. A command byte holds the operation (top 3 bits)
+ * and length - 1; operation 7 is an escape to a 10-bit length. $FF ends.
+ * `next` returns the next compressed byte.
+ */
+function decompress(next, limit) {
+  const out = [];
+  while (out.length <= limit) {
+    const head = next();
+    if (head === 0xff) return out;
+    let op = head >> 5, n = (head & 31) + 1;
+    if (op === 7) {
+      op = (head >> 2) & 7;
+      n = (((head & 3) << 8) | next()) + 1;
+    }
+    if (op === 0) while (n--) out.push(next()); // literal bytes
+    else if (op <= 3) { // one byte repeated, two alternating, or counting up
+      const a = next(), b = op === 2 ? next() : a;
+      for (let i = 0; i < n; i++) out.push(op === 3 ? (a + i) & 0xff : i & 1 ? b : a);
+    } else { // copy from earlier output
+      let from = next() | (next() << 8);
+      while (n--) out.push(out[from++] ?? 0);
+    }
+  }
+  return [];
+}
+
+/**
+ * All pictures as { size, px } (square RGBA), or null if the graphics
+ * aren't where the randomizer's base ROM has them.
+ */
+export function decodeArt(read) {
+  const rom = (off) => read(lorom(off));
+  const word = (off) => rom(off) | (rom(off + 1) << 8);
+
+  // Tiles are stored as compressed sheets, found through pointer tables
+  // (bank, high and low bytes stored apart, one byte per sheet).
+  const sheet = (n, [bank, high, low], size) => {
+    const ptr = (rom(bank + n) << 16) | (rom(high + n) << 8) | rom(low + n);
+    let at = ((ptr & 0x7f0000) >> 1) | (ptr & 0x7fff);
+    const tiles = decompress(() => rom(at++), size);
+    return tiles.length === size ? tiles : null;
+  };
+  // The HUD and item menu: three sheets of 128 2bpp tiles.
+  const SPRITES = [0x5033, 0x5112, 0x51f1], BACKGROUNDS = [0x4fc0, 0x509f, 0x517e];
+  const menu = [0x6a, 0x6b, 0x69].map((n) => sheet(n, SPRITES, 0x800));
+  // Dungeon furniture, chests included: 64 3bpp tiles.
+  const furniture = sheet(0x0f, BACKGROUNDS, 0x600);
+  if (!furniture || menu.includes(null)) return null;
+  const hud = menu.flat();
+
+  const art = {};
+  for (const [name, at] of Object.entries(ICONS)) {
+    const px = new Uint8ClampedArray(16 * 16 * 4);
+    for (let i = 0; i < 256; i++) {
+      const x = i & 15, y = i >> 4;
+      const entry = word(at + ((y >> 3) * 2 + (x >> 3)) * 2);
+      const col = entry & 0x4000 ? x & 7 : 7 - (x & 7);
+      const row = (entry & 0x3ff) * 16 + (entry & 0x8000 ? 7 - (y & 7) : y & 7) * 2;
+      const c = ((hud[row] >> col) & 1) | (((hud[row + 1] >> col) & 1) << 1);
+      const color = word(0xdd660 + (((entry >> 10) & 7) * 4 + c) * 2);
+      // The menu's backdrop is opaque black; leave it out along with color 0.
+      if (c && color) px.set([...bgr(color), 255], i * 4);
+    }
+    art[name] = { size: 16, px };
+  }
+  // Crystals in the menu are half a tile either side of the seam between
+  // tiles $144 and $145; blue is HUD palette 3, red palette 1.
+  for (const [name, palette] of [["crystal", 3], ["redcrystal", 1]]) {
+    const px = new Uint8ClampedArray(8 * 8 * 4);
+    for (let i = 0; i < 64; i++) {
+      const x = (i & 7) + 4, row = (0x144 + (x >> 3)) * 16 + (i >> 3) * 2, bit = 7 - (x & 7);
+      const c = ((hud[row] >> bit) & 1) | (((hud[row + 1] >> bit) & 1) << 1);
+      const color = word(0xdd660 + (palette * 4 + c) * 2);
+      if (c && color) px.set([...bgr(color), 255], i * 4);
+    }
+    art[name] = { size: 8, px };
+  }
+  // Chests are one column of two tiles and its mirror image. 3bpp tiles
+  // interleave planes 0 and 1, then store plane 2. Colors: the palette of
+  // Link's house (it differs per dungeon).
+  for (const [name, top] of [["chest", 0x21], ["openchest", 0x22]]) {
+    const px = new Uint8ClampedArray(16 * 16 * 4);
+    for (let i = 0; i < 256; i++) {
+      const x = i & 15, y = i >> 4, line = y & 7;
+      const tile = (top + (y >> 3) * 16) * 24, bit = x < 8 ? 7 - x : x - 8;
+      const plane = (at) => (furniture[tile + at] >> bit) & 1;
+      const c = plane(line * 2) | (plane(line * 2 + 1) << 1) | (plane(16 + line) << 2);
+      if (c) px.set([...bgr(word(0xdd914 + (c - 1) * 2)), 255], i * 4);
+    }
+    art[name] = { size: 16, px };
+  }
+  // Both boomerangs in one tile, red in front.
+  const both = new Uint8ClampedArray(20 * 20 * 4);
+  for (const [{ px }, shift] of [[art.boomerangblue, 0], [art.boomerangred, 4]]) {
+    for (let i = 0; i < 256; i++) {
+      if (px[i * 4 + 3]) {
+        both.set(px.subarray(i * 4, i * 4 + 4), (((i >> 4) + shift) * 20 + (i & 15) + shift) * 4);
+      }
+    }
+  }
+  art.boomerangs = { size: 20, px: both };
+
+  // The world map is a Mode 7 picture: uncompressed 8bpp tiles, and one
+  // byte per map cell in 32x32 blocks. The light world's is 2x2 blocks
+  // with a border of clouds; its middle 256x256 pixels cover the same
+  // ground as the single dark world block.
+  const map = (cells, blocks, crop, palette) => {
+    const colors = Array.from({ length: 128 }, (_, i) => bgr(word(palette + i * 2)));
+    const px = new Uint8ClampedArray(256 * 256 * 4);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 256; x++) {
+        const tx = (x + crop) >> 3, ty = (y + crop) >> 3;
+        const block = (ty >> 5) * blocks + (tx >> 5);
+        const tile = rom(cells + block * 0x400 + (ty & 31) * 32 + (tx & 31));
+        const c = rom(0xc4000 + tile * 64 + (y & 7) * 8 + (x & 7));
+        px.set([...colors[c & 127], 255], (y * 256 + x) * 4);
+      }
+    }
+    return { size: 256, px };
+  };
+  art.lw = map(0x54739, 2, 128, 0x55b39);
+  art.dw = map(0x55739, 1, 0, 0x55c39);
+  return art;
+}
+
+// ===========================================================================
+// Logic — EmoTracker's rule language
+// ===========================================================================
+
+/** Accessibility levels, worst to best. */
+export const LEVEL = { NONE: 0, INSPECT: 1, BREAK: 2, OK: 3 };
+
+/**
+ * A rule list is alternatives; a rule is comma-separated requirements:
+ *   hammer      must have it
+ *   [lamp]      logic wants it, but it's possible without → "out of logic"
+ *   crystal56:2 must have at least 2
+ *   {book}      (whole rule) enough to *see* the item, not to take it
+ */
+export function evalRules(rules, has) {
+  let best = rules.length ? LEVEL.NONE : LEVEL.OK;
+  for (const rule of rules) {
+    const inspect = rule.startsWith("{");
+    let level = LEVEL.OK;
+    for (let term of (inspect ? rule.slice(1, -1) : rule).split(",")) {
+      if (!term) continue; // "{}" = always visible
+      const optional = term.startsWith("[");
+      if (optional) term = term.slice(1, -1);
+      const [code, n] = term.split(":");
+      if ((has[code] ?? 0) >= Number(n ?? 1)) continue;
+      level = Math.min(level, optional ? LEVEL.BREAK : LEVEL.NONE);
+    }
+    if (inspect) level = Math.min(level, LEVEL.INSPECT);
+    best = Math.max(best, level);
+  }
+  return best;
+}
+
+/** Regions, shared by the locations inside them. */
+const NW_DARK = ["lift2,pearl", "lift1,hammer,pearl", "aga1,hookshot,flippers,pearl",
+  "aga1,hookshot,lift1,pearl", "aga1,hookshot,hammer,pearl"];
+const S_DARK = [...NW_DARK, "aga1,hammer,pearl"];
+const E_DARK = ["aga1,pearl", "hammer,lift1,pearl", "lift2,flippers,pearl", "lift2,boots,pearl,[hammer]"];
+const PYRAMID = ["aga1", ...E_DARK];
+const MIRE = ["flute,lift2"];
+const ZORA = ["lift1", "[flippers]"];
+const DM = ["lift1,[lamp]", "flute"];
+const EAST_DM = ["mirror,hammer", "hookshot"];
+const MM_OPEN = ["mm_medallion,medallions", "bombos,ether,quake,medallions"];
+const TR_OPEN = ["tr_medallion,medallions", "bombos,ether,quake,medallions"];
+const TURTLE = [DM, EAST_DM, ["pearl,hammer,lift2,somaria"], TR_OPEN];
+const TURTLE_ITEMS = ["[firerod],[lamp],advanced", "[firerod],[lamp],[cape]",
+  "[firerod],[lamp],[byrna]", "[firerod],[lamp],[mirrorshield]"];
+
+// ===========================================================================
+// Locations
+// ===========================================================================
+
+/** Save flags as [offset from $7EF000, mask]. */
+const room = (r, mask) => (mask < 0x100 ? [r * 2, mask] : [r * 2 + 1, mask >> 8]);
+const chests = (r, from, n) => Array.from({ length: n }, (_, i) => room(r, 0x10 << (from + i)));
+const screen = (s) => [[0x280 + s, 0x40]]; // overworld pickup on screen s
+const npc = (mask) => [mask < 0x100 ? [0x410, mask] : [0x411, mask >> 8]];
+
+const lw = (x, y) => ["lw", x, y];
+const dw = (x, y) => ["dw", x, y];
+
+/**
+ * Map squares. `gates` are rule lists that must ALL pass (region first);
+ * each section adds its own `rules`. Sections are one of
+ *   flags    overworld checks, counted off by save flags
+ *   dungeon  the item count of that dungeon
+ *   prize    the boss: cleared with that dungeon's (or Agahnim's) tile
+ * Positions are pixels on the pack's 2007×2007 maps.
+ */
+const loc = (name, at, gates, ...sections) => ({ name, at, gates, sections });
+const sec = (name, flags, rules = []) => ({ name, flags, rules });
+const inside = (dungeon, rules = []) => ({ name: "Dungeon", dungeon, rules });
+const boss = (name, prize, rules = []) => ({ name, prize, rules });
+
 export const LOCATIONS = [
+  // -- Dungeons -------------------------------------------------------------
+  loc("Hyrule Castle & Sanctuary", [lw(1003, 906), lw(925, 536)], [],
+    inside("hc", ["[lamp],[lift1]", "[firerod],[lift1],advanced"])),
+  loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]],
+    boss("Agahnim", "aga1", ["[lamp],curtains,sword", "[lamp],curtains,hammer", "[lamp],curtains,net"])),
+  loc("Eastern Palace", [lw(1925, 791)], [],
+    inside("ep", ["[lamp]"]),
+    boss("Armos Knights", "ep", ["bow,[lamp]", "bow,[firerod],advanced"])),
+  loc("Desert Palace", [lw(146, 1584)], [["book", "flute,lift2,mirror"]],
+    inside("dp", ["[boots]"]),
+    boss("Lanmolas", "dp", ["sword", "hammer", "firerod", "icerod", "bow", "somaria", "[sword]"]
+      .map((w) => `lift1,firesource,[boots],${w}`))),
+  loc("Tower of Hera", [lw(1126, 68)], [DM, ["mirror", "hookshot,hammer"]],
+    inside("th", ["[firesource]"]),
+    boss("Moldorm", "th", ["sword,[firesource]", "hammer,[firesource]"])),
+  loc("Palace of Darkness", [dw(1924, 800)], [E_DARK],
+    inside("pd", ["[bow],[lamp]"]),
+    boss("Helmasaur King", "pd", ["bow,hammer,[lamp]"])),
+  loc("Swamp Palace", [dw(940, 1880)], [S_DARK, ["mirror,flippers"]],
+    inside("sp", ["[hammer],[hookshot]"]),
+    boss("Arrghus", "sp", ["hammer,hookshot"])),
+  loc("Skull Woods", [dw(79, 121)], [NW_DARK],
+    inside("sw"),
+    boss("Mothula", "sw", ["firerod,curtains"])),
+  loc("Thieves' Town", [dw(251, 971)], [NW_DARK],
+    inside("tt", ["[hammer]"]),
+    boss("Blind", "tt", ["sword", "hammer", "somaria", "byrna"])),
+  loc("Ice Palace", [dw(1600, 1735)],
+    [["pearl,lift2,firerod,[flippers]", "pearl,lift2,bombos,medallions,[flippers]"]],
+    inside("ip", ["[hammer],[hookshot]"]),
+    boss("Kholdstare", "ip", ["hammer,bombos,medallions", "hammer,firerod"])),
+  loc("Misery Mire", [dw(150, 1670)],
+    [MIRE, MM_OPEN, ["pearl,hookshot", "pearl,boots,[hookshot]", "pearl,boots,advanced"]],
+    inside("mm", ["[firesource]"]),
+    boss("Vitreous", "mm", ["somaria,[lamp]"])),
+  loc("Turtle Rock", [dw(1890, 144)], TURTLE,
+    inside("tr", TURTLE_ITEMS),
+    boss("Trinexx", "tr", ["firerod,icerod,[lamp]"])),
+  loc("Ganon's Tower", [dw(1126, 68)], [DM, EAST_DM, ["lift2,pearl"], ["gt_open"]],
+    inside("gt", ["[hammer],[firerod],[hookshot],[boots],[somaria],[bow]"])),
+
   // -- Light World ----------------------------------------------------------
-  { id: "kings-tomb", name: "King's Tomb", world: "lw", x: 61.6, y: 29.6, flags: [[0x226, 0x10]], logic: "kingsTomb" },
-  { id: "dam", name: "Dam", world: "lw", x: 46.8, y: 93.4, flags: [[0x2bb, 0x40], [0x216, 0x10]] },
-  { id: "links-house", name: "Link's House", world: "lw", x: 54.8, y: 67.9, flags: [[0x208, 0x10]] },
-  { id: "spiral-cave", name: "Spiral Cave", world: "lw", x: 79.8, y: 9.3, flags: [[0x1fc, 0x10]], logic: "eastDM" },
-  { id: "mimic-cave", name: "Mimic Cave", world: "lw", x: 85.2, y: 9.3, flags: [[0x218, 0x10]], logic: "mimicCave" },
-  { id: "tavern", name: "Tavern", world: "lw", x: 16.2, y: 57.8, flags: [[0x206, 0x10]] },
-  { id: "chicken-house", name: "Chicken House", world: "lw", x: 8.8, y: 54.2, flags: [[0x210, 0x10]] },
-  { id: "aginah", name: "Aginah's Cave", world: "lw", x: 20.0, y: 83.6, flags: [[0x20c, 0x10]] },
-  { id: "sahasrahla-hut", name: "Sahasrahla's Hut (3)", world: "lw", x: 81.4, y: 41.4, flags: [[0x20a, 0x10], [0x20a, 0x20], [0x20a, 0x40]] },
-  { id: "kak-well", name: "Kakariko Well (5)", world: "lw", x: 3.4, y: 41.0, flags: [[0x05e, 0x10], [0x05e, 0x20], [0x05e, 0x40], [0x05e, 0x80], [0x05f, 0x01]] },
-  { id: "blinds-hut", name: "Blind's Hut (5)", world: "lw", x: 13.4, y: 41.0, flags: [[0x23a, 0x10], [0x23a, 0x20], [0x23a, 0x40], [0x23a, 0x80], [0x23b, 0x01]] },
-  { id: "paradox", name: "Paradox Cave (7)", world: "lw", x: 82.8, y: 17.1, flags: [[0x23c, 0x10], [0x23c, 0x20], [0x23c, 0x40], [0x23c, 0x80], [0x23d, 0x04]], logic: "eastDM" },
-  { id: "bonk-rocks", name: "Bonk Rock Cave", world: "lw", x: 39.0, y: 29.3, flags: [[0x248, 0x10]], logic: "boots" },
-  { id: "mini-moldorm", name: "Mini Moldorm Cave (5)", world: "lw", x: 65.2, y: 93.4, flags: [[0x246, 0x10], [0x246, 0x20], [0x246, 0x40], [0x246, 0x80], [0x247, 0x04]] },
-  { id: "ice-rod-cave", name: "Ice Rod Cave", world: "lw", x: 89.8, y: 76.9, flags: [[0x240, 0x10]] },
-  { id: "bottle-merchant", name: "Bottle Merchant", world: "lw", x: 9.0, y: 47.3, flags: [[0x3c9, 0x02]] },
-  { id: "sahasrahla", name: "Sahasrahla", world: "lw", x: 81.4, y: 45.0, flags: [[0x410, 0x10]], logic: "greenPendant" },
-  { id: "sick-kid", name: "Sick Kid", world: "lw", x: 16.2, y: 51.1, flags: [[0x410, 0x04]], logic: "bottle" },
-  { id: "hobo", name: "Hobo", world: "lw", x: 70.8, y: 69.7, flags: [[0x3c9, 0x01]], logic: "flippers" },
-  { id: "ether-tablet", name: "Ether Tablet", world: "lw", x: 42.0, y: 3.4, flags: [[0x411, 0x01]], logic: "etherTablet" },
-  { id: "king-zora", name: "King Zora", world: "lw", x: 96.0, y: 14.0, flags: [[0x410, 0x02]], logic: "kingZora" },
-  { id: "old-man", name: "Old Man", world: "lw", x: 41.6, y: 20.4, flags: [[0x410, 0x01]], logic: "oldMan" },
-  { id: "potion-shop", name: "Potion Shop", world: "lw", x: 81.6, y: 32.5, flags: [[0x411, 0x20]], logic: "mushroom" },
-  { id: "lost-woods", name: "Lost Woods Hideout", world: "lw", x: 18.8, y: 13.0, flags: [[0x1c3, 0x02]] },
-  { id: "lumberjack", name: "Lumberjack Tree", world: "lw", x: 30.2, y: 7.6, flags: [[0x1c5, 0x02]], logic: "lumberjack" },
-  { id: "spec-rock-cave", name: "Spectacle Rock Cave", world: "lw", x: 48.6, y: 14.8, flags: [[0x1d5, 0x04]], logic: "climbDM" },
-  { id: "cave-45", name: "Cave 45", world: "lw", x: 28.2, y: 84.1, flags: [[0x237, 0x04]], logic: "cave45" },
-  { id: "graveyard-ledge", name: "Graveyard Ledge", world: "lw", x: 56.2, y: 27.0, flags: [[0x237, 0x02]], logic: "graveyardLedge" },
-  { id: "checkerboard", name: "Checkerboard Cave", world: "lw", x: 18.6, y: 77.3, flags: [[0x24d, 0x02]], logic: "checkerboard" },
-  { id: "library", name: "Library", world: "lw", x: 15.4, y: 65.9, flags: [[0x410, 0x80]], logic: "library" },
-  { id: "mushroom-spot", name: "Mushroom", world: "lw", x: 12.4, y: 8.6, flags: [[0x411, 0x10]] },
-  { id: "spec-rock", name: "Spectacle Rock", world: "lw", x: 50.8, y: 8.5, flags: [[0x283, 0x40]], logic: "specRock" },
-  { id: "floating-island", name: "Floating Island", world: "lw", x: 80.4, y: 3.4, flags: [[0x285, 0x40]], logic: "floatingIsland" },
-  { id: "race-game", name: "Race Minigame", world: "lw", x: 3.6, y: 67.0, flags: [[0x2a8, 0x40]] },
-  { id: "desert-ledge", name: "Desert West Ledge", world: "lw", x: 3.6, y: 91.0, flags: [[0x2b0, 0x40]], logic: "desertLedge" },
-  { id: "lake-island", name: "Lake Hylia Island", world: "lw", x: 72.2, y: 82.9, flags: [[0x2b5, 0x40]], logic: "lakeIsland" },
-  { id: "zora-ledge", name: "Zora's Ledge", world: "lw", x: 95.4, y: 17.3, flags: [[0x301, 0x40]], logic: "flippers" },
-  { id: "flute-spot", name: "Flute Boy Spot", world: "lw", x: 28.8, y: 66.2, flags: [[0x2aa, 0x40]], logic: "shovel" },
-  { id: "sewers", name: "Escape Sewers (3)", world: "lw", x: 53.6, y: 32.4, flags: [[0x022, 0x10], [0x022, 0x20], [0x022, 0x40]], logic: "darkRoom" },
-  { id: "uncle", name: "Uncle + Passage (2)", world: "lw", x: 59.6, y: 41.8, flags: [[0x3c6, 0x01], [0x0aa, 0x10]] },
-  { id: "castle", name: "Hyrule Castle (3)", world: "lw", x: 50.0, y: 44.1, flags: [[0x0e4, 0x10], [0x0e2, 0x10], [0x100, 0x10]] },
-  { id: "sanctuary", name: "Sanctuary", world: "lw", x: 45.4, y: 27.0, flags: [[0x024, 0x10]] },
-  { id: "magic-bat", name: "Magic Bat", world: "lw", x: 32.0, y: 58.0, flags: [[0x411, 0x80]], logic: "magicBat" },
-  { id: "pedestal", name: "Master Sword Pedestal", world: "lw", x: 5.0, y: 3.4, flags: [[0x300, 0x40]], logic: "pedestal" },
-  { id: "dark-cross", name: "Castle Dark Cross", world: "lw", x: 51.2, y: 38.2, flags: [[0x064, 0x10]], logic: "darkRoom" },
-  { id: "waterfall-fairy", name: "Waterfall Fairy (2)", world: "lw", x: 89.8, y: 15.2, flags: [[0x228, 0x10], [0x228, 0x20]], logic: "flippers" },
-  { id: "bombos-tablet", name: "Bombos Tablet", world: "lw", x: 22.0, y: 92.2, flags: [[0x411, 0x02]], logic: "bombosTablet" },
-  { id: "blacksmith", name: "Blacksmith", world: "lw", x: 30.4, y: 51.8, flags: [[0x411, 0x04]], logic: "smith" },
+  loc("Master Sword Pedestal", [lw(83, 101)], [],
+    sec("Pedestal", screen(0x80),
+      ["greenpendant,pendant:2,advanced", "greenpendant,pendant:2,[book]", "{book}"])),
+  loc("Lumberjack Cave", [lw(633, 117)], [], sec("Cave", [room(0xe2, 0x200)], ["aga1,boots", "{}"])),
+  loc("Lost Woods", [lw(320, 260)], [],
+    sec("Mushroom Spot", npc(0x1000)), sec("Forest Hideout", [room(0xe1, 0x200)])),
+  loc("Blind's House", [lw(307, 840)], [],
+    sec("Basement", chests(0x11d, 1, 4)), sec("Bombable Wall", chests(0x11d, 0, 1))),
+  loc("The Well", [lw(47, 833)], [],
+    sec("Cave", chests(0x2f, 1, 4)), sec("Bombable Wall", chests(0x2f, 0, 1))),
+  loc("Bottle Vendor", [lw(190, 933)], [], sec("This Jerk", [[0x3c9, 0x02]])),
+  loc("Chicken House", [lw(197, 1066)], [], sec("Bombable Wall", chests(0x108, 0, 1))),
+  loc("Tavern", [lw(320, 1145)], [], sec("Back Room", chests(0x103, 0, 1))),
+  loc("Sick Kid", [lw(314, 1060)], [], sec("By The Bed", npc(0x04), ["bottle"])),
+  loc("Magic Bat", [lw(650, 1127)], [["hammer", "lift2,pearl,mirror"]],
+    sec("Magic Bowl", npc(0x8000), ["powder", "somaria,mushroom,[powder]"])),
+  loc("Race Game", [lw(111, 1354)], [], sec("Take This Trash", screen(0x28))),
+  loc("Library", [lw(313, 1310)], [], sec("On The Shelf", npc(0x80), ["boots", "{}"])),
+  loc("Castle Secret Entrance", [lw(1196, 834)], [],
+    sec("Uncle", [[0x3c6, 0x01]]), sec("Hallway", chests(0x55, 0, 1))),
+  loc("Link's House", [lw(1097, 1366)], [], sec("By The Door", chests(0x104, 0, 1))),
+  loc("Grove Digging Spot", [lw(600, 1350)], [], sec("Hidden Treasure", screen(0x2a), ["shovel"])),
+  loc("Witch's Hut", [lw(1607, 670)], [], sec("Assistant", npc(0x2000), ["mushroom"])),
+  loc("Waterfall Fairy", [lw(1806, 286)], [ZORA],
+    sec("Waterfall Cave", chests(0x114, 0, 2), ["flippers", "pearl,[flippers]", "boots,[flippers]"])),
+  loc("Zora Area", [lw(1920, 273)], [ZORA],
+    sec("King Zora", npc(0x02)),
+    sec("Ledge", screen(0x81), ["flippers", "[flippers],boots", "{}"])),
+  loc("Sahasrahla's Hut", [lw(1625, 900)], [],
+    sec("Back Room", chests(0x105, 0, 3)), sec("Shabbadoo", npc(0x10), ["greenpendant"])),
+  loc("Bonk Rocks", [lw(777, 590)], [], sec("Cave", chests(0x124, 0, 1), ["boots"])),
+  loc("King's Tomb", [lw(1207, 598)], [["lift2", ...NW_DARK.map((r) => `${r},mirror`)]],
+    sec("The Crypt", chests(0x113, 0, 1), ["boots"])),
+  loc("Graveyard Ledge", [lw(1132, 549), dw(1132, 530)], [NW_DARK, ["mirror"]],
+    sec("Cave", [room(0x11b, 0x200)])),
+  loc("Desert Ledge", [lw(40, 1835)], [],
+    sec("Ledge", screen(0x30), ["book", "flute,lift2,mirror", "{}"])),
+  loc("Aginah's Cave", [lw(400, 1655)], [], sec("Cave", chests(0x10a, 0, 1))),
+  loc("Dam", [lw(942, 1880)], [],
+    sec("Inside", chests(0x10b, 0, 1)), sec("Outside", screen(0x3b))),
+  loc("Mini Moldorm Cave", [lw(1309, 1887)], [],
+    sec("Cave", [...chests(0x123, 0, 4), room(0x123, 0x400)])),
+  loc("Ice Rod Cave", [lw(1795, 1547)], [], sec("Cave", chests(0x120, 0, 1))),
+  loc("Lake Hylia Island", [lw(1450, 1666), dw(1450, 1666)], [],
+    sec("Island", screen(0x35), ["flippers,pearl,mirror,hammer,lift1", "flippers,pearl,mirror,lift2",
+      "flippers,mirror,aga1,[pearl]", "{}"])),
+  loc("Hobo", [lw(1390, 1390)], [], sec("Under The Bridge", [[0x3c9, 0x01]], ["[flippers]"])),
+  loc("Bombos Tablet", [lw(440, 1845), dw(440, 1845)], [S_DARK],
+    sec("Tablet", npc(0x200), ["mirror,book,tablets", "{mirror,book}"])),
+  loc("South of Grove", [lw(552, 1693), dw(552, 1693)], [S_DARK, ["mirror"]],
+    sec("Circle of Bushes", [room(0x11b, 0x400)])),
+  loc("Checkerboard Cave", [lw(354, 1560), dw(334, 1557)], [MIRE, ["mirror"]],
+    sec("Cave", [room(0x126, 0x200)])),
+
+  // -- Death Mountain -------------------------------------------------------
+  loc("Old Man", [lw(816, 378)], [DM], sec("Bring Him Home", npc(0x01), ["[lamp]"])),
+  loc("Spectacle Rock", [lw(980, 178)], [DM],
+    sec("Cave", [room(0xea, 0x400)]), sec("Up On Top", screen(0x03), ["mirror", "{}"])),
+  loc("Ether Tablet", [lw(844, 38)], [DM, ["mirror", "hookshot,hammer"]],
+    sec("Tablet", npc(0x100), ["book,tablets", "{book}"])),
+  loc("Spiral Cave", [lw(1598, 180)], [DM, EAST_DM], sec("Cave", chests(0xfe, 0, 1))),
+  loc("Paradox Cave", [lw(1731, 434), lw(1714, 293)], [DM, EAST_DM],
+    sec("Lower", chests(0xef, 0, 5)), sec("Upper", chests(0xff, 0, 2))),
+  loc("Floating Island", [lw(1627, 40), dw(1627, 40)], [DM, EAST_DM],
+    sec("Island", screen(0x05), ["pearl,lift2,mirror", "{}"])),
+  loc("Mimic Cave", [lw(1694, 190), dw(1693, 205)], [...TURTLE, TURTLE_ITEMS, ["mirror"]],
+    sec("Cave", chests(0x10c, 0, 1))),
+
   // -- Dark World -----------------------------------------------------------
-  { id: "spike-cave", name: "Spike Cave", world: "dw", x: 57.2, y: 10.5, flags: [[0x22e, 0x10]], logic: "spikeCave" },
-  { id: "hookshot-cave-b", name: "Hookshot Cave Bottom", world: "dw", x: 83.2, y: 11.4, flags: [[0x078, 0x80]], logic: "hookCaveBottom" },
-  { id: "hookshot-cave", name: "Hookshot Cave (3)", world: "dw", x: 83.2, y: 6.0, flags: [[0x078, 0x10], [0x078, 0x20], [0x078, 0x40]], logic: "hookCave" },
-  { id: "brewery", name: "Brewery", world: "dw", x: 10.8, y: 57.8, flags: [[0x22c, 0x10], [0x22c, 0x20]], logic: "dwNW" },
-  { id: "c-house", name: "C-Shaped House", world: "dw", x: 19.7, y: 47.9, flags: [[0x238, 0x10]], logic: "dwNW" },
-  { id: "mire-shed", name: "Mire Shed (2)", world: "dw", x: 3.4, y: 79.5, flags: [[0x21a, 0x10], [0x21a, 0x20]], logic: "mireArea" },
-  { id: "super-bunny", name: "Super Bunny Cave (2)", world: "dw", x: 83.6, y: 15.7, flags: [[0x1f0, 0x10], [0x1f0, 0x20]], logic: "darkEastDM" },
-  { id: "hype-cave", name: "Hype Cave (5)", world: "dw", x: 60.0, y: 77.1, flags: [[0x23e, 0x10], [0x23e, 0x20], [0x23e, 0x40], [0x23e, 0x80], [0x23f, 0x04]], logic: "dwSouth" },
-  { id: "stumpy", name: "Stumpy", world: "dw", x: 31.0, y: 68.6, flags: [[0x410, 0x08]], logic: "dwSouth" },
-  { id: "purple-chest", name: "Purple Chest", world: "dw", x: 30.4, y: 52.2, flags: [[0x3c9, 0x10]], logic: "smith" },
-  { id: "chest-game", name: "Chest Game", world: "dw", x: 4.2, y: 46.4, flags: [[0x410, 0x20]], logic: "dwNW" },
-  { id: "catfish", name: "Catfish", world: "dw", x: 92.0, y: 17.2, flags: [[0x410, 0x40]], logic: "catfish" },
-  { id: "hammer-pegs", name: "Hammer Pegs", world: "dw", x: 31.6, y: 59.1, flags: [[0x24f, 0x04]], logic: "hammerPegs" },
-  { id: "bumper-ledge", name: "Bumper Cave Ledge", world: "dw", x: 34.2, y: 15.2, flags: [[0x2ca, 0x40]], logic: "bumperLedge" },
-  { id: "pyramid", name: "Pyramid Ledge", world: "dw", x: 58.0, y: 43.5, flags: [[0x2db, 0x40]], logic: "dwEast" },
-  { id: "digging-game", name: "Digging Game", world: "dw", x: 5.8, y: 69.2, flags: [[0x2e8, 0x40]], logic: "dwSouth" },
-  { id: "pyramid-fairy", name: "Pyramid Fairy (2)", world: "dw", x: 47.0, y: 48.5, flags: [[0x22a, 0x10], [0x22a, 0x20]], logic: "pyramidFairy" },
+  loc("Spike Cave", [dw(1151, 294)], [DM],
+    sec("Cave", chests(0x117, 0, 1), ["pearl,hammer,lift1,[byrna]",
+      "pearl,hammer,lift1,[cape],[halfmagic]", "pearl,hammer,lift1,[cape],[bottle]"])),
+  loc("Super-Bunny Cave", [dw(1695, 290)], [DM, EAST_DM, ["lift2,[pearl]"]],
+    sec("Cave", chests(0xf8, 0, 2))),
+  loc("Hookshot Cave", [dw(1670, 126)], [DM, EAST_DM, ["lift2,pearl"]],
+    sec("Bonkable Chest", chests(0x3c, 3, 1), ["hookshot", "boots,advanced", "boots,[hookshot]"]),
+    sec("Back", chests(0x3c, 0, 3), ["hookshot"])),
+  loc("Catfish", [dw(1813, 347)], [["pearl,lift2,flippers", "pearl,lift1,hammer", "pearl,aga1,lift1",
+    "pearl,lift2,boots,[flippers]"]], sec("Ring of Stones", npc(0x20))),
+  loc("Pyramid Ledge", [dw(1164, 922)], [PYRAMID], sec("Ledge", screen(0x5b))),
+  loc("Fat Fairy", [dw(940, 976)], [["crystal56:2"], ["lift1,hammer,pearl", "aga1,hammer,pearl",
+    "aga1,pearl,hookshot,flippers,mirror", "aga1,pearl,hookshot,lift1,mirror",
+    "aga1,lift2,pearl,mirror", "lift2,pearl,[hammer]"]],
+    sec("Big Bomb Spot", chests(0x116, 0, 2))),
+  loc("Haunted Grove", [dw(620, 1371)], [S_DARK], sec("Stumpy", npc(0x08))),
+  loc("Hype Cave", [dw(1200, 1560)], [S_DARK],
+    sec("Cave", [...chests(0x11e, 0, 4), room(0x11e, 0x400)])),
+  loc("Digging Game", [dw(100, 1385)], [S_DARK], sec("Dig For Treasure", screen(0x68))),
+  loc("C-Shaped House", [dw(414, 969)], [NW_DARK], sec("House", chests(0x11c, 0, 1))),
+  loc("Treasure Game", [dw(100, 936)], [NW_DARK], sec("Prize", [room(0x106, 0x400)])),
+  loc("Bombable Shack", [dw(219, 1171)], [NW_DARK], sec("Downstairs", chests(0x106, 0, 1))),
+  loc("Dwarven Smiths", [lw(616, 1054), dw(295, 1325)], [["lift2,pearl,advanced", "lift2,pearl,[mirror]"]],
+    sec("Bring Him Home", npc(0x400))),
+  loc("Purple Chest", [lw(680, 1805), dw(601, 1050)], [["lift2,pearl"]],
+    sec("Show To Gary", [[0x3c9, 0x10]])),
+  loc("Hammer Pegs", [dw(636, 1214)], [["lift2,pearl,hammer"]], sec("Cave", [room(0x127, 0x400)])),
+  loc("Bumper Cave", [dw(687, 340)], [NW_DARK],
+    sec("Ledge", screen(0x4a), ["lift1,cape,[hookshot]", "lift1,cape,advanced", "{}"])),
+  loc("Mire Shack", [dw(77, 1600)], [MIRE, ["pearl", "mirror,[pearl]"]],
+    sec("Shack", chests(0x10d, 0, 2))),
 ];
 
-/** Decode which locations are already checked. `read` as in decodeAlttp. */
-export function decodeChecks(read) {
-  const done = {};
-  for (const loc of LOCATIONS) {
-    done[loc.id] = loc.flags.every(([off, mask]) => (read(SAVE + off) & mask) !== 0);
-  }
-  return done;
-}
-
 // ===========================================================================
-// Availability logic (open mode, NoGlitches)
+// The model
 // ===========================================================================
 
-/**
- * Normalize the save into the booleans/levels the rules read, straight
- * from RAM (`read` as in decodeAlttp). `prizeCtx` is decodePrizes'
- * result, for the medallion requirements.
- */
-export function logicContext(read, prizeCtx) {
-  const b = (off) => read(SAVE + off);
-  const bits38c = b(0x38c);
-  const swordRaw = b(0x359);
-  return {
-    bow: b(0x340) >= 1 || (b(0x38e) & 0xc0) !== 0,
-    hookshot: b(0x342) !== 0,
-    bomb: b(0x343) > 0,
-    mushroom: b(0x344) === 1 || (bits38c & 0x20) !== 0,
-    powder: b(0x344) === 2 || (bits38c & 0x10) !== 0,
-    firerod: b(0x345) !== 0,
-    icerod: b(0x346) !== 0,
-    bombos: b(0x347) !== 0,
-    ether: b(0x348) !== 0,
-    quake: b(0x349) !== 0,
-    lamp: b(0x34a) !== 0,
-    hammer: b(0x34b) !== 0,
-    shovel: b(0x34c) === 1 || (bits38c & 0x04) !== 0,
-    flute: b(0x34c) >= 2 || (bits38c & 0x03) !== 0,
-    net: b(0x34d) !== 0,
-    book: b(0x34e) !== 0,
-    bottle: [0, 1, 2, 3].some((i) => b(0x35c + i) !== 0),
-    somaria: b(0x350) !== 0,
-    byrna: b(0x351) !== 0,
-    cape: b(0x352) !== 0,
-    mirror: b(0x353) !== 0,
-    gloves: Math.min(b(0x354), 2),
-    boots: b(0x355) !== 0,
-    flippers: b(0x356) !== 0,
-    pearl: b(0x357) !== 0,
-    swordLevel: swordRaw >= 1 && swordRaw <= 4 ? swordRaw : 0,
-    aga: b(0x3c5) >= 3,
-    crystals: popcount(b(0x37a) & 0x7f),
-    pendantBits: b(0x374) & 0x07,
-    crystalBits: b(0x37a) & 0x7f,
-    mmMedallion: prizeCtx?.mmMedallion ?? 0,
-    trMedallion: prizeCtx?.trMedallion ?? 0,
-  };
+/** What you've clicked, plus what the game has shown you. Saved per ROM. */
+export const freshUser = () => ({
+  tiles: {},      // id → { v, auto }: holds until the game changes that item
+  sections: {},   // "Location/Section" → items left: holds until undone
+  pins: [],       // pinned location names
+  seen: [false, false], // been to Misery Mire / Turtle Rock's entrance
+  advanced: true, // "advanced" item placement, the pack's default
+});
+
+/** A tile's value after your clicks. The game wins as soon as it moves. */
+function effective(user, key, auto) {
+  const o = user.tiles[key];
+  return o && o.auto === auto ? o.v : auto;
 }
 
 /**
- * Region + per-location rules, ported from ALTTPR-Tracker's checklogic
- * (MIT) for open-mode NoGlitches. Colors: green = in logic now,
- * yellow = doable but dark/sequence-y, orange = visible only,
- * red = not reachable.
+ * The whole tracker state from a save snapshot. `save` is a byte array of
+ * $7EF000.., `rom` from decodeRom, `user` from freshUser.
  */
-export function locationColor(key, it) {
-  const glove = it.gloves >= 1, titan = it.gloves >= 2;
-  const climbDM = glove || it.flute;
-  const eastDM = climbDM && (it.hookshot || (it.mirror && it.hammer));
-  const DMlight = it.lamp || it.flute;
-  const dwNW = it.pearl && (titan || (glove && it.hammer) ||
-    (it.aga && it.hookshot && (it.hammer || glove || it.flippers)));
-  const dwEast = it.pearl && (it.aga || (it.hammer && glove) || (titan && it.flippers));
-  const dwSouth = dwNW || (it.aga && it.pearl && it.hammer);
-  const darkEastDM = eastDM && it.pearl && titan;
-  const dmShade = (ok) => (ok ? (DMlight ? "green" : "yellow") : "red");
-
-  const medallion = (req) => {
-    if (it.swordLevel < 1) return "red";
-    if (req === 0) {
-      if (it.bombos && it.ether && it.quake) return "green";
-      return it.bombos || it.ether || it.quake ? "yellow" : "red";
-    }
-    return [null, it.bombos, it.ether, it.quake][req] ? "green" : "red";
+export function compute(save, rom, user) {
+  const b = (off) => save[off] ?? 0;
+  const auto = {}, val = {};
+  const put = (key, a) => {
+    auto[key] = a;
+    val[key] = effective(user, key, a);
   };
-  const worst = (a, b) => (({ red: 0, orange: 1, yellow: 2, green: 3 })[a] < ({ red: 0, orange: 1, yellow: 2, green: 3 })[b] ? a : b);
 
-  switch (key) {
-    case undefined: return "green";
-    case "boots": return it.boots ? "green" : "red";
-    case "flippers": return it.flippers ? "green" : "red";
-    case "mushroom": return it.mushroom ? "green" : "red";
-    case "shovel": return it.shovel ? "green" : "red";
-    case "bottle": return it.bottle ? "green" : "red";
-    case "climbDM": return dmShade(climbDM);
-    case "eastDM": return dmShade(eastDM);
-    case "darkEastDM": return dmShade(darkEastDM);
-    case "darkRoom": return it.lamp ? "green" : "yellow";
-    case "dwNW": return dwNW ? "green" : "red";
-    case "dwEast": return dwEast ? "green" : "red";
-    case "dwSouth": return dwSouth ? "green" : "red";
-    case "kingsTomb":
-      if (!it.boots) return "red";
-      return titan || (dwNW && it.mirror) ? "green" : "red";
-    case "mimicCave": {
-      if (!it.pearl || !it.hammer || !titan || !it.somaria || !it.mirror) return "red";
-      const med = medallion(it.trMedallion);
-      if (med === "red") return "red";
-      return worst(med, it.firerod && DMlight ? "green" : "yellow");
-    }
-    case "greenPendant": return (it.pendantBits & 0x04) !== 0 ? "green" : "red";
-    case "etherTablet":
-      if (!it.book || !climbDM || !(it.mirror || (it.hookshot && it.hammer))) return "red";
-      if (it.swordLevel < 2) return "orange";
-      return DMlight ? "green" : "yellow";
-    case "bombosTablet":
-      if (!it.book || !it.mirror || !dwSouth) return "red";
-      return it.swordLevel >= 2 ? "green" : "orange";
-    case "kingZora": return it.flippers || glove ? "green" : "red";
-    case "oldMan": return climbDM ? (it.lamp ? "green" : "yellow") : "red";
-    case "lumberjack": return it.aga && it.boots ? "green" : "orange";
-    case "cave45": return it.mirror && dwSouth ? "green" : "red";
-    case "graveyardLedge": return dwNW && it.mirror ? "green" : "red";
-    case "checkerboard": return it.flute && titan && it.mirror ? "green" : "red";
-    case "library": return it.boots ? "green" : "orange";
-    case "specRock": return climbDM ? (it.mirror ? dmShade(true) : "orange") : "red";
-    case "floatingIsland":
-      if (!eastDM) return "red";
-      return it.mirror && it.pearl && titan ? dmShade(true) : "orange";
-    case "desertLedge":
-      return it.book || (titan && it.flute && it.mirror) ? "green" : "orange";
-    case "lakeIsland":
-      if (!it.flippers) return "orange";
-      return it.pearl && it.mirror && (it.aga || titan || (glove && it.hammer)) ? "green" : "orange";
-    case "magicBat":
-      if (!it.powder) return "red";
-      return it.hammer || (dwNW && it.mirror) ? "green" : "red";
-    case "pedestal":
-      if (it.pendantBits === 0x07) return "green";
-      return it.book ? "orange" : "red";
-    case "smith": return it.pearl && titan ? "green" : "red";
-    case "spikeCave":
-      if (!it.pearl || !glove || !it.hammer || (!it.byrna && !it.cape)) return "red";
-      return dmShade(true);
-    case "hookCave": return it.pearl && titan && it.hookshot ? dmShade(true) : "red";
-    case "hookCaveBottom":
-      if (!it.pearl || !titan) return "red";
-      return it.hookshot || (it.mirror && it.hammer && it.boots) ? dmShade(true) : "red";
-    case "mireArea": return it.pearl && it.flute && titan ? "green" : "red";
-    case "catfish": return dwEast && glove ? "green" : "red";
-    case "hammerPegs": return it.pearl && titan && it.hammer ? "green" : "red";
-    case "bumperLedge":
-      if (!dwNW) return "red";
-      return it.cape && glove ? "green" : "orange";
-    case "pyramidFairy":
-      // Needs crystals 5+6 (bits $04|$01 of $7EF37A) — exact, because
-      // we track the real crystal bits rather than a hand-marked count.
-      if ((it.crystalBits & 0x05) !== 0x05) return "red";
-      return it.aga || dwEast ? "green" : "red";
-    default: return "green";
+  for (const it of ITEMS) put(it.id, it.read(b));
+  for (const [i, id] of ["bombos", "ether", "quake"].entries()) {
+    const known = (d) => (user.seen[d] && rom.medallions[d] === id ? 1 << d : 0);
+    put(`${id}:mark`, known(0) | known(1));
   }
+  put("gt_crystals", rom.gtCrystals);
+  put("ganon_crystals", rom.ganonCrystals);
+
+  const maps = b(0x368) | (b(0x369) << 8);
+  for (const d of DUNGEONS) {
+    const p = rom.prizes[d.id];
+    const got = p ? (b(p.crystal ? 0x37a : 0x374) & p.mask) !== 0 : false;
+    put(d.id, got ? 1 : 0);
+    // kind: 0 crystal, 1 red crystal, 2 blue pendant, 3 green, 4 red, -1 unknown
+    put(`${d.id}:kind`, p && (got || !rom.mapReveals || maps & d.bit) ? p.kind : -1);
+  }
+
+  // The codes rules can ask for.
+  const has = { ...val, advanced: user.advanced ? 1 : 0 };
+  has.bow = val.bow === 1 || val.bow === 2 ? 1 : 0; // silvers alone don't shoot
+  has.lift1 = val.gloves;
+  has.lift2 = val.gloves === 2 ? 1 : 0;
+  has.firesource = val.lamp || val.firerod;
+  has.mirrorshield = val.shield === 3 ? 1 : 0;
+  has.medallions = has.curtains = val.sword || rom.swordless ? 1 : 0;
+  has.tablets = rom.swordless ? val.hammer : val.sword >= 2 ? 1 : 0;
+  has.barrier = val.cape || has.tablets;
+  const opens = (bit) => (["bombos", "ether", "quake"].some((m) => val[m] && val[`${m}:mark`] & bit) ? 1 : 0);
+  has.mm_medallion = opens(1);
+  has.tr_medallion = opens(2);
+  const won = (...kinds) => DUNGEONS.filter((d) => val[d.id] && kinds.includes(val[`${d.id}:kind`])).length;
+  has.crystal = won(0, 1);
+  has.crystal56 = won(1);
+  has.pendant = won(2, 4);
+  has.greenpendant = won(3);
+  has.gt_open = has.crystal >= val.gt_crystals ? 1 : 0;
+
+  const locations = LOCATIONS.map((l) => {
+    const gate = Math.min(LEVEL.OK, ...l.gates.map((g) => evalRules(g, has)));
+    const sections = l.sections.map((s) => {
+      const key = `${l.name}/${s.name}`;
+      let total = 1, left;
+      if (s.prize) left = val[s.prize] ? 0 : 1;
+      else {
+        const flags = s.dungeon
+          ? (rom.spots[s.dungeon] ?? dungeonSpots(ALL_DUNGEONS.find((d) => d.id === s.dungeon)))
+            .map(([r, m]) => room(r, m))
+          : s.flags;
+        total = flags.length;
+        left = user.sections[key] ?? flags.filter(([off, m]) => !(b(off) & m)).length;
+      }
+      return { key, name: s.name, prize: s.prize ?? null, total, left,
+        level: Math.min(gate, evalRules(s.rules, has)) };
+    });
+    return { name: l.name, sections, status: squareStatus(sections) };
+  });
+  return { auto, val, has, locations };
 }
 
-/** Dungeon entrance/completion availability (same palette of colors). */
-export function dungeonColor(id, it) {
-  const glove = it.gloves >= 1, titan = it.gloves >= 2;
-  const DMlight = it.lamp || it.flute;
-  const fire = it.lamp || it.firerod;
-  const medallion = (req) => {
-    if (it.swordLevel < 1) return false;
-    if (req === 0) return it.bombos || it.ether || it.quake;
-    return [null, it.bombos, it.ether, it.quake][req];
-  };
-  switch (id) {
-    case "ep": return fire ? "green" : "yellow";
-    case "dp": {
-      if (!(it.book || (it.mirror && it.flute && titan))) return "red";
-      return it.boots && glove && fire ? "green" : "yellow";
-    }
-    case "th": {
-      const up = (it.flute || (glove && DMlight)) && (it.mirror || (it.hookshot && it.hammer));
-      if (!up) return "red";
-      return fire ? "green" : "yellow";
-    }
-    case "ct": return it.lamp && (it.swordLevel >= 2 || it.cape) ? "green" : "red";
-    case "pod": {
-      if (!it.pearl) return "red";
-      const access = it.aga || (titan && it.flippers) || (it.hammer && glove);
-      if (!access) return "red";
-      return it.hammer && it.lamp && it.bow ? "green" : "yellow";
-    }
-    case "sp": {
-      if (!it.pearl || !it.mirror || !it.flippers) return "red";
-      const south = it.aga || (it.hammer && glove) || titan;
-      if (!south) return "red";
-      return it.hammer && it.hookshot ? "green" : "yellow";
-    }
-    case "sw": {
-      const nw = it.pearl && (titan || (it.hammer && glove) ||
-        (it.aga && it.hookshot && (it.hammer || glove || it.flippers)));
-      if (!nw) return "red";
-      return it.firerod ? "green" : "yellow";
-    }
-    case "tt": {
-      const nw = it.pearl && (titan || (it.hammer && glove) ||
-        (it.aga && it.hookshot && (it.hammer || glove || it.flippers)));
-      if (!nw) return "red";
-      return it.hammer ? "green" : "yellow";
-    }
-    case "ip":
-      if (!it.pearl || !it.flippers || !titan || (!it.bombos && !it.firerod)) return "red";
-      return it.hammer ? "green" : "yellow";
-    case "mm": {
-      if (!it.pearl || !it.flute || !titan || (!it.boots && !it.hookshot)) return "red";
-      if (!medallion(it.mmMedallion)) return "red";
-      return it.somaria && fire ? "green" : "yellow";
-    }
-    case "tr": {
-      if (!it.pearl || !it.hammer || !titan || !it.somaria) return "red";
-      if (!medallion(it.trMedallion)) return "red";
-      return it.firerod && it.lamp ? "green" : "yellow";
-    }
-    case "gt": return it.crystals >= 7 ? "green" : "red";
-    default: return "green";
-  }
+/** One color for a square: what's left there, and can you get it? */
+function squareStatus(sections) {
+  const open = sections.filter((s) => s.left > 0).map((s) => s.level);
+  if (!open.length) return "cleared";
+  const best = Math.max(...open), worst = Math.min(...open);
+  if (best === LEVEL.OK && worst < LEVEL.OK) return "partial";
+  return LEVEL_STATUS[best];
 }
+const LEVEL_STATUS = ["none", "inspect", "break", "ok"];
 
 // ===========================================================================
 // Panel
 // ===========================================================================
 
-const TILE_PX = 27;
-const TILE_BASE =
-  "position:relative;width:" + TILE_PX + "px;height:" + TILE_PX + "px;" +
-  "display:flex;align-items:center;justify-content:center;font-size:1rem;" +
-  "border-radius:4px;background:rgba(255,255,255,.05);" +
-  "transition:filter .15s,opacity .15s;";
-const TILE_OFF = "filter:grayscale(1) brightness(.45);opacity:.5;";
-const BADGE =
-  "position:absolute;right:0;bottom:-2px;font-size:.58rem;font-weight:700;" +
-  "color:#ffd75e;text-shadow:0 1px 2px #000,0 0 3px #000;pointer-events:none;";
-const STATUS_COLORS = {
-  green: "#41d97c", yellow: "#e8d54a", orange: "#f59a23", red: "#e4574d",
+const STATUS_TEXT = {
+  ok: "available", break: "possible, but out of logic", partial: "partly available",
+  inspect: "visible only", none: "out of reach", cleared: "cleared",
 };
-// Prize art: <kind>1.png = not yet won, <kind>0.png = won.
-const PRIZE_IMG = {
-  green: "greenpendant", red: "pendant", blue: "pendant",
-  crystal: "crystal", redCrystal: "redcrystal",
-};
-const MEDALLION_GLYPH = ["?", "💥", "🌀", "⚡"]; // bombos/ether/quake
+
+/** The panel moves between the plugin column and its own window, so it
+ *  carries its stylesheet along and sizes itself by container query. */
+const CSS = `
+.zt{container-type:inline-size;position:relative;background:#877373;color:#fff;
+  font:12px/1.3 system-ui,sans-serif;user-select:none;-webkit-user-select:none}
+.zt *{box-sizing:border-box}
+.zt-main{display:grid;gap:4px;padding:4px}
+.zt-group{background:#212121;box-shadow:0 1px 4px #0008}
+.zt-head{background:#3e4b57;padding:3px 6px;font-weight:600;display:flex;gap:8px;align-items:center}
+.zt-head span{flex:1}
+.zt-head button{all:unset;cursor:pointer;padding:0 5px;border-radius:2px;background:#0004;font-weight:400}
+.zt-head button:hover{background:#0008}
+.zt-head button:focus-visible{outline:1px solid #fff}
+.zt-items{display:flex;justify-content:center;gap:6px;padding:5px}
+.zt-grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px 3px}
+.zt-side{display:flex;flex-direction:column;gap:4px}
+.zt-icon{position:relative;width:36px;height:36px;cursor:pointer;display:flex;
+  align-items:center;justify-content:center;text-align:center;font-size:9px;line-height:1;overflow:hidden}
+.zt-icon img{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated;pointer-events:none}
+.zt-icon.low img{inset:auto 0 0 auto;width:76%;height:76%}
+.zt-icon .big{font-size:17px;font-weight:700}
+.zt-icon em{position:absolute;left:0;top:0;font:700 10px/1 system-ui,sans-serif;
+  text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
+.zt-icon.dim>:first-child{filter:saturate(0) brightness(.5)}
+.zt-icon b{position:absolute;right:1px;bottom:0;font-size:15px;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
+.zt-opts{display:flex;gap:10px;align-items:center;padding:0 8px 6px;color:#bbb}
+.zt-opts label{flex:1;display:flex;gap:5px;align-items:center;cursor:pointer}
+.zt-note{padding:0 8px 6px;color:#ffc94d}
+.zt-note:empty{display:none}
+.zt-maps{display:grid;gap:4px;align-content:start}
+.zt-map{position:relative;aspect-ratio:1;background:#2b3a2b;overflow:hidden}
+.zt-map.dw{background:#3a3245}
+.zt-map>img{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated;pointer-events:none}
+.zt-sq{position:absolute;width:3.7%;aspect-ratio:1;transform:translate(-50%,-50%);
+  border:1.5px solid #000;cursor:pointer}
+.zt-sq.big{width:5.4%;z-index:1}
+.zt-sq:hover,.zt-sq.hot{outline:2px solid #fff;z-index:3}
+.zt .ok{background:#0f0}.zt .break{background:#ff0}.zt .partial{background:#ff9200}
+.zt .inspect{background:#2f9bff}.zt .none{background:#e01515}
+.zt .cleared{background:#4a4a4a}
+.zt-sq.cleared{opacity:.6}
+.zt-pins{padding:4px;display:grid;gap:4px;grid-template-columns:repeat(auto-fill,minmax(160px,1fr))}
+.zt-pins:empty::after{content:"Click a square on the map to pin it here.";color:#999;padding:2px 4px}
+.zt-card{background:#333;border-left:5px solid #000}
+.zt-card h4{margin:0;padding:3px 6px;background:#0004;font-size:12px;display:flex;cursor:pointer}
+.zt-card h4 span{flex:1}
+.zt-secs{display:flex;flex-wrap:wrap;gap:4px 10px;padding:4px 6px}
+.zt-sec{display:flex;flex-direction:column;align-items:center;gap:2px}
+.zt-sec i{display:block;height:3px;width:100%}
+.zt-tip{position:absolute;z-index:9;pointer-events:none;width:210px;box-shadow:0 2px 10px #000;display:none}
+.zt-tip small{display:block;padding:0 6px 4px;color:#bbb}
+/* Compact (phone): one tab at a time, filling the panel. */
+.zt-tabs{display:none}
+.zt.compact{height:100%;container-type:size;overflow:hidden;background:#212121;
+  -webkit-touch-callout:none;touch-action:manipulation}
+.compact .zt-tabs{display:flex;height:34px}
+.zt-tabs button{all:unset;flex:1;text-align:center;font-weight:600;background:#3e4b57;color:#cfd6dc}
+.zt-tabs button.on{background:#212121;color:#fff}
+.compact .zt-main{display:block;padding:0;height:calc(100% - 34px);overflow-y:auto}
+.compact .zt-head{display:none}
+.compact .zt-group{box-shadow:none}
+.compact[data-tab=items] .zt-maps,.compact:not([data-tab=items]) .zt-col,
+.compact[data-tab=lw] .zt-map.dw,.compact[data-tab=dw] .zt-map.lw{display:none}
+.compact .zt-items{gap:4px;padding:4px;max-width:420px;margin:auto}
+.compact .zt-grid{flex:7;gap:2px}
+.compact .zt-side{flex:1;gap:2px}
+.compact .zt-items .zt-icon{width:auto;height:auto;aspect-ratio:1}
+.compact .zt-opts{padding:2px 8px}
+.compact .zt-pins:empty{display:none}
+.zt-opts button{all:unset;padding:5px 8px;background:#3e4b57;border-radius:3px;color:#fff}
+.compact .zt-map{width:min(100cqw,100cqh - 34px);margin:auto;touch-action:manipulation}
+.compact .zt-sq{width:5.2%;pointer-events:none}
+.compact .zt-sq.big{width:7%}
+.compact .zt-tip{pointer-events:auto}
+.zt-tip footer{display:flex;align-items:center;padding:0 6px 6px;color:#bbb}
+.zt-tip footer span{flex:1}
+.zt-tip footer button{all:unset;padding:6px 10px;background:#3e4b57;border-radius:3px;color:#fff}
+@container (min-width:700px){
+  .zt-main{grid-template-columns:336px 1fr}
+  .zt-col{display:flex;flex-direction:column;gap:4px}
+  .zt-maps{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+}`;
+
+/** Picture → data URL. Each picture object is converted once. */
+const urls = new WeakMap();
+function pictureUrl(pic) {
+  if (!urls.has(pic)) {
+    const c = document.createElement("canvas");
+    c.width = c.height = pic.size;
+    c.getContext("2d").putImageData(new ImageData(pic.px, pic.size, pic.size), 0, 0);
+    urls.set(pic, c.toDataURL());
+  }
+  return urls.get(pic);
+}
 
 export default {
   name: "ALTTP Tracker",
-  description:
-    "EmoTracker-style ALTTP randomizer auto-tracker: items, dungeon prizes, and check maps with logic",
+  description: "EmoTracker-style auto-tracker for the A Link to the Past randomizer",
 
   onLoad(api) {
-    const ui = api.ui;
-    this.sub = ui.el("div", {
-      style: "margin:0 0 6px;color:var(--color-ink-dim);font-size:0.7rem",
-    }, "expects an SNES ALTTP (randomizer) ROM");
-
-    // Art <img> with emoji fallback if the network image can't load.
-    const art = (path, size, glyph) => {
-      const img = ui.el("img", { src: `${ART}/${path}` });
-      img.style.cssText =
-        `width:${size}px;height:${size}px;image-rendering:pixelated;object-fit:contain`;
-      img.onerror = () => {
-        const span = ui.el("span", {}, glyph ?? "?");
-        img.replaceWith(span);
-      };
-      return img;
-    };
-
-    // ---- item grid ----
-    this.grid = ui.el("div", {
-      style: "display:grid;grid-template-columns:repeat(6,1fr);gap:3px;justify-items:center",
+    this.api = api;
+    this.save = new Uint8Array(SAVE_LEN);
+    this.rom = NO_ROM;
+    this.art = {};
+    this.user = freshUser();
+    this.live = false;
+    this.build();
+    this.update();
+    api.onCleanup(() => {
+      clearInterval(this.watch);
+      this.popup?.close();
+      this.root.remove(); // re-enabling builds a new one
     });
-    this.tiles = new Map();
-    for (const it of ITEMS) {
-      const tile = ui.el("div", { title: it.name });
-      tile.style.cssText = TILE_BASE + TILE_OFF;
-      const glyph = ui.el("span", {}, it.glyph);
-      const img = ui.el("img");
-      img.style.cssText =
-        "width:100%;height:100%;image-rendering:pixelated;object-fit:contain;display:none";
-      img.onerror = () => {
-        // Offline / renamed asset: keep the emoji for this tile.
-        img.dataset.dead = "1";
-        img.style.display = "none";
-        glyph.style.display = "";
-      };
-      img.onload = () => {
-        if (img.dataset.dead) return;
-        img.style.display = "block";
-        glyph.style.display = "none";
-      };
-      const badge = ui.el("span");
-      badge.style.cssText = BADGE;
-      tile.append(glyph, img, badge);
-      this.grid.append(tile);
-      this.tiles.set(it.id, { tile, glyph, img, badge, key: "" });
-    }
-
-    // ---- dungeon strip ----
-    this.dgnRow = ui.el("div", {
-      style: "display:grid;grid-template-columns:repeat(6,1fr);gap:3px;margin-top:8px",
-    });
-    this.dgns = new Map();
-    for (const d of DUNGEONS) {
-      const cell = ui.el("div", { title: d.name });
-      cell.style.cssText =
-        "display:flex;flex-direction:column;align-items:center;gap:1px;" +
-        "padding:2px 0;border-radius:4px;background:rgba(255,255,255,.05);font-size:.62rem";
-      const label = ui.el("span", {}, d.id.toUpperCase());
-      label.style.cssText = "font-weight:700;letter-spacing:.02em";
-      const prize = ui.el("span");
-      prize.style.cssText = "min-height:16px;display:flex;align-items:center";
-      cell.append(label, prize);
-      this.dgnRow.append(cell);
-      this.dgns.set(d.id, { cell, label, prize, key: "" });
-    }
-    this.counts = ui.el("div", {
-      style: "margin-top:4px;color:var(--color-ink-dim);font-size:0.65rem",
-    }, "");
-
-    // ---- maps ----
-    const mkMap = (world) => {
-      const wrap = ui.el("div", {
-        style: "position:relative;margin-top:8px;border-radius:6px;overflow:hidden;" +
-          "background:" + (world === "lw" ? "#233524" : "#2a2333"),
-      });
-      wrap.style.aspectRatio = "1 / 1";
-      const bg = ui.el("img", { src: `${ART}/map/map_${world}.png` });
-      bg.style.cssText =
-        "position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated";
-      bg.onerror = () => bg.remove(); // tinted background remains
-      wrap.append(bg);
-      return { wrap, markers: new Map() };
-    };
-    this.maps = { lw: mkMap("lw"), dw: mkMap("dw") };
-
-    // Location + dungeon markers are DOM dots/images (free tooltips).
-    for (const loc of LOCATIONS) {
-      const dot = ui.el("div", { title: loc.name });
-      dot.style.cssText =
-        `position:absolute;left:${loc.x}%;top:${loc.y}%;width:8px;height:8px;` +
-        "transform:translate(-50%,-50%);border-radius:50%;" +
-        "border:1px solid #000c;box-shadow:0 0 2px #000;z-index:3;background:#666";
-      this.maps[loc.world].wrap.append(dot);
-      this.maps[loc.world].markers.set(loc.id, { dot, key: "" });
-    }
-    this.dgnMarkers = new Map();
-    for (const d of DUNGEONS) {
-      const box = ui.el("div", { title: d.name });
-      box.style.cssText =
-        `position:absolute;left:${d.x}%;top:${d.y}%;width:20px;height:20px;` +
-        "transform:translate(-50%,-50%);z-index:4;border-radius:3px;" +
-        "display:flex;align-items:center;justify-content:center;" +
-        "background:#000a;outline:2px solid #888";
-      box.append(art(d.bossImg, 18, "▣"));
-      this.maps[d.world].wrap.append(box);
-      this.dgnMarkers.set(d.id, { box, key: "" });
-    }
-
-    this.legend = ui.el("div", {
-      style: "margin-top:4px;font-size:.6rem;color:var(--color-ink-dim)",
-    });
-    this.legend.innerHTML =
-      `<span style="color:${STATUS_COLORS.green}">●</span> in logic · ` +
-      `<span style="color:${STATUS_COLORS.yellow}">●</span> dark/maybe · ` +
-      `<span style="color:${STATUS_COLORS.orange}">●</span> visible · ` +
-      `<span style="color:${STATUS_COLORS.red}">●</span> out · dim = done`;
-
-    ui.panel.append(
-      this.sub, this.grid, this.dgnRow, this.counts,
-      this.maps.lw.wrap, this.maps.dw.wrap, this.legend,
-    );
-    this.resetState();
   },
 
-  resetState() {
-    for (const t of this.tiles.values()) t.key = "";
-    for (const d of this.dgns.values()) d.key = "";
-    for (const m of this.dgnMarkers.values()) m.key = "";
-    for (const w of ["lw", "dw"]) {
-      for (const mk of this.maps[w].markers.values()) mk.key = "";
+  onRomLoad(api) {
+    this.save = new Uint8Array(SAVE_LEN);
+    this.rom = NO_ROM;
+    this.live = false;
+    const read = (a) => api.mem.read(a);
+    if ("L" in api.input.BUTTON) this.rom = decodeRom(read); // SNES pads have L/R
+    this.art = (this.rom.valid && decodeArt(read)) || {};
+    for (const [world, img] of Object.entries(this.mapImages)) {
+      img.hidden = !this.art[world]; // the tinted background remains
+      if (this.art[world]) img.src = pictureUrl(this.art[world]);
     }
-    this.prizeCtx = null;
-    this.countsKey = "";
-  },
-
-  onRomLoad() {
-    this.resetState();
+    this.user = { ...freshUser(), ...api.storage.get(this.key()) };
+    this.advancedBox.checked = this.user.advanced;
+    this.update();
+    this.poll(api); // don't wait for a frame: the game may be paused
   },
 
   onFrame(api) {
-    if (api.frame() % 10 !== 0 || !this.tiles) return;
+    if (api.frame() % 10 === 0) this.poll(api);
+  },
 
-    // SNES pads have L/R; an empty table means no ROM yet.
-    if (!("L" in api.input.BUTTON)) {
-      this.sub.textContent = "expects an SNES ALTTP (randomizer) ROM";
-      return;
-    }
-
-    const read = (a) => api.mem.read(a);
-    const d = decodeAlttp(read);
-    if (!d.inGame) {
-      this.sub.textContent = "waiting for a save file… (holding last state)";
-      return;
-    }
-    if (!this.prizeCtx) this.prizeCtx = decodePrizes(read);
-    this.sub.textContent = `tracking ${api.romName()}`;
-
-    // ---- item grid ----
-    for (const item of d.items) {
-      const t = this.tiles.get(item.id);
-      const key = `${item.lit}|${item.img}|${item.badge}`;
-      if (t.key === key) continue; // touch the DOM only on change
-      t.key = key;
-      if (item.img && !t.img.dataset.dead) {
-        const src = `${ART}/${item.img}`;
-        if (t.img.src !== src) t.img.src = src;
+  poll(api) {
+    if (!this.rom.valid) return;
+    // A real save has ≥ 3 hearts; that rejects zeroed RAM on power-up.
+    const live = moduleInGame(api.mem.read(0x7e0010)) && api.mem.read(SAVE + 0x36c) >= 0x18;
+    let dirty = live !== this.live;
+    this.live = live;
+    if (live) {
+      const now = api.mem.readRange(SAVE, SAVE_LEN);
+      if (now.some((v, i) => v !== this.save[i])) {
+        this.save = now;
+        dirty = true;
       }
-      t.badge.textContent = item.badge;
-      t.tile.style.cssText = TILE_BASE + (item.lit ? "" : TILE_OFF);
-    }
-
-    // ---- dungeons ----
-    const it = logicContext(read, this.prizeCtx);
-    const beaten = decodeDungeons(read);
-    for (const dgn of DUNGEONS) {
-      const cell = this.dgns.get(dgn.id);
-      const marker = this.dgnMarkers.get(dgn.id);
-      const prize = this.prizeCtx?.prizes[dgn.id];
-      // "Gotten" is the real award bit in the save, not an inference.
-      const gotten = prize
-        ? ((prize.kind === "green" || prize.kind === "red" || prize.kind === "blue"
-          ? d.pendantBits : d.crystalBits) & prize.mask) !== 0
-        : beaten[dgn.id];
-      const color = dungeonColor(dgn.id, it);
-      const med = dgn.id === "mm" ? it.mmMedallion : dgn.id === "tr" ? it.trMedallion : 0;
-      const key = `${prize?.kind}|${gotten}|${beaten[dgn.id]}|${color}|${med}`;
-      if (cell.key === key) continue;
-      cell.key = key;
-
-      cell.label.textContent = dgn.id.toUpperCase() + (beaten[dgn.id] ? " ✓" : "");
-      cell.label.style.color = STATUS_COLORS[color];
-      cell.prize.innerHTML = "";
-      if (dgn.prizeIdx >= 0) {
-        if (prize) {
-          const img = document.createElement("img");
-          img.src = `${ART}/items/${PRIZE_IMG[prize.kind]}${gotten ? 0 : 1}.png`;
-          img.style.cssText = "width:16px;height:16px;image-rendering:pixelated";
-          cell.prize.append(img);
-        } else {
-          cell.prize.textContent = "?"; // no plausible prize table in ROM
+      // Standing on the entrance screen shows you its medallion.
+      if (api.mem.read(0x7e001b) === 0) {
+        const at = [0x70, 0x47].indexOf(api.mem.read(0x7e008a));
+        if (at >= 0 && !this.user.seen[at]) {
+          this.user.seen[at] = true;
+          this.persist();
+          dirty = true;
         }
-      } else {
-        cell.prize.textContent = beaten[dgn.id] ? "✓" : "·";
-      }
-      cell.cell.title =
-        dgn.name +
-        (prize ? ` — ${prize.kind}${gotten ? " (got)" : ""}` : "") +
-        (med ? ` — needs ${["", "Bombos", "Ether", "Quake"][med]}` : "");
-
-      marker.key = key;
-      marker.box.style.outline = `2px solid ${STATUS_COLORS[color]}`;
-      marker.box.style.opacity = beaten[dgn.id] ? "0.4" : "1";
-      marker.box.style.filter = beaten[dgn.id] ? "grayscale(1)" : "";
-      marker.box.title = cell.cell.title;
-    }
-
-    const countsKey = `${d.pendants}|${d.crystals}|${it.mmMedallion}|${it.trMedallion}`;
-    if (this.countsKey !== countsKey) {
-      this.countsKey = countsKey;
-      const meds = this.prizeCtx?.valid
-        ? ` · MM ${MEDALLION_GLYPH[it.mmMedallion]} TR ${MEDALLION_GLYPH[it.trMedallion]}`
-        : "";
-      this.counts.textContent =
-        `pendants ${d.pendants}/3 · crystals ${d.crystals}/7${meds}`;
-    }
-
-    // ---- map checks ----
-    const done = decodeChecks(read);
-    for (const loc of LOCATIONS) {
-      const mk = this.maps[loc.world].markers.get(loc.id);
-      const color = done[loc.id] ? "done" : locationColor(loc.logic, it);
-      if (mk.key === color) continue;
-      mk.key = color;
-      if (color === "done") {
-        mk.dot.style.background = "#333";
-        mk.dot.style.opacity = "0.4";
-      } else {
-        mk.dot.style.background = STATUS_COLORS[color];
-        mk.dot.style.opacity = "1";
       }
     }
+    if (dirty) this.update(); // otherwise the DOM is left alone
+  },
+
+  key() {
+    return `state:${this.api.romHash()}`;
+  },
+  persist() {
+    if (this.rom.valid) this.api.storage.set(this.key(), this.user);
+  },
+  /** After a click: remember it and redraw (works while paused too). */
+  changed() {
+    this.persist();
+    this.update();
+  },
+
+  // ---- building the DOM ---------------------------------------------------
+
+  build() {
+    const { el, panel } = this.api.ui;
+    const div = (cls, ...kids) => {
+      const d = el("div", { className: cls });
+      d.append(...kids);
+      return d;
+    };
+    const group = (title, body, ...buttons) =>
+      div("zt-group", div("zt-head", el("span", {}, title), ...buttons), body);
+    this.div = div;
+
+    // Items
+    const grid = div("zt-grid");
+    this.tiles = new Map();
+    for (const id of GRID.flat()) {
+      const it = ITEMS.find((i) => i.id === id);
+      const tile = this.icon();
+      const side = it?.medallion ? [`${id}:mark`, 0, 3] : it ? null : [`${id}:kind`, -1, 4];
+      this.onClick(tile.el,
+        () => this.step(id, 1, 0, it?.max ?? 1),
+        () => (side ? this.step(side[0], 1, side[1], side[2]) : this.step(id, -1, 0, it.max)));
+      this.tiles.set(id, tile);
+      grid.append(tile.el);
+    }
+    const side = div("zt-side");
+    for (const id of ["gt_crystals", "ganon_crystals"]) {
+      const tile = this.icon();
+      this.onClick(tile.el, () => this.step(id, -1, 0, 7), () => this.step(id, 1, 0, 7));
+      this.tiles.set(id, tile);
+      side.append(tile.el);
+    }
+
+    this.advancedBox = el("input", { type: "checkbox", checked: true });
+    this.advancedBox.onchange = () => {
+      this.user.advanced = this.advancedBox.checked;
+      this.changed();
+    };
+    const label = el("label", { title: "The seed's “item placement” setting" });
+    label.append(this.advancedBox, "Advanced item placement");
+    this.note = div("zt-note");
+    this.popButton = el("button", { title: "Open the tracker in its own window" }, "Pop out");
+    this.popButton.onclick = () => this.popOut();
+    const reset = el("button", { title: "Forget everything you clicked; keep auto-tracking" }, "Reset clicks");
+    reset.onclick = () => {
+      this.user = { ...freshUser(), seen: this.user.seen, advanced: this.user.advanced };
+      this.changed();
+    };
+    const { compact } = this.api.ui;
+    const opts = div("zt-opts", label);
+    if (compact) opts.append(reset); // the header it normally sits in is hidden
+    const items = group("Items",
+      div("", div("zt-items", grid, side), opts, this.note),
+      ...(compact ? [] : [reset, this.popButton]));
+
+    // Maps
+    this.squares = [];
+    const maps = {};
+    this.mapImages = {}; // filled in from the ROM
+    for (const world of ["lw", "dw"]) {
+      const img = (this.mapImages[world] = el("img", { alt: "", hidden: true }));
+      maps[world] = div(`zt-map ${world}`, img);
+    }
+    for (const [i, l] of LOCATIONS.entries()) {
+      for (const [world, x, y] of l.at) {
+        const sq = div("zt-sq");
+        // Keep edge squares fully on the map.
+        const pct = (v) => Math.min(97.5, Math.max(2.5, (v / 2007) * 100));
+        sq.style.left = `${pct(x)}%`;
+        sq.style.top = `${pct(y)}%`;
+        if (!compact) {
+          this.onClick(sq, () => this.togglePin(l.name), () => this.toggleCleared(i));
+          sq.onmouseenter = () => this.showTip(i, sq);
+          sq.onmouseleave = () => this.hideTip();
+        }
+        this.squares.push({ el: sq, i, world, big: l.sections.some((s) => s.dungeon || s.prize) });
+        maps[world].append(sq);
+      }
+    }
+
+    this.pins = div("zt-pins");
+    this.tip = div("zt-card zt-tip");
+    const main = div("zt-main",
+      div("zt-col", items, group("Pinned Locations", this.pins)),
+      div("zt-maps", maps.lw, maps.dw));
+    const tabs = div("zt-tabs");
+    this.root = div(compact ? "zt compact" : "zt", el("style", {}, CSS), tabs, main, this.tip);
+    if (compact) {
+      // Squares are too small for fingers: the map takes the tap and picks
+      // the nearest one, whose card then does what hover and clicks do.
+      for (const world of ["lw", "dw"]) {
+        this.onClick(maps[world],
+          (e) => {
+            const sq = this.nearest(world, e);
+            if (sq && sq.i !== this.tipFor) this.showTip(sq.i, sq.el);
+            else this.hideTip();
+          },
+          (e) => {
+            const sq = this.nearest(world, e);
+            if (sq) this.toggleCleared(sq.i);
+          });
+      }
+      const buttons = [["items", "Items"], ["lw", "Light World"], ["dw", "Dark World"]].map(([id, text]) => {
+        const b = el("button", {}, text);
+        b.onclick = () => show(id);
+        return [id, b];
+      });
+      const show = (id) => {
+        this.root.dataset.tab = id;
+        for (const [other, b] of buttons) b.className = other === id ? "on" : "";
+        this.hideTip();
+      };
+      tabs.append(...buttons.map(([, b]) => b));
+      show("items");
+    }
+    panel.append(this.root);
+  },
+
+  /** Left and right click, EmoTracker style. On touch, holding is the
+   *  right click; done by timer because iOS sends no contextmenu event. */
+  onClick(node, left, right) {
+    let timer = 0, held = false, touch = false, from = null;
+    node.onpointerdown = (e) => {
+      touch = e.pointerType === "touch";
+      held = false;
+      from = e;
+      clearTimeout(timer);
+      if (touch) timer = setTimeout(() => {
+        held = true;
+        right(from);
+      }, 450);
+    };
+    node.onpointermove = (e) => {
+      if (from && Math.hypot(e.clientX - from.clientX, e.clientY - from.clientY) > 10) clearTimeout(timer);
+    };
+    node.onpointerup = node.onpointercancel = node.onpointerleave = () => clearTimeout(timer);
+    node.onclick = (e) => {
+      if (!held) left(e);
+      held = false;
+    };
+    node.oncontextmenu = (e) => {
+      e.preventDefault();
+      if (!touch) right(e); // Android also sends this for a hold
+    };
+  },
+
+  /** The square closest to a tap, within a fingertip. */
+  nearest(world, e) {
+    let best = null, reach = 24;
+    for (const sq of this.squares) {
+      if (sq.world !== world) continue;
+      const r = sq.el.getBoundingClientRect();
+      const d = Math.hypot(e.clientX - r.left - r.width / 2, e.clientY - r.top - r.height / 2);
+      if (d < reach) {
+        reach = d;
+        best = sq;
+      }
+    }
+    return best;
+  },
+
+  /** A tile: picture (or text), corner texts. set() only touches the DOM
+   *  when something changed. */
+  icon() {
+    const { el } = this.api.ui;
+    const node = el("div", { className: "zt-icon" });
+    let key = "", shown;
+    return {
+      el: node,
+      set: ({ img, dim, low, tag, badge, title, text }) => {
+        const pic = this.art[img];
+        const k = [img, dim, tag, badge, title, text].join("|");
+        if (k === key && pic === shown) return;
+        key = k;
+        shown = pic;
+        node.title = title ?? "";
+        node.classList.toggle("dim", !!dim);
+        node.classList.toggle("low", !!low);
+        node.replaceChildren(pic
+          ? el("img", { src: pictureUrl(pic), alt: "" })
+          : el("span", { className: text?.length <= 3 ? "big" : "" }, text ?? title ?? img));
+        if (tag && (pic || !low)) node.append(el("em", {}, tag)); // else the text says it
+        if (badge !== undefined) node.append(el("b", {}, String(badge)));
+      },
+    };
+  },
+
+  // ---- clicks -------------------------------------------------------------
+
+  /** Advance a tile's value, wrapping within lo..hi. */
+  step(key, by, lo, hi) {
+    const span = hi - lo + 1;
+    const v = ((((this.model.val[key] + by - lo) % span) + span) % span) + lo;
+    const auto = this.model.auto[key];
+    if (v === auto) delete this.user.tiles[key];
+    else this.user.tiles[key] = { v, auto };
+    this.changed();
+  },
+
+  togglePin(name) {
+    const at = this.user.pins.indexOf(name);
+    if (at >= 0) this.user.pins.splice(at, 1);
+    else this.user.pins.unshift(name);
+    this.changed();
+  },
+
+  /** Right-click a square: clear it, or go back to auto-tracking it. */
+  toggleCleared(i) {
+    const { sections, status } = this.model.locations[i];
+    for (const s of sections) {
+      if (s.prize) {
+        if (status !== "cleared" ? s.left : this.user.tiles[s.prize]) this.flipPrize(s.prize);
+      } else if (status !== "cleared") this.user.sections[s.key] = 0;
+      else delete this.user.sections[s.key];
+    }
+    this.changed();
+  },
+  flipPrize(id) {
+    const auto = this.model.auto[id], v = this.model.val[id] ? 0 : 1;
+    if (v === auto) delete this.user.tiles[id];
+    else this.user.tiles[id] = { v, auto };
+  },
+
+  /** Click a chest in a card: one fewer left; right-click: one more. */
+  stepSection(s, by) {
+    if (s.prize) this.flipPrize(s.prize);
+    else this.user.sections[s.key] = Math.min(s.total, Math.max(0, s.left + by));
+    this.changed();
+  },
+
+  // ---- drawing ------------------------------------------------------------
+
+  update() {
+    const m = (this.model = compute(this.save, this.rom, this.user));
+    // Cleared places unpin themselves.
+    this.user.pins = this.user.pins.filter((n) =>
+      m.locations.some((l) => l.name === n && l.status !== "cleared"));
+
+    const done = (name) => m.locations.find((l) => l.name === name).status === "cleared";
+    for (const it of ITEMS) {
+      const view = it.view(m.val[it.id], m.val[`${it.id}:mark`], done, this.rom);
+      this.tiles.get(it.id).set({ ...view, title: it.name });
+    }
+    for (const d of DUNGEONS) this.tiles.get(d.id).set(this.prizeView(d));
+    this.tiles.get("gt_crystals").set({
+      img: "crystal", tag: "GT", low: true, badge: m.val.gt_crystals, title: "Crystals to enter Ganon's Tower", text: "GT" });
+    this.tiles.get("ganon_crystals").set({
+      img: "crystal", tag: "Ganon", low: true, badge: m.val.ganon_crystals, title: "Crystals to hurt Ganon", text: "Ganon" });
+
+    for (const sq of this.squares) {
+      sq.el.className = `zt-sq ${sq.big ? "big " : ""}${m.locations[sq.i].status}`;
+    }
+    this.pins.replaceChildren(...this.user.pins.map((n) =>
+      this.card(m.locations.find((l) => l.name === n))));
+    if (this.tipFor !== undefined) this.fillTip();
+    this.renderNote();
+  },
+
+  prizeView(d) {
+    const kind = this.model.val[`${d.id}:kind`];
+    const label = d.id === "pd" ? "PD" : d.id.toUpperCase();
+    return {
+      img: ["crystal", "redcrystal", "bluependant", "greenpendant", "redpendant"][kind], // none if unknown
+      low: true,
+      tag: kind < 0 ? undefined : label,
+      dim: !this.model.val[d.id],
+      title: `${d.name}: ${["prize unknown", "crystal", "red crystal", "blue pendant", "green pendant", "red pendant"][kind + 1]}`,
+      text: label,
+    };
+  },
+
+  renderNote() {
+    const { api } = this;
+    this.note.textContent = !api.romHash() ? "Load an ALTTP randomizer seed to start tracking."
+      : !this.rom.valid ? "This doesn't look like an ALTTP randomizer seed."
+      : !this.live ? "Waiting for a save file to be loaded…" : "";
+  },
+
+  /** A location's name and its chests, as pinned or hovered. */
+  card(l) {
+    const { el } = this.api.ui;
+    const head = el("h4", { title: "Unpin" });
+    head.append(el("span", {}, l.name), "✕");
+    head.onclick = () => this.togglePin(l.name);
+    const secs = this.div("zt-secs");
+    for (const s of l.sections) {
+      const icon = this.icon();
+      if (s.prize && s.prize !== "aga1") {
+        icon.set(this.prizeView(DUNGEONS.find((d) => d.id === s.prize)));
+      } else if (s.prize) {
+        icon.set({ text: "AGA", dim: !s.left, title: s.name });
+      } else {
+        icon.set({ img: s.left ? "chest" : "openchest", title: s.name, text: s.left ? "▣" : "□",
+          badge: s.total > 1 && s.left ? s.left : undefined });
+      }
+      this.onClick(icon.el, () => this.stepSection(s, -1), () => this.stepSection(s, 1));
+      secs.append(this.div("zt-sec", el("span", {}, s.name), icon.el,
+        el("i", { className: s.left ? LEVEL_STATUS[s.level] : "cleared" })));
+    }
+    return this.div("zt-card", head, secs);
+  },
+
+  showTip(i, square) {
+    this.tipFor = i;
+    this.fillTip();
+    this.tip.style.display = "block";
+    const r = this.root.getBoundingClientRect(), s = square.getBoundingClientRect();
+    const w = this.tip.offsetWidth, h = this.tip.offsetHeight;
+    const x = s.left - r.left + s.width / 2 - w / 2;
+    const above = s.top - r.top - h - 6;
+    this.tip.style.left = `${Math.max(2, Math.min(r.width - w - 2, x))}px`;
+    // Above if it fits (below the tabs, on a phone), else below.
+    const top = this.api.ui.compact ? 34 : 0;
+    const y = above > top ? above : s.bottom - r.top + 6;
+    this.tip.style.top = `${this.api.ui.compact ? Math.max(top, Math.min(r.height - h - 2, y)) : y}px`;
+  },
+  fillTip() {
+    const l = this.model.locations[this.tipFor];
+    const card = this.card(l);
+    card.firstChild.lastChild.remove(); // no ✕ on a tooltip
+    if (this.api.ui.compact) {
+      const { el } = this.api.ui;
+      const pinned = this.user.pins.includes(l.name);
+      card.firstChild.append(pinned ? "Unpin" : "Pin");
+      const foot = el("footer");
+      const clear = el("button", {}, l.status === "cleared" ? "Undo" : "Clear");
+      clear.onclick = () => this.toggleCleared(this.tipFor);
+      foot.append(el("span", {}, STATUS_TEXT[l.status]), clear);
+      this.tip.replaceChildren(...card.childNodes, foot);
+      return;
+    }
+    this.tip.replaceChildren(...card.childNodes,
+      this.api.ui.el("small", {}, STATUS_TEXT[l.status]));
+  },
+  hideTip() {
+    this.tipFor = undefined;
+    this.tip.style.display = "none";
+  },
+
+  /** Move the live panel into its own window, and back when it closes. */
+  popOut() {
+    if (this.popup && !this.popup.closed) return this.popup.focus();
+    const w = window.open("", "alttp-tracker", "popup,width=1440,height=570");
+    if (!w) {
+      this.note.textContent = "The browser blocked the window: allow popups for this page.";
+      return;
+    }
+    this.popup = w;
+    w.document.title = "ALTTP Tracker";
+    w.document.body.style.cssText = "margin:0;background:#877373";
+    w.document.body.replaceChildren(this.root);
+    this.popButton.style.display = "none";
+    const home = this.api.ui.panel;
+    // Poll rather than listen: this also catches the window being
+    // reloaded, which throws its document (but not our panel) away.
+    this.watch = setInterval(() => {
+      if (!w.closed && w.document.contains(this.root)) return;
+      clearInterval(this.watch);
+      w.close();
+      this.popup = null;
+      this.popButton.style.display = "";
+      home.append(this.root);
+    }, 300);
+    // Closing or reloading the emulator shouldn't leave a dead window.
+    window.addEventListener("pagehide", () => w.close(), { once: true });
   },
 };

@@ -106,6 +106,9 @@ export interface PluginUi {
     attrs?: Partial<HTMLElementTagNameMap[K]>,
     text?: string,
   ): HTMLElementTagNameMap[K];
+  /** True in the phone UI: the panel is a small fixed box (roughly
+   *  300x370 px) used by touch. Fit inside it; don't rely on hover. */
+  readonly compact: boolean;
   /** Append a line to the plugin's (lazily created) log area. */
   log(message: string): void;
 }

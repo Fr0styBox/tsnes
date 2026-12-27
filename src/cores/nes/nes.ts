@@ -116,6 +116,11 @@ export class Nes implements Machine {
     return this.ppu.framebuffer;
   }
 
+  /** NTSC PPU grid: 341x262 dots (minus the odd-frame skip) at 21.477272/4 MHz. */
+  nominalFps(): number {
+    return 60.0988;
+  }
+
   // ---- Machine façade ---------------------------------------------------
 
   frameCount(): number {

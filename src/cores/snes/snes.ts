@@ -97,6 +97,11 @@ export class Snes implements Machine {
     return this.bus.frame;
   }
 
+  /** Same 21.477272 MHz master grid as the NES: 1364x262 clocks/frame. */
+  nominalFps(): number {
+    return 60.0988;
+  }
+
   runFrame(): void {
     const frame = this.bus.frame;
     while (this.bus.frame === frame) {

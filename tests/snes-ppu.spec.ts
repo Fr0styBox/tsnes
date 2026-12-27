@@ -238,3 +238,136 @@ describe("SNES PPU layering & multiply", () => {
     expect(isRed(pixel(2, 2))).toBe(true);
   });
 });
+
+/**
+ * CGWSEL $2130 bits 4-7 — the color window's two jobs: force the main
+ * screen black in a region (ALTTP's spotlight door-wipe: without it the
+ * green overworld backdrop shows where hardware paints black), and gate
+ * where color math may apply. The two fields' value orderings run in
+ * OPPOSITE directions (force-black: 0=never..3=always; math-enable:
+ * 0=always..3=never), so every arm is pinned here.
+ */
+describe("SNES PPU CGWSEL color window", () => {
+  let snes: Snes;
+  const w = (addr: number, v: number) => snes.bus.write(addr, v);
+
+  function vramWrite(wordAddr: number, value: number): void {
+    w(0x2115, 0x80);
+    w(0x2116, wordAddr & 0xff);
+    w(0x2117, (wordAddr >> 8) & 0x7f);
+    w(0x2118, value & 0xff);
+    w(0x2119, (value >> 8) & 0xff);
+  }
+  function cgramWrite(index: number, color: number): void {
+    w(0x2121, index);
+    w(0x2122, color & 0xff);
+    w(0x2122, (color >> 8) & 0x7f);
+  }
+  const pixel = (x: number, y: number) => snes.framebuffer[y * 256 + x];
+  const rgb = (p: number) => [p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff];
+  const isRed = (p: number) => (p & 0xff) > 200 && ((p >> 8) & 0xff) < 50;
+  const isGreen = (p: number) => ((p >> 8) & 0xff) > 200 && (p & 0xff) < 50;
+  const isBlack = (p: number) => (p & 0xffffff) === 0;
+  const isYellow = (p: number) => (p & 0xff) > 200 && ((p >> 8) & 0xff) > 200 && ((p >> 16) & 0xff) < 50;
+
+  beforeEach(() => {
+    snes = new Snes(buildRom());
+    // Mode 1; BG1 solid-RED tiles across x 0..15 (map (0,0) and (1,0)).
+    w(0x2105, 0x01);
+    w(0x2107, 0x04); // BG1 map at word $0400
+    w(0x210b, 0x21); // BG1 chr $1000, BG2 chr $2000
+    for (let row = 0; row < 8; row++) {
+      vramWrite(0x1000 + 2 * 16 + row, 0x00ff); // 4bpp tile 2: color 1 solid
+      vramWrite(0x1000 + 2 * 16 + 8 + row, 0x0000);
+    }
+    vramWrite(0x0400, 0x0002);
+    vramWrite(0x0401, 0x0002);
+    cgramWrite(0, 0x0000); // black backdrop
+    cgramWrite(1, RED);
+    w(0x212c, 0x01); // main: BG1
+    w(0x2100, 0x0f);
+    // Color window W1 (not inverted) covering x in [0..3].
+    w(0x2125, 0x20); // WOBJSEL high nibble: color window W1 enable
+    w(0x2126, 0);    // WH0
+    w(0x2127, 3);    // WH1
+  });
+
+  it("force-black 'always' blacks the whole main screen and back", () => {
+    w(0x2130, 0xc0);
+    snes.runFrame();
+    expect(isBlack(pixel(2, 2)), String(rgb(pixel(2, 2)))).toBe(true);
+    expect(isBlack(pixel(12, 2))).toBe(true);
+    w(0x2130, 0x00);
+    snes.runFrame();
+    expect(isRed(pixel(2, 2))).toBe(true);
+    expect(isRed(pixel(12, 2))).toBe(true);
+  });
+
+  it("force-black value 2 = inside the window (ALTTP's spotlight)", () => {
+    w(0x2130, 0x80); // bits 7-6 = 2
+    snes.runFrame();
+    expect(isBlack(pixel(2, 2)), "inside must be black").toBe(true);
+    expect(isRed(pixel(12, 2)), "outside must stay red").toBe(true);
+  });
+
+  it("force-black value 1 = outside the window", () => {
+    w(0x2130, 0x40); // bits 7-6 = 1
+    snes.runFrame();
+    expect(isRed(pixel(2, 2)), "inside must stay red").toBe(true);
+    expect(isBlack(pixel(12, 2)), "outside must be black").toBe(true);
+  });
+
+  describe("math-enable region (bits 5-4)", () => {
+    beforeEach(() => {
+      // Additive math on BG1 with a green fixed color: math ⇒ yellow.
+      w(0x2131, 0x01); // add, BG1 participates
+      w(0x2132, 0x40 | 0x1f); // COLDATA: green channel to max
+    });
+
+    it("value 0 = math everywhere (regression guard)", () => {
+      w(0x2130, 0x00);
+      snes.runFrame();
+      expect(isYellow(pixel(2, 2))).toBe(true);
+      expect(isYellow(pixel(12, 2))).toBe(true);
+    });
+
+    it("value 1 = math inside the window only", () => {
+      w(0x2130, 0x10);
+      snes.runFrame();
+      expect(isYellow(pixel(2, 2))).toBe(true);
+      expect(isRed(pixel(12, 2))).toBe(true);
+    });
+
+    it("value 2 = math outside the window only", () => {
+      w(0x2130, 0x20);
+      snes.runFrame();
+      expect(isRed(pixel(2, 2))).toBe(true);
+      expect(isYellow(pixel(12, 2))).toBe(true);
+    });
+
+    it("value 3 = math never", () => {
+      w(0x2130, 0x30);
+      snes.runFrame();
+      expect(isRed(pixel(2, 2))).toBe(true);
+      expect(isRed(pixel(12, 2))).toBe(true);
+    });
+  });
+
+  it("force-black feeds black into the math minuend (black + sub = sub)", () => {
+    // BG2 solid green on the SUB screen; force-black always + add-subscreen:
+    // the forced-black main pixel still runs math ⇒ output green. This is
+    // how hardware cross-dissolves to a layer through a black wipe.
+    for (let row = 0; row < 8; row++) {
+      vramWrite(0x2000 + 2 * 16 + row, 0x00ff); // BG2 tile 2: color 1 solid
+      vramWrite(0x2000 + 2 * 16 + 8 + row, 0x0000);
+    }
+    w(0x2108, 0x08); // BG2 map at word $0800
+    vramWrite(0x0800, 0x0402); // tile 2, palette 1 → cgram 17
+    cgramWrite(17, GREEN);
+    w(0x212d, 0x02); // sub screen: BG2
+    w(0x2131, 0x01); // add, BG1 participates
+    w(0x2130, 0xc2); // force-black always + operand = sub screen
+    snes.runFrame();
+    expect(isGreen(pixel(2, 2)), String(rgb(pixel(2, 2)))).toBe(true);
+  });
+});

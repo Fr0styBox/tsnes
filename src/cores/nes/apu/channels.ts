@@ -427,7 +427,11 @@ export class Dmc {
   irqEnabled = false;
   irqFlag = false;
   loop = false;
-  private rate = DMC_RATES[0];
+  /** Timer period in APU (2-CPU-cycle) units — the DMC timer runs on
+   *  the APU's get/put grid, which is what pins every DMC DMA's halt
+   *  cycle to a "put" and makes AccuracyCoin's 432-cycle DMASync grid
+   *  reproducible. */
+  private rate = DMC_RATES[0] >> 1;
   private timerCount = 0;
 
   /** 7-bit DAC level — also directly writable via $4011. */
@@ -443,13 +447,33 @@ export class Dmc {
   private bitsRemaining = 8;
   private silence = true;
 
+  // ---- DMA scheduling (driven by the Bus's stall engine) ----
+  /** A sample fetch is scheduled (halt attempts begin when the delay
+   *  runs out; the Bus re-checks at the top of every read cycle). */
+  dmaPending = false;
+  /** CPU cycles until the first halt attempt. The Bus engages when it
+   *  sees <=1 here, then its tickPre decrements to 0 during that cycle. */
+  dmaDelay = 0;
+  /** The fetch's reason evaporated ($4015 disable) after scheduling:
+   *  halt for one cycle, then bail — unless a write cycle blocked the
+   *  halt attempt first, in which case the DMA never happens. */
+  private dmaAbort = false;
+  /** Enable latency: a $4015 enable only permits DMAs from the first
+   *  get cycle >= write+4. A reload falling due inside this window
+   *  waits it out (AccuracyCoin DMC codes L/M/N time all three cases). */
+  private enableGate = 0;
+  /** Load DMAs ($4015-enable buffer fills) halt the CPU only on get
+   *  cycles — a blocked attempt retries at the next get, never the put
+   *  between. Reload DMAs halt on any read cycle once due. */
+  dmaIsLoad = false;
+
   write(reg: number, v: number): void {
     switch (reg) {
       case 0:
         this.irqEnabled = (v & 0x80) !== 0;
         if (!this.irqEnabled) this.irqFlag = false;
         this.loop = (v & 0x40) !== 0;
-        this.rate = DMC_RATES[v & 0x0f];
+        this.rate = DMC_RATES[v & 0x0f] >> 1;
         break;
       case 1:
         this.outputLevel = v & 0x7f;
@@ -463,11 +487,32 @@ export class Dmc {
     }
   }
 
-  setEnabled(on: boolean): void {
+  /**
+   * $4015 bit 4. Enabling with an exhausted sample restarts it and —
+   * if the 1-byte buffer is empty — schedules a "load" DMA whose halt
+   * lands on the next get cycle at least 3 cycles out (the 3-or-4 CPU
+   * cycle enable latency AccuracyCoin's DMC codes L/M/N measure).
+   */
+  setEnabled(on: boolean, cycleParityOdd: boolean): void {
     if (!on) {
       this.bytesRemaining = 0;
+      // A scheduled DMA whose halt attempt is still >= 2 cycles away
+      // aborts (one halt cycle, then nothing). Any closer and it is
+      // committed: it runs to completion despite the disable —
+      // AccuracyCoin's Explicit DMA Abort sweeps all 16 alignments.
+      if (this.dmaPending && this.dmaDelay >= 2) this.dmaAbort = true;
     } else if (this.bytesRemaining === 0) {
       this.restart();
+      // A reload already ticking when the enable lands may not run
+      // before this window closes (the enable latency of codes L-N).
+      this.enableGate = cycleParityOdd ? 5 : 4;
+      if (this.sampleBuffer < 0 && !this.dmaPending) {
+        // Fresh load: halts on the SECOND get cycle after the write.
+        this.dmaPending = true;
+        this.dmaDelay = cycleParityOdd ? 3 : 4;
+        this.dmaAbort = false;
+        this.dmaIsLoad = true;
+      }
     }
     this.irqFlag = false;
   }
@@ -477,28 +522,94 @@ export class Dmc {
     this.bytesRemaining = this.sampleLength;
   }
 
-  /** Bus asks every read cycle: does the DMA engine need a byte? */
-  wantsFetch(): boolean {
-    return this.sampleBuffer < 0 && this.bytesRemaining > 0;
+  /** Bus tickPre: count the scheduled halt attempt down, one per cycle. */
+  tickDma(): void {
+    if (this.dmaDelay > 0) this.dmaDelay--;
+    if (this.enableGate > 0) this.enableGate--;
+  }
+
+  /** Checked by the Bus at the top of each CPU read cycle. */
+  dmaEngages(): boolean {
+    return this.dmaPending && this.dmaDelay <= 1;
+  }
+
+  /** After the halt cycle: is this DMA a 1-cycle abort? */
+  dmaAborts(): boolean {
+    return this.dmaAbort;
+  }
+
+  dmaFinished(): void {
+    if (this.rearmAbort) {
+      // The dying load hands off to the doomed reload (see completeFetch).
+      this.rearmAbort = false;
+      this.dmaPending = true;
+      this.dmaAbort = true;
+      this.dmaDelay = 3; // halt attempts from one cycle past the exhaust
+      this.dmaIsLoad = false;
+      return;
+    }
+    this.dmaPending = false;
+    this.dmaAbort = false;
+    this.dmaDelay = 0;
+  }
+
+  /** A write cycle blocked the halt attempt. Ordinary DMAs just wait;
+   *  an already-aborted ("1-cycle") DMA silently never happens. */
+  dmaBlockedByWrite(): void {
+    if (this.dmaEngages() && this.dmaAborts()) this.dmaFinished();
   }
 
   fetchAddress(): number {
     return this.currentAddress;
   }
 
+  /** A finishing load must leave a 1-cycle aborted reload behind. */
+  private rearmAbort = false;
+
   /** Bus delivers the DMA'd byte (after stalling the CPU). */
   completeFetch(value: number): void {
     this.sampleBuffer = value;
     this.currentAddress = this.currentAddress === 0xffff ? 0x8000 : this.currentAddress + 1;
-    if (--this.bytesRemaining === 0) {
+    if (this.bytesRemaining > 0 && --this.bytesRemaining === 0) {
       if (this.loop) this.restart();
-      else if (this.irqEnabled) this.irqFlag = true;
+      else {
+        if (this.irqEnabled) this.irqFlag = true;
+        // Playback stopping right after a reload was pre-armed is the
+        // "implicit abort": same >=2-cycles-out rule as the explicit one.
+        if (this.dmaPending && this.dmaDelay >= 2 && !this.dmaIsLoad) {
+          this.dmaAbort = true;
+        }
+        // A load completing exactly when the output unit was about to
+        // pre-arm its reload (one tick before the shifter empties)
+        // still arms it — with the reason instantly gone: the 1-cycle
+        // implicit-abort DMA (Implicit DMA Abort key1's two 01s).
+        if (this.dmaIsLoad && this.timerCount === 0 && this.bitsRemaining === 1) {
+          this.rearmAbort = true;
+        }
+      }
     }
   }
 
+  /** Runs on the APU grid: once per even ("get") CPU cycle. */
   clockTimer(): void {
     if (this.timerCount > 0) {
       this.timerCount--;
+      // One APU tick before the shifter will empty, the DMA engine
+      // pre-arms the reload — this early window is where explicit and
+      // implicit aborts live (halt attempts still begin one cycle
+      // after the actual byte consumption below: delay 3 = 2 cycles of
+      // lead + 1).
+      if (
+        this.timerCount === 0 &&
+        this.bitsRemaining === 1 &&
+        this.bytesRemaining > 0 &&
+        !this.dmaPending
+      ) {
+        this.dmaPending = true;
+        this.dmaDelay = Math.max(3, this.enableGate);
+        this.dmaAbort = false;
+        this.dmaIsLoad = this.enableGate > 3;
+      }
       return;
     }
     this.timerCount = this.rate - 1;
@@ -521,6 +632,15 @@ export class Dmc {
         this.silence = false;
         this.shiftReg = this.sampleBuffer;
         this.sampleBuffer = -1;
+        // Emptying the buffer mid-sample schedules a "reload" DMA whose
+        // halt attempt lands on the very next (put) cycle — unless a
+        // fresh $4015 enable's latency window is still open.
+        if (this.bytesRemaining > 0 && !this.dmaPending) {
+          this.dmaPending = true;
+          this.dmaDelay = Math.max(1, this.enableGate);
+          this.dmaAbort = false;
+          this.dmaIsLoad = this.enableGate > 1;
+        }
       }
     }
   }
@@ -544,6 +664,12 @@ export class Dmc {
     w.u8(this.shiftReg);
     w.u8(this.bitsRemaining);
     w.bool(this.silence);
+    w.bool(this.dmaPending);
+    w.u8(this.dmaDelay);
+    w.bool(this.dmaAbort);
+    w.u8(this.enableGate);
+    w.bool(this.dmaIsLoad);
+    w.bool(this.rearmAbort);
   }
 
   load(r: StateReader): void {
@@ -561,5 +687,11 @@ export class Dmc {
     this.shiftReg = r.u8();
     this.bitsRemaining = r.u8();
     this.silence = r.bool();
+    this.dmaPending = r.bool();
+    this.dmaDelay = r.u8();
+    this.dmaAbort = r.bool();
+    this.enableGate = r.u8();
+    this.dmaIsLoad = r.bool();
+    this.rearmAbort = r.bool();
   }
 }

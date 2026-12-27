@@ -21,6 +21,14 @@ else
   echo "roms/nes-test-roms already present, skipping clone."
 fi
 
+if [ ! -f roms/AccuracyCoin.nes ]; then
+  echo "Fetching AccuracyCoin.nes (100thCoin's accuracy suite)..."
+  curl -fL --retry 3 -o roms/AccuracyCoin.nes \
+    https://github.com/100thCoin/AccuracyCoin/raw/main/AccuracyCoin.nes
+else
+  echo "roms/AccuracyCoin.nes already present, skipping."
+fi
+
 if [ ! -f roms/nestest.log ]; then
   echo "Fetching nestest.log golden log..."
   curl -fL --retry 3 -o roms/nestest.log https://www.qmtpro.com/~nes/misc/nestest.log

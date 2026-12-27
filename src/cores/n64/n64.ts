@@ -1,0 +1,337 @@
+/**
+ * The N64 console: VR4300 + (eventually) the RCP. Milestone N1: the
+ * CPU runs real code against RDRAM with the PIF boot HLE'd, and the VI
+ * scans whatever framebuffer the game points it at — enough to run
+ * krom's CPU/CP0/CP1 test ROMs end-to-end. RCP interrupts, DMA and the
+ * RSP/RDP arrive in N2-N4 (docs/N64-PLAN.md).
+ *
+ * Same contracts as the other cores: deterministic, fully serializable,
+ * peek never perturbs. The frame atom is one VI frame (fixed PCLK
+ * count — the documented timing approximation).
+ */
+
+import { CheatEngine, type Cheat } from "../shared/cheats";
+import type { Machine } from "../machine";
+import {
+  readEnvelope,
+  StateReader,
+  StateWriter,
+  writeEnvelope,
+} from "../shared/serialize";
+import { N64Bus, VI_ORIGIN, VI_STATUS, VI_WIDTH } from "./bus";
+import { cheatWidth, parseN64Cheat } from "./cheats";
+import { VR4300 } from "./cpu/cpu";
+import { parseN64Rom, type N64Rom } from "./rom";
+
+/**
+ * N64 pad bit layout — the high 16 bits of the joybus controller-state
+ * response, exactly as the PIF reports them (byte 0 in bits 15-8,
+ * byte 1 in bits 7-0). Keeping the wire format means the SI module can
+ * hand the word straight to a polling game.
+ */
+export const N64Button = {
+  A: 0x8000,
+  B: 0x4000,
+  Z: 0x2000,
+  Start: 0x1000,
+  Up: 0x0800,
+  Down: 0x0400,
+  Left: 0x0200,
+  Right: 0x0100,
+  L: 0x0020,
+  R: 0x0010,
+  CUp: 0x0008,
+  CDown: 0x0004,
+  CLeft: 0x0002,
+  CRight: 0x0001,
+} as const;
+
+/**
+ * Controller words pack the analog stick alongside the buttons so the
+ * shared input/movie plumbing (which stores one number per pad per
+ * frame) carries it untouched:
+ *
+ *   bits  0-15  buttons (N64Button, joybus order)
+ *   bits 16-23  stick X, signed byte (right positive, ±~84 usable)
+ *   bits 24-31  stick Y, signed byte (up positive)
+ *
+ * Words are kept unsigned (>>> 0) — bit 31 is stick-Y's sign bit, and
+ * a negative number would round-trip badly through text movie files.
+ */
+export function packPad(buttons: number, stickX: number, stickY: number): number {
+  return ((buttons & 0xffff) | ((stickX & 0xff) << 16) | ((stickY & 0xff) << 24)) >>> 0;
+}
+
+export function padStickX(word: number): number {
+  return ((word >>> 16) & 0xff) << 24 >> 24; // sign-extend
+}
+
+export function padStickY(word: number): number {
+  return ((word >>> 24) & 0xff) << 24 >> 24;
+}
+
+/** RDRAM size with the Expansion Pak (always present — see plan Scope). */
+const RDRAM_SIZE = 8 * 1024 * 1024;
+
+export class N64 implements Machine {
+  readonly system = "n64" as const;
+  readonly cheats = new CheatEngine();
+
+  readonly rom: N64Rom;
+  /** 8MB of unified RDRAM — the whole machine lives here. */
+  readonly rdram = new Uint8Array(RDRAM_SIZE);
+  readonly bus: N64Bus;
+  readonly cpu: VR4300;
+  /** Four controller ports (the host drives 0/1 today). */
+  readonly pads = new Uint32Array(4);
+
+  private frame = 0;
+  private width = 320;
+  private height = 240;
+  private fb = new Uint32Array(320 * 240);
+
+  private sampleRate = 48000;
+  private resamplePos = 0;
+
+  constructor(romBytes: Uint8Array) {
+    this.rom = parseN64Rom(romBytes);
+    this.bus = new N64Bus(this.rdram, this.rom.data);
+    this.cpu = new VR4300(this.bus);
+    // RCP interrupts funnel through MI onto the CPU's IP2 line; the
+    // joybus reads whatever the host latched into the pad words.
+    this.bus.onIrqChange = (pending) => this.cpu.setIrq(2, pending);
+    this.bus.readPad = (ch) => this.pads[ch & 3];
+    this.cpu.fetchView = new DataView(this.rdram.buffer);
+    this.fb.fill(0xff000000);
+    this.hleBoot();
+  }
+
+  // The VI decides output size at runtime; the host re-checks after
+  // every presented frame (Machine contract).
+  get screenWidth(): number {
+    return this.width;
+  }
+
+  get screenHeight(): number {
+    return this.height;
+  }
+
+  get framebuffer(): Uint32Array {
+    return this.fb;
+  }
+
+  /**
+   * HLE of the PIF/IPL boot: on real hardware IPL3 (from the cart,
+   * checksummed against the CIC) copies the first megabyte of game
+   * code into RDRAM and jumps to the header's entry point. We do the
+   * copy and synthesize the documented post-IPL3 register state
+   * (n64brew "PIF-NUS" boot notes; CIC-6102 values — per-CIC seeds in
+   * s6/entry displacement are a N5 refinement with CIC detection).
+   */
+  private hleBoot(): void {
+    this.cpu.powerOn();
+    // IPL3 itself runs from SP DMEM; some code peeks at it, so keep
+    // the header + boot stage resident there.
+    this.bus.spMem.set(this.rom.data.subarray(0, 0x1000), 0);
+    const entryPhys = this.rom.entryPC & 0x1fffffff;
+    const n = Math.min(0x100000, this.rom.data.length - 0x1000);
+    this.rdram.set(this.rom.data.subarray(0x1000, 0x1000 + n), entryPhys);
+    const c = this.cpu;
+    // Post-IPL3 GPRs (the ones games are known to consume):
+    const set = (r: number, hi: number, lo: number) => {
+      c.lo[r] = lo | 0;
+      c.hi[r] = hi | 0;
+    };
+    set(11, -1, 0xa4000040 | 0); // t3: PIF RAM pointer
+    set(20, 0, 1); //               s4: TV type (1 = NTSC)
+    set(22, 0, 0x3f); //            s6: CIC-6102 seed
+    set(29, -1, 0xa4001ff0 | 0); // sp: boot stack in DMEM
+    // Status: CU0|CU1|FR (0x34000000) — how IPL3 leaves it.
+    c.cop0[12] = 0x34000000;
+    // Cause.CE reads back 3 after the real boot sequence (observable
+    // contract pinned by krom's COP0Cause test).
+    c.cop0[13] = 0x30000000;
+    c.cop1.fr = true;
+    c.pc = this.rom.entryPC >>> 0;
+    c.nextPc = (c.pc + 4) >>> 0;
+  }
+
+  frameCount(): number {
+    return this.frame;
+  }
+
+  /** NTSC VI field rate; refined against real VI timing in N2. */
+  nominalFps(): number {
+    return 60;
+  }
+
+  runFrame(): void {
+    const end = this.bus.cycles + this.bus.cyclesPerFrame;
+    while (this.bus.cycles < end) this.cpu.step();
+    this.frame++;
+    this.scanout();
+    // GameShark freezes. 16-bit codes (81/A1) write big-endian pairs;
+    // the shared engine carries one value per cheat, so width is
+    // re-derived from the code text (see cheats.ts) — hence iterating
+    // here instead of going through applyRamFreezes' byte writer.
+    for (const c of this.cheats.cheats) {
+      if (!c.enabled || !c.isRamFreeze) continue;
+      if (cheatWidth(c) === 2) {
+        this.pokeRam(c.address, (c.value >> 8) & 0xff);
+        this.pokeRam(c.address + 1, c.value & 0xff);
+      } else {
+        this.pokeRam(c.address, c.value & 0xff);
+      }
+    }
+  }
+
+  /**
+   * VI scanout: convert the game's RDRAM framebuffer to ABGR32. The
+   * dimensions come from VI_WIDTH (240/480 lines inferred until real
+   * X/Y-scale handling lands in N2) — when they change, the exposed
+   * framebuffer is reallocated and the host reconfigures.
+   */
+  private scanout(): void {
+    const vi = this.bus.vi;
+    const fmt = vi[VI_STATUS] & 3;
+    let w = vi[VI_WIDTH] & 0xfff;
+    if (w < 8 || w > 640) w = this.width; // ignore nonsense during setup
+    const h = w >= 640 ? 480 : 240;
+    if (w !== this.width || h !== this.height) {
+      this.width = w;
+      this.height = h;
+      this.fb = new Uint32Array(w * h);
+    }
+    const fb = this.fb;
+    if (fmt !== 2 && fmt !== 3) {
+      fb.fill(0xff000000); // blanked
+      return;
+    }
+    const m = this.rdram;
+    let o = vi[VI_ORIGIN] & 0x7fffff;
+    const n = w * h;
+    if (fmt === 3) {
+      // 32bpp RGBA8888 (big-endian: R,G,B,A bytes in memory).
+      for (let i = 0; i < n; i++, o += 4) {
+        fb[i] = (0xff000000 | (m[o + 2] << 16) | (m[o + 1] << 8) | m[o]) >>> 0;
+      }
+    } else {
+      // 16bpp RGBA5551.
+      for (let i = 0; i < n; i++, o += 2) {
+        const p = (m[o] << 8) | m[o + 1];
+        const r5 = (p >>> 11) & 31;
+        const g5 = (p >>> 6) & 31;
+        const b5 = (p >>> 1) & 31;
+        const r = (r5 << 3) | (r5 >>> 2);
+        const g = (g5 << 3) | (g5 >>> 2);
+        const b = (b5 << 3) | (b5 >>> 2);
+        fb[i] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
+      }
+    }
+  }
+
+  /** Soft reset: on hardware the NMI restarts IPL; HLE reboots. RDRAM
+   *  survives (it does on the console too). */
+  reset(): void {
+    this.hleBoot();
+  }
+
+  setButtons(player: number, buttons: number): void {
+    this.pads[player & 3] = buttons >>> 0;
+  }
+
+  getButtons(player: number): number {
+    return this.pads[player & 3];
+  }
+
+  buttonTable(): Readonly<Record<string, number>> {
+    return N64Button;
+  }
+
+  /**
+   * Side-effect-free read. KSEG0/KSEG1 virtual addresses are accepted
+   * and stripped (plugins type 0x8011A5D9 straight from a GameShark
+   * list); anything below 0x80000000 is treated as physical. All the
+   * N1-scope bus reads are pure, so routing through it is safe.
+   */
+  peek(addr: number): number {
+    let phys = addr >>> 0;
+    if (phys >= 0x80000000 && phys < 0xc0000000) phys &= 0x1fffffff;
+    return this.bus.read8(phys);
+  }
+
+  /** Plugin/cheat writes land in RDRAM only. */
+  pokeRam(addr: number, value: number): void {
+    let phys = addr >>> 0;
+    if (phys >= 0x80000000 && phys < 0xc0000000) phys &= 0x1fffffff;
+    if (phys < RDRAM_SIZE) this.rdram[phys] = value & 0xff;
+  }
+
+  gfxView(): null {
+    return null;
+  }
+
+  setSampleRate(hz: number): void {
+    this.sampleRate = hz;
+  }
+
+  /** Drain the AI's mono stream at host rate (linear resample; the AI
+   *  DAC rate is game-programmed, commonly 22-44 kHz). */
+  drainSamples(out: Float32Array): number {
+    const src = this.bus.aiOut;
+    const frames = this.bus.aiOutWrite;
+    if (frames < 2) return 0;
+    const step = this.bus.aiOutHz() / this.sampleRate;
+    let n = 0;
+    let pos = this.resamplePos;
+    while (pos < frames - 1 && n < out.length) {
+      const i = Math.floor(pos);
+      const f = pos - i;
+      out[n++] = src[i] + (src[i + 1] - src[i]) * f;
+      pos += step;
+    }
+    this.resamplePos = pos - (frames - 1);
+    // Keep the last sample for interpolation continuity.
+    src[0] = src[frames - 1];
+    this.bus.aiOutWrite = 1;
+    return n;
+  }
+
+  batteryRam(): Uint8Array | null {
+    // 4Kbit EEPROM behind the PIF; SRAM/FlashRAM detection lands in N5.
+    return this.bus.eeprom;
+  }
+
+  parseCheatInput(input: string, label?: string): Cheat {
+    return parseN64Cheat(input, label);
+  }
+
+  statusText(): string {
+    return `${this.rom.gameCode} v1.${this.rom.version} (${this.rom.byteOrder}) ${this.width}x${this.height}`;
+  }
+
+  saveState(): Uint8Array {
+    const w = new StateWriter();
+    writeEnvelope(w);
+    w.u32(this.frame);
+    for (let i = 0; i < 4; i++) w.u32(this.pads[i]);
+    w.bytes(this.rdram);
+    this.cpu.saveState(w);
+    this.bus.saveState(w);
+    this.cheats.saveState(w);
+    return w.finish();
+  }
+
+  loadState(data: Uint8Array): void {
+    const r = new StateReader(data);
+    readEnvelope(r);
+    this.frame = r.u32();
+    for (let i = 0; i < 4; i++) this.pads[i] = r.u32();
+    r.bytes(this.rdram);
+    this.cpu.loadState(r);
+    this.bus.loadState(r);
+    this.cheats.loadState(r);
+    r.expectEnd();
+    this.scanout(); // rebuild the presented frame from the loaded VI state
+  }
+}

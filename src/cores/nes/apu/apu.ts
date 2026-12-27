@@ -79,6 +79,8 @@ export class Apu implements Serializable {
   private pendingMode = 0;
   /** The frame IRQ's trailing assert, carried across the wrap. */
   private wrapIrqPending = false;
+  /** A $4015 read happened; clear the frame IRQ flag at the next get. */
+  private frameIrqClearPending = false;
 
   /** Parity for the $4017 delay and DMA alignment, maintained by Bus. */
   cycleParityOdd = false;
@@ -112,6 +114,19 @@ export class Apu implements Serializable {
   // ---- per-CPU-cycle tick ------------------------------------------------------
 
   step(): void {
+    // A $4015 read doesn't clear the frame IRQ flag immediately: the
+    // clear registers on the APU's next put→get transition — i.e. when
+    // the next get (even) cycle begins. A read on a get cycle therefore
+    // leaves the flag visible for one more cycle (AccuracyCoin "Frame
+    // Counter IRQ" 6/7 read $4015 on consecutive cycles via DMC DMA
+    // stalls to pin this down). Resolved before the sequencer below so
+    // a same-cycle assert wins over the clear.
+    if (this.frameIrqClearPending && !this.cycleParityOdd) {
+      this.frameIrqFlag = false;
+      this.frameIrqClearPending = false;
+    }
+    this.dmc.tickDma();
+
     if (this.resetDelay > 0 && --this.resetDelay === 0) {
       this.fiveStep = (this.pendingMode & 0x80) !== 0;
       this.seqCycle = 0;
@@ -128,8 +143,13 @@ export class Apu implements Serializable {
         case 1:
           // Tail of the IRQ window: the flag's third consecutive assert
           // lands on the wrap cycle's successor (hardware: APU sequence
-          // position 14915 ≡ 0 of the next pass).
-          if (this.wrapIrqPending) this.setFrameIrq();
+          // position 14915 ≡ 0 of the next pass). This is where the
+          // inhibit bit finally matters: suppressed, the 2-cycle pulse
+          // ends and the flag DROPS instead of latching.
+          if (this.wrapIrqPending) {
+            if (this.irqInhibit) this.frameIrqFlag = false;
+            else this.frameIrqFlag = true;
+          }
           this.wrapIrqPending = false;
           break;
         case 7458:
@@ -143,14 +163,20 @@ export class Apu implements Serializable {
           this.clockQuarter();
           break;
         case 29829:
-          this.setFrameIrq();
+          // The sequencer DRIVES the flag high for the first two cycles
+          // of the IRQ window regardless of the inhibit bit — a real
+          // 2-cycle pulse visible in $4015 even when interrupts are
+          // suppressed (AccuracyCoin Frame Counter IRQ I-L). Only the
+          // trailing assert latches persistently, and only the IRQ
+          // *line* is gated by the inhibit bit (see irqAsserted).
+          this.frameIrqFlag = true;
           break;
         case 29830:
           // Final step: quarter+half clocks, the IRQ's second assert,
           // and the sequence wraps on this same cycle (period 29830).
           this.clockQuarter();
           this.clockHalf();
-          this.setFrameIrq();
+          this.frameIrqFlag = true;
           this.wrapIrqPending = true;
           this.seqCycle = 0;
           break;
@@ -174,9 +200,11 @@ export class Apu implements Serializable {
       }
     }
 
-    // Channel timers. Triangle & DMC run at CPU rate; the rest at CPU/2.
+    // Channel timers. Triangle runs at CPU rate; the rest at CPU/2 —
+    // the DMC specifically on the get (even) half of the grid, which is
+    // what makes its reload DMAs halt on put cycles.
     this.triangle.clockTimer();
-    this.dmc.clockTimer();
+    if (!this.cycleParityOdd) this.dmc.clockTimer();
     this.apuCycleToggle = !this.apuCycleToggle;
     if (this.apuCycleToggle) {
       this.pulse1.clockTimer();
@@ -185,10 +213,6 @@ export class Apu implements Serializable {
     }
 
     this.generateSample();
-  }
-
-  private setFrameIrq(): void {
-    if (!this.irqInhibit) this.frameIrqFlag = true;
   }
 
   private clockQuarter(): void {
@@ -257,10 +281,11 @@ export class Apu implements Serializable {
   // ---- CPU-visible registers -------------------------------------------------------
 
   /** $4015 read: channel length status + IRQ flags. Reading clears the
-   *  frame IRQ flag (but NOT the DMC IRQ flag). */
+   *  frame IRQ flag (but NOT the DMC IRQ flag) — deferred to the next
+   *  get cycle; see step(). */
   readStatus(): number {
     const v = this.peekStatus();
-    this.frameIrqFlag = false;
+    this.frameIrqClearPending = true;
     return v;
   }
 
@@ -299,7 +324,7 @@ export class Apu implements Serializable {
         this.pulse2.setEnabled((value & 0x02) !== 0);
         this.triangle.setEnabled((value & 0x04) !== 0);
         this.noise.setEnabled((value & 0x08) !== 0);
-        this.dmc.setEnabled((value & 0x10) !== 0);
+        this.dmc.setEnabled((value & 0x10) !== 0, this.cycleParityOdd);
         break;
       case 0x17:
         this.last4017 = value;
@@ -321,9 +346,11 @@ export class Apu implements Serializable {
     this.write(0x4017, this.last4017);
   }
 
-  /** Level of the 2A03's internal IRQ sources (frame + DMC). */
+  /** Level of the 2A03's internal IRQ sources (frame + DMC). The frame
+   *  flag's forced 2-cycle pulse never reaches the IRQ level detector
+   *  while inhibited. */
   irqAsserted(): boolean {
-    return this.frameIrqFlag || this.dmc.irqFlag;
+    return (this.frameIrqFlag && !this.irqInhibit) || this.dmc.irqFlag;
   }
 
   // ---- savestate ----------------------------------------------------------------
@@ -337,6 +364,7 @@ export class Apu implements Serializable {
     w.u8(this.pendingMode);
     w.u8(this.last4017);
     w.bool(this.wrapIrqPending);
+    w.bool(this.frameIrqClearPending);
     w.bool(this.cycleParityOdd);
     w.bool(this.apuCycleToggle);
     this.pulse1.save(w);
@@ -357,6 +385,7 @@ export class Apu implements Serializable {
     this.pendingMode = r.u8();
     this.last4017 = r.u8();
     this.wrapIrqPending = r.bool();
+    this.frameIrqClearPending = r.bool();
     this.cycleParityOdd = r.bool();
     this.apuCycleToggle = r.bool();
     this.pulse1.load(r);

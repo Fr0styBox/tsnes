@@ -17,7 +17,7 @@
 
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
-export type SystemId = "nes" | "snes";
+export type SystemId = "nes" | "snes" | "n64";
 
 /**
  * Read-only views into PPU graphics memory, for plugins that render the
@@ -35,11 +35,20 @@ export interface GfxView {
 export interface Machine {
   readonly system: SystemId;
 
-  /** Output dimensions (fixed per machine; SNES hires doubles width). */
+  /** Output dimensions. Constant for NES/SNES, but systems whose video
+   *  scanout can change modes at runtime (the N64 VI switches between
+   *  320- and 640-wide framebuffers) may change them between frames —
+   *  the host re-checks after every presented frame. `framebuffer`
+   *  always matches the CURRENT dimensions. */
   readonly screenWidth: number;
   readonly screenHeight: number;
   /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render. */
   readonly framebuffer: Uint32Array;
+
+  /** Nominal video frame rate in Hz (NES/SNES ≈60.0988, N64 VI ≈60).
+   *  Drives the host's time-paced fallback loop; the audio-paced main
+   *  loop never needs it. */
+  nominalFps(): number;
 
   readonly cheats: CheatEngine;
 

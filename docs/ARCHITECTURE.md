@@ -144,3 +144,22 @@ $2002 race, MMC3 revision differences), the comment at the
 implementation site names the test ROM that demanded it. If you want
 to understand the NES, those comments — and the failing diffs you get
 by breaking them — are the curriculum.
+
+## The other consoles (src/cores/)
+
+This tour covers the NES core; the same philosophy — deterministic,
+serializable, DOM-free, comments-at-the-hardware-site — carries the
+SNES core (`src/cores/snes/`, plan and status in
+[SNES-PLAN.md](SNES-PLAN.md)) and the N64 core (`src/cores/n64/`,
+[N64-PLAN.md](N64-PLAN.md)). Two shapes worth knowing before reading
+them:
+
+- **SNES**: same timing atom (one CPU memory access), but accesses map
+  to 6/8/12 master clocks and the APU is a second computer synced by a
+  nominal crystal ratio. The PPU renders per scanline with catch-up.
+- **N64**: the accuracy bar shifts from cycle-accurate to
+  **game-accurate** (exact architectural state, approximate memory/DMA
+  timing — each approximation documented where it lives). The RSP runs
+  real microcode and the RDP rasterizes in software, so the whole
+  pipeline is testable headlessly; krom's on-console ROM suites are
+  the certification battery.

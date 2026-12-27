@@ -1,0 +1,1018 @@
+/**
+ * VR4300 — the N64's main CPU. MIPS III (64-bit) with COP0 (system
+ * control: exceptions, TLB, Count/Compare timer) built in; the FPU
+ * (COP1) lives in cop1.ts.
+ *
+ * == 64 bits without BigInt ==
+ *
+ * GPRs are pairs of Int32Array halves (lo/hi). The overwhelmingly
+ * common 32-bit ops write `lo` and sign-extend into `hi` (hi = lo>>31,
+ * one shift); true 64-bit ops (DADD, DSLL32, LD...) compose the halves
+ * manually. Only DMULT/DDIV drop to BigInt — they're rare and their
+ * 128-/64-bit exact results aren't worth hand-rolling.
+ *
+ * == Timing model (documented approximation, see docs/N64-PLAN.md) ==
+ *
+ * One instruction = one PCLK cycle (the VR4300 is scalar, mostly
+ * 1 IPC), no pipeline interlock/stall modeling, memory at fixed cost.
+ * COP0 Count increments every OTHER PCLK (hardware behavior), so the
+ * timer sees ~46.875 MHz. Games rely on Count/Compare for scheduling;
+ * they don't generally rely on exact per-instruction stalls.
+ *
+ * == Addressing ==
+ *
+ * 32-bit mode only (KX/SX/UX ignored): every commercial game runs with
+ * 32-bit addressing. KSEG0/KSEG1 map directly; KUSEG/KSSEG/KSEG3 go
+ * through the 32-entry TLB (SM64 runs its code TLB-mapped, so this is
+ * not optional).
+ */
+
+import type { StateReader, StateWriter } from "../../shared/serialize";
+import { Cop1 } from "./cop1";
+
+/** The physical-address side of the CPU. The real machine's bus (RCP
+ *  registers, RDRAM, PI...) implements this; test harnesses can inject
+ *  a recorder, same pattern as Bus65816/BusSpc700. */
+export interface BusVR4300 {
+  read32(paddr: number): number;
+  write32(paddr: number, value: number): void;
+  read16(paddr: number): number;
+  write16(paddr: number, value: number): void;
+  read8(paddr: number): number;
+  write8(paddr: number, value: number): void;
+  /** Advance the rest of the machine (RCP, VI/AI/PI timers) by n PCLK. */
+  tick(n: number): void;
+}
+
+// COP0 register indices (the architectural names, used throughout).
+export const C0_INDEX = 0;
+export const C0_RANDOM = 1;
+export const C0_ENTRYLO0 = 2;
+export const C0_ENTRYLO1 = 3;
+export const C0_CONTEXT = 4;
+export const C0_PAGEMASK = 5;
+export const C0_WIRED = 6;
+export const C0_BADVADDR = 8;
+export const C0_COUNT = 9;
+export const C0_ENTRYHI = 10;
+export const C0_COMPARE = 11;
+export const C0_STATUS = 12;
+export const C0_CAUSE = 13;
+export const C0_EPC = 14;
+export const C0_PRID = 15;
+export const C0_CONFIG = 16;
+export const C0_LLADDR = 17;
+export const C0_WATCHLO = 18;
+export const C0_WATCHHI = 19;
+export const C0_XCONTEXT = 20;
+export const C0_PERR = 26;
+export const C0_CACHEERR = 27;
+export const C0_TAGLO = 28;
+export const C0_TAGHI = 29;
+export const C0_ERROREPC = 30;
+
+// Status register bits.
+const SR_IE = 1 << 0;
+const SR_EXL = 1 << 1;
+const SR_ERL = 1 << 2;
+const SR_BEV = 1 << 22;
+const SR_FR = 1 << 26;
+const SR_CU1 = 1 << 29;
+
+// Exception codes (Cause.ExcCode).
+export const EXC_INT = 0;
+export const EXC_MOD = 1;
+export const EXC_TLBL = 2;
+export const EXC_TLBS = 3;
+export const EXC_ADEL = 4;
+export const EXC_ADES = 5;
+export const EXC_SYS = 8;
+export const EXC_BP = 9;
+export const EXC_RI = 10;
+export const EXC_CPU = 11;
+export const EXC_OV = 12;
+export const EXC_TR = 13;
+export const EXC_FPE = 15;
+
+/** One TLB entry, pre-decoded for fast lookup. */
+interface TlbEntry {
+  pageMask: number; // raw PageMask register value
+  entryHi: number; //  VPN2 | ASID
+  entryLo0: number;
+  entryLo1: number;
+  global: boolean;
+}
+
+/** Thrown internally when translation/alignment raises an exception —
+ *  the step() driver catches it; state was already set by exception(). */
+class MemFault {}
+const MEM_FAULT = new MemFault(); // singleton: hot-path throw allocates nothing
+
+export class VR4300 {
+  // GPR halves. Index 0 is architecturally zero — writes go through
+  // and are re-cleared, cheaper than branching on every writeback.
+  readonly lo = new Int32Array(32);
+  readonly hi = new Int32Array(32);
+  // HI/LO multiply-divide registers (64-bit, same split).
+  mdHiLo = 0; // HI lo half
+  mdHiHi = 0;
+  mdLoLo = 0;
+  mdLoHi = 0;
+
+  pc = 0xbfc00000 >>> 0;
+  nextPc = 0xbfc00004 >>> 0;
+  /** True while the instruction being executed sits in a branch delay
+   *  slot (drives Cause.BD / EPC adjustment). The slot is architectural
+   *  whether or not the branch was taken — a faulting slot must set
+   *  EPC to the BRANCH so ERET re-executes both. */
+  private inDelaySlot = false;
+  /** Set by executing any branch/jump: the NEXT instruction is a slot. */
+  private branchNext = false;
+
+  readonly cop0 = new Uint32Array(32);
+  readonly cop1: Cop1;
+  private readonly tlb: TlbEntry[] = [];
+  llBit = false;
+
+  /** PCLK cycles since power-on: the machine's timebase. */
+  cycles = 0;
+  /** Cycle at which Count next equals Compare (timer IP7). */
+  private timerCycle = Infinity;
+  /** Direct big-endian view of RDRAM for the fetch fast path (set by
+   *  the machine; null keeps every fetch on the general bus path). */
+  fetchView: DataView | null = null;
+
+  constructor(readonly bus: BusVR4300) {
+    this.cop1 = new Cop1(this);
+    for (let i = 0; i < 32; i++) {
+      this.tlb.push({ pageMask: 0, entryHi: 0, entryLo0: 0, entryLo1: 0, global: false });
+    }
+    this.powerOn();
+  }
+
+  powerOn(): void {
+    this.lo.fill(0);
+    this.hi.fill(0);
+    this.cop0.fill(0);
+    // Post-reset architectural state (VR4300 manual §6.4.4/9.2):
+    this.cop0[C0_STATUS] = (SR_BEV | SR_ERL | SR_CU1 | 0x04000000) >>> 0; // CU1 usable, FPU 32 regs off (FR=0)
+    this.cop0[C0_PRID] = 0x00000b22; // VR4300 rev 2.2
+    this.cop0[C0_CONFIG] = 0x0006e463;
+    this.cop0[C0_RANDOM] = 31;
+    this.pc = 0xbfc00000 >>> 0;
+    this.nextPc = 0xbfc00004 >>> 0;
+    this.llBit = false;
+    this.cycles = 0;
+    this.timerCycle = Infinity;
+  }
+
+  // ---- register helpers ----------------------------------------------------
+
+  /** Write a sign-extended 32-bit result. */
+  private set32(r: number, v: number): void {
+    this.lo[r] = v;
+    this.hi[r] = this.lo[r] >> 31;
+    this.lo[0] = 0;
+    this.hi[0] = 0;
+  }
+
+  private set64(r: number, loV: number, hiV: number): void {
+    this.lo[r] = loV;
+    this.hi[r] = hiV;
+    this.lo[0] = 0;
+    this.hi[0] = 0;
+  }
+
+  // ---- COP0 / exceptions -----------------------------------------------------
+
+  /** Status.IM & Cause.IP pending-and-enabled check. */
+  private interruptPending(): boolean {
+    const sr = this.cop0[C0_STATUS];
+    if ((sr & (SR_IE | SR_EXL | SR_ERL)) !== SR_IE) return false;
+    return (sr & this.cop0[C0_CAUSE] & 0xff00) !== 0;
+  }
+
+  /** External interrupt lines (MI → IP2, timer → IP7). */
+  setIrq(bit: number, on: boolean): void {
+    const mask = 1 << (8 + bit);
+    if (on) this.cop0[C0_CAUSE] |= mask;
+    else this.cop0[C0_CAUSE] &= ~mask;
+  }
+
+  /** Enter the general exception vector. `pc` here is the address of
+   *  the faulting instruction (already latched by step()). */
+  exception(code: number, faultPc: number, tlbRefill = false): void {
+    const sr = this.cop0[C0_STATUS];
+    if (!(sr & SR_EXL)) {
+      if (this.inDelaySlot) {
+        this.cop0[C0_CAUSE] |= 0x80000000; // BD
+        this.cop0[C0_EPC] = (faultPc - 4) >>> 0;
+      } else {
+        this.cop0[C0_CAUSE] &= ~0x80000000;
+        this.cop0[C0_EPC] = faultPc >>> 0;
+      }
+    }
+    this.cop0[C0_STATUS] = (sr | SR_EXL) >>> 0;
+    this.cop0[C0_CAUSE] = ((this.cop0[C0_CAUSE] & ~0x7c) | (code << 2)) >>> 0;
+    const base = sr & SR_BEV ? 0xbfc00200 : 0x80000000;
+    // TLB refill (miss with EXL clear) uses vector +0x000; everything
+    // else +0x180. Inside EXL, refills also use +0x180.
+    const off = tlbRefill && !(sr & SR_EXL) ? 0x000 : 0x180;
+    this.pc = (base + off) >>> 0;
+    this.nextPc = (this.pc + 4) >>> 0;
+    this.branchNext = false; // the vector target is not a delay slot
+    this.llBit = false;
+  }
+
+  /** Coprocessor-unusable, with Cause.CE = which coprocessor. */
+  private copUnusable(unit: number, faultPc: number): void {
+    this.cop0[C0_CAUSE] = ((this.cop0[C0_CAUSE] & ~0x30000000) | (unit << 28)) >>> 0;
+    this.exception(EXC_CPU, faultPc);
+  }
+
+  /** TLB exception bookkeeping shared by miss/invalid/modified. */
+  private tlbFault(code: number, vaddr: number, faultPc: number, refill: boolean): void {
+    this.cop0[C0_BADVADDR] = vaddr >>> 0;
+    this.cop0[C0_ENTRYHI] = ((vaddr & 0xffffe000) | (this.cop0[C0_ENTRYHI] & 0xff)) >>> 0;
+    this.cop0[C0_CONTEXT] = ((this.cop0[C0_CONTEXT] & 0xff800000) | ((vaddr >>> 13) << 4)) >>> 0;
+    this.exception(code, faultPc, refill);
+  }
+
+  // ---- TLB -------------------------------------------------------------------
+
+  /**
+   * Virtual → physical. KSEG0/1 are direct-mapped; everything else
+   * walks the TLB. On fault: raises the exception and throws MEM_FAULT
+   * (caught by step(), which simply ends the instruction).
+   */
+  translate(vaddr: number, write: boolean, faultPc: number): number {
+    const va = vaddr >>> 0;
+    if (va >= 0x80000000 && va < 0xc0000000) return va & 0x1fffffff;
+    // TLB-mapped: KUSEG (<0x80000000), KSSEG/KSEG3 (>=0xC0000000).
+    const asid = this.cop0[C0_ENTRYHI] & 0xff;
+    for (let i = 0; i < 32; i++) {
+      const e = this.tlb[i];
+      const mask = e.pageMask | 0x1fff; // bits covered by page+odd/even select
+      if ((va & ~mask) >>> 0 !== (e.entryHi & ~mask) >>> 0) continue;
+      if (!e.global && (e.entryHi & 0xff) !== asid) continue;
+      // Even or odd page: the bit just above the page size selects.
+      const odd = va & ((mask + 1) >>> 1);
+      const lo = odd ? e.entryLo1 : e.entryLo0;
+      if (!(lo & 2)) {
+        // V clear → TLB invalid (not refill: the entry matched).
+        this.tlbFault(write ? EXC_TLBS : EXC_TLBL, va, faultPc, false);
+        throw MEM_FAULT;
+      }
+      if (write && !(lo & 4)) {
+        this.tlbFault(EXC_MOD, va, faultPc, false);
+        throw MEM_FAULT;
+      }
+      const pfn = (lo >>> 6) << 12;
+      return (pfn | (va & (mask >>> 1))) >>> 0;
+    }
+    this.tlbFault(write ? EXC_TLBS : EXC_TLBL, va, faultPc, true);
+    throw MEM_FAULT;
+  }
+
+  /** Side-effect-free translate for peek(): returns -1 instead of
+   *  faulting. */
+  translatePeek(vaddr: number): number {
+    const va = vaddr >>> 0;
+    if (va >= 0x80000000 && va < 0xc0000000) return va & 0x1fffffff;
+    const asid = this.cop0[C0_ENTRYHI] & 0xff;
+    for (let i = 0; i < 32; i++) {
+      const e = this.tlb[i];
+      const mask = e.pageMask | 0x1fff;
+      if ((va & ~mask) >>> 0 !== (e.entryHi & ~mask) >>> 0) continue;
+      if (!e.global && (e.entryHi & 0xff) !== asid) continue;
+      const odd = va & ((mask + 1) >>> 1);
+      const lo = odd ? e.entryLo1 : e.entryLo0;
+      if (!(lo & 2)) return -1;
+      return (((lo >>> 6) << 12) | (va & (mask >>> 1))) >>> 0;
+    }
+    return -1;
+  }
+
+  private tlbProbe(): number {
+    const hi = this.cop0[C0_ENTRYHI];
+    for (let i = 0; i < 32; i++) {
+      const e = this.tlb[i];
+      const mask = e.pageMask | 0x1fff;
+      if ((hi & ~mask) >>> 0 !== (e.entryHi & ~mask) >>> 0) continue;
+      if (!e.global && (e.entryHi & 0xff) !== (hi & 0xff)) continue;
+      return i;
+    }
+    return -1;
+  }
+
+  private tlbWrite(index: number): void {
+    const e = this.tlb[index & 31];
+    e.pageMask = this.cop0[C0_PAGEMASK] & 0x01ffe000;
+    e.entryHi = this.cop0[C0_ENTRYHI] >>> 0;
+    e.entryLo0 = this.cop0[C0_ENTRYLO0] >>> 0;
+    e.entryLo1 = this.cop0[C0_ENTRYLO1] >>> 0;
+    // G is the AND of both EntryLo G bits (hardware quirk).
+    e.global = !!(e.entryLo0 & e.entryLo1 & 1);
+  }
+
+  // ---- memory access (virtual, alignment-checked) ---------------------------
+
+  readV32(vaddr: number, faultPc: number): number {
+    if (vaddr & 3) {
+      this.cop0[C0_BADVADDR] = vaddr >>> 0;
+      this.exception(EXC_ADEL, faultPc);
+      throw MEM_FAULT;
+    }
+    return this.bus.read32(this.translate(vaddr, false, faultPc));
+  }
+
+  writeV32(vaddr: number, v: number, faultPc: number): void {
+    if (vaddr & 3) {
+      this.cop0[C0_BADVADDR] = vaddr >>> 0;
+      this.exception(EXC_ADES, faultPc);
+      throw MEM_FAULT;
+    }
+    this.bus.write32(this.translate(vaddr, true, faultPc), v >>> 0);
+  }
+
+  // ---- COP0 register access --------------------------------------------------
+
+  private mfc0(reg: number): number {
+    switch (reg) {
+      case C0_COUNT:
+        return (this.cycles >>> 1) >>> 0;
+      case C0_RANDOM: {
+        // Decrements each cycle from 31 down to Wired, wrapping.
+        const wired = this.cop0[C0_WIRED] & 31;
+        const range = 32 - wired;
+        return 31 - (this.cycles % range);
+      }
+      default:
+        return this.cop0[reg] >>> 0;
+    }
+  }
+
+  private mtc0(reg: number, v: number): void {
+    switch (reg) {
+      case C0_COUNT:
+        // Rebase the cycle-derived counter.
+        this.cycles = (v >>> 0) * 2;
+        this.scheduleTimer();
+        break;
+      case C0_COMPARE:
+        this.cop0[C0_COMPARE] = v >>> 0;
+        this.setIrq(7, false); // writing Compare clears the timer IP
+        this.scheduleTimer();
+        break;
+      case C0_CAUSE:
+        // Only the two software-interrupt bits are writable.
+        this.cop0[C0_CAUSE] = ((this.cop0[C0_CAUSE] & ~0x300) | (v & 0x300)) >>> 0;
+        break;
+      case C0_STATUS:
+        this.cop0[C0_STATUS] = v >>> 0;
+        this.cop1.fr = !!(v & SR_FR);
+        break;
+      default:
+        this.cop0[reg] = v >>> 0;
+    }
+  }
+
+  private scheduleTimer(): void {
+    const count = (this.cycles >>> 1) >>> 0;
+    const compare = this.cop0[C0_COMPARE] >>> 0;
+    // Distance in Count ticks (32-bit wraparound), then ×2 for PCLK.
+    const dist = ((compare - count) >>> 0) || 0x100000000;
+    this.timerCycle = this.cycles + dist * 2;
+  }
+
+  // ---- the interpreter -------------------------------------------------------
+
+  /** Execute one instruction (or take a pending interrupt). */
+  step(): void {
+    if (this.cycles >= this.timerCycle) {
+      this.setIrq(7, true);
+      this.scheduleTimer();
+    }
+    const faultPc = this.pc;
+    // A pending interrupt preempts the next instruction. If that
+    // instruction is a delay slot, the branch has executed but the slot
+    // hasn't — EPC must rewind to the branch (BD handling below).
+    if (this.interruptPending()) {
+      this.inDelaySlot = this.branchNext;
+      this.branchNext = false;
+      this.exception(EXC_INT, faultPc);
+      this.cycles++;
+      this.bus.tick(1);
+      return;
+    }
+
+    this.inDelaySlot = this.branchNext;
+    this.branchNext = false;
+
+    let op: number;
+    // Fetch fast path: nearly all code runs from KSEG0/KSEG1-mapped
+    // RDRAM — skip the general translate/bus dispatch for it.
+    const fetchFast = this.fetchView;
+    if (
+      fetchFast !== null &&
+      faultPc >= 0x80000000 &&
+      faultPc < 0xc0000000 &&
+      (faultPc & 0x1fffffff) < fetchFast.byteLength - 3 &&
+      (faultPc & 3) === 0
+    ) {
+      op = fetchFast.getUint32(faultPc & 0x1fffffff);
+    } else {
+      try {
+        if (faultPc & 3) {
+          this.cop0[C0_BADVADDR] = faultPc >>> 0;
+          this.exception(EXC_ADEL, faultPc);
+          throw MEM_FAULT;
+        }
+        op = this.bus.read32(this.translate(faultPc, false, faultPc));
+      } catch (e) {
+        if (e === MEM_FAULT) {
+          this.cycles++;
+          this.bus.tick(1);
+          return;
+        }
+        throw e;
+      }
+    }
+
+    // Advance the PC chain BEFORE executing: a branch overwrites
+    // nextPc; the delay slot at (old nextPc) runs on the next step.
+    this.pc = this.nextPc;
+    this.nextPc = (this.pc + 4) >>> 0;
+
+    try {
+      this.execute(op, faultPc);
+    } catch (e) {
+      if (e !== MEM_FAULT) throw e;
+    }
+    this.cycles++;
+    this.bus.tick(1);
+  }
+
+  /** Shared branch semantics (also used by COP1's BC1 family). */
+  applyBranch(taken: boolean, target: number, likely: boolean): void {
+    if (taken) {
+      this.nextPc = target >>> 0;
+      this.branchNext = true;
+    } else if (likely) {
+      // Branch-likely annuls the delay slot when not taken: skip it.
+      this.pc = this.nextPc;
+      this.nextPc = (this.pc + 4) >>> 0;
+    } else {
+      this.branchNext = true;
+    }
+  }
+
+  private branch(taken: boolean, target: number, likely: boolean): void {
+    this.applyBranch(taken, target, likely);
+  }
+
+  private execute(op: number, faultPc: number): void {
+    const rs = (op >>> 21) & 31;
+    const rt = (op >>> 16) & 31;
+    const rd = (op >>> 11) & 31;
+    const sa = (op >>> 6) & 31;
+    const imm = (op << 16) >> 16; // sign-extended
+    const immU = op & 0xffff;
+    const lo = this.lo;
+    const hi = this.hi;
+
+    switch (op >>> 26) {
+      case 0x00: // SPECIAL
+        switch (op & 0x3f) {
+          case 0x00: this.set32(rd, lo[rt] << sa); return; // SLL (incl. NOP)
+          case 0x02: this.set32(rd, lo[rt] >>> sa); return; // SRL
+          case 0x03: this.set32(rd, lo[rt] >> sa); return; // SRA
+          case 0x04: this.set32(rd, lo[rt] << (lo[rs] & 31)); return; // SLLV
+          case 0x06: this.set32(rd, lo[rt] >>> (lo[rs] & 31)); return; // SRLV
+          case 0x07: this.set32(rd, lo[rt] >> (lo[rs] & 31)); return; // SRAV
+          case 0x08: this.nextPc = lo[rs] >>> 0; this.branchNext = true; return; // JR
+          case 0x09: { const t = lo[rs] >>> 0; this.set32(rd, (faultPc + 8) | 0); this.nextPc = t; this.branchNext = true; return; } // JALR
+          case 0x0c: this.exception(EXC_SYS, faultPc); return; // SYSCALL
+          case 0x0d: this.exception(EXC_BP, faultPc); return; // BREAK
+          case 0x0f: return; // SYNC
+          case 0x10: this.set64(rd, this.mdHiLo, this.mdHiHi); return; // MFHI
+          case 0x11: this.mdHiLo = lo[rs]; this.mdHiHi = hi[rs]; return; // MTHI
+          case 0x12: this.set64(rd, this.mdLoLo, this.mdLoHi); return; // MFLO
+          case 0x13: this.mdLoLo = lo[rs]; this.mdLoHi = hi[rs]; return; // MTLO
+          case 0x14: this.dshift(rd, rt, lo[rs] & 63, "sll"); return; // DSLLV
+          case 0x16: this.dshift(rd, rt, lo[rs] & 63, "srl"); return; // DSRLV
+          case 0x17: this.dshift(rd, rt, lo[rs] & 63, "sra"); return; // DSRAV
+          case 0x18: this.mult32(lo[rs], lo[rt], true); return; // MULT
+          case 0x19: this.mult32(lo[rs], lo[rt], false); return; // MULTU
+          case 0x1a: this.div32(lo[rs], lo[rt], true); return; // DIV
+          case 0x1b: this.div32(lo[rs] >>> 0, lo[rt] >>> 0, false); return; // DIVU
+          case 0x1c: this.dmult(rs, rt, true); return; // DMULT
+          case 0x1d: this.dmult(rs, rt, false); return; // DMULTU
+          case 0x1e: this.ddiv(rs, rt, true); return; // DDIV
+          case 0x1f: this.ddiv(rs, rt, false); return; // DDIVU
+          case 0x20: { // ADD (overflow-checked)
+            const a = lo[rs], b = lo[rt], r = (a + b) | 0;
+            if (((a ^ r) & (b ^ r)) < 0) { this.exception(EXC_OV, faultPc); return; }
+            this.set32(rd, r); return;
+          }
+          case 0x21: this.set32(rd, (lo[rs] + lo[rt]) | 0); return; // ADDU
+          case 0x22: { // SUB
+            const a = lo[rs], b = lo[rt], r = (a - b) | 0;
+            if (((a ^ b) & (a ^ r)) < 0) { this.exception(EXC_OV, faultPc); return; }
+            this.set32(rd, r); return;
+          }
+          case 0x23: this.set32(rd, (lo[rs] - lo[rt]) | 0); return; // SUBU
+          case 0x24: this.set64(rd, lo[rs] & lo[rt], hi[rs] & hi[rt]); return; // AND
+          case 0x25: this.set64(rd, lo[rs] | lo[rt], hi[rs] | hi[rt]); return; // OR
+          case 0x26: this.set64(rd, lo[rs] ^ lo[rt], hi[rs] ^ hi[rt]); return; // XOR
+          case 0x27: this.set64(rd, ~(lo[rs] | lo[rt]), ~(hi[rs] | hi[rt])); return; // NOR
+          case 0x2a: this.set32(rd, this.lt64(rs, rt) ? 1 : 0); return; // SLT
+          case 0x2b: this.set32(rd, this.ltu64(rs, rt) ? 1 : 0); return; // SLTU
+          case 0x2c: case 0x2d: { // DADD/DADDU
+            const l = (lo[rs] >>> 0) + (lo[rt] >>> 0);
+            const carry = l > 0xffffffff ? 1 : 0;
+            const h = (hi[rs] + hi[rt] + carry) | 0;
+            if ((op & 1) === 0 && ((hi[rs] ^ h) & (hi[rt] ^ h)) < 0) { this.exception(EXC_OV, faultPc); return; }
+            this.set64(rd, l | 0, h); return;
+          }
+          case 0x2e: case 0x2f: { // DSUB/DSUBU
+            const borrow = (lo[rs] >>> 0) < (lo[rt] >>> 0) ? 1 : 0;
+            const l = (lo[rs] - lo[rt]) | 0;
+            const h = (hi[rs] - hi[rt] - borrow) | 0;
+            if ((op & 1) === 0 && ((hi[rs] ^ hi[rt]) & (hi[rs] ^ h)) < 0) { this.exception(EXC_OV, faultPc); return; }
+            this.set64(rd, l, h); return;
+          }
+          case 0x30: if (!this.lt64(rs, rt)) this.exception(EXC_TR, faultPc); return; // TGE
+          case 0x31: if (!this.ltu64(rs, rt)) this.exception(EXC_TR, faultPc); return; // TGEU
+          case 0x32: if (this.lt64(rs, rt)) this.exception(EXC_TR, faultPc); return; // TLT
+          case 0x33: if (this.ltu64(rs, rt)) this.exception(EXC_TR, faultPc); return; // TLTU
+          case 0x34: if (lo[rs] === lo[rt] && hi[rs] === hi[rt]) this.exception(EXC_TR, faultPc); return; // TEQ
+          case 0x36: if (lo[rs] !== lo[rt] || hi[rs] !== hi[rt]) this.exception(EXC_TR, faultPc); return; // TNE
+          case 0x38: this.dshift(rd, rt, sa, "sll"); return; // DSLL
+          case 0x3a: this.dshift(rd, rt, sa, "srl"); return; // DSRL
+          case 0x3b: this.dshift(rd, rt, sa, "sra"); return; // DSRA
+          case 0x3c: this.dshift(rd, rt, sa + 32, "sll"); return; // DSLL32
+          case 0x3e: this.dshift(rd, rt, sa + 32, "srl"); return; // DSRL32
+          case 0x3f: this.dshift(rd, rt, sa + 32, "sra"); return; // DSRA32
+          default: this.exception(EXC_RI, faultPc); return;
+        }
+
+      case 0x01: { // REGIMM
+        switch (rt) {
+          case 0x00: this.branch(this.isNeg(rs), faultPc + 4 + (imm << 2), false); return; // BLTZ
+          case 0x01: this.branch(!this.isNeg(rs), faultPc + 4 + (imm << 2), false); return; // BGEZ
+          case 0x02: this.branch(this.isNeg(rs), faultPc + 4 + (imm << 2), true); return; // BLTZL
+          case 0x03: this.branch(!this.isNeg(rs), faultPc + 4 + (imm << 2), true); return; // BGEZL
+          case 0x08: if (!this.lt64s(lo[rs], hi[rs], imm, imm >> 31)) this.exception(EXC_TR, faultPc); return; // TGEI
+          case 0x09: if (!this.ltu64imm(rs, imm)) this.exception(EXC_TR, faultPc); return; // TGEIU
+          case 0x0a: if (this.lt64s(lo[rs], hi[rs], imm, imm >> 31)) this.exception(EXC_TR, faultPc); return; // TLTI
+          case 0x0b: if (this.ltu64imm(rs, imm)) this.exception(EXC_TR, faultPc); return; // TLTIU
+          case 0x0c: if (lo[rs] === imm && hi[rs] === imm >> 31) this.exception(EXC_TR, faultPc); return; // TEQI
+          case 0x0e: if (lo[rs] !== imm || hi[rs] !== imm >> 31) this.exception(EXC_TR, faultPc); return; // TNEI
+          case 0x10: this.set32(31, (faultPc + 8) | 0); this.branch(this.isNeg(rs), faultPc + 4 + (imm << 2), false); return; // BLTZAL
+          case 0x11: this.set32(31, (faultPc + 8) | 0); this.branch(!this.isNeg(rs), faultPc + 4 + (imm << 2), false); return; // BGEZAL
+          case 0x12: this.set32(31, (faultPc + 8) | 0); this.branch(this.isNeg(rs), faultPc + 4 + (imm << 2), true); return; // BLTZALL
+          case 0x13: this.set32(31, (faultPc + 8) | 0); this.branch(!this.isNeg(rs), faultPc + 4 + (imm << 2), true); return; // BGEZALL
+          default: this.exception(EXC_RI, faultPc); return;
+        }
+      }
+
+      case 0x02: this.nextPc = (((faultPc + 4) & 0xf0000000) | ((op & 0x3ffffff) << 2)) >>> 0; this.branchNext = true; return; // J
+      case 0x03: this.set32(31, (faultPc + 8) | 0); this.nextPc = (((faultPc + 4) & 0xf0000000) | ((op & 0x3ffffff) << 2)) >>> 0; this.branchNext = true; return; // JAL
+      case 0x04: this.branch(lo[rs] === lo[rt] && hi[rs] === hi[rt], faultPc + 4 + (imm << 2), false); return; // BEQ
+      case 0x05: this.branch(lo[rs] !== lo[rt] || hi[rs] !== hi[rt], faultPc + 4 + (imm << 2), false); return; // BNE
+      case 0x06: this.branch(this.lez(rs), faultPc + 4 + (imm << 2), false); return; // BLEZ
+      case 0x07: this.branch(!this.lez(rs), faultPc + 4 + (imm << 2), false); return; // BGTZ
+      case 0x08: { // ADDI
+        const a = lo[rs], r = (a + imm) | 0;
+        if (((a ^ r) & (imm ^ r)) < 0) { this.exception(EXC_OV, faultPc); return; }
+        this.set32(rt, r); return;
+      }
+      case 0x09: this.set32(rt, (lo[rs] + imm) | 0); return; // ADDIU
+      case 0x0a: this.set32(rt, this.lt64s(lo[rs], hi[rs], imm, imm >> 31) ? 1 : 0); return; // SLTI
+      case 0x0b: this.set32(rt, this.ltu64imm(rs, imm) ? 1 : 0); return; // SLTIU
+      case 0x0c: this.set64(rt, lo[rs] & immU, 0); return; // ANDI (zero-extends)
+      case 0x0d: this.set64(rt, lo[rs] | immU, hi[rs]); return; // ORI
+      case 0x0e: this.set64(rt, lo[rs] ^ immU, hi[rs]); return; // XORI
+      case 0x0f: this.set32(rt, imm << 16); return; // LUI
+
+      case 0x10: this.cop0Op(op, rs, rt, rd, faultPc); return; // COP0
+      case 0x11: this.cop1.execute(op, faultPc); return; // COP1
+      case 0x12: this.copUnusable(2, faultPc); return; // COP2 absent
+
+      case 0x14: this.branch(lo[rs] === lo[rt] && hi[rs] === hi[rt], faultPc + 4 + (imm << 2), true); return; // BEQL
+      case 0x15: this.branch(lo[rs] !== lo[rt] || hi[rs] !== hi[rt], faultPc + 4 + (imm << 2), true); return; // BNEL
+      case 0x16: this.branch(this.lez(rs), faultPc + 4 + (imm << 2), true); return; // BLEZL
+      case 0x17: this.branch(!this.lez(rs), faultPc + 4 + (imm << 2), true); return; // BGTZL
+
+      case 0x18: case 0x19: { // DADDI/DADDIU (imm sign-extends to 64)
+        const addLo = (lo[rs] >>> 0) + (imm >>> 0);
+        const carry = addLo > 0xffffffff ? 1 : 0;
+        const h = (hi[rs] + (imm >> 31) + carry) | 0;
+        if ((op >>> 26) === 0x18 && ((hi[rs] ^ h) & ((imm >> 31) ^ h)) < 0) { this.exception(EXC_OV, faultPc); return; }
+        this.set64(rt, addLo | 0, h); return;
+      }
+
+      case 0x1a: this.ldSide(op, rs, rt, imm, faultPc, true); return; // LDL
+      case 0x1b: this.ldSide(op, rs, rt, imm, faultPc, false); return; // LDR
+
+      case 0x20: { const a = (lo[rs] + imm) >>> 0; const v = this.bus.read8(this.translate(a, false, faultPc)); this.set32(rt, (v << 24) >> 24); return; } // LB
+      case 0x21: { // LH
+        const a = (lo[rs] + imm) >>> 0;
+        if (a & 1) { this.cop0[C0_BADVADDR] = a; this.exception(EXC_ADEL, faultPc); return; }
+        const v = this.bus.read16(this.translate(a, false, faultPc));
+        this.set32(rt, (v << 16) >> 16); return;
+      }
+      case 0x22: this.lwSide(rs, rt, imm, faultPc, true); return; // LWL
+      case 0x23: { const a = (lo[rs] + imm) >>> 0; this.set32(rt, this.readV32(a, faultPc) | 0); return; } // LW
+      case 0x24: { const a = (lo[rs] + imm) >>> 0; this.set64(rt, this.bus.read8(this.translate(a, false, faultPc)), 0); return; } // LBU
+      case 0x25: { // LHU
+        const a = (lo[rs] + imm) >>> 0;
+        if (a & 1) { this.cop0[C0_BADVADDR] = a; this.exception(EXC_ADEL, faultPc); return; }
+        this.set64(rt, this.bus.read16(this.translate(a, false, faultPc)), 0); return;
+      }
+      case 0x26: this.lwSide(rs, rt, imm, faultPc, false); return; // LWR
+      case 0x27: { const a = (lo[rs] + imm) >>> 0; this.set64(rt, this.readV32(a, faultPc) | 0, 0); return; } // LWU
+      case 0x28: { const a = (lo[rs] + imm) >>> 0; this.bus.write8(this.translate(a, true, faultPc), lo[rt] & 0xff); return; } // SB
+      case 0x29: { // SH
+        const a = (lo[rs] + imm) >>> 0;
+        if (a & 1) { this.cop0[C0_BADVADDR] = a; this.exception(EXC_ADES, faultPc); return; }
+        this.bus.write16(this.translate(a, true, faultPc), lo[rt] & 0xffff); return;
+      }
+      case 0x2a: this.swSide(rs, rt, imm, faultPc, true); return; // SWL
+      case 0x2b: { const a = (lo[rs] + imm) >>> 0; this.writeV32(a, lo[rt], faultPc); return; } // SW
+      case 0x2c: this.sdSide(rs, rt, imm, faultPc, true); return; // SDL
+      case 0x2d: this.sdSide(rs, rt, imm, faultPc, false); return; // SDR
+      case 0x2e: this.swSide(rs, rt, imm, faultPc, false); return; // SWR
+      case 0x2f: return; // CACHE — no caches modeled
+
+      case 0x30: { const a = (lo[rs] + imm) >>> 0; this.set32(rt, this.readV32(a, faultPc) | 0); this.llBit = true; this.cop0[C0_LLADDR] = (this.translatePeek(a) >>> 4) >>> 0; return; } // LL
+      case 0x31: this.cop1.lwc1(rt, (lo[rs] + imm) >>> 0, faultPc); return; // LWC1
+      case 0x34: { const a = (lo[rs] + imm) >>> 0; const h = this.readV32(a, faultPc) | 0; const l = this.readV32(a + 4, faultPc) | 0; this.set64(rt, l, h); this.llBit = true; this.cop0[C0_LLADDR] = (this.translatePeek(a) >>> 4) >>> 0; return; } // LLD
+      case 0x35: this.cop1.ldc1(rt, (lo[rs] + imm) >>> 0, faultPc); return; // LDC1
+      case 0x37: { // LD
+        const a = (lo[rs] + imm) >>> 0;
+        if (a & 7) { this.cop0[C0_BADVADDR] = a; this.exception(EXC_ADEL, faultPc); return; }
+        const h = this.readV32(a, faultPc) | 0;
+        const l = this.readV32(a + 4, faultPc) | 0;
+        this.set64(rt, l, h); return;
+      }
+      case 0x38: { // SC
+        const a = (lo[rs] + imm) >>> 0;
+        if (this.llBit) { this.writeV32(a, lo[rt], faultPc); this.set32(rt, 1); }
+        else this.set32(rt, 0);
+        this.llBit = false; return;
+      }
+      case 0x39: this.cop1.swc1(rt, (lo[rs] + imm) >>> 0, faultPc); return; // SWC1
+      case 0x3c: { // SCD
+        const a = (lo[rs] + imm) >>> 0;
+        if (this.llBit) { this.writeV32(a, hi[rt], faultPc); this.writeV32(a + 4, lo[rt], faultPc); this.set32(rt, 1); }
+        else this.set32(rt, 0);
+        this.llBit = false; return;
+      }
+      case 0x3d: this.cop1.sdc1(rt, (lo[rs] + imm) >>> 0, faultPc); return; // SDC1
+      case 0x3f: { // SD
+        const a = (lo[rs] + imm) >>> 0;
+        if (a & 7) { this.cop0[C0_BADVADDR] = a; this.exception(EXC_ADES, faultPc); return; }
+        this.writeV32(a, hi[rt], faultPc);
+        this.writeV32(a + 4, lo[rt], faultPc);
+        return;
+      }
+      default:
+        this.exception(EXC_RI, faultPc);
+    }
+  }
+
+  // ---- comparison helpers (64-bit via halves) --------------------------------
+
+  private isNeg(r: number): boolean {
+    return this.hi[r] < 0;
+  }
+
+  private lez(r: number): boolean {
+    return this.hi[r] < 0 || (this.hi[r] === 0 && this.lo[r] === 0);
+  }
+
+  private lt64(a: number, b: number): boolean {
+    return this.lt64s(this.lo[a], this.hi[a], this.lo[b], this.hi[b]);
+  }
+
+  private lt64s(alo: number, ahi: number, blo: number, bhi: number): boolean {
+    if (ahi !== bhi) return ahi < bhi;
+    return (alo >>> 0) < (blo >>> 0);
+  }
+
+  private ltu64(a: number, b: number): boolean {
+    const ah = this.hi[a] >>> 0, bh = this.hi[b] >>> 0;
+    if (ah !== bh) return ah < bh;
+    return (this.lo[a] >>> 0) < (this.lo[b] >>> 0);
+  }
+
+  private ltu64imm(r: number, imm: number): boolean {
+    // imm sign-extends to 64 then compares unsigned.
+    const ih = (imm >> 31) >>> 0, il = imm >>> 0;
+    const ah = this.hi[r] >>> 0;
+    if (ah !== ih) return ah < ih;
+    return (this.lo[r] >>> 0) < il;
+  }
+
+  // ---- multiply/divide -------------------------------------------------------
+
+  private mult32(a: number, b: number, signed: boolean): void {
+    // 32x32→64 exactly, without BigInt: split into 16-bit limbs.
+    const au = a >>> 0, bu = b >>> 0;
+    const a0 = au & 0xffff, a1 = au >>> 16;
+    const b0 = bu & 0xffff, b1 = bu >>> 16;
+    const p00 = a0 * b0;
+    const p01 = a0 * b1;
+    const p10 = a1 * b0;
+    const p11 = a1 * b1;
+    let loP = p00 + (((p01 & 0xffff) * 0x10000)) + (((p10 & 0xffff) * 0x10000));
+    let hiP = p11 + (p01 >>> 16) + (p10 >>> 16);
+    hiP += Math.floor(loP / 0x100000000);
+    loP = loP >>> 0;
+    let hi32 = hiP >>> 0;
+    if (signed) {
+      // Two's-complement correction: signed = unsigned − 2³²(sa·b + sb·a).
+      if (a < 0) hi32 = (hi32 - bu) >>> 0;
+      if (b < 0) hi32 = (hi32 - au) >>> 0;
+    }
+    // Hardware sign-extends both halves of the product into HI/LO.
+    this.mdLoLo = loP | 0;
+    this.mdLoHi = this.mdLoLo >> 31;
+    this.mdHiLo = hi32 | 0;
+    this.mdHiHi = this.mdHiLo >> 31;
+  }
+
+  private div32(a: number, b: number, signed: boolean): void {
+    if (b === 0) {
+      // Divide-by-zero (no exception): LO = a<0 ? 1 : -1 signed, -1
+      // unsigned; HI = the dividend. Hardware-defined garbage games
+      // occasionally rely on.
+      this.mdLoLo = signed ? (a < 0 ? 1 : -1) : -1;
+      this.mdLoHi = this.mdLoLo >> 31;
+      this.mdHiLo = a | 0;
+      this.mdHiHi = this.mdHiLo >> 31;
+      return;
+    }
+    let q: number, r: number;
+    if (signed) {
+      if (a === -0x80000000 && b === -1) { q = -0x80000000; r = 0; }
+      else { q = (a / b) | 0; r = (a % b) | 0; }
+    } else {
+      q = Math.floor((a >>> 0) / (b >>> 0)) | 0;
+      r = ((a >>> 0) % (b >>> 0)) | 0;
+    }
+    this.mdLoLo = q;
+    this.mdLoHi = q >> 31;
+    this.mdHiLo = r;
+    this.mdHiHi = r >> 31;
+  }
+
+  private dmult(rs: number, rt: number, signed: boolean): void {
+    // 64x64→128: cold path, BigInt is fine and exact.
+    const a = this.big64(rs, signed);
+    const b = this.big64(rt, signed);
+    let p = a * b;
+    if (p < 0n) p += 1n << 128n;
+    const loB = p & 0xffffffffffffffffn;
+    const hiB = (p >> 64n) & 0xffffffffffffffffn;
+    this.mdLoLo = Number(loB & 0xffffffffn) | 0;
+    this.mdLoHi = Number(loB >> 32n) | 0;
+    this.mdHiLo = Number(hiB & 0xffffffffn) | 0;
+    this.mdHiHi = Number(hiB >> 32n) | 0;
+  }
+
+  private ddiv(rs: number, rt: number, signed: boolean): void {
+    const a = this.big64(rs, signed);
+    const b = this.big64(rt, signed);
+    let q: bigint, r: bigint;
+    if (b === 0n) {
+      q = signed ? (a < 0n ? 1n : -1n) : -1n;
+      r = a;
+    } else if (signed && a === -(1n << 63n) && b === -1n) {
+      q = a; r = 0n;
+    } else {
+      q = a / b; r = a % b;
+    }
+    const qm = q & 0xffffffffffffffffn;
+    const rm = r & 0xffffffffffffffffn;
+    this.mdLoLo = Number(qm & 0xffffffffn) | 0;
+    this.mdLoHi = Number(qm >> 32n) | 0;
+    this.mdHiLo = Number(rm & 0xffffffffn) | 0;
+    this.mdHiHi = Number(rm >> 32n) | 0;
+  }
+
+  private big64(r: number, signed: boolean): bigint {
+    const u = (BigInt(this.hi[r] >>> 0) << 32n) | BigInt(this.lo[r] >>> 0);
+    if (!signed) return u;
+    return u >= 1n << 63n ? u - (1n << 64n) : u;
+  }
+
+  // ---- 64-bit shifts ---------------------------------------------------------
+
+  private dshift(rd: number, rt: number, amount: number, kind: "sll" | "srl" | "sra"): void {
+    const l = this.lo[rt], h = this.hi[rt];
+    let nl: number, nh: number;
+    const n = amount & 63;
+    if (kind === "sll") {
+      if (n === 0) { nl = l; nh = h; }
+      else if (n < 32) { nl = l << n; nh = (h << n) | (l >>> (32 - n)); }
+      else { nl = 0; nh = l << (n - 32); }
+    } else if (kind === "srl") {
+      if (n === 0) { nl = l; nh = h; }
+      else if (n < 32) { nl = (l >>> n) | (h << (32 - n)); nh = h >>> n; }
+      else { nl = h >>> (n - 32); nh = 0; }
+    } else {
+      if (n === 0) { nl = l; nh = h; }
+      else if (n < 32) { nl = (l >>> n) | (h << (32 - n)); nh = h >> n; }
+      else { nl = h >> (n - 32); nh = h >> 31; }
+    }
+    this.set64(rd, nl | 0, nh | 0);
+  }
+
+  // ---- unaligned load/store (LWL/LWR family) ---------------------------------
+
+  private lwSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
+    const a = (this.lo[rs] + imm) >>> 0;
+    const word = this.bus.read32(this.translate((a & ~3) >>> 0, false, faultPc));
+    const shift = (a & 3) << 3; // 0/8/16/24
+    const old = this.lo[rt];
+    let v: number;
+    if (left) {
+      // LWL merges the word's left part into the register's left side.
+      // shift=0 → whole word ((1<<0)-1 masks nothing kept).
+      v = ((word << shift) | (old & ((1 << shift) - 1))) | 0;
+    } else {
+      // LWR: right part; s=0 (addr&3 == 3) → whole word, since
+      // ~(0xffffffff>>>0) is 0.
+      const s = 24 - shift;
+      v = ((old & ~(0xffffffff >>> s)) | (word >>> s)) | 0;
+    }
+    this.set32(rt, v);
+  }
+
+  private swSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
+    const a = (this.lo[rs] + imm) >>> 0;
+    const paddr = this.translate(a & ~3, true, faultPc);
+    const word = this.bus.read32(paddr);
+    const shift = (a & 3) << 3;
+    const reg = this.lo[rt] >>> 0;
+    let v: number;
+    if (left) {
+      if (shift === 0) v = reg;
+      else v = ((word & ~((0xffffffff >>> shift) >>> 0)) | (reg >>> shift)) >>> 0;
+    } else {
+      const s = 24 - shift;
+      if (s === 0) v = reg;
+      else v = ((word & ((1 << s) - 1)) | ((reg << s) >>> 0)) >>> 0;
+    }
+    this.bus.write32(paddr, v >>> 0);
+  }
+
+  private ldSide(op: number, rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
+    // LDL/LDR: same idea over 8 bytes; built byte-wise (cold path —
+    // compilers emit these for memcpy, so correctness > speed here).
+    void op;
+    const a = (this.lo[rs] + imm) >>> 0;
+    const base = a & ~7;
+    const off = a & 7;
+    const bytes = new Array<number>(8);
+    for (let i = 0; i < 8; i++) bytes[i] = this.bus.read8(this.translate(base + i, false, faultPc));
+    let l = this.lo[rt], h = this.hi[rt];
+    const cur = [
+      (h >>> 24) & 0xff, (h >>> 16) & 0xff, (h >>> 8) & 0xff, h & 0xff,
+      (l >>> 24) & 0xff, (l >>> 16) & 0xff, (l >>> 8) & 0xff, l & 0xff,
+    ];
+    if (left) {
+      for (let i = 0; i + off < 8; i++) cur[i] = bytes[i + off];
+    } else {
+      for (let i = 0; i <= off; i++) cur[7 - i] = bytes[off - i];
+    }
+    h = ((cur[0] << 24) | (cur[1] << 16) | (cur[2] << 8) | cur[3]) | 0;
+    l = ((cur[4] << 24) | (cur[5] << 16) | (cur[6] << 8) | cur[7]) | 0;
+    this.set64(rt, l, h);
+  }
+
+  private sdSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
+    const a = (this.lo[rs] + imm) >>> 0;
+    const base = a & ~7;
+    const off = a & 7;
+    const l = this.lo[rt], h = this.hi[rt];
+    const reg = [
+      (h >>> 24) & 0xff, (h >>> 16) & 0xff, (h >>> 8) & 0xff, h & 0xff,
+      (l >>> 24) & 0xff, (l >>> 16) & 0xff, (l >>> 8) & 0xff, l & 0xff,
+    ];
+    if (left) {
+      for (let i = 0; i + off < 8; i++) this.bus.write8(this.translate(base + off + i, true, faultPc), reg[i]);
+    } else {
+      for (let i = 0; i <= off; i++) this.bus.write8(this.translate(base + off - i, true, faultPc), reg[7 - i]);
+    }
+  }
+
+  // ---- COP0 dispatch -----------------------------------------------------------
+
+  private cop0Op(op: number, rs: number, rt: number, rd: number, faultPc: number): void {
+    switch (rs) {
+      case 0x00: this.set32(rt, this.mfc0(rd) | 0); return; // MFC0
+      case 0x01: this.set64(rt, this.mfc0(rd) | 0, 0); return; // DMFC0 (32-bit regs)
+      case 0x04: this.mtc0(rd, this.lo[rt]); return; // MTC0
+      case 0x05: this.mtc0(rd, this.lo[rt]); return; // DMTC0
+      default:
+        switch (op & 0x3f) {
+          case 0x01: this.tlbRead(); return; // TLBR
+          case 0x02: this.tlbWrite(this.cop0[C0_INDEX] & 31); return; // TLBWI
+          case 0x06: this.tlbWrite(this.mfc0(C0_RANDOM)); return; // TLBWR
+          case 0x08: { // TLBP
+            const i = this.tlbProbe();
+            this.cop0[C0_INDEX] = i >= 0 ? i : 0x80000000;
+            return;
+          }
+          case 0x18: { // ERET
+            const sr = this.cop0[C0_STATUS];
+            if (sr & SR_ERL) {
+              this.pc = this.cop0[C0_ERROREPC] >>> 0;
+              this.cop0[C0_STATUS] = (sr & ~SR_ERL) >>> 0;
+            } else {
+              this.pc = this.cop0[C0_EPC] >>> 0;
+              this.cop0[C0_STATUS] = (sr & ~SR_EXL) >>> 0;
+            }
+            this.nextPc = (this.pc + 4) >>> 0;
+            this.llBit = false;
+            return;
+          }
+          default: this.exception(EXC_RI, faultPc); return;
+        }
+    }
+  }
+
+  private tlbRead(): void {
+    const e = this.tlb[this.cop0[C0_INDEX] & 31];
+    this.cop0[C0_PAGEMASK] = e.pageMask >>> 0;
+    this.cop0[C0_ENTRYHI] = e.entryHi >>> 0;
+    const g = e.global ? 1 : 0;
+    this.cop0[C0_ENTRYLO0] = ((e.entryLo0 & ~1) | g) >>> 0;
+    this.cop0[C0_ENTRYLO1] = ((e.entryLo1 & ~1) | g) >>> 0;
+  }
+
+  // ---- savestates ------------------------------------------------------------
+
+  saveState(w: StateWriter): void {
+    for (let i = 0; i < 32; i++) {
+      w.u32(this.lo[i] >>> 0);
+      w.u32(this.hi[i] >>> 0);
+    }
+    w.u32(this.mdHiLo >>> 0);
+    w.u32(this.mdHiHi >>> 0);
+    w.u32(this.mdLoLo >>> 0);
+    w.u32(this.mdLoHi >>> 0);
+    w.u32(this.pc);
+    w.u32(this.nextPc);
+    w.bool(this.inDelaySlot);
+    w.bool(this.branchNext);
+    w.bool(this.llBit);
+    for (let i = 0; i < 32; i++) w.u32(this.cop0[i]);
+    for (const e of this.tlb) {
+      w.u32(e.pageMask);
+      w.u32(e.entryHi);
+      w.u32(e.entryLo0);
+      w.u32(e.entryLo1);
+      w.bool(e.global);
+    }
+    w.f64(this.cycles);
+    w.f64(this.timerCycle === Infinity ? -1 : this.timerCycle);
+    w.bytes(this.cop1.regsBytes());
+    w.u32(this.cop1.fcr31);
+    w.bool(this.cop1.fr);
+  }
+
+  loadState(r: StateReader): void {
+    for (let i = 0; i < 32; i++) {
+      this.lo[i] = r.u32() | 0;
+      this.hi[i] = r.u32() | 0;
+    }
+    this.mdHiLo = r.u32() | 0;
+    this.mdHiHi = r.u32() | 0;
+    this.mdLoLo = r.u32() | 0;
+    this.mdLoHi = r.u32() | 0;
+    this.pc = r.u32();
+    this.nextPc = r.u32();
+    this.inDelaySlot = r.bool();
+    this.branchNext = r.bool();
+    this.llBit = r.bool();
+    for (let i = 0; i < 32; i++) this.cop0[i] = r.u32();
+    for (const e of this.tlb) {
+      e.pageMask = r.u32();
+      e.entryHi = r.u32();
+      e.entryLo0 = r.u32();
+      e.entryLo1 = r.u32();
+      e.global = r.bool();
+    }
+    this.cycles = r.f64();
+    const t = r.f64();
+    this.timerCycle = t < 0 ? Infinity : t;
+    r.bytes(this.cop1.regsBytes());
+    this.cop1.fcr31 = r.u32();
+    this.cop1.fr = r.bool();
+  }
+}

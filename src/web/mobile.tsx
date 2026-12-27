@@ -72,8 +72,15 @@ function useController(): string {
   return id;
 }
 
+/** Must be called from a tap. Does nothing where pages can't go full
+ *  screen (iPhone: Add to Home Screen is the way there). */
 async function goFullscreen(): Promise<void> {
-  await document.documentElement.requestFullscreen();
+  if (!document.fullscreenEnabled || document.fullscreenElement) return;
+  try {
+    await document.documentElement.requestFullscreen();
+  } catch {
+    return; // refused: carry on with the address bar
+  }
   // Not in TypeScript's DOM lib; Android only.
   const o = screen.orientation as ScreenOrientation & {
     lock?: (o: string) => Promise<void>;
@@ -82,6 +89,20 @@ async function goFullscreen(): Promise<void> {
 }
 
 const PANEL_KEY = "tsnes-phone-panel";
+/** "off" once the player leaves full screen with the menu button; until
+ *  then Continue and Resume enter it. */
+const FULLSCREEN_KEY = "tsnes-phone-fullscreen";
+
+function autoFullscreen(): void {
+  if (localStorage.getItem(FULLSCREEN_KEY) !== "off") void goFullscreen();
+}
+
+function toggleFullscreen(): void {
+  const leaving = !!document.fullscreenElement;
+  localStorage.setItem(FULLSCREEN_KEY, leaving ? "off" : "on");
+  if (leaving) void document.exitFullscreen();
+  else void goFullscreen();
+}
 
 export function MobileUI(props: {
   canvasRef: RefObject<HTMLCanvasElement>;
@@ -100,9 +121,16 @@ export function MobileUI(props: {
   const [slot, setSlot] = useState(1);
   const [panel, setPanel] = useState(localStorage.getItem(PANEL_KEY) !== "off");
   const [last, setLast] = useState<string | null>(null);
+  const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const controller = useController();
   const playing = !!host?.machine;
   useWakeLock(playing && host?.state === "running");
+
+  useEffect(() => {
+    const update = () => setFullscreen(!!document.fullscreenElement);
+    document.addEventListener("fullscreenchange", update);
+    return () => document.removeEventListener("fullscreenchange", update);
+  }, []);
 
   useEffect(() => {
     if (!host) return;
@@ -182,7 +210,10 @@ export function MobileUI(props: {
               {last && (
                 <button
                   class="phone-btn phone-primary"
-                  onClick={() => void host?.continueSession()}
+                  onClick={() => {
+                    void host?.continueSession();
+                    autoFullscreen();
+                  }}
                 >
                   Continue {last.replace(/\.\w+$/, "")}
                 </button>
@@ -208,7 +239,13 @@ export function MobileUI(props: {
         {playing && menu && (
           <div class="phone-sheet">
             <div class="phone-row">
-              <button class="phone-btn phone-primary" onClick={closeMenu}>
+              <button
+                class="phone-btn phone-primary"
+                onClick={() => {
+                  closeMenu();
+                  autoFullscreen();
+                }}
+              >
                 Resume
               </button>
               <button
@@ -219,12 +256,8 @@ export function MobileUI(props: {
               </button>
               {document.fullscreenEnabled && (
                 <button
-                  class="phone-btn"
-                  onClick={() =>
-                    void (document.fullscreenElement
-                      ? document.exitFullscreen()
-                      : goFullscreen())
-                  }
+                  class={`phone-btn ${fullscreen ? "btn-active" : ""}`}
+                  onClick={toggleFullscreen}
                 >
                   Full screen
                 </button>

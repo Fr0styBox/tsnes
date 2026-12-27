@@ -94,8 +94,9 @@ the side panel. It's meant for a phone clipped to a Bluetooth controller,
 so there are no on-screen game buttons.
 
 1. Pair the controller in the phone's Bluetooth settings.
-2. Open the site. For full screen, use Share → Add to Home Screen on an
-   iPhone, or Full screen in the menu on Android.
+2. Open the site. On Android, Continue and Resume go full screen (turn
+   that off with Full screen in the menu). On an iPhone, use Share → Add
+   to Home Screen.
 3. Open a ROM, and pick `alttp-tracker` under Side panel in the menu.
 
 The screen stays awake while a game runs, and Continue picks up where you

@@ -109,15 +109,14 @@ export class SnesApu implements BusSpc700 {
     }
 
     // Timers 0/1 tick at 8 kHz (÷128), timer 2 at 64 kHz (÷16).
-    this.timerDivider++;
-    const t2 = this.timerDivider % 16 === 0;
-    const t01 = this.timerDivider % 128 === 0;
-    if (t01) {
-      this.clockTimer(0);
-      this.clockTimer(1);
+    this.timerDivider = (this.timerDivider + 1) & 127;
+    if ((this.timerDivider & 15) === 0) {
+      if (this.timerDivider === 0) {
+        this.clockTimer(0);
+        this.clockTimer(1);
+      }
+      this.clockTimer(2);
     }
-    if (t2) this.clockTimer(2);
-    if (this.timerDivider >= 128) this.timerDivider = 0;
   }
 
   private clockTimer(i: number): void {

@@ -112,7 +112,19 @@ export class SBus implements Bus65816 {
   /** Called at the start of every scanline / vblank (PPU hooks, S4). */
   onScanline: (line: number) => void = () => {};
 
-  constructor(private cart: SnesCart) {}
+  /** hPos before which tick() has nothing to do but count. 0 means
+   *  "unknown": the next tick re-examines everything. */
+  private nextEvent = 0;
+
+  /** LoROM with a power-of-two image (nearly every cart): address mask
+   *  for the direct ROM path in read(). -1 = use the general decoder. */
+  private readonly loromMask: number;
+
+  constructor(private cart: SnesCart) {
+    const size = cart.rom.length;
+    this.loromMask =
+      cart.mapping === "lorom" && (size & (size - 1)) === 0 ? size - 1 : -1;
+  }
 
   attachCpu(cpu: W65816): void {
     this.cpu = cpu;
@@ -125,7 +137,12 @@ export class SBus implements Bus65816 {
   tick(masters: number): void {
     this.hPos += masters;
     this.master += masters;
+    // This runs several times per instruction, while a line only has a
+    // handful of events in its 1364 clocks.
+    if (this.hPos >= this.nextEvent) this.runEvents();
+  }
 
+  private runEvents(): void {
     // Per-line positional events (order matters: refresh < hdma < eol).
     if (!this.refreshDone && this.hPos >= REFRESH_AT) {
       this.refreshDone = true;
@@ -177,6 +194,18 @@ export class SBus implements Bus65816 {
         this.cpu.irqLine = true;
       }
     }
+
+    // When is the next one? (Timer register writes reset this to 0.)
+    let next = MASTERS_PER_LINE;
+    if (!this.hdmaDone) next = HDMA_AT;
+    if (!this.refreshDone) next = REFRESH_AT;
+    if (
+      !this.irqHDone &&
+      (this.irqMode === 1 || (this.irqMode === 3 && this.vLine === this.vtime))
+    ) {
+      next = Math.min(next, (this.htime + 1) * 4);
+    }
+    this.nextEvent = next;
   }
 
   // ==========================================================================
@@ -184,6 +213,25 @@ export class SBus implements Bus65816 {
   // ==========================================================================
 
   read(addr: number): number {
+    // Straight to the two places nearly every access goes; the results
+    // are those of speed() + dispatchRead() below.
+    const bank = (addr >> 16) & 0xff;
+    const off = addr & 0xffff;
+    if (bank === 0x7e || bank === 0x7f) {
+      this.tick(8);
+      return (this.mdr = this.wram[((bank & 1) << 16) | off]);
+    }
+    if (off >= 0x8000) {
+      if (this.loromMask >= 0) {
+        this.tick(bank >= 0x80 && this.fastRom ? 6 : 8);
+        const v = this.cart.rom[(((bank & 0x7f) << 15) | (off & 0x7fff)) & this.loromMask];
+        return (this.mdr = this.cheats ? this.cheats.filterRead(addr, v) : v);
+      }
+    } else if (off < 0x2000 && (bank & 0x40) === 0) {
+      this.tick(8);
+      return (this.mdr = this.wram[off]);
+    }
+
     this.tick(this.speed(addr));
     const v = this.dispatchRead(addr);
     if (v >= 0) this.mdr = v;
@@ -458,6 +506,7 @@ export class SBus implements Bus65816 {
         const wasEnabled = this.nmiEnable;
         this.nmiEnable = (v & 0x80) !== 0;
         this.irqMode = (v >> 4) & 3;
+        this.nextEvent = 0;
         this.autoJoyEnable = (v & 0x01) !== 0;
         // Enabling NMI while the flag is up fires immediately (games
         // enable it mid-vblank and expect the NMI right away).
@@ -489,10 +538,10 @@ export class SBus implements Bus65816 {
           this.rdMpy = this.dividend % v;
         }
         break;
-      case 0x4207: this.htime = (this.htime & 0x100) | v; break;
-      case 0x4208: this.htime = (this.htime & 0x0ff) | ((v & 1) << 8); break;
-      case 0x4209: this.vtime = (this.vtime & 0x100) | v; break;
-      case 0x420a: this.vtime = (this.vtime & 0x0ff) | ((v & 1) << 8); break;
+      case 0x4207: this.htime = (this.htime & 0x100) | v; this.nextEvent = 0; break;
+      case 0x4208: this.htime = (this.htime & 0x0ff) | ((v & 1) << 8); this.nextEvent = 0; break;
+      case 0x4209: this.vtime = (this.vtime & 0x100) | v; this.nextEvent = 0; break;
+      case 0x420a: this.vtime = (this.vtime & 0x0ff) | ((v & 1) << 8); this.nextEvent = 0; break;
       case 0x420b: this.runGpDma(v); break;
       case 0x420c: this.hdmaEnable = v; break;
       case 0x420d: this.fastRom = (v & 1) !== 0; break;
@@ -749,6 +798,7 @@ export class SBus implements Bus65816 {
     this.refreshDone = r.bool();
     this.hdmaDone = r.bool();
     this.irqHDone = r.bool();
+    this.nextEvent = 0;
     if (this.cart.sramSize > 0) r.bytes(this.cart.sram);
   }
 }

@@ -104,14 +104,15 @@ export class SDsp {
    * 0x1000 play the source at 32 kHz. Decoding more per trigger
    * transposes everything sharp (8 samples = a full octave up).
    */
-  private decodeBrrGroup(v: Voice): void {
+  private decodeBrrGroup(v: Voice, vIdx: number): void {
     const header = this.ram[v.brrAddr];
     const shift = header >> 4;
     const filter = (header >> 2) & 3;
 
     for (let i = 0; i < 2; i++) {
       const byte = this.ram[(v.brrAddr + v.brrOffset) & 0xffff];
-      for (const nib of [byte >> 4, byte & 0x0f]) {
+      for (let half = 4; half >= 0; half -= 4) { // high nibble first
+        const nib = (byte >> half) & 0x0f;
         let s = nib < 8 ? nib : nib - 16;
         s = shift <= 12 ? (s << shift) >> 1 : (s >> 3) << 12;
 
@@ -134,7 +135,6 @@ export class SDsp {
     if (v.brrOffset >= 9) {
       // Block finished: end/loop handling.
       if (header & 1) {
-        const vIdx = this.voices.indexOf(v);
         this.regs[R.ENDX] |= 1 << vIdx;
         if (header & 2) {
           v.brrAddr = this.sampleEntry(this.regs[(vIdx << 4) | R.SRCN], true);
@@ -260,12 +260,12 @@ export class SDsp {
       } else {
         const g = (v.interp >> 4) & 0xff;
         const pos = v.bufPos + (v.interp >> 12); // oldest + integer offset
-        const at = (k: number) => v.buf[(pos + k) % 12];
+        const buf = v.buf;
         smp =
-          ((GAUSS[255 - g] * at(0)) >> 11) +
-          ((GAUSS[511 - g] * at(1)) >> 11) +
-          ((GAUSS[256 + g] * at(2)) >> 11) +
-          ((GAUSS[g] * at(3)) >> 11);
+          ((GAUSS[255 - g] * buf[pos % 12]) >> 11) +
+          ((GAUSS[511 - g] * buf[(pos + 1) % 12]) >> 11) +
+          ((GAUSS[256 + g] * buf[(pos + 2) % 12]) >> 11) +
+          ((GAUSS[g] * buf[(pos + 3) % 12]) >> 11);
         smp = (Math.max(-32768, Math.min(32767, smp)) << 17) >> 17;
       }
 
@@ -290,7 +290,7 @@ export class SDsp {
       while (v.interp >= 0x4000) {
         // Consumed 4 samples' worth: decode the next BRR group of 4.
         v.interp -= 0x4000;
-        this.decodeBrrGroup(v);
+        this.decodeBrrGroup(v, i);
       }
     }
 

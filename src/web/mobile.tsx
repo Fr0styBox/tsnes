@@ -300,6 +300,7 @@ export function MobileUI(props: {
               </button>
               <span class="text-ink-dim self-center">
                 {controller ? "Controller connected" : "No controller"} · {host.fps} fps
+                · {host.frameMs.toFixed(1)} ms/frame
               </span>
             </div>
             {props.error && <div class="text-accent">{props.error}</div>}

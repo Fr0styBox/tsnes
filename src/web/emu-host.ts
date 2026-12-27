@@ -87,6 +87,11 @@ export class EmuHost {
   private frameCounter = 0;
   private fpsWindowStart = 0;
   fps = 0;
+  /** Average time spent emulating one frame, in ms. Full speed needs
+   *  this comfortably under 16.6; if fps is low while this is too, the
+   *  bottleneck is elsewhere. */
+  frameMs = 0;
+  private workMs = 0;
 
   private drainBuf = new Float32Array(16384);
 
@@ -472,8 +477,15 @@ export class EmuHost {
     this.rafId = requestAnimationFrame(this.loop);
     // Gamepads are polled, not evented — refresh once per display tick.
     this.input.pollGamepads();
-    if (!this.machine || this.state !== "running") return;
+    if (!this.machine || this.state !== "running") {
+      // Paused time must not dilute the next reading.
+      this.fpsWindowStart = timeMs;
+      this.frameCounter = 0;
+      this.workMs = 0;
+      return;
+    }
 
+    const workStart = performance.now();
     let ran = 0;
     if (this.audio.running && this.speed === 1) {
       // Audio-paced with hysteresis: 1 frame per tick inside the band,
@@ -501,6 +513,7 @@ export class EmuHost {
         ran++;
       }
     }
+    this.workMs += performance.now() - workStart;
     if (ran > 0) this.present();
 
     // FPS meter (emulated frames per wall second).
@@ -508,7 +521,9 @@ export class EmuHost {
       this.fps = Math.round(
         (this.frameCounter * 1000) / (timeMs - this.fpsWindowStart),
       );
+      this.frameMs = this.frameCounter ? this.workMs / this.frameCounter : 0;
       this.frameCounter = 0;
+      this.workMs = 0;
       this.fpsWindowStart = timeMs;
       this.onChange();
     }

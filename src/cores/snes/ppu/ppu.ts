@@ -47,6 +47,13 @@ const OBJ_SIZES: readonly (readonly [number, number])[] = [
   [16, 64], [32, 64], [16, 32], [16, 32],
 ];
 
+/** Brightness 0-15 × 5-bit channel → 8-bit output. 0 is fully black on
+ *  hardware; 15 is unattenuated. */
+const LEVELS = new Uint8Array(16 * 32);
+for (let b = 0; b < 16; b++) {
+  for (let c = 0; c < 32; c++) LEVELS[b * 32 + c] = Math.round(c * 8.225 * (b / 15));
+}
+
 export class SPpu {
   readonly vram = new Uint16Array(0x8000); // 32K words
   readonly oam = new Uint8Array(544);
@@ -420,20 +427,7 @@ export class SPpu {
     this.colorWin.set(this.buildWindow(5));
 
     // Color math + brightness → RGBA out.
-    const bright = this.brightness;
-    for (let x = 0; x < W; x++) {
-      const color = this.colorMath(x);
-      this.framebuffer[fbBase + x] = this.bgr15ToAbgr(color, bright);
-    }
-  }
-
-  private bgr15ToAbgr(c: number, bright: number): number {
-    // Brightness 0 is fully black on hardware; 15 is unattenuated.
-    const scale = bright / 15;
-    const r = Math.round((c & 0x1f) * 8.225 * scale);
-    const g = Math.round(((c >> 5) & 0x1f) * 8.225 * scale);
-    const b = Math.round(((c >> 10) & 0x1f) * 8.225 * scale);
-    return 0xff000000 | (b << 16) | (g << 8) | r;
+    this.outputLine(fbBase);
   }
 
   // ---- windows --------------------------------------------------------------
@@ -512,7 +506,7 @@ export class SPpu {
       return 13; // in front of OBJ3's 12
     }
     if (this.bgMode <= 1) {
-      return [8, 7, 2, 1][bg] + (tilePrio ? 3 : 0);
+      return (bg < 2 ? 8 - bg : 4 - bg) + (tilePrio ? 3 : 0);
     }
     return (bg === 0 ? 5 : 2) + (tilePrio ? 6 : 0);
   }
@@ -540,94 +534,86 @@ export class SPpu {
     const voff = this.vofs[bg];
     const vpix = effY + voff;
 
-    for (let x = 0; x < W; x++) {
+    // Everything about a tile (map entry, palette, priority, bitplane
+    // rows) is constant across its 8 pixels, so work a tile at a time,
+    // as the hardware's fetch unit does.
+    const vram = this.vram;
+    const cgram = this.cgram;
+    const { mainColor, mainPrio, mainLayer, subColor, subPrio, subLayer } = this;
+    const wordsPerTile = bpp * 4;
+    // Mode 0 gives each BG its own 32-color palette region.
+    const palBase = this.bgMode === 0 ? bg * 32 : 0;
+    const prioLow = this.bgPriority(bg, false);
+    const prioHigh = this.bgPriority(bg, true);
+
+    const tileShift = tile16 ? 4 : 3;
+    const ty = vpix >> tileShift;
+    // Tilemap screen selection (32x32 quadrants).
+    let rowBase = scBase + ((ty & 31) << 5);
+    if ((ty >> 5) & 1) rowBase += scSize === 2 ? 0x400 : scSize === 3 ? 0x800 : 0;
+    const rightScreen = scSize & 1 ? 0x400 : 0;
+    const tileY = vpix & (tileSize - 1);
+
+    // x is where the current 8-pixel column starts; the first one hangs
+    // off the left edge by the fine scroll.
+    for (let x = -(hoff & 7); x < W; x += 8) {
       const hpix = x + hoff;
-      let tx = (hpix / tileSize) | 0;
-      let ty = (vpix / tileSize) | 0;
-
-      // Tilemap screen selection (32x32 quadrants).
-      let mapAddr = scBase;
-      const sx = (tx >> 5) & 1;
-      const sy = (ty >> 5) & 1;
-      if (scSize === 1) mapAddr += sx * 0x400;
-      else if (scSize === 2) mapAddr += sy * 0x400;
-      else if (scSize === 3) mapAddr += sx * 0x400 + sy * 0x800;
-      const entry = this.vram[(mapAddr + ((ty & 31) << 5) + (tx & 31)) & 0x7fff];
-
-      const tilePrio = (entry & 0x2000) !== 0;
-      const pal = (entry >> 10) & 7;
+      const tx = hpix >> tileShift;
+      const entry =
+        vram[(rowBase + ((tx >> 5) & 1 ? rightScreen : 0) + (tx & 31)) & 0x7fff];
       const hflip = (entry & 0x4000) !== 0;
-      const vflip = (entry & 0x8000) !== 0;
+      let py = (entry & 0x8000) !== 0 ? tileSize - 1 - tileY : tileY;
       let charNum = entry & 0x3ff;
-
-      let px = hpix % tileSize;
-      let py = vpix % tileSize;
-      if (hflip) px = tileSize - 1 - px;
-      if (vflip) py = tileSize - 1 - py;
       if (tile16) {
-        if (px >= 8) { charNum += 1; px -= 8; }
+        if (((hpix & 8) !== 0) !== hflip) charNum += 1;
         if (py >= 8) { charNum += 16; py -= 8; }
         charNum &= 0x3ff;
       }
 
-      const colorIdx = this.fetchBgPixel(chrBase, charNum, bpp, px, py);
-      if (colorIdx === 0) continue;
+      // Bitplanes come in pairs, one pair per word.
+      const at = chrBase + charNum * wordsPerTile + py;
+      const row0 = vram[at & 0x7fff];
+      const row1 = bpp >= 4 ? vram[(at + 8) & 0x7fff] : 0;
+      const row2 = bpp === 8 ? vram[(at + 16) & 0x7fff] : 0;
+      const row3 = bpp === 8 ? vram[(at + 24) & 0x7fff] : 0;
+      if ((row0 | row1 | row2 | row3) === 0) continue; // fully transparent
 
-      // Palette index → CGRAM. Mode 0 gives each BG its own 32-color
-      // region; direct color (mode 3/4 bit) skipped in v1.
-      let cgIndex: number;
-      if (bpp === 2) {
-        cgIndex = (this.bgMode === 0 ? bg * 32 : 0) + pal * 4 + colorIdx;
-      } else if (bpp === 4) {
-        cgIndex = pal * 16 + colorIdx;
-      } else {
-        cgIndex = colorIdx;
-      }
-      const color = this.cgram[cgIndex & 0xff];
-      const prio = this.bgPriority(bg, tilePrio);
+      const pal = (entry >> 10) & 7;
+      const cgBase = bpp === 2 ? palBase + pal * 4 : bpp === 4 ? pal * 16 : 0;
+      const prio = (entry & 0x2000) !== 0 ? prioHigh : prioLow;
 
-      if (onMain && !(maskMain && win[x]) && prio > this.mainPrio[x]) {
-        this.mainColor[x] = color;
-        this.mainPrio[x] = prio;
-        this.mainLayer[x] = bg;
-      }
-      if (onSub && !(maskSub && win[x]) && prio > this.subPrio[x]) {
-        this.subColor[x] = color;
-        this.subPrio[x] = prio;
-        this.subLayer[x] = bg;
+      const from = x < 0 ? -x : 0;
+      const to = x > W - 8 ? W - x : 8;
+      for (let i = from; i < to; i++) {
+        const shift = hflip ? i : 7 - i;
+        const pair0 = row0 >> shift;
+        let colorIdx = (pair0 & 1) | ((pair0 >> 7) & 2);
+        if (bpp >= 4) {
+          const pair1 = row1 >> shift;
+          colorIdx |= ((pair1 & 1) << 2) | ((pair1 >> 5) & 8);
+          if (bpp === 8) {
+            const pair2 = row2 >> shift;
+            const pair3 = row3 >> shift;
+            colorIdx |=
+              ((pair2 & 1) << 4) | ((pair2 >> 3) & 0x20) |
+              ((pair3 & 1) << 6) | ((pair3 >> 1) & 0x80);
+          }
+        }
+        if (colorIdx === 0) continue;
+
+        const px = x + i;
+        if (onMain && prio > mainPrio[px] && !(maskMain && win[px])) {
+          mainColor[px] = cgram[(cgBase + colorIdx) & 0xff];
+          mainPrio[px] = prio;
+          mainLayer[px] = bg;
+        }
+        if (onSub && prio > subPrio[px] && !(maskSub && win[px])) {
+          subColor[px] = cgram[(cgBase + colorIdx) & 0xff];
+          subPrio[px] = prio;
+          subLayer[px] = bg;
+        }
       }
     }
-  }
-
-  private fetchBgPixel(
-    chrBase: number,
-    charNum: number,
-    bpp: number,
-    px: number,
-    py: number,
-  ): number {
-    const wordsPerTile = bpp * 4;
-    const tileAddr = (chrBase + charNum * wordsPerTile) & 0x7fff;
-    const shift = 7 - px;
-    let color = 0;
-    // Planes come in pairs per word row.
-    const row0 = this.vram[(tileAddr + py) & 0x7fff];
-    color |= (row0 >> shift) & 1;
-    color |= ((row0 >> (8 + shift)) & 1) << 1;
-    if (bpp >= 4) {
-      const row1 = this.vram[(tileAddr + 8 + py) & 0x7fff];
-      color |= ((row1 >> shift) & 1) << 2;
-      color |= ((row1 >> (8 + shift)) & 1) << 3;
-    }
-    if (bpp === 8) {
-      const row2 = this.vram[(tileAddr + 16 + py) & 0x7fff];
-      const row3 = this.vram[(tileAddr + 24 + py) & 0x7fff];
-      color |= ((row2 >> shift) & 1) << 4;
-      color |= ((row2 >> (8 + shift)) & 1) << 5;
-      color |= ((row3 >> shift) & 1) << 6;
-      color |= ((row3 >> (8 + shift)) & 1) << 7;
-    }
-    return color;
   }
 
   // ---- mode 7 ----------------------------------------------------------------------
@@ -732,29 +718,32 @@ export class SPpu {
       const tileBase =
         nameBase + ((attr & 1) !== 0 ? nameSelect << 12 : 0);
 
-      for (let px = 0; px < size; px++) {
-        const x = xPos + px;
-        if (x < 0 || x >= W) continue;
-        if (this.objPrio[x] >= 0) continue; // first sprite wins per pixel
+      const tileRow = (((tile >> 4) + (py >> 3)) & 0x0f) << 4;
+      for (let col = 0; col < size; col += 8) {
+        const left = xPos + col;
+        if (left <= -8 || left >= W) continue;
+        const tileX = (tile + ((hflip ? size - 8 - col : col) >> 3)) & 0x0f;
+        const charAddr = tileBase + (tileRow | tileX) * 16 + (py & 7);
+        const row0 = this.vram[charAddr & 0x7fff];
+        const row1 = this.vram[(charAddr + 8) & 0x7fff];
+        if ((row0 | row1) === 0) continue;
 
-        const ex = hflip ? size - 1 - px : px;
-        const tileX = (tile + (ex >> 3)) & 0x0f;
-        const tileY = ((tile >> 4) + (py >> 3)) & 0x0f;
-        const charAddr = (tileBase + ((tileY << 4) | tileX) * 16) & 0x7fff;
+        for (let i = 0; i < 8; i++) {
+          const x = left + i;
+          if (x < 0 || x >= W) continue;
+          if (this.objPrio[x] >= 0) continue; // first sprite wins per pixel
+          const shift = hflip ? i : 7 - i;
+          const color =
+            ((row0 >> shift) & 1) |
+            (((row0 >> (8 + shift)) & 1) << 1) |
+            (((row1 >> shift) & 1) << 2) |
+            (((row1 >> (8 + shift)) & 1) << 3);
+          if (color === 0) continue;
 
-        const shift = 7 - (ex & 7);
-        const row0 = this.vram[(charAddr + (py & 7)) & 0x7fff];
-        const row1 = this.vram[(charAddr + 8 + (py & 7)) & 0x7fff];
-        const color =
-          ((row0 >> shift) & 1) |
-          (((row0 >> (8 + shift)) & 1) << 1) |
-          (((row1 >> shift) & 1) << 2) |
-          (((row1 >> (8 + shift)) & 1) << 3);
-        if (color === 0) continue;
-
-        this.objColor[x] = this.cgram[128 + pal * 16 + color];
-        this.objPrio[x] = prio;
-        this.objPal[x] = pal;
+          this.objColor[x] = this.cgram[128 + pal * 16 + color];
+          this.objPrio[x] = prio;
+          this.objPal[x] = pal;
+        }
       }
     }
 
@@ -784,58 +773,75 @@ export class SPpu {
 
   // ---- color math ------------------------------------------------------------------------
 
-  private colorMath(x: number): number {
+  /** Resolve main/sub/window into final colors for one line. */
+  private outputLine(fbBase: number): void {
+    const fb = this.framebuffer;
+    const { mainColor, mainLayer, subColor, subLayer, objPal, colorWin } = this;
+    // One brightness row: 5-bit channel → attenuated 8-bit.
+    const level = LEVELS.subarray(this.brightness * 32, this.brightness * 32 + 32);
+
     // CGWSEL $2130 bits 4-7 gate everything on the COLOR WINDOW. Note the
     // two fields' value orderings run in opposite directions (the classic
     // trap — ALTTP's spotlight wipe pinned the polarity empirically: it
     // plays with $2130=$82, so force-black value 2 must mean "inside"):
     //   bits 7-6 force main black: 0=never 1=outside 2=inside 3=always
     //   bits 5-4 math enable:      0=always 1=inside 2=outside 3=never
-    const win = this.colorWin[x];
-    const fb = (this.cgwsel >> 6) & 3;
-    const forceBlack =
-      fb === 3 || (fb === 2 && win !== 0) || (fb === 1 && win === 0);
-    // Force-black replaces the main pixel BEFORE math, so an enabled math
-    // layer still adds the sub screen onto black (the spotlight/fade path:
-    // black outside the circle, cross-dissolves still work).
-    const main = forceBlack ? 0 : this.mainColor[x];
-    const me = (this.cgwsel >> 4) & 3;
-    const mathAllowed =
-      me === 0 || (me === 1 && win !== 0) || (me === 2 && win === 0);
-    if (!mathAllowed) return main;
+    // Reduced here to a yes/no for each side of the window.
+    const black = (this.cgwsel >> 6) & 3;
+    const blackIn = black >= 2;
+    const blackOut = (black & 1) !== 0;
+    const math = (this.cgwsel >> 4) & 3;
+    const mathIn = math <= 1;
+    const mathOut = (math & 1) === 0;
 
-    const layer = this.mainLayer[x];
-    // Which layers participate ($2131 bits; bit5 = backdrop).
-    const enableBit =
-      layer === 5 ? 0x20 : layer === 4 ? 0x10 : 1 << layer;
-    if ((this.cgadsub & enableBit) === 0) return main;
-    // Sprites with palettes 0-3 never participate.
-    if (layer === 4 && this.objPal[x] < 4) return main;
-
+    // Which layers participate ($2131 bits; bit 5 = backdrop, which is
+    // also our layer number for it).
+    const layers = this.cgadsub & 0x3f;
+    const subtract = (this.cgadsub & 0x80) !== 0;
+    const half = (this.cgadsub & 0x40) !== 0;
     // "Add subscreen" vs fixed color:
     const useSub = (this.cgwsel & 0x02) !== 0;
-    const operand =
-      useSub && this.subLayer[x] !== 5 ? this.subColor[x] : this.fixedColor;
-    const halve =
-      (this.cgadsub & 0x40) !== 0 && !(useSub && this.subLayer[x] === 5);
+    const fixed = this.fixedColor;
 
-    let r = main & 0x1f;
-    let g = (main >> 5) & 0x1f;
-    let b = (main >> 10) & 0x1f;
-    const or = operand & 0x1f;
-    const og = (operand >> 5) & 0x1f;
-    const ob = (operand >> 10) & 0x1f;
+    for (let x = 0; x < W; x++) {
+      const inside = colorWin[x] !== 0;
+      // Force-black replaces the main pixel BEFORE math, so an enabled math
+      // layer still adds the sub screen onto black (the spotlight/fade path:
+      // black outside the circle, cross-dissolves still work).
+      const c = (inside ? blackIn : blackOut) ? 0 : mainColor[x];
+      let r = c & 0x1f;
+      let g = (c >> 5) & 0x1f;
+      let b = (c >> 10) & 0x1f;
 
-    if ((this.cgadsub & 0x80) !== 0) {
-      r -= or; g -= og; b -= ob;
-      if (halve) { r >>= 1; g >>= 1; b >>= 1; }
-      r = Math.max(0, r); g = Math.max(0, g); b = Math.max(0, b);
-    } else {
-      r += or; g += og; b += ob;
-      if (halve) { r >>= 1; g >>= 1; b >>= 1; }
-      r = Math.min(31, r); g = Math.min(31, g); b = Math.min(31, b);
+      const layer = mainLayer[x];
+      if (
+        ((layers >> layer) & 1) !== 0 &&
+        (inside ? mathIn : mathOut) &&
+        // Sprites with palettes 0-3 never participate.
+        !(layer === 4 && objPal[x] < 4)
+      ) {
+        // An empty sub pixel falls back to the fixed color, never halved.
+        const subEmpty = subLayer[x] === 5;
+        const operand = useSub && !subEmpty ? subColor[x] : fixed;
+        const shift = half && !(useSub && subEmpty) ? 1 : 0;
+        const or = operand & 0x1f;
+        const og = (operand >> 5) & 0x1f;
+        const ob = (operand >> 10) & 0x1f;
+        if (subtract) {
+          r = r > or ? (r - or) >> shift : 0;
+          g = g > og ? (g - og) >> shift : 0;
+          b = b > ob ? (b - ob) >> shift : 0;
+        } else {
+          r = (r + or) >> shift;
+          g = (g + og) >> shift;
+          b = (b + ob) >> shift;
+          if (r > 31) r = 31;
+          if (g > 31) g = 31;
+          if (b > 31) b = 31;
+        }
+      }
+      fb[fbBase + x] = 0xff000000 | (level[b] << 16) | (level[g] << 8) | level[r];
     }
-    return r | (g << 5) | (b << 10);
   }
 
   // ==========================================================================

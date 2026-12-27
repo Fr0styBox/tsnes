@@ -145,6 +145,16 @@ export function MobileUI(props: {
   const active = plugins?.plugins.find((p) => p.enabled);
   const showPanel = playing && panel && !!active;
 
+  // The panel opens under the finger that just tapped Continue. Ignore
+  // touches for a moment, or a double tap marks an item in the tracker.
+  const [panelReady, setPanelReady] = useState(false);
+  useEffect(() => {
+    setPanelReady(false);
+    if (!showPanel) return;
+    const timer = setTimeout(() => setPanelReady(true), 800);
+    return () => clearTimeout(timer);
+  }, [showPanel]);
+
   const setPanelOn = (on: boolean) => {
     localStorage.setItem(PANEL_KEY, on ? "on" : "off");
     setPanel(on);
@@ -342,7 +352,11 @@ export function MobileUI(props: {
       </div>
 
       {/* Always mounted: PluginManager owns the DOM inside. */}
-      <div class="phone-panel" ref={props.columnRef} />
+      <div
+        class="phone-panel"
+        style={{ pointerEvents: panelReady ? "auto" : "none" }}
+        ref={props.columnRef}
+      />
     </div>
   );
 }

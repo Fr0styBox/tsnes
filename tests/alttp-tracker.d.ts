@@ -15,6 +15,7 @@ declare module "*/alttp-tracker.js" {
     ganonCrystals: number;
     mapReveals: boolean;
     swordless: boolean;
+    keysanity: boolean;
     spots: Record<string, Array<[room: number, mask: number, item?: number]>>;
   }
   export interface AlttpUser {
@@ -51,7 +52,9 @@ declare module "*/alttp-tracker.js" {
   }>;
   export const DUNGEONS: Array<Dungeon & { prize: number }>;
   export const PRIZELESS: Dungeon[];
+  export const KEYS: Array<{ id: string; label: string; name: string; slot: number; small: number; big: number }>;
   export const GRID: string[][];
+  export const KEY_GRID: Array<Array<string | null>>;
   export const NO_ROM: AlttpRom;
   export const LEVEL: { NONE: 0; INSPECT: 1; BREAK: 2; OK: 3 };
   export const LOCATIONS: Array<{

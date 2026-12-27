@@ -200,6 +200,29 @@ export const PRIZELESS = [
 ];
 const ALL_DUNGEONS = [...DUNGEONS, ...PRIZELESS];
 
+/**
+ * Keys, for seeds that shuffle them out of their dungeons.
+ *   slot  index of its counter at $7EF4E0: small keys *found*, which
+ *         unlike the on-hand count at $7EF37C doesn't drop on use
+ *   small how many small keys the item pool holds for it
+ *   big   its big key's bit at $7EF366 (0: has none)
+ */
+export const KEYS = [
+  { id: "hc", label: "HC", name: "Hyrule Castle", slot: 1, small: 1, big: 0 },
+  { id: "ct", label: "CT", name: "Castle Tower", slot: 4, small: 2, big: 0 },
+  { id: "ep", label: "EP", name: "Eastern Palace", slot: 2, small: 0, big: 0x2000 },
+  { id: "dp", label: "DP", name: "Desert Palace", slot: 3, small: 1, big: 0x1000 },
+  { id: "th", label: "TH", name: "Tower of Hera", slot: 10, small: 1, big: 0x0020 },
+  { id: "pd", label: "PD", name: "Palace of Darkness", slot: 6, small: 6, big: 0x0200 },
+  { id: "sp", label: "SP", name: "Swamp Palace", slot: 5, small: 1, big: 0x0400 },
+  { id: "sw", label: "SW", name: "Skull Woods", slot: 8, small: 3, big: 0x0080 },
+  { id: "tt", label: "TT", name: "Thieves' Town", slot: 11, small: 1, big: 0x0010 },
+  { id: "ip", label: "IP", name: "Ice Palace", slot: 9, small: 2, big: 0x0040 },
+  { id: "mm", label: "MM", name: "Misery Mire", slot: 7, small: 3, big: 0x0100 },
+  { id: "tr", label: "TR", name: "Turtle Rock", slot: 12, small: 4, big: 0x0008 },
+  { id: "gt", label: "GT", name: "Ganon's Tower", slot: 13, small: 4, big: 0x0004 },
+];
+
 /** Rows exactly as in the pack's layouts/items.json. */
 export const GRID = [
   ["bow", "boomerangs", "hookshot", "bombs", "powder", "mushroom", "ep"],
@@ -208,6 +231,15 @@ export const GRID = [
   ["bottle", "somaria", "byrna", "cape", "mirror", "gomode", "aga1"],
   ["gloves", "boots", "flippers", "halfmagic", "sword", "shield", "mail"],
   ["pd", "sp", "sw", "tt", "ip", "mm", "tr"],
+];
+/** The same for its keysanity variant, where each dungeon gets a row of
+ *  its own (prize, small keys, big key) beside this grid. */
+export const KEY_GRID = [
+  [...GRID[0].slice(0, 6), "gt_crystals"],
+  [...GRID[1].slice(0, 6), "ganon_crystals"],
+  [...GRID[2].slice(0, 6), null],
+  GRID[3],
+  GRID[4],
 ];
 
 // ===========================================================================
@@ -231,7 +263,7 @@ const isDungeonItem = (id) =>
 /** Before a ROM loads, or for one that isn't a randomizer seed. */
 export const NO_ROM = {
   valid: false, prizes: {}, medallions: [null, null], gtCrystals: 7, ganonCrystals: 7,
-  mapReveals: false, swordless: false, spots: {},
+  mapReveals: false, swordless: false, keysanity: false, spots: {},
 };
 
 /**
@@ -296,6 +328,9 @@ export function decodeRom(read) {
     ganonCrystals: need(rom(0x1801a8) === 3 || rom(0x1801a8) === 4, rom(0x1801a6)),
     mapReveals: (rom(0x18003b) & 1) !== 0,
     swordless: (rom(0x180041) & 1) !== 0,
+    // Which dungeon items the seed lets out of their dungeon: bit 0 small
+    // keys, 3 big keys. With generic keys the small ones belong to none.
+    keysanity: (rom(0x18016a) & (rom(0x180172) === 1 ? 8 : 9)) !== 0,
   };
 }
 
@@ -315,7 +350,7 @@ const ICONS = {
   lamp: 0x6f719, hammer: 0x6f729, shovel: 0x6f739, flute: 0x6f741, net: 0x6f759,
   book: 0x6f769, bottle: 0x6f781, somaria: 0x6f7c1, byrna: 0x6f7d1, cape: 0x6f7e1,
   mirror: 0x6f7f9, glove: 0x6f811, mitts: 0x6f819, boots: 0x6f829, flippers: 0x6f839,
-  pearl: 0x6f849, sword1: 0x6f861, sword2: 0x6f869, sword3: 0x6f871, sword4: 0x6f879,
+  pearl: 0x6f849, bigkey: 0x6f8d1, sword1: 0x6f861, sword2: 0x6f869, sword3: 0x6f871, sword4: 0x6f879,
   shield1: 0x6f889, shield2: 0x6f891, shield3: 0x6f899,
   mail1: 0x6f8a1, mail2: 0x6f8a9, mail3: 0x6f8b1,
   redpendant: 0x6f8f9, bluependant: 0x6f909, greenpendant: 0x6f919,
@@ -390,12 +425,14 @@ export function decodeArt(read) {
     }
     art[name] = { size: 16, px };
   }
-  // Crystals in the menu are half a tile either side of the seam between
-  // tiles $144 and $145; blue is HUD palette 3, red palette 1.
-  for (const [name, palette] of [["crystal", 3], ["redcrystal", 1]]) {
+  // Pictures one tile big, as [name, tile, HUD palette, x offset]. The
+  // menu's crystals straddle the seam between tiles $144 and $145.
+  for (const [name, tile, palette, shift] of [
+    ["crystal", 0x144, 3, 4], ["redcrystal", 0x144, 1, 4], ["smallkey", 0x10, 2, 0],
+  ]) {
     const px = new Uint8ClampedArray(8 * 8 * 4);
     for (let i = 0; i < 64; i++) {
-      const x = (i & 7) + 4, row = (0x144 + (x >> 3)) * 16 + (i >> 3) * 2, bit = 7 - (x & 7);
+      const x = (i & 7) + shift, row = (tile + (x >> 3)) * 16 + (i >> 3) * 2, bit = 7 - (x & 7);
       const c = ((hud[row] >> bit) & 1) | (((hud[row + 1] >> bit) & 1) << 1);
       const color = word(0xdd660 + (palette * 4 + c) * 2);
       if (c && color) px.set([...bgr(color), 255], i * 4);
@@ -718,6 +755,12 @@ export function compute(save, rom, user) {
     put(`${d.id}:kind`, p && (got || !rom.mapReveals || maps & d.bit) ? p.kind : -1);
   }
 
+  const bigKeys = b(0x366) | (b(0x367) << 8);
+  for (const k of KEYS) {
+    put(`${k.id}:keys`, Math.min(b(0x4e0 + k.slot), k.small));
+    put(`${k.id}:bigkey`, bigKeys & k.big ? 1 : 0);
+  }
+
   // The codes rules can ask for.
   const has = { ...val, advanced: user.advanced ? 1 : 0 };
   has.bow = val.bow === 1 || val.bow === 2 ? 1 : 0; // silvers alone don't shoot
@@ -798,12 +841,38 @@ const CSS = `
 .zt-icon{position:relative;width:36px;height:36px;cursor:pointer;display:flex;
   align-items:center;justify-content:center;text-align:center;font-size:9px;line-height:1;overflow:hidden}
 .zt-icon img{position:absolute;inset:0;width:100%;height:100%;image-rendering:pixelated;pointer-events:none}
+.zt-icon.mine::after{content:"";position:absolute;left:1px;bottom:1px;width:6px;height:6px;
+  border-radius:50%;background:#ffc94d;box-shadow:0 0 2px 1px #000}
 .zt-icon.low img{inset:auto 0 0 auto;width:76%;height:76%}
 .zt-icon .big{font-size:17px;font-weight:700}
 .zt-icon em{position:absolute;left:0;top:0;font:700 10px/1 system-ui,sans-serif;
   text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
 .zt-icon.dim>:first-child{filter:saturate(0) brightness(.5)}
 .zt-icon b{position:absolute;right:1px;bottom:0;font-size:15px;text-shadow:0 0 2px #000,0 0 2px #000,0 0 3px #000}
+.zt-dungeons{display:none}
+.keysanity .zt-side{display:none}
+.keysanity .zt-body{display:grid;grid-template-columns:1fr auto;align-items:start}
+.keysanity .zt-items{padding:5px 2px 5px 5px}
+.keysanity .zt-grid{flex:1;gap:6px 2px}
+.keysanity .zt-grid .zt-icon{width:auto;height:auto;aspect-ratio:1}
+.keysanity .zt-opts{grid-area:2/1;padding:0 4px 6px 8px}
+.keysanity .zt-note{grid-area:3/1}
+/* One row per dungeon; the first holds the two without prize or big key. */
+.keysanity .zt-dungeons{--k:20px;display:grid;grid-template-columns:auto auto;gap:3px 2px;
+  grid-area:1/2/span 3;padding:5px 5px 5px 2px}
+.zt-key{display:flex;align-items:center;gap:2px;font:600 11px/1 system-ui,sans-serif}
+.zt-key:nth-child(n+3){grid-column:span 2}
+.zt-key>span{width:20px}
+.zt-key .zt-icon{width:var(--k);height:var(--k)}
+.zt-key .zt-icon.small{width:36px}
+.zt-key .small img{inset:calc(50% - 8px) auto auto 0;width:16px;height:16px}
+.zt-key .small b{right:auto;left:15px;bottom:calc(50% - 6px);font-size:12px;line-height:1}
+.zt-key em{display:none}
+.zt-key .low img{inset:0;width:100%;height:100%} /* no label to make room for */
+.keysanity .zt-grid em{left:auto;right:0;font-size:9px}
+.keysanity:not(.compact) .zt-grid .big{font-size:11px}
+.keysanity:not(.compact) .zt-grid em{font-size:8px}
+.zt-key .zt-icon .big{font-size:11px}
 .zt-opts{display:flex;gap:10px;align-items:center;padding:0 8px 6px;color:#bbb}
 .zt-opts label{flex:1;display:flex;gap:5px;align-items:center;cursor:pointer}
 .zt-note{padding:0 8px 6px;color:#ffc94d}
@@ -847,6 +916,21 @@ const CSS = `
 .compact .zt-side{flex:1;gap:2px}
 .compact .zt-items .zt-icon{width:auto;height:auto;aspect-ratio:1}
 .compact .zt-opts{padding:2px 8px}
+.compact.keysanity .zt-grid{gap:4px 2px}
+.compact.keysanity .zt-dungeons{--k:min(28px,(100cqh - 34px - 8px)/12 - 2px);gap:2px;padding:4px 4px 4px 0}
+.compact .zt-key .zt-icon.small{width:42px}
+.compact .zt-key .small b{left:17px;font-size:13px}
+@container (max-width:359px){ /* too narrow side by side: dungeons go below */
+  .compact.keysanity .zt-body{grid-template-columns:1fr}
+  .compact.keysanity .zt-items{width:100%;box-sizing:border-box;padding:3px 4px}
+  .compact.keysanity .zt-grid{gap:2px}
+  .compact.keysanity .zt-grid .zt-icon{aspect-ratio:auto;height:30px}
+  .compact.keysanity .zt-grid img{object-fit:contain}
+  .compact.keysanity .zt-dungeons{--k:24px;grid-area:2/1;grid-template-columns:1fr 1fr;gap:1px 6px;padding:0 6px}
+  .compact .zt-key:nth-child(n){grid-column:auto}
+  .compact.keysanity .zt-opts{grid-area:3/1}
+  .compact.keysanity .zt-note{grid-area:4/1}
+}
 .compact .zt-pins:empty{display:none}
 .zt-opts button{all:unset;padding:5px 8px;background:#3e4b57;border-radius:3px;color:#fff}
 .compact .zt-map{width:min(100cqw,100cqh - 34px);margin:auto;touch-action:manipulation}
@@ -976,15 +1060,37 @@ export default {
         () => this.step(id, 1, 0, it?.max ?? 1),
         () => (side ? this.step(side[0], 1, side[1], side[2]) : this.step(id, -1, 0, it.max)));
       this.tiles.set(id, tile);
-      grid.append(tile.el);
     }
-    const side = div("zt-side");
     for (const id of ["gt_crystals", "ganon_crystals"]) {
       const tile = this.icon();
       this.onClick(tile.el, () => this.step(id, -1, 0, 7), () => this.step(id, 1, 0, 7));
       this.tiles.set(id, tile);
-      side.append(tile.el);
     }
+    for (const k of KEYS) {
+      for (const [key, max] of [[`${k.id}:keys`, k.small], [`${k.id}:bigkey`, k.big ? 1 : 0]]) {
+        if (!max) continue;
+        const tile = this.icon();
+        this.onClick(tile.el, () => this.step(key, 1, 0, max), () => this.step(key, -1, 0, max));
+        this.tiles.set(key, tile);
+      }
+    }
+    // Which tile goes where; update() switches when the seed calls for it.
+    const side = div("zt-side"), dungeons = div("zt-dungeons");
+    const at = (id) => this.tiles.get(id)?.el ?? div("zt-icon"); // or a gap
+    this.arrange = (keysanity) => {
+      this.keysanity = keysanity;
+      this.root.classList.toggle("keysanity", keysanity);
+      grid.replaceChildren(...(keysanity ? KEY_GRID : GRID).flat().map(at));
+      side.replaceChildren(...(keysanity ? [] : ["gt_crystals", "ganon_crystals"].map(at)));
+      dungeons.replaceChildren(...(keysanity ? KEYS : []).map((k) => {
+        const small = at(`${k.id}:keys`);
+        small.classList.add("small");
+        const row = div("zt-key", el("span", { title: k.name }, k.label));
+        // Castle and tower have only small keys.
+        row.append(...(k.big ? [at(k.id), small, at(`${k.id}:bigkey`)] : [small]));
+        return row;
+      }));
+    };
 
     this.advancedBox = el("input", { type: "checkbox", checked: true });
     this.advancedBox.onchange = () => {
@@ -1005,7 +1111,7 @@ export default {
     const opts = div("zt-opts", label);
     if (compact) opts.append(reset); // the header it normally sits in is hidden
     const items = group("Items",
-      div("", div("zt-items", grid, side), opts, this.note),
+      div("zt-body", div("zt-items", grid, side), dungeons, opts, this.note),
       ...(compact ? [] : [reset, this.popButton]));
 
     // Maps
@@ -1122,13 +1228,14 @@ export default {
     let key = "", shown;
     return {
       el: node,
-      set: ({ img, dim, low, tag, badge, title, text }) => {
+      set: ({ img, dim, low, tag, badge, title, text, mine }) => {
         const pic = this.art[img];
-        const k = [img, dim, tag, badge, title, text].join("|");
+        const k = [img, dim, tag, badge, title, text, mine].join("|");
         if (k === key && pic === shown) return;
         key = k;
         shown = pic;
-        node.title = title ?? "";
+        node.title = (title ?? "") + (mine ? " (set by you)" : "");
+        node.classList.toggle("mine", !!mine);
         node.classList.toggle("dim", !!dim);
         node.classList.toggle("low", !!low);
         node.replaceChildren(pic
@@ -1187,20 +1294,36 @@ export default {
 
   update() {
     const m = (this.model = compute(this.save, this.rom, this.user));
+    if (this.keysanity !== this.rom.keysanity) this.arrange(this.rom.keysanity);
     // Cleared places unpin themselves.
     this.user.pins = this.user.pins.filter((n) =>
       m.locations.some((l) => l.name === n && l.status !== "cleared"));
 
     const done = (name) => m.locations.find((l) => l.name === name).status === "cleared";
+    // Dot whatever a click has changed, so it can't pass for tracking.
+    const mine = (...keys) => keys.some((k) => m.val[k] !== m.auto[k]);
     for (const it of ITEMS) {
       const view = it.view(m.val[it.id], m.val[`${it.id}:mark`], done, this.rom);
-      this.tiles.get(it.id).set({ ...view, title: it.name });
+      this.tiles.get(it.id).set({ ...view, title: it.name,
+        mine: mine(it.id, ...(it.medallion ? [`${it.id}:mark`] : [])) });
     }
-    for (const d of DUNGEONS) this.tiles.get(d.id).set(this.prizeView(d));
+    for (const d of DUNGEONS) {
+      this.tiles.get(d.id).set({ ...this.prizeView(d), mine: mine(d.id, `${d.id}:kind`) });
+    }
+    for (const k of KEYS) {
+      const small = `${k.id}:keys`, big = `${k.id}:bigkey`;
+      const n = m.val[small];
+      this.tiles.get(small)?.set({ img: "smallkey", dim: !n, badge: `${n}/${k.small}`, text: "key",
+        title: `${k.name}: small keys found`, mine: mine(small) });
+      this.tiles.get(big)?.set({ img: "bigkey", dim: !m.val[big], text: "BK",
+        title: `${k.name}: big key`, mine: mine(big) });
+    }
     this.tiles.get("gt_crystals").set({
-      img: "crystal", tag: "GT", low: true, badge: m.val.gt_crystals, title: "Crystals to enter Ganon's Tower", text: "GT" });
+      img: "crystal", tag: "GT", low: true, badge: m.val.gt_crystals, title: "Crystals to enter Ganon's Tower", text: "GT",
+      mine: mine("gt_crystals") });
     this.tiles.get("ganon_crystals").set({
-      img: "crystal", tag: "Ganon", low: true, badge: m.val.ganon_crystals, title: "Crystals to hurt Ganon", text: "Ganon" });
+      img: "crystal", tag: "Ganon", low: true, badge: m.val.ganon_crystals, title: "Crystals to hurt Ganon", text: "Ganon",
+      mine: mine("ganon_crystals") });
 
     for (const sq of this.squares) {
       sq.el.className = `zt-sq ${sq.big ? "big " : ""}${m.locations[sq.i].status}`;

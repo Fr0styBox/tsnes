@@ -16,6 +16,8 @@ import {
   freshUser,
   GRID,
   ITEMS,
+  KEY_GRID,
+  KEYS,
   LEVEL,
   LOCATIONS,
   moduleInGame,
@@ -96,6 +98,20 @@ describe("ALTTP tracker: items", () => {
 });
 
 describe("ALTTP tracker: dungeons", () => {
+  it("the keysanity layout still shows every item and dungeon", () => {
+    const shown = [...KEY_GRID.flat(), ...KEYS.map((k) => k.id)];
+    for (const id of [...GRID.flat(), "gt_crystals", "ganon_crystals"]) {
+      expect(shown.filter((x) => x === id), id).toHaveLength(1);
+    }
+  });
+
+  it("counts keys per dungeon", () => {
+    const m = run({ 0x4e6: 5, 0x382: 1, 0x4e1: 1, 0x4e0: 1, 0x367: 0x02 | 0x20, 0x366: 0x04 });
+    // Found, not on hand ($7EF382): using one doesn't lower it.
+    expect(m.val).toMatchObject({ "pd:keys": 5, "hc:keys": 1, "tr:keys": 0 });
+    expect(m.val).toMatchObject({ "pd:bigkey": 1, "ep:bigkey": 1, "gt:bigkey": 1, "dp:bigkey": 0 });
+  });
+
   it("blue and red pendants both count towards the pedestal", () => {
     const m = run({ 0x374: 0x03 });
     expect(m.val).toMatchObject({ dp: 1, th: 1, "dp:kind": 2, "th:kind": 4 });

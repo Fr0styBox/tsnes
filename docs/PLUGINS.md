@@ -166,15 +166,24 @@ randomizer normally keeps them, the tiles fall back to text.
 | item | next stage | previous stage |
 | medallion | have / don't have | mark it for MM, TR or both |
 | dungeon | prize won / not | change which prize it holds |
+| small key / big key | one more / have it | one fewer / don't |
 | map square | pin it | clear it / back to automatic |
 | chest in a pinned card | one fewer left | one more left |
 
 In the phone UI, hold for a right click. Tapping near a square opens its
 card, which has the chests plus Pin and Clear buttons.
 
+When the ROM says small or big keys are shuffled out of their dungeons,
+the Items panel switches to EmoTracker's keysanity layout: a smaller item
+grid beside one row per dungeon with its prize, small keys and big key.
+Keys show how many of each dungeon's small keys you have *found*, so
+using one doesn't lower the count. Square colors don't take keys into
+account: in a keysanity seed a green dungeon can still be locked.
+
 Square colors: green available, yellow possible but out of logic, orange
 partly available, blue visible only, red out of reach. An item you click
-stays that way until the game itself changes it. **Pop out** moves the
+stays that way until the game itself changes it, and has a yellow dot
+meanwhile; **Reset clicks** goes back to pure auto-tracking. **Pop out** moves the
 tracker to its own window.
 
 It doesn't spoil the seed: medallion requirements appear once you've

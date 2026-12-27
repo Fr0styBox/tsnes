@@ -154,7 +154,8 @@ attempts in `state.save()`/`state.load()` and read the outcome from RAM.
 [alttp-tracker.js](../public/plugins/alttp-tracker.js) auto-tracks the
 standard A Link to the Past randomizer (not inverted, entrance or door
 shuffle), modelled on EmoSaru's official EmoTracker pack: same item
-grid, map squares, colors and logic rules.
+grid, map squares, colors and overworld logic. Dungeon logic is the
+randomizer's own, chest by chest.
 
 All of its pictures (item icons, prizes, chests, both world maps) are
 decoded from the ROM when it loads (`decodeArt`), so the tracker ships
@@ -177,8 +178,15 @@ When the ROM says small or big keys are shuffled out of their dungeons,
 the Items panel switches to EmoTracker's keysanity layout: a smaller item
 grid beside one row per dungeon with its prize, small keys and big key.
 Keys show how many of each dungeon's small keys you have *found*, so
-using one doesn't lower the count. Square colors don't take keys into
-account: in a keysanity seed a green dungeon can still be locked.
+using one doesn't lower the count. In these seeds a locked door counts
+as open only once you hold its key.
+
+A dungeon's square is orange when some of its closed chests are in logic
+and some aren't; its card says how many ("3 of 6 in logic", counting
+every chest and boss drop). Where keys stay in their dungeon, a chest is
+in logic only if you could reach it wherever the seed put them: with no
+lamp, Eastern Palace's big chest isn't, as its key may be past the dark
+room.
 
 Square colors: green available, yellow possible but out of logic, orange
 partly available, blue visible only, red out of reach. An item you click

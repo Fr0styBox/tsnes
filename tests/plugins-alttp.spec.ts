@@ -170,7 +170,7 @@ describe("ALTTP tracker: logic", () => {
     const m = run();
     const status = (n: string) => at(m, n).status;
     expect(status("Link's House")).toBe("ok");
-    expect(status("Eastern Palace")).toBe("break"); // dark without the lamp
+    expect(status("Eastern Palace")).toBe("partial"); // dark without the lamp
     expect(status("Library")).toBe("inspect");
     expect(status("Sahasrahla's Hut")).toBe("partial"); // chests yes, the man no
     expect(status("Pyramid Ledge")).toBe("none");
@@ -197,10 +197,48 @@ describe("ALTTP tracker: logic", () => {
     expect(mire({ 0x347: 1, 0x348: 1, 0x349: 1 })).toBe("ok"); // any will do
   });
 
+  /** "3 of 6" and the boss, for a dungeon. */
+  const inside = (name: string, bytes: Record<number, number>, rom = ROM) => {
+    const [d, boss] = at(run(bytes, {}, rom), name).sections;
+    return { chests: `${d!.inLogic} of ${d!.closed}`, boss: boss?.level };
+  };
+
+  it("Eastern Palace only wants the lamp for what's past the dark room", () => {
+    // Without it: map, compass and cannonball chests. Not the big chest:
+    // its key may be the one in the dark.
+    expect(inside("Eastern Palace", { 0x359: 1 }).chests).toBe("3 of 6");
+    expect(inside("Eastern Palace", { 0x34a: 1 }).chests).toBe("5 of 6");
+    expect(inside("Eastern Palace", { 0x34a: 1, 0x340: 2 })).toEqual({ chests: "6 of 6", boss: LEVEL.OK });
+    // Big key in hand, still no lamp.
+    expect(inside("Eastern Palace", { 0x367: 0x20 }).chests).toBe("4 of 6");
+    // Those three opened: what's left really is out of logic.
+    const open = { [0xa8 * 2]: 0x10, [0xb9 * 2]: 0x10, [0xaa * 2]: 0x10 };
+    expect(at(run(open), "Eastern Palace").status).toBe("break");
+  });
+
+  it("a key could be on the torch you can't bonk", () => {
+    const desert = { 0x34e: 1, 0x359: 1 };
+    expect(inside("Desert Palace", desert).chests).toBe("1 of 6");
+    expect(inside("Desert Palace", { ...desert, 0x37f: 1, 0x4e3: 1 }).chests).toBe("3 of 6");
+    expect(inside("Desert Palace", { ...desert, 0x355: 1, 0x354: 1, 0x34a: 1 }))
+      .toEqual({ chests: "6 of 6", boss: LEVEL.OK });
+  });
+
+  it("in keysanity a locked door needs the key in hand", () => {
+    const rom = { ...ROM, keysanity: true, wildKeys: true, wildBigKeys: true };
+    const lamp = { 0x34a: 1 };
+    expect(inside("Eastern Palace", lamp, rom)).toEqual({ chests: "4 of 6", boss: LEVEL.NONE });
+    expect(inside("Eastern Palace", { ...lamp, 0x367: 0x20 }, rom).chests).toBe("5 of 6");
+    // Castle Tower's chests can hold anything now, so they get counted.
+    const tower = at(run({ ...lamp, 0x359: 2, 0x3c5: 2 }, {}, rom), "Agahnim's Tower").sections;
+    expect(tower).toMatchObject([{ inLogic: 1, closed: 2 }, { name: "Agahnim", level: LEVEL.NONE }]);
+    expect(at(run(lamp), "Agahnim's Tower").sections.map((s) => s.name)).toContain("Agahnim");
+  });
+
   it("Ganon's Tower respects the seed's crystal count", () => {
     const kit = { 0x354: 2, 0x357: 1, 0x34c: 3, 0x342: 1, 0x37a: 0x05 };
     expect(at(run(kit), "Ganon's Tower").status).toBe("none");
-    expect(at(run(kit, {}, { ...ROM, gtCrystals: 2 }), "Ganon's Tower").status).toBe("break");
+    expect(at(run(kit, {}, { ...ROM, gtCrystals: 2 }), "Ganon's Tower").status).toBe("partial");
   });
 
   it("rules only mention codes that exist", () => {

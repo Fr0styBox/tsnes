@@ -194,6 +194,8 @@ export const DUNGEONS = [
 export const PRIZELESS = [
   { id: "hc", name: "Hyrule Castle & Sanctuary", items: 6, extra: [],
     chests: [[0x11, 3], [0x12, 1], [0x32, 1], [0x71, 1], [0x72, 1], [0x80, 1]] },
+  // Nothing but its two keys, until those are shuffled out.
+  { id: "ct", name: "Castle Tower", items: 0, extra: [], chests: [[0xe0, 1], [0xd0, 1]] },
   { id: "gt", name: "Ganon's Tower", items: 20, extra: [[0x8c, 0x400, 0x180161]],
     chests: [[0x1c, 3], [0x3d, 3], [0x4d, 1], [0x7b, 4], [0x7c, 4], [0x7d, 1], [0x8b, 1],
       [0x8c, 4], [0x8d, 1], [0x9d, 4]] },
@@ -263,7 +265,8 @@ const isDungeonItem = (id) =>
 /** Before a ROM loads, or for one that isn't a randomizer seed. */
 export const NO_ROM = {
   valid: false, prizes: {}, medallions: [null, null], gtCrystals: 7, ganonCrystals: 7,
-  mapReveals: false, swordless: false, keysanity: false, spots: {},
+  mapReveals: false, swordless: false,
+  keysanity: false, wildKeys: false, wildBigKeys: false, genericKeys: false, spots: {},
 };
 
 /**
@@ -318,6 +321,11 @@ export function decodeRom(read) {
   const standard = ALL_DUNGEONS.every((d) => spots[d.id]);
   if (!standard) for (const d of ALL_DUNGEONS) spots[d.id] = dungeonSpots(d);
 
+  // Which dungeon items the seed lets out of their dungeon: bit 0 small
+  // keys, 3 big keys. Generic small keys open any dungeon's doors.
+  const wild = rom(0x18016a), genericKeys = rom(0x180172) === 1;
+  const wildKeys = (wild & 1) !== 0 && !genericKeys, wildBigKeys = (wild & 8) !== 0;
+
   const med = (v) => (v <= 2 ? ["bombos", "ether", "quake"][v] : null);
   // Older bases have no configurable crystal counts and always want 7.
   const need = (mode, v) => (mode && v <= 7 ? v : 7);
@@ -328,9 +336,7 @@ export function decodeRom(read) {
     ganonCrystals: need(rom(0x1801a8) === 3 || rom(0x1801a8) === 4, rom(0x1801a6)),
     mapReveals: (rom(0x18003b) & 1) !== 0,
     swordless: (rom(0x180041) & 1) !== 0,
-    // Which dungeon items the seed lets out of their dungeon: bit 0 small
-    // keys, 3 big keys. With generic keys the small ones belong to none.
-    keysanity: (rom(0x18016a) & (rom(0x180172) === 1 ? 8 : 9)) !== 0,
+    keysanity: wildKeys || wildBigKeys, wildKeys, wildBigKeys, genericKeys,
   };
 }
 
@@ -533,8 +539,227 @@ const EAST_DM = ["mirror,hammer", "hookshot"];
 const MM_OPEN = ["mm_medallion,medallions", "bombos,ether,quake,medallions"];
 const TR_OPEN = ["tr_medallion,medallions", "bombos,ether,quake,medallions"];
 const TURTLE = [DM, EAST_DM, ["pearl,hammer,lift2,somaria"], TR_OPEN];
-const TURTLE_ITEMS = ["[firerod],[lamp],advanced", "[firerod],[lamp],[cape]",
-  "[firerod],[lamp],[byrna]", "[firerod],[lamp],[mirrorshield]"];
+
+// ===========================================================================
+// Dungeon logic, chest by chest
+// ===========================================================================
+
+/**
+ * What each spot in a dungeon takes once you're inside, from the
+ * generator's own logic (sporchia/alttp_vt_randomizer, app/Region/
+ * Standard; Open for the castle). The EmoTracker pack only has one rule
+ * per dungeon, for clearing all of it, which calls Eastern Palace out of
+ * logic for want of a lamp that a single chest needs.
+ *
+ * Spots are "room.nth chest", "boss" or "item" (torch, Hera's cage);
+ * those not listed are free. On top of evalRules' language:
+ *   bigkey        this dungeon's big key
+ *   keys:n:w:s    n small keys, counting doors you could waste one on;
+ *                 w in keysanity, s if this very chest holds a key
+ */
+const GT_SIDES = (rest) => [`hammer,hookshot,${rest}`, `firerod,somaria,${rest}`];
+const EYE_BRIDGE = ["advanced", "[cape]", "[byrna]", "[mirrorshield]"]
+  .map((safe) => `[lamp],bigkey,keys:3,${safe}`);
+const DUNGEON_LOGIC = {
+  hc: {
+    "11.0 11.1 11.2": ["lift1", "[lamp],keys:1", "firerod,advanced,keys:1"], // secret room
+    "32.0": ["[lamp]", "firerod,advanced"], // dark cross
+    "71.0 80.0": ["keys:1"], // boomerang chest, Zelda's cell
+  },
+  ct: {
+    "d0.0": ["[lamp],keys:1"], // dark maze
+    boss: ["[lamp],curtains,sword,keys:2", "[lamp],curtains,hammer,keys:2", "[lamp],curtains,net,keys:2"],
+  },
+  ep: {
+    "a9.0": ["bigkey"],
+    "b8.0": ["[lamp]"], // big key chest, past the dark room
+    boss: ["bow,[lamp],bigkey", "bow,[firerod],advanced,bigkey"],
+  },
+  dp: {
+    "73.0": ["bigkey"],
+    "75.0 85.0": ["keys:1"],
+    item: ["boots"], // torch
+    boss: ["sword", "hammer", "firerod", "icerod", "bow", "somaria", "byrna", "[sword]"]
+      .map((w) => `lift1,firesource,bigkey,keys:1,${w}`),
+  },
+  th: {
+    "87.0": ["firesource,keys:1"], // big key chest, behind the torches
+    "27.0 27.1": ["bigkey"],
+    boss: ["sword,bigkey", "hammer,bigkey"],
+  },
+  pd: {
+    "2a.0 2b.0": ["[bow]"], // arena ledge, map chest
+    "2a.1 0a.0": ["keys:1", "bow,hammer"], // arena bridge, stalfos basement
+    "3a.0": ["keys:5:6:1"], // big key chest
+    "1a.1": ["keys:3:4"], // compass chest
+    "1a.2": ["keys:5:6:3"], // harmless hellway
+    "6a.0 6a.1": ["[lamp],keys:3:4", "firerod,advanced,keys:3:4"], // dark basement
+    "19.0 19.1": ["[lamp],keys:5:6"], // dark maze
+    "1a.0": ["[lamp],bigkey,keys:5:6"],
+    boss: ["bow,hammer,[lamp],bigkey,keys:6"],
+  },
+  sp: {
+    "37.0": ["keys:1"], // map chest
+    "34.0 35.0 46.0": ["hammer,keys:1"], // west, big key, compass
+    "36.0": ["hammer,bigkey,keys:1"],
+    "76.0 76.1 66.0": ["hammer,hookshot,keys:1"], // flooded and waterfall rooms
+    boss: ["hammer,hookshot,keys:1"],
+  },
+  sw: {
+    "58.0": ["bigkey"],
+    "59.0": ["firerod"], // bridge room
+    boss: ["firerod,curtains,keys:3"],
+  },
+  tt: {
+    "65.0": ["bigkey,keys:1"], // attic
+    "44.0": ["hammer,bigkey,keys:1:1:0"],
+    "45.0": ["bigkey"], // Blind's cell
+    boss: ["sword", "hammer", "somaria", "byrna"].map((w) => `bigkey,keys:1,${w}`),
+  },
+  ip: {
+    "5f.0": ["[hookshot]"], // spike room
+    "1f.0 3f.0": ["hammer,lift1,[hookshot]"], // big key and map chests
+    "9e.0": ["bigkey"],
+    boss: ["hammer,lift1,bigkey,somaria,keys:1", "hammer,lift1,bigkey,keys:2"],
+  },
+  mm: {
+    "c3.0": ["bigkey"],
+    "c2.0 c3.1": ["keys:1", "bigkey"], // lobby, map chest
+    "c1.0 d1.0": ["firesource,keys:3:3:2"], // compass and big key chests
+    boss: ["somaria,[lamp],bigkey"],
+  },
+  tr: {
+    "b6.0": ["keys:1"], // chain chomps
+    "b7.0 b7.1": ["firerod"], // roller room
+    "24.0 04.0": ["bigkey,keys:2"], // big chest, crystaroller room
+    "14.0": ["keys:2:4"], // big key chest
+    "d5.0 d5.1 d5.2 d5.3": EYE_BRIDGE,
+    boss: ["firerod,icerod,[lamp],bigkey,keys:4"],
+  },
+  gt: {
+    item: ["boots"], // Bob's torch
+    "7b.0 7b.1 7b.2 7b.3": ["hammer,hookshot"], // DMs room
+    "7c.0 7c.1 7c.2 7c.3": ["hammer,hookshot,keys:4:4:3"], // randomizer room
+    "7d.0": ["hammer,hookshot,keys:3:3:2"], // firesnakes
+    "8b.0": ["hammer,hookshot,keys:4:4:3", "hammer,boots,advanced,keys:4:4:3"], // map chest
+    "8d.0": ["somaria"], // tile room
+    "9d.0 9d.1 9d.2 9d.3": ["firerod,somaria,keys:4:4:3"], // compass room
+    "8c.0": GT_SIDES("bigkey,keys:3"),
+    "8c.3 1c.0 1c.1 1c.2": GT_SIDES("keys:3"), // Bob's chest, big key room
+    "3d.0 3d.1 3d.2": ["bow,firesource,bigkey,keys:3"], // mini Helmasaur, pre-Moldorm
+    "4d.0": ["bow,firesource,hookshot,bigkey,keys:4"], // Moldorm
+  },
+};
+const spotName = ([room, mask]) =>
+  mask === 0x800 ? "boss" : mask === 0x400 ? "item" : `${room.toString(16)}.${Math.log2(mask) - 4}`;
+const spotRules = (d, name) =>
+  Object.entries(DUNGEON_LOGIC[d]).find(([names]) => names.split(" ").includes(name))?.[1] ?? [];
+
+/** An inventory with everything, to ask what keys alone hold up. */
+const EVERYTHING = new Proxy({}, { get: () => 99 });
+const withKeys = (has, keys, bigkey) =>
+  new Proxy(has, { get: (h, c) => (c === "keys" ? keys : c === "bigkey" ? bigkey : h[c]) });
+
+/**
+ * Which unopened spots of a dungeon are in logic?
+ *
+ * Missing keys that are still in the dungeon can be fetched on the way,
+ * but we mustn't say where they are. So: try every way the generator
+ * could have spread them (one that lets a full inventory clear the
+ * place), walk each as far as your items go, and call in logic only what
+ * is reached in all of them. Spots with the same needs are
+ * interchangeable, which keeps the number of ways small.
+ *
+ * Returns { level: spot name → LEVEL, keys: small keys you're sure of }.
+ */
+export function solveDungeon(id, spots, has, rom, held, heldBig) {
+  const k = KEYS.find((x) => x.id === id);
+  if (rom.genericKeys) held = k.small;
+  const variant = rom.wildKeys ? 2 : 1;
+  const rulesFor = (name, which) => spotRules(id, name).map((rule) =>
+    rule.replace(/keys:[\d:]+/, (t) => {
+      const [, n, w = n, self = n] = t.split(":");
+      return `keys:${which === "self" ? self : variant === 2 ? w : n}`;
+    }));
+
+  // Group spots by what opens them: bit (small keys * 2 + big key) says
+  // whether they open with that many, for [you, everything] × [holding
+  // no key, holding one].
+  const classes = new Map();
+  for (const spot of spots) {
+    const name = spotName(spot);
+    const table = (rules, inventory) => {
+      let bits = 0;
+      for (let i = 0; i < (k.small + 1) * 2; i++) {
+        if (evalRules(rules, withKeys(inventory, i >> 1, i & 1)) === LEVEL.OK) bits |= 1 << i;
+      }
+      return bits;
+    };
+    const plain = rulesFor(name), self = rulesFor(name, "self");
+    const t = [table(plain, has), table(self, has), table(plain, EVERYTHING), table(self, EVERYTHING)];
+    const c = classes.get(t.join());
+    if (c) c.names.push(name);
+    else classes.set(t.join(), { t, names: [name], small: 0, big: 0, sure: true });
+  }
+  const all = [...classes.values()];
+  const missing = rom.wildKeys ? 0 : k.small - held;
+  const missingBig = rom.wildBigKeys || !k.big ? 0 : 1 - heldBig;
+
+  /** Collect keys until nothing new opens; returns the bit to test. */
+  const walk = (full) => {
+    for (let small = held, big = heldBig; ;) {
+      let s = held, b = heldBig;
+      for (const c of all) {
+        const keyed = c.small || c.big ? 1 : 0;
+        if ((c.t[full + keyed] >> (small * 2 + big)) & 1) {
+          s += c.small;
+          b += c.big;
+        }
+      }
+      if (s === small && b === big) return small * 2 + big;
+      small = s;
+      big = b;
+    }
+  };
+  let keys = Infinity;
+  const judge = () => {
+    if ((missing || missingBig) && walk(2) !== (held + missing) * 2 + heldBig + missingBig) return;
+    const end = walk(0);
+    keys = Math.min(keys, end >> 1);
+    for (const c of all) if (!((c.t[c.small || c.big ? 1 : 0] >> end) & 1)) c.sure = false;
+  };
+  const spread = (i, small) => {
+    if (i === all.length) {
+      if (!small) judge();
+      return;
+    }
+    const c = all[i];
+    for (c.small = Math.min(small, c.names.length - c.big); c.small >= 0; c.small--) spread(i + 1, small - c.small);
+    c.small = 0;
+  };
+  if (missingBig) {
+    for (const c of all) {
+      c.big = 1;
+      spread(0, missing);
+      c.big = 0;
+    }
+  } else spread(0, missing);
+
+  // Out of logic for want of a key: possible if it may be in here, or if
+  // you have one to spend; otherwise that door stays shut.
+  const soft = (rule) => {
+    if (!rom.wildKeys || held > 0) rule = rule.replace(/keys:\d+/, "[$&]");
+    return rom.wildBigKeys ? rule : rule.replace("bigkey", "[bigkey]");
+  };
+  const inventory = withKeys(has, held, heldBig), level = {};
+  for (const c of all) {
+    for (const name of c.names) {
+      level[name] = c.sure ? LEVEL.OK
+        : Math.min(LEVEL.BREAK, evalRules(rulesFor(name).map(soft), inventory));
+    }
+  }
+  return { level, keys: keys === Infinity ? held : keys };
+}
 
 // ===========================================================================
 // Locations
@@ -554,55 +779,37 @@ const dw = (x, y) => ["dw", x, y];
  * each section adds its own `rules`. Sections are one of
  *   flags    overworld checks, counted off by save flags
  *   dungeon  the item count of that dungeon
- *   prize    the boss: cleared with that dungeon's (or Agahnim's) tile
+ *   prize    the boss: cleared with that dungeon's (or Agahnim's) tile;
+ *            `lair` is the dungeon it's in
  * Positions are pixels on the pack's 2007×2007 maps.
  */
 const loc = (name, at, gates, ...sections) => ({ name, at, gates, sections });
 const sec = (name, flags, rules = []) => ({ name, flags, rules });
-const inside = (dungeon, rules = []) => ({ name: "Dungeon", dungeon, rules });
-const boss = (name, prize, rules = []) => ({ name, prize, rules });
+const inside = (dungeon) => ({ name: "Dungeon", dungeon, rules: [] });
+const boss = (name, prize, lair = prize) => ({ name, prize, lair, rules: [] });
 
 export const LOCATIONS = [
-  // -- Dungeons -------------------------------------------------------------
-  loc("Hyrule Castle & Sanctuary", [lw(1003, 906), lw(925, 536)], [],
-    inside("hc", ["[lamp],[lift1]", "[firerod],[lift1],advanced"])),
-  loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]],
-    boss("Agahnim", "aga1", ["[lamp],curtains,sword", "[lamp],curtains,hammer", "[lamp],curtains,net"])),
-  loc("Eastern Palace", [lw(1925, 791)], [],
-    inside("ep", ["[lamp]"]),
-    boss("Armos Knights", "ep", ["bow,[lamp]", "bow,[firerod],advanced"])),
+  // -- Dungeons (gates only: the insides are DUNGEON_LOGIC's) ----------------
+  loc("Hyrule Castle & Sanctuary", [lw(1003, 906), lw(925, 536)], [], inside("hc")),
+  loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]], inside("ct"), boss("Agahnim", "aga1", "ct")),
+  loc("Eastern Palace", [lw(1925, 791)], [], inside("ep"), boss("Armos Knights", "ep")),
   loc("Desert Palace", [lw(146, 1584)], [["book", "flute,lift2,mirror"]],
-    inside("dp", ["[boots]"]),
-    boss("Lanmolas", "dp", ["sword", "hammer", "firerod", "icerod", "bow", "somaria", "[sword]"]
-      .map((w) => `lift1,firesource,[boots],${w}`))),
+    inside("dp"), boss("Lanmolas", "dp")),
   loc("Tower of Hera", [lw(1126, 68)], [DM, ["mirror", "hookshot,hammer"]],
-    inside("th", ["[firesource]"]),
-    boss("Moldorm", "th", ["sword,[firesource]", "hammer,[firesource]"])),
-  loc("Palace of Darkness", [dw(1924, 800)], [E_DARK],
-    inside("pd", ["[bow],[lamp]"]),
-    boss("Helmasaur King", "pd", ["bow,hammer,[lamp]"])),
+    inside("th"), boss("Moldorm", "th")),
+  loc("Palace of Darkness", [dw(1924, 800)], [E_DARK], inside("pd"), boss("Helmasaur King", "pd")),
   loc("Swamp Palace", [dw(940, 1880)], [S_DARK, ["mirror,flippers"]],
-    inside("sp", ["[hammer],[hookshot]"]),
-    boss("Arrghus", "sp", ["hammer,hookshot"])),
-  loc("Skull Woods", [dw(79, 121)], [NW_DARK],
-    inside("sw"),
-    boss("Mothula", "sw", ["firerod,curtains"])),
-  loc("Thieves' Town", [dw(251, 971)], [NW_DARK],
-    inside("tt", ["[hammer]"]),
-    boss("Blind", "tt", ["sword", "hammer", "somaria", "byrna"])),
+    inside("sp"), boss("Arrghus", "sp")),
+  loc("Skull Woods", [dw(79, 121)], [NW_DARK], inside("sw"), boss("Mothula", "sw")),
+  loc("Thieves' Town", [dw(251, 971)], [NW_DARK], inside("tt"), boss("Blind", "tt")),
   loc("Ice Palace", [dw(1600, 1735)],
     [["pearl,lift2,firerod,[flippers]", "pearl,lift2,bombos,medallions,[flippers]"]],
-    inside("ip", ["[hammer],[hookshot]"]),
-    boss("Kholdstare", "ip", ["hammer,bombos,medallions", "hammer,firerod"])),
+    inside("ip"), boss("Kholdstare", "ip")),
   loc("Misery Mire", [dw(150, 1670)],
     [MIRE, MM_OPEN, ["pearl,hookshot", "pearl,boots,[hookshot]", "pearl,boots,advanced"]],
-    inside("mm", ["[firesource]"]),
-    boss("Vitreous", "mm", ["somaria,[lamp]"])),
-  loc("Turtle Rock", [dw(1890, 144)], TURTLE,
-    inside("tr", TURTLE_ITEMS),
-    boss("Trinexx", "tr", ["firerod,icerod,[lamp]"])),
-  loc("Ganon's Tower", [dw(1126, 68)], [DM, EAST_DM, ["lift2,pearl"], ["gt_open"]],
-    inside("gt", ["[hammer],[firerod],[hookshot],[boots],[somaria],[bow]"])),
+    inside("mm"), boss("Vitreous", "mm")),
+  loc("Turtle Rock", [dw(1890, 144)], TURTLE, inside("tr"), boss("Trinexx", "tr")),
+  loc("Ganon's Tower", [dw(1126, 68)], [DM, EAST_DM, ["lift2,pearl"], ["gt_open"]], inside("gt")),
 
   // -- Light World ----------------------------------------------------------
   loc("Master Sword Pedestal", [lw(83, 101)], [],
@@ -670,7 +877,7 @@ export const LOCATIONS = [
     sec("Lower", chests(0xef, 0, 5)), sec("Upper", chests(0xff, 0, 2))),
   loc("Floating Island", [lw(1627, 40), dw(1627, 40)], [DM, EAST_DM],
     sec("Island", screen(0x05), ["pearl,lift2,mirror", "{}"])),
-  loc("Mimic Cave", [lw(1694, 190), dw(1693, 205)], [...TURTLE, TURTLE_ITEMS, ["mirror"]],
+  loc("Mimic Cave", [lw(1694, 190), dw(1693, 205)], [...TURTLE, ["mirror"], ["[tr_keys:2]"]],
     sec("Cave", chests(0x10c, 0, 1))),
 
   // -- Dark World -----------------------------------------------------------
@@ -725,6 +932,8 @@ function effective(user, key, auto) {
   const o = user.tiles[key];
   return o && o.auto === auto ? o.v : auto;
 }
+
+const solved = new Map(); // dungeon id → its last { inputs, result }
 
 /**
  * The whole tracker state from a save snapshot. `save` is a byte array of
@@ -781,6 +990,25 @@ export function compute(save, rom, user) {
   has.greenpendant = won(3);
   has.gt_open = has.crystal >= val.gt_crystals ? 1 : 0;
 
+  const dungeons = {};
+  for (const d of ALL_DUNGEONS) {
+    const all = dungeonSpots(d);
+    if (d.id === "ct") all.push([0, 0x800]); // Agahnim, who drops nothing
+    const closed = all.filter(([r, m]) => {
+      const [off, bit] = room(r, m);
+      return !(b(off) & bit) || (m === 0x800 && !val[d.id === "ct" ? "aga1" : d.id]);
+    });
+    // The save changes all the time (hearts, rupees); this rarely does.
+    const inputs = [closed.map(spotName), Object.values(has), val[`${d.id}:keys`], val[`${d.id}:bigkey`],
+      rom.wildKeys, rom.wildBigKeys, rom.genericKeys].join("|");
+    if (solved.get(d.id)?.inputs !== inputs) {
+      solved.set(d.id, { inputs,
+        result: solveDungeon(d.id, closed, has, rom, val[`${d.id}:keys`], val[`${d.id}:bigkey`]) });
+    }
+    dungeons[d.id] = solved.get(d.id).result;
+  }
+  has.tr_keys = dungeons.tr.keys;
+
   const locations = LOCATIONS.map((l) => {
     const gate = Math.min(LEVEL.OK, ...l.gates.map((g) => evalRules(g, has)));
     const sections = l.sections.map((s) => {
@@ -795,9 +1023,17 @@ export function compute(save, rom, user) {
         total = flags.length;
         left = user.sections[key] ?? flags.filter(([off, m]) => !(b(off) & m)).length;
       }
-      return { key, name: s.name, prize: s.prize ?? null, total, left,
-        level: Math.min(gate, evalRules(s.rules, has)) };
-    });
+      const base = { key, name: s.name, prize: s.prize ?? null, total, left };
+      if (s.prize) return { ...base, level: Math.min(gate, dungeons[s.lair].level.boss ?? LEVEL.OK) };
+      if (!s.dungeon) return { ...base, level: Math.min(gate, evalRules(s.rules, has)) };
+      // Judge by every closed chest, not just the ones we know hold
+      // something useful: that would give away which those are.
+      const levels = Object.entries(dungeons[s.dungeon].level)
+        .filter(([name]) => s.dungeon !== "ct" || name !== "boss")
+        .map(([, v]) => Math.min(gate, v));
+      return { ...base, level: Math.max(LEVEL.NONE, ...levels), closed: levels.length,
+        inLogic: levels.filter((v) => v === LEVEL.OK).length };
+    }).filter((s) => s.total > 0); // Castle Tower when it holds only keys
     return { name: l.name, sections, status: squareStatus(sections) };
   });
   return { auto, val, has, locations };
@@ -806,19 +1042,22 @@ export function compute(save, rom, user) {
 /** One color for a square: what's left there, and can you get it? */
 function squareStatus(sections) {
   const open = sections.filter((s) => s.left > 0).map((s) => s.level);
+  if (sections.some((s) => s.left > 0 && sectionStatus(s) === "partial")) return "partial";
   if (!open.length) return "cleared";
   const best = Math.max(...open), worst = Math.min(...open);
   if (best === LEVEL.OK && worst < LEVEL.OK) return "partial";
   return LEVEL_STATUS[best];
 }
 const LEVEL_STATUS = ["none", "inspect", "break", "ok"];
+const sectionStatus = (s) =>
+  !s.left ? "cleared" : s.inLogic && s.inLogic < s.closed ? "partial" : LEVEL_STATUS[s.level];
 
 // ===========================================================================
 // Panel
 // ===========================================================================
 
 const STATUS_TEXT = {
-  ok: "available", break: "possible, but out of logic", partial: "partly available",
+  ok: "available", break: "possible, but out of logic", partial: "partly in logic",
   inspect: "visible only", none: "out of reach", cleared: "cleared",
 };
 
@@ -1373,7 +1612,8 @@ export default {
       }
       this.onClick(icon.el, () => this.stepSection(s, -1), () => this.stepSection(s, 1));
       secs.append(this.div("zt-sec", el("span", {}, s.name), icon.el,
-        el("i", { className: s.left ? LEVEL_STATUS[s.level] : "cleared" })));
+        el("i", { className: sectionStatus(s) }),
+        ...(sectionStatus(s) === "partial" ? [el("small", {}, `${s.inLogic} of ${s.closed} in logic`)] : [])));
     }
     return this.div("zt-card", head, secs);
   },

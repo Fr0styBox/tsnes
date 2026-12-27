@@ -16,6 +16,9 @@ declare module "*/alttp-tracker.js" {
     mapReveals: boolean;
     swordless: boolean;
     keysanity: boolean;
+    wildKeys: boolean;
+    wildBigKeys: boolean;
+    genericKeys: boolean;
     spots: Record<string, Array<[room: number, mask: number, item?: number]>>;
   }
   export interface AlttpUser {
@@ -33,7 +36,7 @@ declare module "*/alttp-tracker.js" {
     locations: Array<{
       name: string;
       status: Status;
-      sections: Array<{ key: string; name: string; total: number; left: number; level: number }>;
+      sections: Array<{ key: string; name: string; total: number; left: number; level: number; closed?: number; inLogic?: number }>;
     }>;
   }
   interface Dungeon {
@@ -68,6 +71,10 @@ declare module "*/alttp-tracker.js" {
   export function decodeRom(read: Read): AlttpRom;
   export function decodeArt(read: Read): Record<string, { size: number; px: Uint8ClampedArray }> | null;
   export function evalRules(rules: string[], has: Record<string, number>): number;
+  export function solveDungeon(
+    id: string, spots: Array<[number, number, number?]>, has: Record<string, number>, rom: AlttpRom,
+    held: number, heldBig: number,
+  ): { level: Record<string, number>; keys: number };
   export function freshUser(): AlttpUser;
   export function compute(save: ArrayLike<number>, rom: AlttpRom, user: AlttpUser): AlttpModel;
 

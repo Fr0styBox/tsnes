@@ -49,6 +49,8 @@ npm run dev                  # then drop a .nes or .sfc file onto the page
   PAR-style RAM freezes.
 - **Input** — remappable keyboard + standard-layout gamepads (two
   players).
+- **Picture filters** — optional CRT, scanline, smoothing and soft-blur
+  shaders, off by default ([filters.ts](src/web/filters.ts)).
 - **Plugins** — load JavaScript modules that read memory (side-effect
   free), drive input, take instant savestates, control TAS recording,
   and render their own panel beside the screen: memory watchers,

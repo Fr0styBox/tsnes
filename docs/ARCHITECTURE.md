@@ -122,6 +122,9 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   fallback when the page isn't cross-origin isolated).
 - [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
   already ImageData's memory layout — presenting is one copy.
+- [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
+  Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
+  default; chosen in Settings or the phone menu.
 - [movie.ts](../src/core/movie.ts): TAS recording = one byte per
   controller per frame; FM2 import/export for FCEUX interop.
 - [cheats.ts](../src/core/cheats.ts): the Game Genie's bit-transposed

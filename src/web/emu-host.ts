@@ -34,6 +34,7 @@ import { DEFAULT_BINDINGS, Input, type AllBindings } from "./input";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
+import { type FilterId, isFilterId } from "./filters";
 
 // Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
 // NES/SNES, 60 for N64 — only the time-paced fallback loop needs it.
@@ -124,6 +125,7 @@ export class EmuHost {
       volume?: number;
       muted?: boolean;
       overscan?: boolean;
+      filter?: string;
     }>("prefs");
     if (!s) return;
     if (s.bindings) {
@@ -145,6 +147,7 @@ export class EmuHost {
     if (s.volume !== undefined) this.audio.setVolume(s.volume);
     if (s.muted !== undefined) this.audio.setMuted(s.muted);
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
+    if (isFilterId(s.filter)) this.applyFilter(s.filter);
     this.onChange();
   }
 
@@ -154,7 +157,23 @@ export class EmuHost {
       volume: this.audio.volume,
       muted: this.audio.muted,
       overscan: this.video.overscan,
+      filter: this.video.filter,
     });
+  }
+
+  setFilter(filter: FilterId): void {
+    this.applyFilter(filter);
+    this.persistSettings();
+    this.onChange();
+  }
+
+  private applyFilter(filter: FilterId): void {
+    try {
+      this.video.setFilter(filter);
+    } catch (e) {
+      console.warn(e);
+      this.setNotice("this browser can't show picture filters");
+    }
   }
 
   async loadRom(bytes: Uint8Array, name: string): Promise<void> {

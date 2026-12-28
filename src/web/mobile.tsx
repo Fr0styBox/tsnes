@@ -9,6 +9,7 @@
 
 import type { RefObject } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
 import type { PluginManager } from "./plugins/manager";
 
@@ -308,6 +309,18 @@ export function MobileUI(props: {
                   onClick={() => void choosePlugin(name)}
                 >
                   {name}
+                </button>
+              ))}
+            </div>
+
+            <div class="phone-row">
+              <span class="phone-label">Filter</span>
+              {FILTERS.map(({ id, label }) => (
+                <button
+                  class={`phone-btn ${host.video.filter === id ? "btn-active" : ""}`}
+                  onClick={() => host.setFilter(id)}
+                >
+                  {label}
                 </button>
               ))}
             </div>

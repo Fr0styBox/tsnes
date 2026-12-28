@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
+import { FILTERS } from "./filters";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
@@ -363,6 +364,18 @@ export function App() {
               />
               <span class="text-ink-dim">crop overscan</span>
             </label>
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-ink-dim">filter</span>
+              {FILTERS.map(({ id, label, hint }) => (
+                <button
+                  class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
+                  title={hint}
+                  onClick={() => host.setFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-ink-dim mr-1">P1 keys ({host.input.system}):</span>

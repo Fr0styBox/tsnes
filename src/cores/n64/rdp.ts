@@ -18,6 +18,7 @@
  */
 
 import { MI_DP, type N64Bus } from "./bus";
+import { RDRAM_MASK, SPMEM_BASE } from "./memory";
 import type { StateReader, StateWriter } from "../shared/serialize";
 
 interface Tile {
@@ -142,10 +143,9 @@ export class Rdp {
 
   private fetch(addr: number): void {
     if (this.xbus) {
-      const m = this.bus.spMem;
-      const o = addr & 0xff8;
-      this.read64hi = ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
-      this.read64lo = ((m[o + 4] << 24) | (m[o + 5] << 16) | (m[o + 6] << 8) | m[o + 7]) >>> 0;
+      const o = (SPMEM_BASE | (addr & 0xff8)) >> 2;
+      this.read64hi = this.bus.mem.u32[o];
+      this.read64lo = this.bus.mem.u32[o + 1];
     } else {
       this.read64hi = this.bus.read32(addr);
       this.read64lo = this.bus.read32(addr + 4);
@@ -265,7 +265,7 @@ export class Rdp {
       const dstRow = (t.tmem + (y - tl) * t.line) << 3;
       const n = (((sh - sl + 1) << bpp) >> 1) || 1;
       for (let b = 0; b < n; b++) {
-        this.tmem[(dstRow + b) & 0xfff] = this.bus.rdram[(srcRow + b) & (this.bus.rdram.length - 1)];
+        this.tmem[(dstRow + b) & 0xfff] = this.bus.mem.u8[((srcRow + b) & RDRAM_MASK) ^ 3];
       }
     }
   }
@@ -280,7 +280,7 @@ export class Rdp {
     const src = this.tiAddr + ((sl << bpp) >> 1);
     const dst = t.tmem << 3;
     for (let b = 0; b < bytes; b++) {
-      this.tmem[(dst + b) & 0xfff] = this.bus.rdram[(src + b) & (this.bus.rdram.length - 1)];
+      this.tmem[(dst + b) & 0xfff] = this.bus.mem.u8[((src + b) & RDRAM_MASK) ^ 3];
     }
   }
 
@@ -293,8 +293,8 @@ export class Rdp {
     for (let i = sl; i <= sh; i++) {
       const src = this.tiAddr + i * 2;
       const dst = ((t.tmem << 3) + (i - sl) * 8) & 0xfff;
-      this.tmem[dst] = this.bus.rdram[src & (this.bus.rdram.length - 1)];
-      this.tmem[dst + 1] = this.bus.rdram[(src + 1) & (this.bus.rdram.length - 1)];
+      this.tmem[dst] = this.bus.mem.u8[(src & RDRAM_MASK) ^ 3];
+      this.tmem[dst + 1] = this.bus.mem.u8[((src + 1) & RDRAM_MASK) ^ 3];
     }
   }
 
@@ -395,46 +395,46 @@ export class Rdp {
 
   private writePixel(x: number, y: number, rgba: number): void {
     if (x < this.scX0 || x >= this.scX1 || y < this.scY0 || y >= this.scY1) return;
-    const m = this.bus.rdram;
+    const m = this.bus.mem.u8;
     if (this.ciSize === 3) {
-      const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & (m.length - 1);
-      m[o] = rgba >>> 24;
-      m[o + 1] = (rgba >>> 16) & 0xff;
-      m[o + 2] = (rgba >>> 8) & 0xff;
-      m[o + 3] = rgba & 0xff;
+      const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & RDRAM_MASK;
+      m[o ^ 3] = rgba >>> 24;
+      m[(o + 1) ^ 3] = (rgba >>> 16) & 0xff;
+      m[(o + 2) ^ 3] = (rgba >>> 8) & 0xff;
+      m[(o + 3) ^ 3] = rgba & 0xff;
     } else {
-      const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & (m.length - 1);
+      const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & RDRAM_MASK;
       const p =
         (((rgba >>> 27) & 31) << 11) |
         (((rgba >>> 19) & 31) << 6) |
         (((rgba >>> 11) & 31) << 1) |
         ((rgba & 0xff) >= 128 ? 1 : 0);
-      m[o] = p >> 8;
-      m[o + 1] = p & 0xff;
+      m[o ^ 3] = p >> 8;
+      m[(o + 1) ^ 3] = p & 0xff;
     }
   }
 
   private readPixel(x: number, y: number): number {
-    const m = this.bus.rdram;
+    const m = this.bus.mem.u8;
     if (this.ciSize === 3) {
-      const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & (m.length - 1);
-      return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
+      const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & RDRAM_MASK;
+      return ((m[o ^ 3] << 24) | (m[(o + 1) ^ 3] << 16) | (m[(o + 2) ^ 3] << 8) | m[(o + 3) ^ 3]) >>> 0;
     }
-    const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & (m.length - 1);
-    return this.rgba16(((m[o] << 8) | m[o + 1]) >>> 0);
+    const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & RDRAM_MASK;
+    return this.rgba16(((m[o ^ 3] << 8) | m[(o + 1) ^ 3]) >>> 0);
   }
 
   private readZ(x: number, y: number): number {
-    const m = this.bus.rdram;
-    const o = (this.zAddr + (y * this.ciWidth + x) * 2) & (m.length - 1);
-    return (m[o] << 8) | m[o + 1];
+    const m = this.bus.mem.u8;
+    const o = (this.zAddr + (y * this.ciWidth + x) * 2) & RDRAM_MASK;
+    return (m[o ^ 3] << 8) | m[(o + 1) ^ 3];
   }
 
   private writeZ(x: number, y: number, z: number): void {
-    const m = this.bus.rdram;
-    const o = (this.zAddr + (y * this.ciWidth + x) * 2) & (m.length - 1);
-    m[o] = (z >> 8) & 0xff;
-    m[o + 1] = z & 0xff;
+    const m = this.bus.mem.u8;
+    const o = (this.zAddr + (y * this.ciWidth + x) * 2) & RDRAM_MASK;
+    m[o ^ 3] = (z >> 8) & 0xff;
+    m[(o + 1) ^ 3] = z & 0xff;
   }
 
   // ---- rectangles ---------------------------------------------------------------------
@@ -446,7 +446,7 @@ export class Rdp {
     const yh = (w[1] & 0xfff) >> 2;
     // Fill/copy modes cover XL/YL inclusive.
     const fill = this.cycleType() >= 2;
-    const m = this.bus.rdram;
+    const m = this.bus.mem.u8;
     for (let y = yh; y <= (fill ? yl : yl - 1); y++) {
       if (y < this.scY0 || y >= this.scY1) continue;
       for (let x = xh; x <= (fill ? xl : xl - 1); x++) {
@@ -454,16 +454,16 @@ export class Rdp {
         if (this.cycleType() === 3) {
           // Fill mode: the 32-bit fill color is raw framebuffer bits.
           if (this.ciSize === 3) {
-            const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & (m.length - 1);
-            m[o] = this.fillColor >>> 24;
-            m[o + 1] = (this.fillColor >>> 16) & 0xff;
-            m[o + 2] = (this.fillColor >>> 8) & 0xff;
-            m[o + 3] = this.fillColor & 0xff;
+            const o = (this.ciAddr + (y * this.ciWidth + x) * 4) & RDRAM_MASK;
+            m[o ^ 3] = this.fillColor >>> 24;
+            m[(o + 1) ^ 3] = (this.fillColor >>> 16) & 0xff;
+            m[(o + 2) ^ 3] = (this.fillColor >>> 8) & 0xff;
+            m[(o + 3) ^ 3] = this.fillColor & 0xff;
           } else {
             const p = x & 1 ? this.fillColor & 0xffff : this.fillColor >>> 16;
-            const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & (m.length - 1);
-            m[o] = p >> 8;
-            m[o + 1] = p & 0xff;
+            const o = (this.ciAddr + (y * this.ciWidth + x) * 2) & RDRAM_MASK;
+            m[o ^ 3] = p >> 8;
+            m[(o + 1) ^ 3] = p & 0xff;
           }
         } else {
           // 1/2-cycle rectangles: Z comes from PRIM_DEPTH when
@@ -540,35 +540,39 @@ export class Rdp {
     const dxmdy = this.s1616(w[7] >>> 16, w[7] & 0xffff) / 65536;
 
     let o = 8;
-    // Shade coefficients: rgba at (xh,yh), d/dx, d/de, d/dy — 16.16.
+    // Shade and texture blocks share one layout, 16 words each. Integer
+    // and fraction halves live in SEPARATE groups of four values:
+    //   +0  base int    +2  d/dx int    +4  base frac   +6  d/dx frac
+    //   +8  d/de int    +10 d/dy int    +12 d/de frac   +14 d/dy frac
+    // (d/dy only matters for coverage/LOD, which we don't model yet).
     let r = 0, g = 0, b = 0, a = 0, drdx = 0, dgdx = 0, dbdx = 0, dadx = 0;
     let drde = 0, dgde = 0, dbde = 0, dade = 0;
     if (shade) {
-      r = this.s1616(w[o] >>> 16, w[o + 2] >>> 16);
-      g = this.s1616(w[o] & 0xffff, w[o + 2] & 0xffff);
-      b = this.s1616(w[o + 1] >>> 16, w[o + 3] >>> 16);
-      a = this.s1616(w[o + 1] & 0xffff, w[o + 3] & 0xffff);
-      drdx = this.s1616(w[o + 4] >>> 16, w[o + 6] >>> 16);
-      dgdx = this.s1616(w[o + 4] & 0xffff, w[o + 6] & 0xffff);
-      dbdx = this.s1616(w[o + 5] >>> 16, w[o + 7] >>> 16);
-      dadx = this.s1616(w[o + 5] & 0xffff, w[o + 7] & 0xffff);
-      drde = this.s1616(w[o + 8] >>> 16, w[o + 10] >>> 16);
-      dgde = this.s1616(w[o + 8] & 0xffff, w[o + 10] & 0xffff);
-      dbde = this.s1616(w[o + 9] >>> 16, w[o + 11] >>> 16);
-      dade = this.s1616(w[o + 9] & 0xffff, w[o + 11] & 0xffff);
+      r = this.s1616(w[o] >>> 16, w[o + 4] >>> 16);
+      g = this.s1616(w[o] & 0xffff, w[o + 4] & 0xffff);
+      b = this.s1616(w[o + 1] >>> 16, w[o + 5] >>> 16);
+      a = this.s1616(w[o + 1] & 0xffff, w[o + 5] & 0xffff);
+      drdx = this.s1616(w[o + 2] >>> 16, w[o + 6] >>> 16);
+      dgdx = this.s1616(w[o + 2] & 0xffff, w[o + 6] & 0xffff);
+      dbdx = this.s1616(w[o + 3] >>> 16, w[o + 7] >>> 16);
+      dadx = this.s1616(w[o + 3] & 0xffff, w[o + 7] & 0xffff);
+      drde = this.s1616(w[o + 8] >>> 16, w[o + 12] >>> 16);
+      dgde = this.s1616(w[o + 8] & 0xffff, w[o + 12] & 0xffff);
+      dbde = this.s1616(w[o + 9] >>> 16, w[o + 13] >>> 16);
+      dade = this.s1616(w[o + 9] & 0xffff, w[o + 13] & 0xffff);
       o += 16;
     }
     let s = 0, t = 0, wq = 0, dsdx = 0, dtdx = 0, dwdx = 0, dsde = 0, dtde = 0, dwde = 0;
     if (texture) {
-      s = this.s1616(w[o] >>> 16, w[o + 2] >>> 16);
-      t = this.s1616(w[o] & 0xffff, w[o + 2] & 0xffff);
-      wq = this.s1616(w[o + 1] >>> 16, w[o + 3] >>> 16);
-      dsdx = this.s1616(w[o + 4] >>> 16, w[o + 6] >>> 16);
-      dtdx = this.s1616(w[o + 4] & 0xffff, w[o + 6] & 0xffff);
-      dwdx = this.s1616(w[o + 5] >>> 16, w[o + 7] >>> 16);
-      dsde = this.s1616(w[o + 8] >>> 16, w[o + 10] >>> 16);
-      dtde = this.s1616(w[o + 8] & 0xffff, w[o + 10] & 0xffff);
-      dwde = this.s1616(w[o + 9] >>> 16, w[o + 11] >>> 16);
+      s = this.s1616(w[o] >>> 16, w[o + 4] >>> 16);
+      t = this.s1616(w[o] & 0xffff, w[o + 4] & 0xffff);
+      wq = this.s1616(w[o + 1] >>> 16, w[o + 5] >>> 16);
+      dsdx = this.s1616(w[o + 2] >>> 16, w[o + 6] >>> 16);
+      dtdx = this.s1616(w[o + 2] & 0xffff, w[o + 6] & 0xffff);
+      dwdx = this.s1616(w[o + 3] >>> 16, w[o + 7] >>> 16);
+      dsde = this.s1616(w[o + 8] >>> 16, w[o + 12] >>> 16);
+      dtde = this.s1616(w[o + 8] & 0xffff, w[o + 12] & 0xffff);
+      dwde = this.s1616(w[o + 9] >>> 16, w[o + 13] >>> 16);
       o += 16;
     }
     let z = 0, dzdx = 0, dzde = 0;
@@ -587,7 +591,9 @@ export class Rdp {
     const yStart = Math.max(Math.ceil(yh), this.scY0);
     const yEnd = Math.min(Math.ceil(yl) - 1, this.scY1 - 1);
     for (let y = Math.ceil(yh); y <= yEnd; y++) {
-      const dy = y - yh;
+      // XH/XM and every attribute are given at the top of the scanline
+      // containing YH, not at YH itself (which has quarter-line precision).
+      const dy = y - Math.floor(yh);
       majorX = xh + dxhdy * dy;
       minorX = y < ym ? xm + dxmdy * dy : xl + dxldy * (y - ym);
       if (y < yStart) continue;

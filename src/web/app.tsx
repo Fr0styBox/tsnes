@@ -402,6 +402,17 @@ export function App() {
               · gamepads: standard layout, auto-detected
             </span>
           </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              class="btn text-sm"
+              disabled={!host.machine}
+              title="Time the next 300 frames of this game, from this point on"
+              onClick={() => void host.measureSpeed()}
+            >
+              Measure speed
+            </button>
+            <span class="text-ink-dim text-sm">{host.speedReport}</span>
+          </div>
         </div>
       )}
 

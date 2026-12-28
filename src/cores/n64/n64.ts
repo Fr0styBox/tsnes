@@ -21,6 +21,7 @@ import {
 import { N64Bus, VI_ORIGIN, VI_STATUS, VI_WIDTH } from "./bus";
 import { cheatWidth, parseN64Cheat } from "./cheats";
 import { VR4300 } from "./cpu/cpu";
+import { N64Memory, RDRAM_MASK, RDRAM_SIZE, SPMEM_BASE } from "./memory";
 import { parseN64Rom, type N64Rom } from "./rom";
 
 /**
@@ -70,16 +71,18 @@ export function padStickY(word: number): number {
   return ((word >>> 24) & 0xff) << 24 >> 24;
 }
 
-/** RDRAM size with the Expansion Pak (always present — see plan Scope). */
-const RDRAM_SIZE = 8 * 1024 * 1024;
+/** N64-only layout version ("64" + a counter), checked on load. Separate
+ *  from STATE_VERSION so that N64 changes don't invalidate NES and SNES
+ *  states. Bump on ANY change to what the N64 components serialize. */
+const N64_STATE_FORMAT = 0x36340003;
 
 export class N64 implements Machine {
   readonly system = "n64" as const;
   readonly cheats = new CheatEngine();
 
   readonly rom: N64Rom;
-  /** 8MB of unified RDRAM — the whole machine lives here. */
-  readonly rdram = new Uint8Array(RDRAM_SIZE);
+  /** RDRAM and all processor state, shared with compiled code. */
+  readonly mem = new N64Memory();
   readonly bus: N64Bus;
   readonly cpu: VR4300;
   /** Four controller ports (the host drives 0/1 today). */
@@ -95,13 +98,13 @@ export class N64 implements Machine {
 
   constructor(romBytes: Uint8Array) {
     this.rom = parseN64Rom(romBytes);
-    this.bus = new N64Bus(this.rdram, this.rom.data);
-    this.cpu = new VR4300(this.bus);
+    this.bus = new N64Bus(this.mem, this.rom.data);
+    this.cpu = new VR4300(this.bus, this.mem);
     // RCP interrupts funnel through MI onto the CPU's IP2 line; the
     // joybus reads whatever the host latched into the pad words.
     this.bus.onIrqChange = (pending) => this.cpu.setIrq(2, pending);
+    this.bus.onTimer = () => this.cpu.timerFired();
     this.bus.readPad = (ch) => this.pads[ch & 3];
-    this.cpu.fetchView = new DataView(this.rdram.buffer);
     this.fb.fill(0xff000000);
     this.hleBoot();
   }
@@ -128,22 +131,37 @@ export class N64 implements Machine {
    * (n64brew "PIF-NUS" boot notes; CIC-6102 values — per-CIC seeds in
    * s6/entry displacement are a N5 refinement with CIC detection).
    */
-  private hleBoot(): void {
+  private hleBoot(warm = false): void {
     this.cpu.powerOn();
     // IPL3 itself runs from SP DMEM; some code peeks at it, so keep
     // the header + boot stage resident there.
-    this.bus.spMem.set(this.rom.data.subarray(0, 0x1000), 0);
+    const { data } = this.rom;
+    const rom = new DataView(data.buffer, data.byteOffset, data.byteLength);
+    this.mem.copyIn(SPMEM_BASE, rom, 0, 0x1000);
     const entryPhys = this.rom.entryPC & 0x1fffffff;
     const n = Math.min(0x100000, this.rom.data.length - 0x1000);
-    this.rdram.set(this.rom.data.subarray(0x1000, 0x1000 + n), entryPhys);
+    this.mem.copyIn(entryPhys, rom, 0x1000, n);
+    // IPL3 leaves its findings in low RDRAM, where libultra keeps them
+    // as globals. They are not optional: every osPiStartDma adds
+    // osRomBase to the cart address, so a zero there makes each DMA
+    // read open bus and the game jumps into zeroed memory (SM64 does).
+    const global = (addr: number, v: number) => this.bus.write32(addr, v);
+    global(0x300, 1); //                osTvType: 0 PAL, 1 NTSC, 2 MPAL
+    global(0x304, 0); //                osRomType: 0 cart, 1 64DD
+    global(0x308, 0xb0000000); //       osRomBase: PI dom1, uncached
+    global(0x30c, warm ? 1 : 0); //     osResetType: 0 cold, 1 NMI
+    global(0x310, 0x3f); //             osCicId (the 6102 seed)
+    global(0x314, 0); //                osVersion
+    global(0x318, RDRAM_SIZE); //       osMemSize
     const c = this.cpu;
     // Post-IPL3 GPRs (the ones games are known to consume):
     const set = (r: number, hi: number, lo: number) => {
-      c.lo[r] = lo | 0;
-      c.hi[r] = hi | 0;
+      c.gpr[2 * r] = lo;
+      c.gpr[2 * r + 1] = hi;
     };
     set(11, -1, 0xa4000040 | 0); // t3: PIF RAM pointer
     set(20, 0, 1); //               s4: TV type (1 = NTSC)
+    set(21, 0, warm ? 1 : 0); //    s5: reset type
     set(22, 0, 0x3f); //            s6: CIC-6102 seed
     set(29, -1, 0xa4001ff0 | 0); // sp: boot stack in DMEM
     // Status: CU0|CU1|FR (0x34000000) — how IPL3 leaves it.
@@ -166,9 +184,10 @@ export class N64 implements Machine {
   }
 
   runFrame(): void {
-    const end = this.bus.cycles + this.bus.cyclesPerFrame;
-    while (this.bus.cycles < end) this.cpu.step();
     this.frame++;
+    // Absolute, not relative to where the last frame stopped: frames
+    // stay in step with the VI beam however far blocks overshoot.
+    this.bus.runUntil(this.frame * this.bus.cyclesPerFrame, this.cpu);
     this.scanout();
     // GameShark freezes. 16-bit codes (81/A1) write big-endian pairs;
     // the shared engine carries one value per cheat, so width is
@@ -207,18 +226,19 @@ export class N64 implements Machine {
       fb.fill(0xff000000); // blanked
       return;
     }
-    const m = this.rdram;
-    let o = vi[VI_ORIGIN] & 0x7fffff;
+    const { u16, u32 } = this.mem;
+    let o = vi[VI_ORIGIN] & RDRAM_MASK;
     const n = w * h;
     if (fmt === 3) {
-      // 32bpp RGBA8888 (big-endian: R,G,B,A bytes in memory).
+      // 32bpp RGBA8888: red is the top byte of the word.
       for (let i = 0; i < n; i++, o += 4) {
-        fb[i] = (0xff000000 | (m[o + 2] << 16) | (m[o + 1] << 8) | m[o]) >>> 0;
+        const p = u32[(o & RDRAM_MASK) >> 2];
+        fb[i] = (0xff000000 | ((p & 0xff00) << 8) | ((p >>> 8) & 0xff00) | (p >>> 24)) >>> 0;
       }
     } else {
       // 16bpp RGBA5551.
       for (let i = 0; i < n; i++, o += 2) {
-        const p = (m[o] << 8) | m[o + 1];
+        const p = u16[((o & RDRAM_MASK) ^ 2) >> 1];
         const r5 = (p >>> 11) & 31;
         const g5 = (p >>> 6) & 31;
         const b5 = (p >>> 1) & 31;
@@ -233,7 +253,7 @@ export class N64 implements Machine {
   /** Soft reset: on hardware the NMI restarts IPL; HLE reboots. RDRAM
    *  survives (it does on the console too). */
   reset(): void {
-    this.hleBoot();
+    this.hleBoot(true);
   }
 
   setButtons(player: number, buttons: number): void {
@@ -264,7 +284,7 @@ export class N64 implements Machine {
   pokeRam(addr: number, value: number): void {
     let phys = addr >>> 0;
     if (phys >= 0x80000000 && phys < 0xc0000000) phys &= 0x1fffffff;
-    if (phys < RDRAM_SIZE) this.rdram[phys] = value & 0xff;
+    if (phys < RDRAM_SIZE) this.mem.u8[phys ^ 3] = value;
   }
 
   gfxView(): null {
@@ -313,9 +333,10 @@ export class N64 implements Machine {
   saveState(): Uint8Array {
     const w = new StateWriter();
     writeEnvelope(w);
+    w.u32(N64_STATE_FORMAT);
     w.u32(this.frame);
     for (let i = 0; i < 4; i++) w.u32(this.pads[i]);
-    w.bytes(this.rdram);
+    w.bytes(this.mem.u8.subarray(0, RDRAM_SIZE));
     this.cpu.saveState(w);
     this.bus.saveState(w);
     this.cheats.saveState(w);
@@ -325,9 +346,12 @@ export class N64 implements Machine {
   loadState(data: Uint8Array): void {
     const r = new StateReader(data);
     readEnvelope(r);
+    if (r.u32() !== N64_STATE_FORMAT) {
+      throw new Error("this N64 savestate was made by a different version of the emulator");
+    }
     this.frame = r.u32();
     for (let i = 0; i < 4; i++) this.pads[i] = r.u32();
-    r.bytes(this.rdram);
+    r.bytes(this.mem.u8.subarray(0, RDRAM_SIZE));
     this.cpu.loadState(r);
     this.bus.loadState(r);
     this.cheats.loadState(r);

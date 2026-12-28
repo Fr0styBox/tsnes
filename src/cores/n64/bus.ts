@@ -21,12 +21,16 @@
  * PI DMA against code execution sees it finish "too fast").
  *
  * Events that ARE tracked in time (because games busy-wait on them):
- * the VI beam (VI_CURRENT + the VI interrupt line) and AI buffer
- * consumption, both derived from the PCLK cycle counter the CPU
- * advances via tick().
+ * the VI beam (VI_CURRENT + the VI interrupt line), AI buffer
+ * consumption, RSP slices and the CPU's Count/Compare timer. runUntil()
+ * is the event loop: it lets the CPU run blocks up to the next event,
+ * handles the event, takes any interrupt, and repeats.
  */
 
+import type { VR4300 } from "./cpu/cpu";
+import { CPU_LEFT, type N64Memory, RDRAM_MASK, RDRAM_SIZE, SPMEM_BASE } from "./memory";
 import { Rdp } from "./rdp";
+import { RspJit, simdSupported } from "./jit/rsp";
 import { Rsp } from "./rsp";
 
 // VI register word-indices (offsets from 0x04400000).
@@ -50,7 +54,6 @@ export const MI_DP = 32;
 const HALFLINES = 525;
 
 export class N64Bus {
-  readonly spMem = new Uint8Array(0x2000); // DMEM + IMEM, contiguous
   readonly pifRam = new Uint8Array(64);
   readonly vi = new Uint32Array(16);
   /** 4Kbit EEPROM behind the PIF (save-type detection lands in N5;
@@ -89,43 +92,55 @@ export class N64Bus {
   isviewerBuf = new Uint8Array(0x1000);
   isviewerText = "";
 
-  /** PCLK cycles, advanced by the CPU via tick(). */
-  cycles = 0;
+  /** The absolute cycle the CPU may run to before coming back here. It
+   *  counts CPU_LEFT down towards it, which makes the current time... */
+  private deadline = 0;
+  /** ...PCLK cycles since power-on, exact even in mid-block. */
+  get cycles(): number {
+    return this.deadline - this.mem.i32[CPU_LEFT >> 2];
+  }
   /** One NTSC frame in PCLK (93.75 MHz / 60). */
   readonly cyclesPerFrame = 1562500;
-  /** Next cycle at which a scheduled event (VI beam, AI buffer) fires. */
+  /** Next cycle at which a scheduled event fires. */
   private nextEvent = Infinity;
+  /** The CPU's Count/Compare match. */
+  private timerCycle = Infinity;
+  onTimer: () => void = () => {};
+  /** When the RSP runs its next slice, or finishes a BREAK. */
+  private rspCycle = Infinity;
   /** Absolute cycle of the next VI interrupt. */
   private nextViCycle = 0;
 
   /** The RSP lives behind the SP registers; it executes in bounded
    *  slices from the event loop while un-halted. */
-  readonly rsp: Rsp = new Rsp(this);
+  readonly rsp: Rsp;
   /** The RDP consumes DPC command buffers and draws into RDRAM. */
-  readonly rdp: Rdp = new Rdp(this);
+  readonly rdp: Rdp;
 
-  /** Big-endian word view over RDRAM — DataView reads BE natively,
-   *  which makes the hottest path (instruction fetch) one call. */
-  private readonly rdramView: DataView;
+  /** The cartridge as the PI sees it: big-endian, unlike `mem`. */
+  private readonly romView: DataView;
 
   constructor(
-    readonly rdram: Uint8Array,
+    readonly mem: N64Memory,
     readonly rom: Uint8Array,
   ) {
-    this.rdramView = new DataView(rdram.buffer, rdram.byteOffset, rdram.byteLength);
+    this.rsp = new Rsp(this);
+    if (simdSupported()) this.rsp.jit = new RspJit(this.rsp, this.mem);
+    this.rdp = new Rdp(this);
+    this.romView = new DataView(rom.buffer, rom.byteOffset, rom.byteLength);
     this.vi[VI_INTR] = 256; // hardware reset default
     this.vi[VI_V_SYNC] = 0x20d;
     this.rescheduleVi();
   }
 
   /** Instructions per RSP slice — a compromise between concurrency
-   *  fidelity (CPU and RSP genuinely overlap) and interpreter speed. */
+   *  fidelity (CPU and RSP genuinely overlap) and speed. */
   private static readonly RSP_SLICE = 2048;
 
+  /** SP_STATUS cleared halt: the first slice runs from the event loop,
+   *  as soon as the CPU's current block ends. */
   rspWoke(): void {
-    // Run a first slice immediately (most tasks finish in one), then
-    // keep slices scheduled while the RSP stays busy.
-    this.rsp.run(N64Bus.RSP_SLICE);
+    if (this.rspCycle === Infinity) this.rspCycle = this.cycles;
     this.scheduleEvents();
   }
 
@@ -137,9 +152,74 @@ export class N64Bus {
     this.rdp.regWrite(reg, v);
   }
 
+  // ---- the event loop -----------------------------------------------------------
+
+  /** Run the CPU, and everything it shares time with, up to a cycle.
+   *  Ends on a block boundary, so usually a few cycles past it. */
+  runUntil(end: number, cpu: VR4300): void {
+    const { i32 } = this.mem;
+    const LEFT = CPU_LEFT >> 2;
+    for (;;) {
+      if (cpu.irqPending) cpu.takeInterrupt();
+      const now = this.cycles;
+      if (now >= end) return;
+      if (now >= this.nextEvent) {
+        this.runEvents();
+        continue;
+      }
+      this.deadline = Math.min(this.nextEvent, end);
+      i32[LEFT] = this.deadline - now;
+      do cpu.runBlock();
+      while (i32[LEFT] > 0);
+    }
+  }
+
+  /** Let time pass without executing anything (tests). */
   tick(n: number): void {
-    this.cycles += n;
-    if (this.cycles >= this.nextEvent) this.runEvents();
+    const target = this.cycles + n;
+    this.mem.i32[CPU_LEFT >> 2] = 0;
+    while (this.nextEvent <= target) {
+      this.deadline = Math.max(this.nextEvent, this.deadline);
+      this.runEvents();
+    }
+    this.deadline = target;
+  }
+
+  /** Make the CPU return to runUntil() when its current block ends. */
+  stop(): void {
+    this.deadline = this.cycles;
+    this.mem.i32[CPU_LEFT >> 2] = 0;
+  }
+
+  setTimer(cycle: number): void {
+    this.timerCycle = cycle;
+    this.scheduleEvents();
+  }
+
+  /** See BusVR4300. "Infinity" means "until the next event": nothing
+   *  but the event loop changes memory or raises interrupts. */
+  constantUntil(paddr: number, since: number): number {
+    if (paddr < 0x04002000) return Infinity; // RDRAM, SP memory
+    switch (paddr) {
+      case 0x04400010: { // VI_CURRENT: until the beam moves two half-lines
+        const cpf = this.cyclesPerFrame;
+        const line = this.halfline() & ~1;
+        const frameStart = this.cycles - (this.cycles % cpf);
+        // The beam may have moved between the caller's load and now.
+        if (since < frameStart + Math.ceil((line * cpf) / HALFLINES)) return 0;
+        return frameStart + Math.ceil(((line + 2) * cpf) / HALFLINES);
+      }
+      case 0x04040010: // SP_STATUS
+      case 0x04040014: // SP_DMA_FULL
+      case 0x04040018: // SP_DMA_BUSY
+      case 0x0410000c: // DPC_STATUS
+      case 0x04300008: // MI_INTR
+      case 0x0450000c: // AI_STATUS
+      case 0x04600010: // PI_STATUS
+      case 0x04800018: // SI_STATUS
+        return Infinity;
+    }
+    return 0; // clocks, semaphores (reading takes them), anything else
   }
 
   // ---- interrupts --------------------------------------------------------------
@@ -157,8 +237,8 @@ export class N64Bus {
   // ---- event scheduling ----------------------------------------------------------
 
   private halfline(): number {
-    const frac = (this.cycles % this.cyclesPerFrame) / this.cyclesPerFrame;
-    return Math.floor(frac * HALFLINES);
+    const cpf = this.cyclesPerFrame;
+    return Math.floor(((this.cycles % cpf) * HALFLINES) / cpf);
   }
 
   /** Recompute the absolute cycle of the next VI interrupt (once per
@@ -176,30 +256,49 @@ export class N64Bus {
   private scheduleEvents(): void {
     this.nextEvent = Math.min(
       this.nextViCycle,
+      this.timerCycle,
+      this.rspCycle,
       this.aiLens.length ? this.aiBusyUntil : Infinity,
-      // While the RSP runs, take an event every ~slice worth of PCLK
-      // so CPU and RSP interleave.
-      this.rsp.halted ? Infinity : this.cycles + 1024,
     );
+    // Registers are written mid-run, so the CPU may be headed for a
+    // later deadline than this: pull it in.
+    if (this.nextEvent < this.deadline) {
+      const now = this.cycles;
+      this.deadline = Math.max(this.nextEvent, now);
+      this.mem.i32[CPU_LEFT >> 2] = this.deadline - now;
+    }
   }
 
   private runEvents(): void {
-    // AI buffer completion.
-    if (this.aiLens.length && this.cycles >= this.aiBusyUntil) {
+    const now = this.cycles;
+    if (now >= this.timerCycle) this.onTimer();
+    // AI buffer completion. The next buffer starts where this one ended,
+    // not where we noticed, or the sample rate would drift.
+    if (this.aiLens.length && now >= this.aiBusyUntil) {
       this.aiLens.shift();
       this.raise(MI_AI);
-      if (this.aiLens.length) {
-        this.aiBusyUntil = this.cycles + this.aiBufCycles(this.aiLens[0]);
-      }
+      if (this.aiLens.length) this.aiBusyUntil += this.aiBufCycles(this.aiLens[0]);
     }
     // VI interrupt: once per frame at the armed half-line.
-    if (this.cycles >= this.nextViCycle) {
+    if (now >= this.nextViCycle) {
       this.raise(MI_VI);
       this.nextViCycle += this.cyclesPerFrame;
     }
-    // RSP: keep executing slices while un-halted.
-    if (!this.rsp.halted) this.rsp.run(N64Bus.RSP_SLICE);
+    if (now >= this.rspCycle) this.runRsp();
     this.scheduleEvents();
+  }
+
+  private runRsp(): void {
+    const { rsp } = this;
+    if (rsp.breakPending) rsp.finishBreak();
+    if (rsp.halted) {
+      this.rspCycle = Infinity;
+      return;
+    }
+    const n = rsp.run(N64Bus.RSP_SLICE);
+    // One instruction per 62.5 MHz RCP clock = 1.5 PCLK. A BREAK in this
+    // slice takes effect when that time has passed.
+    this.rspCycle += Math.ceil(n * 1.5);
   }
 
   private aiFreq(): number {
@@ -219,13 +318,29 @@ export class N64Bus {
 
   /** Convert a DMA'd stereo buffer to mono floats for the host ring. */
   private aiPush(dram: number, len: number): void {
-    const m = this.rdram;
+    const { i32 } = this.mem;
     for (let o = dram & ~7; o + 3 < (dram & ~7) + len; o += 4) {
-      const l = ((m[o] << 8) | m[o + 1]) << 16 >> 16;
-      const r = ((m[o + 2] << 8) | m[o + 3]) << 16 >> 16;
+      const pair = i32[(o & RDRAM_MASK) >> 2]; // left in the high half
+      const l = pair >> 16;
+      const r = (pair << 16) >> 16;
       if (this.aiOutWrite < this.aiOut.length) {
         this.aiOut[this.aiOutWrite++] = (l + r) / 65536;
       }
+    }
+  }
+
+  /** PI DMA, cartridge → RDRAM. Past the end of the ROM reads 0. */
+  private piCartToRdram(len: number): void {
+    const cart = this.piCartAddr - 0x10000000;
+    const dram = this.piDramAddr & RDRAM_MASK;
+    if (cart >= 0 && cart + len <= this.rom.length && dram + len <= RDRAM_SIZE) {
+      this.mem.copyIn(dram, this.romView, cart, len);
+      return;
+    }
+    for (let b = 0; b < len; b++) {
+      const src = cart + b;
+      this.mem.u8[((dram + b) & RDRAM_MASK) ^ 3] =
+        src >= 0 && src < this.rom.length ? this.rom[src] : 0;
     }
   }
 
@@ -303,18 +418,12 @@ export class N64Bus {
 
   read32(paddr: number): number {
     const a = paddr >>> 0;
-    if (a < this.rdram.length - 3) {
-      return this.rdramView.getUint32(a);
-    }
-    if (a >= 0x10000000 && a < 0x10000000 + this.rom.length) {
-      const m = this.rom;
-      const o = a - 0x10000000;
-      return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
+    if (a < RDRAM_SIZE) return this.mem.u32[a >> 2];
+    if (a >= 0x10000000 && a + 3 < 0x10000000 + this.rom.length) {
+      return this.romView.getUint32(a - 0x10000000);
     }
     if (a >= 0x04000000 && a < 0x04002000) {
-      const m = this.spMem;
-      const o = a & 0x1fff;
-      return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
+      return this.mem.u32[(SPMEM_BASE + (a & 0x1fff)) >> 2];
     }
     switch (a & 0xfff00000) {
       case 0x04300000: // MI
@@ -371,17 +480,13 @@ export class N64Bus {
   write32(paddr: number, value: number): void {
     const a = paddr >>> 0;
     const v = value >>> 0;
-    if (a < this.rdram.length - 3) {
-      this.rdramView.setUint32(a, v);
+    if (a < RDRAM_SIZE) {
+      this.mem.u32[a >> 2] = v;
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {
-      const m = this.spMem;
-      const o = a & 0x1fff;
-      m[o] = v >>> 24;
-      m[o + 1] = (v >>> 16) & 0xff;
-      m[o + 2] = (v >>> 8) & 0xff;
-      m[o + 3] = v & 0xff;
+      this.mem.u32[(SPMEM_BASE + (a & 0x1fff)) >> 2] = v;
+      if (a & 0x1000) this.rsp.imemDirty = true;
       return;
     }
     switch (a & 0xfff00000) {
@@ -445,13 +550,7 @@ export class N64Bus {
             return;
           }
           case 0x0c: { // PI_WR_LEN: cart → RDRAM
-            const len = (v & 0xffffff) + 1;
-            const cart = this.piCartAddr - 0x10000000;
-            for (let b = 0; b < len; b++) {
-              const src = cart + b;
-              this.rdram[(this.piDramAddr + b) & (this.rdram.length - 1)] =
-                src >= 0 && src < this.rom.length ? this.rom[src] : 0;
-            }
+            this.piCartToRdram((v & 0xffffff) + 1);
             this.raise(MI_PI);
             return;
           }
@@ -466,14 +565,14 @@ export class N64Bus {
           case 0x04: { // SI_PIF_ADDR_RD64B: PIF → RDRAM (runs joybus first)
             this.joybus();
             for (let b = 0; b < 64; b++) {
-              this.rdram[(this.siDramAddr + b) & (this.rdram.length - 1)] = this.pifRam[b];
+              this.mem.u8[((this.siDramAddr + b) & RDRAM_MASK) ^ 3] = this.pifRam[b];
             }
             this.raise(MI_SI);
             return;
           }
           case 0x10: { // SI_PIF_ADDR_WR64B: RDRAM → PIF
             for (let b = 0; b < 64; b++) {
-              this.pifRam[b] = this.rdram[(this.siDramAddr + b) & (this.rdram.length - 1)];
+              this.pifRam[b] = this.mem.u8[((this.siDramAddr + b) & RDRAM_MASK) ^ 3];
             }
             this.raise(MI_SI);
             return;
@@ -521,7 +620,7 @@ export class N64Bus {
   // ---- savestates -----------------------------------------------------------
 
   saveState(w: import("../shared/serialize").StateWriter): void {
-    w.bytes(this.spMem);
+    w.bytes(this.mem.u8.subarray(SPMEM_BASE, SPMEM_BASE + 0x2000));
     w.bytes(this.pifRam);
     w.bytes(this.eeprom);
     for (let i = 0; i < 16; i++) w.u32(this.vi[i]);
@@ -539,12 +638,14 @@ export class N64Bus {
     w.f64(this.aiBusyUntil);
     w.f64(this.cycles);
     w.f64(this.nextViCycle);
+    w.f64(this.rspCycle);
+    w.f64(this.timerCycle);
     this.rsp.saveState(w);
     this.rdp.saveState(w);
   }
 
   loadState(r: import("../shared/serialize").StateReader): void {
-    r.bytes(this.spMem);
+    r.bytes(this.mem.u8.subarray(SPMEM_BASE, SPMEM_BASE + 0x2000));
     r.bytes(this.pifRam);
     r.bytes(this.eeprom);
     for (let i = 0; i < 16; i++) this.vi[i] = r.u32();
@@ -561,8 +662,11 @@ export class N64Bus {
     this.aiLens = [];
     for (let i = 0; i < n; i++) this.aiLens.push(r.u32());
     this.aiBusyUntil = r.f64();
-    this.cycles = r.f64();
+    this.deadline = r.f64();
+    this.mem.i32[CPU_LEFT >> 2] = 0;
     this.nextViCycle = r.f64();
+    this.rspCycle = r.f64();
+    this.timerCycle = r.f64();
     this.rsp.loadState(r);
     this.rdp.loadState(r);
     this.scheduleEvents();
@@ -575,9 +679,9 @@ export class N64Bus {
 
   read8(paddr: number): number {
     const a = paddr >>> 0;
-    if (a < this.rdram.length) return this.rdram[a];
+    if (a < RDRAM_SIZE) return this.mem.u8[a ^ 3];
     if (a >= 0x10000000 && a < 0x10000000 + this.rom.length) return this.rom[a - 0x10000000];
-    if (a >= 0x04000000 && a < 0x04002000) return this.spMem[a & 0x1fff];
+    if (a >= 0x04000000 && a < 0x04002000) return this.mem.u8[(SPMEM_BASE + (a & 0x1fff)) ^ 3];
     // MMIO is word-oriented; extract the byte lane.
     const w = this.read32((a & ~3) >>> 0);
     return (w >>> ((3 - (a & 3)) << 3)) & 0xff;
@@ -585,12 +689,13 @@ export class N64Bus {
 
   write8(paddr: number, value: number): void {
     const a = paddr >>> 0;
-    if (a < this.rdram.length) {
-      this.rdram[a] = value & 0xff;
+    if (a < RDRAM_SIZE) {
+      this.mem.u8[a ^ 3] = value;
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {
-      this.spMem[a & 0x1fff] = value & 0xff;
+      this.mem.u8[(SPMEM_BASE + (a & 0x1fff)) ^ 3] = value;
+      if (a & 0x1000) this.rsp.imemDirty = true;
       return;
     }
     const shift = (3 - (a & 3)) << 3;
@@ -600,14 +705,13 @@ export class N64Bus {
 
   read16(paddr: number): number {
     const a = paddr >>> 0;
-    if (a < this.rdram.length) return (this.rdram[a] << 8) | this.rdram[a + 1];
+    if (a < RDRAM_SIZE) return this.mem.u16[(a ^ 2) >> 1];
     if (a >= 0x10000000 && a < 0x10000000 + this.rom.length) {
       const o = a - 0x10000000;
       return (this.rom[o] << 8) | this.rom[o + 1];
     }
     if (a >= 0x04000000 && a < 0x04002000) {
-      const o = a & 0x1fff;
-      return (this.spMem[o] << 8) | this.spMem[o + 1];
+      return this.mem.u16[((SPMEM_BASE + (a & 0x1fff)) ^ 2) >> 1];
     }
     const w = this.read32((a & ~3) >>> 0);
     return (w >>> ((2 - (a & 2)) << 3)) & 0xffff;
@@ -615,15 +719,13 @@ export class N64Bus {
 
   write16(paddr: number, value: number): void {
     const a = paddr >>> 0;
-    if (a < this.rdram.length) {
-      this.rdram[a] = (value >>> 8) & 0xff;
-      this.rdram[a + 1] = value & 0xff;
+    if (a < RDRAM_SIZE) {
+      this.mem.u16[(a ^ 2) >> 1] = value;
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {
-      const o = a & 0x1fff;
-      this.spMem[o] = (value >>> 8) & 0xff;
-      this.spMem[o + 1] = value & 0xff;
+      this.mem.u16[((SPMEM_BASE + (a & 0x1fff)) ^ 2) >> 1] = value;
+      if (a & 0x1000) this.rsp.imemDirty = true;
       return;
     }
     const shift = (2 - (a & 2)) << 3;

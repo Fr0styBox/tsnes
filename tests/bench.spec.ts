@@ -4,6 +4,7 @@
  */
 
 import { it } from "vitest";
+import { describeSpeed, measureSpeed } from "../src/web/benchmark";
 import { haveRom, loadNes } from "./helpers";
 import { haveN64Rom, loadN64 } from "./n64_helpers";
 
@@ -24,17 +25,9 @@ it.skipIf(!process.env.BENCH || !haveRom(ROM))("throughput", () => {
   );
 });
 
-it.skipIf(!process.env.BENCH || !haveN64Rom(N64_ROM))("n64 throughput", () => {
+it.skipIf(!process.env.BENCH || !haveN64Rom(N64_ROM))("n64 throughput", async () => {
   // NICCC streams shaded RDP triangles every frame — a rendering-heavy
   // probe of the interpreter + rasterizer together.
   const m = loadN64(N64_ROM);
-  for (let i = 0; i < 30; i++) m.runFrame();
-  const frames = 180;
-  const t0 = performance.now();
-  for (let i = 0; i < frames; i++) m.runFrame();
-  const dt = (performance.now() - t0) / 1000;
-  const fps = frames / dt;
-  console.log(
-    `n64: ${frames} frames in ${dt.toFixed(2)}s = ${fps.toFixed(0)} fps (${(fps / 60).toFixed(2)}x realtime)`,
-  );
+  console.log(`n64 NICCC: ${describeSpeed(await measureSpeed(m, 180), m.nominalFps())}`);
 });

@@ -54,7 +54,7 @@ describe("n64 PI DMA", () => {
     bus.write32(0x04600004, 0x10001000); // PI_CART_ADDR (ROM + 0x1000)
     bus.write32(0x0460000c, 0xff); //     PI_WR_LEN: 256 bytes
     for (let i = 0; i < 256; i++) {
-      expect(m.rdram[0x2000 + i]).toBe(((0x1000 + i) * 7) & 0xff);
+      expect(m.peek(0x2000 + i)).toBe(((0x1000 + i) * 7) & 0xff);
     }
     expect(bus.read32(MI_INTR_REG) & MI_PI).toBe(MI_PI);
     bus.write32(0x04600010, 2); // PI_STATUS: clear interrupt
@@ -97,7 +97,7 @@ describe("n64 PIF joybus", () => {
     m.bus.write32(0x04800010, 0); //     WR64B: RDRAM → PIF
     m.bus.write32(0x04800004, 0); //     RD64B: joybus + PIF → RDRAM
     expect(m.bus.read32(MI_INTR_REG) & MI_SI).toBe(MI_SI);
-    expect(m.rdram[0x3003]).toBe(0x10); // Start in buttons byte 0
+    expect(m.peek(0x3003)).toBe(0x10); // Start in buttons byte 0
   });
 
   it("EEPROM round-trips block writes (one transaction per block)", () => {

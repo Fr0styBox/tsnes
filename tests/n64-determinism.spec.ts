@@ -25,10 +25,14 @@ function hashFrame(m: Machine): number {
 }
 
 /** Scripted input incl. an analog stick sweep — the word must survive
- *  recording/replay bit-exactly. */
+ *  recording/replay bit-exactly. InputCPU's picture only follows the
+ *  D-pad, so the script leans on it: without those presses every frame
+ *  is identical and the comparisons below prove nothing. */
 function scripted(frame: number): number {
+  const dpad = [N64Button.Up, N64Button.Left, N64Button.Down | N64Button.Left, N64Button.Right];
   const buttons =
-    frame % 7 === 0 ? N64Button.A | N64Button.Z : frame % 5 === 0 ? N64Button.Start | N64Button.CLeft : 0;
+    dpad[(frame >> 2) & 3] |
+    (frame % 7 === 0 ? N64Button.A | N64Button.Z : frame % 5 === 0 ? N64Button.Start | N64Button.CLeft : 0);
   return packPad(buttons, ((frame * 13) % 169) - 84, 84 - ((frame * 7) % 169));
 }
 
@@ -46,7 +50,9 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
   it("two fresh runs produce identical framebuffer streams", () => {
     const a = loadN64(ROM);
     const b = loadN64(ROM);
-    expect(runFrames(a, 0, 60)).toEqual(runFrames(b, 0, 60));
+    const frames = runFrames(a, 0, 60);
+    expect(frames).toEqual(runFrames(b, 0, 60));
+    expect(new Set(frames).size, "input never changed the picture").toBeGreaterThan(2);
   });
 
   it("savestate roundtrip reproduces the exact future", () => {
@@ -73,16 +79,19 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
 
   it("movies record/replay bit-identically with packed analog words", () => {
     const rec = loadN64(ROM);
+    const recorded: number[] = [];
     const session = new MovieSession();
     session.startRecording({ romFilename: "test" });
     for (let f = 0; f < 60; f++) {
       const { p1 } = session.record(scripted(f), 0);
       rec.setButtons(0, p1);
       rec.runFrame();
+      recorded.push(hashFrame(rec));
+      expect(session.movie.p1[f], "recorded word").toBe(scripted(f));
     }
-    const recorded = hashFrame(rec);
 
     const play = loadN64(ROM);
+    const replayed: number[] = [];
     const playback = new MovieSession();
     playback.startPlayback(session.movie);
     for (;;) {
@@ -90,8 +99,11 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
       if (!r) break;
       play.setButtons(0, r.p1);
       play.runFrame();
+      replayed.push(hashFrame(play));
     }
-    expect(hashFrame(play)).toBe(recorded);
+    // Every frame, not just the last: the picture has to follow the pad.
+    expect(replayed).toEqual(recorded);
+    expect(new Set(recorded).size, "input never changed the picture").toBeGreaterThan(2);
   });
 
   it(".tsm movies round-trip full 32-bit pad words (stick Y sign bit)", () => {
@@ -104,7 +116,63 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
     const back = importTsm(text);
     expect(back.system).toBe("n64");
     expect(back.movie.length).toBe(40);
-    expect([...back.movie.p1]).toEqual([...movie.p1]);
-    expect([...back.movie.p2]).toEqual([...movie.p2]);
+    // Against the source words, so truncation on the way in fails too.
+    for (let f = 0; f < 40; f++) {
+      expect(back.movie.p1[f]).toBe(packPad(N64Button.A, -84, -84));
+      expect(back.movie.p2[f]).toBe(scripted(f));
+    }
+  });
+});
+
+// Idle loops are most of what a game's CPU executes, so skipping them is
+// the largest single speedup — and only acceptable if it is invisible.
+// These ROMs between them wait on the beam, on interrupts and on the pad.
+describe("N64 idle skipping", () => {
+  const roms = [
+    ROM,
+    "Interrupt/VI/InterruptVI.N64",
+    "N64NICCC/N64NICCC.N64",
+    "RSPTest/XBUS/RSPXBUSRDP.N64",
+    "CPUTest/CP0/COP0Cause/COP0Cause.N64",
+  ].filter(haveN64Rom);
+  it.each(roms)("%s: identical state with and without", (rel) => {
+    const skip = loadN64(rel);
+    const full = loadN64(rel);
+    full.cpu.idleSkipping = false;
+    for (let f = 0; f < 30; f++) {
+      for (const m of [skip, full]) {
+        m.setButtons(0, scripted(f));
+        m.runFrame();
+      }
+      if (f % 10 === 9) {
+        expect(Buffer.from(skip.saveState()).equals(Buffer.from(full.saveState())), `frame ${f}`).toBe(true);
+      }
+    }
+  });
+});
+
+// Which engine runs the RSP depends on the browser, and a movie or state
+// made with one has to work with the other. n64-rsp-jit.spec.ts compares
+// them instruction by instruction; this is the machine as a whole.
+describe("N64 RSP recompiler", () => {
+  const roms = ["N64NICCC/N64NICCC.N64", "RSPTest/XBUS/RSPXBUSRDP.N64", ROM].filter(haveN64Rom);
+  it.each(roms)("%s: identical states, interchangeable with the interpreter's", (rel) => {
+    const jit = loadN64(rel);
+    const plain = loadN64(rel);
+    expect(jit.bus.rsp.jit).not.toBeNull();
+    plain.bus.rsp.jit = null;
+    const same = (): boolean => Buffer.from(jit.saveState()).equals(Buffer.from(plain.saveState()));
+    for (let f = 0; f < 30; f++) {
+      expect(hashFrame(jit), `frame ${f}`).toBe(hashFrame(plain));
+      runFrames(jit, f, 1);
+      runFrames(plain, f, 1);
+      expect(same(), `state after frame ${f}`).toBe(true);
+    }
+    // Swap states: each engine carries on from the other's.
+    const [a, b] = [jit.saveState(), plain.saveState()];
+    jit.loadState(b);
+    plain.loadState(a);
+    expect(runFrames(jit, 30, 15)).toEqual(runFrames(plain, 30, 15));
+    expect(same(), "state after swapping").toBe(true);
   });
 });

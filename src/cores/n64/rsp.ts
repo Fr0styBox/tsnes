@@ -13,13 +13,29 @@
  * them here. Reserved compute opcodes execute as VZERO (ACC lo = s+t,
  * vd = 0) — real hardware does this and krom's RESERVED suite checks.
  *
- * Scheduling: the RSP nominally runs at 62.5 MHz alongside the CPU.
- * We run it in bounded slices interleaved with CPU execution (the bus
- * drives slices from its event loop) — ordering-accurate, not
- * cycle-accurate, like the rest of the machine's timing model.
+ * Scheduling: the RSP runs at 62.5 MHz alongside the CPU. The bus's
+ * event loop gives it bounded slices, charging one RCP clock (1.5 PCLK)
+ * per instruction — real code dual-issues but also stalls, and lands
+ * near one per clock. A slice executes in one go at its start; the
+ * effects of BREAK (halt, interrupt) are held back until the slice's
+ * time is up, so the CPU never sees a task finish early.
  */
 
 import { MI_SP, type N64Bus } from "./bus";
+import {
+  IMEM_BASE,
+  RDRAM_MASK,
+  RSP_ACC_HI,
+  RSP_ACC_LO,
+  RSP_ACC_MD,
+  RSP_FLAGS,
+  RSP_GPR,
+  RSP_RCP_ROM,
+  RSP_RSQ_ROM,
+  RSP_VPR,
+  SPMEM_BASE,
+} from "./memory";
+import type { RspJit } from "./jit/rsp";
 import type { StateReader, StateWriter } from "../shared/serialize";
 
 /** Broadcast patterns for the vector-op element field. */
@@ -56,13 +72,17 @@ const clamp16 = (v: number): number => (v < -32768 ? -32768 : v > 32767 ? 32767 
 
 export class Rsp {
   /** Scalar GPRs (r0 pinned zero like the VR4300). */
-  readonly r = new Int32Array(32);
+  readonly r: Int32Array;
   pc = 0;
   nextPc = 4;
   private branchNext = false;
 
   halted = true;
   broke = false;
+  /** BREAK has executed; finishBreak() makes it visible to the CPU. */
+  breakPending = false;
+  /** Ends the current run(): BREAK, a halt, or single-step. */
+  stopped = false;
   sstep = false;
   intrOnBreak = false;
   signals = 0; // 8 bits
@@ -73,24 +93,55 @@ export class Rsp {
   dramAddr = 0;
 
   // Vector unit state.
-  readonly vpr = new Uint16Array(32 * 8);
-  readonly accHi = new Uint16Array(8);
-  readonly accMd = new Uint16Array(8);
-  readonly accLo = new Uint16Array(8);
-  vcoLo = 0; // 8 bits: carry per lane
-  vcoHi = 0; // 8 bits: not-equal per lane
-  vccLo = 0;
-  vccHi = 0;
-  vce = 0;
-  divIn = 0;
-  divOut = 0;
-  divDp = 0;
+  readonly vpr: Uint16Array;
+  readonly accHi: Uint16Array;
+  readonly accMd: Uint16Array;
+  readonly accLo: Uint16Array;
+  /** The current op's vt operand after element broadcast (two views). */
+  private readonly vtU = new Uint16Array(8);
+  private readonly vtS = new Int16Array(this.vtU.buffer);
+  /** Flag and divider registers, in shared memory like the rest. */
+  private readonly fl: Int32Array;
+  /** VCO: 8 bits of carry per lane, 8 of not-equal. */
+  get vcoLo(): number { return this.fl[0]; }
+  set vcoLo(v: number) { this.fl[0] = v; }
+  get vcoHi(): number { return this.fl[1]; }
+  set vcoHi(v: number) { this.fl[1] = v; }
+  get vccLo(): number { return this.fl[2]; }
+  set vccLo(v: number) { this.fl[2] = v; }
+  get vccHi(): number { return this.fl[3]; }
+  set vccHi(v: number) { this.fl[3] = v; }
+  get vce(): number { return this.fl[4]; }
+  set vce(v: number) { this.fl[4] = v; }
+  get divIn(): number { return this.fl[5]; }
+  set divIn(v: number) { this.fl[5] = v; }
+  get divOut(): number { return this.fl[6]; }
+  set divOut(v: number) { this.fl[6] = v; }
+  get divDp(): number { return this.fl[7]; }
+  set divDp(v: number) { this.fl[7] = v; }
 
-  constructor(private readonly bus: N64Bus) {}
+  /** Compiled execution (jit/rsp.ts); null runs the interpreter, which
+   *  is the reference the compiler has to match bit for bit. */
+  jit: RspJit | null = null;
+  /** IMEM has been written: compiled code must be looked up again. */
+  imemDirty = true;
 
-  private get dmem(): Uint8Array {
-    return this.bus.spMem;
+  constructor(private readonly bus: N64Bus) {
+    const b = bus.mem.memory.buffer;
+    this.r = new Int32Array(b, RSP_GPR, 32);
+    this.vpr = new Uint16Array(b, RSP_VPR, 32 * 8);
+    this.accHi = new Uint16Array(b, RSP_ACC_HI, 8);
+    this.accMd = new Uint16Array(b, RSP_ACC_MD, 8);
+    this.accLo = new Uint16Array(b, RSP_ACC_LO, 8);
+    this.fl = new Int32Array(b, RSP_FLAGS, 16);
+    bus.mem.u16.set(RCP_ROM, RSP_RCP_ROM >> 1);
+    bus.mem.u16.set(RSQ_ROM, RSP_RSQ_ROM >> 1);
+    this.u8 = bus.mem.u8;
+    this.u32 = bus.mem.u32;
   }
+
+  private readonly u8: Uint8Array;
+  private readonly u32: Uint32Array;
 
   // ---- CPU-facing registers (0x0404xxxx / 0x04080000) -----------------------
 
@@ -109,7 +160,7 @@ export class Rsp {
       this.halted = false;
       this.bus.rspWoke();
     }
-    if (v & 2) this.halted = true;
+    if (v & 2) this.halted = this.stopped = true;
     if (v & 4) this.broke = false;
     if (v & 8) this.bus.lower(MI_SP);
     if (v & 16) this.bus.raise(MI_SP);
@@ -159,18 +210,22 @@ export class Rsp {
   private dma(lenReg: number, toDram: boolean): void {
     const len = ((lenReg & 0xfff) | 7) + 1;
     const count = ((lenReg >>> 12) & 0xff) + 1;
-    const skip = (lenReg >>> 20) & 0xfff;
+    const skip = (lenReg >>> 20) & 0xff8; // low 3 bits don't exist: DMA is 8-byte granular
     let mem = this.memAddr & 0x1ff8;
     let dram = this.dramAddr & 0xfffff8;
-    const spMem = this.bus.spMem;
-    const rdram = this.bus.rdram;
+    // Both sides are 8-byte aligned and store words the same way, so
+    // whole words move unchanged.
+    const { u32 } = this;
+    const half = SPMEM_BASE | (this.memAddr & 0x1000);
+    if (!toDram && this.memAddr & 0x1000) this.imemDirty = true;
     for (let c = 0; c < count; c++) {
-      for (let i = 0; i < len; i++) {
+      for (let i = 0; i < len; i += 4) {
         // SP mem wraps within its half (DMEM or IMEM).
-        const m = (this.memAddr & 0x1000) | (mem & 0xfff);
-        if (toDram) rdram[(dram + i) & (rdram.length - 1)] = spMem[m];
-        else spMem[m] = rdram[(dram + i) & (rdram.length - 1)];
-        mem++;
+        const m = (half | (mem & 0xfff)) >> 2;
+        const d = ((dram + i) & RDRAM_MASK) >> 2;
+        if (toDram) u32[d] = u32[m];
+        else u32[m] = u32[d];
+        mem += 4;
       }
       dram += len + skip;
     }
@@ -180,36 +235,67 @@ export class Rsp {
 
   // ---- execution ---------------------------------------------------------------
 
-  /** Run up to `budget` instructions; stops at halt/break. */
-  run(budget: number): void {
-    while (!this.halted && budget-- > 0) {
+  /** Run about `budget` instructions, or to a halt/break; returns how
+   *  many ran. The budget is only checked between blocks (compiled code
+   *  checks at the same places), so it can overshoot. */
+  run(budget: number): number {
+    this.stopped = false;
+    if (this.sstep) {
       this.step();
-      if (this.sstep) {
-        this.halted = true;
-        break;
-      }
+      this.halted = true;
+      return 1;
     }
+    if (this.jit) return this.jit.run(budget);
+    let n = 0;
+    do n += this.runBlock();
+    while (!this.stopped && n < budget);
+    return n;
+  }
+
+  /** Interpret one block: up to and including the next branch's delay
+   *  slot, or to the end of IMEM. Returns the instruction count. */
+  runBlock(): number {
+    let n = 0;
+    do {
+      this.step();
+      n++;
+    } while (!this.branchNext && !this.stopped && this.pc !== 0);
+    // The delay slot; a branch inside it chains into another slot. Two
+    // of those can feed each other forever, so give up after a while:
+    // nextPc remembers the pending jump and the next block takes it.
+    for (let k = 0; k < 64 && this.branchNext && !this.stopped; k++) {
+      this.step();
+      n++;
+    }
+    return n;
+  }
+
+  /** The slice that executed BREAK has used up its time. */
+  finishBreak(): void {
+    this.breakPending = false;
+    this.halted = true;
+    this.broke = true;
+    if (this.intrOnBreak) this.bus.raise(MI_SP);
   }
 
   private fetch(addr: number): number {
-    const m = this.bus.spMem;
-    const o = 0x1000 | (addr & 0xfff);
-    return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
+    return this.u32[(IMEM_BASE | (addr & 0xffc)) >> 2];
   }
 
   private dread8(addr: number): number {
-    return this.dmem[addr & 0xfff];
+    return this.u8[(SPMEM_BASE | (addr & 0xfff)) ^ 3];
   }
 
   private dwrite8(addr: number, v: number): void {
-    this.dmem[addr & 0xfff] = v & 0xff;
+    this.u8[(SPMEM_BASE | (addr & 0xfff)) ^ 3] = v;
   }
 
-  private dread16(addr: number): number {
+  dread16(addr: number): number {
     return (this.dread8(addr) << 8) | this.dread8(addr + 1);
   }
 
-  private dread32(addr: number): number {
+  dread32(addr: number): number {
+    if ((addr & 3) === 0) return this.u32[(SPMEM_BASE | (addr & 0xffc)) >> 2];
     return (
       ((this.dread8(addr) << 24) |
         (this.dread8(addr + 1) << 16) |
@@ -219,7 +305,16 @@ export class Rsp {
     );
   }
 
-  private dwrite32(addr: number, v: number): void {
+  dwrite16(addr: number, v: number): void {
+    this.dwrite8(addr, v >>> 8);
+    this.dwrite8(addr + 1, v);
+  }
+
+  dwrite32(addr: number, v: number): void {
+    if ((addr & 3) === 0) {
+      this.u32[(SPMEM_BASE | (addr & 0xffc)) >> 2] = v;
+      return;
+    }
     this.dwrite8(addr, v >>> 24);
     this.dwrite8(addr + 1, v >>> 16);
     this.dwrite8(addr + 2, v >>> 8);
@@ -262,9 +357,7 @@ export class Rsp {
           case 0x08: this.nextPc = r[rs] & 0xffc; this.branchNext = true; return; // JR
           case 0x09: { const t = r[rs] & 0xffc; r[rd] = (thisPc + 8) | 0; this.nextPc = t; this.branchNext = true; return; } // JALR
           case 0x0d: { // BREAK
-            this.halted = true;
-            this.broke = true;
-            if (this.intrOnBreak) this.bus.raise(MI_SP);
+            this.brk();
             return;
           }
           case 0x20: case 0x21: r[rd] = (r[rs] + r[rt]) | 0; return; // ADD(U) — no overflow trap
@@ -298,7 +391,7 @@ export class Rsp {
       case 0x0d: r[rt] = r[rs] | immU; return;
       case 0x0e: r[rt] = r[rs] ^ immU; return;
       case 0x0f: r[rt] = imm << 16; return;
-      case 0x10: this.cop0(op, rs, rt, rd); return;
+      case 0x10: this.cop0(rs, rt, rd); return;
       case 0x12: this.cop2(op); return;
       case 0x20: r[rt] = (this.dread8(r[rs] + imm) << 24) >> 24; return; // LB
       case 0x21: r[rt] = (this.dread16(r[rs] + imm) << 16) >> 16; return; // LH (unaligned OK)
@@ -307,10 +400,10 @@ export class Rsp {
       case 0x25: r[rt] = this.dread16(r[rs] + imm); return; // LHU
       case 0x27: r[rt] = this.dread32(r[rs] + imm) | 0; return; // LWU
       case 0x28: this.dwrite8(r[rs] + imm, r[rt]); return; // SB
-      case 0x29: this.dwrite8(r[rs] + imm, r[rt] >>> 8); this.dwrite8(r[rs] + imm + 1, r[rt]); return; // SH
+      case 0x29: this.dwrite16(r[rs] + imm, r[rt]); return; // SH
       case 0x2b: this.dwrite32(r[rs] + imm, r[rt] >>> 0); return; // SW
-      case 0x32: this.lwc2(op); return;
-      case 0x3a: this.swc2(op); return;
+      case 0x32: this.lwc2(op, r[rs]); return;
+      case 0x3a: this.swc2(op, r[rs]); return;
       default:
         return;
     }
@@ -318,37 +411,46 @@ export class Rsp {
 
   // ---- COP0: the SP/DPC registers from the RSP's side --------------------------
 
-  private cop0(op: number, rs: number, rt: number, rd: number): void {
+  private cop0(rs: number, rt: number, rd: number): void {
     if (rs === 0) {
-      // MFC0
-      let v = 0;
-      switch (rd & 15) {
-        case 0: v = this.memAddr; break;
-        case 1: v = this.dramAddr; break;
-        case 2: case 3: v = 0xff8; break;
-        case 4: v = this.statusRead(); break;
-        case 5: v = 0; break; // DMA_FULL
-        case 6: v = 0; break; // DMA_BUSY
-        case 7: v = this.semaphore; this.semaphore = 1; break;
-        default: v = this.bus.dpcRead(rd & 7); break;
-      }
-      this.r[rt] = v | 0;
+      this.r[rt] = this.mfc0(rd & 15);
       this.r[0] = 0;
-      return;
-    }
-    if (rs === 4) {
-      // MTC0
-      const v = this.r[rt] >>> 0;
-      switch (rd & 15) {
-        case 0: this.memAddr = v & 0x1ff8; if (v & 0x1000) this.memAddr |= 0x1000; return;
-        case 1: this.dramAddr = v & 0xfffff8; return;
-        case 2: this.dma(v, false); return;
-        case 3: this.dma(v, true); return;
-        case 4: this.statusWrite(v); return;
-        case 7: this.semaphore = 0; return;
-        default: this.bus.dpcWrite(rd & 7, v); return;
+    } else if (rs === 4) this.mtc0(rd & 15, this.r[rt] >>> 0);
+  }
+
+  mfc0(reg: number): number {
+    switch (reg) {
+      case 0: return this.memAddr;
+      case 1: return this.dramAddr;
+      case 2: case 3: return 0xff8;
+      case 4: return this.statusRead();
+      case 5: return 0; // DMA_FULL
+      case 6: return 0; // DMA_BUSY
+      case 7: { // semaphore: read acquires
+        const v = this.semaphore;
+        this.semaphore = 1;
+        return v;
       }
+      default: return this.bus.dpcRead(reg & 7) | 0;
     }
+  }
+
+  mtc0(reg: number, v: number): void {
+    switch (reg) {
+      case 0: this.memAddr = v & 0x1ff8; return;
+      case 1: this.dramAddr = v & 0xfffff8; return;
+      case 2: this.dma(v, false); return;
+      case 3: this.dma(v, true); return;
+      case 4: this.statusWrite(v); return;
+      case 5: case 6: return; // read-only
+      case 7: this.semaphore = 0; return;
+      default: this.bus.dpcWrite(reg & 7, v); return;
+    }
+  }
+
+  /** BREAK: takes effect when the slice's time is up. */
+  brk(): void {
+    this.breakPending = this.stopped = true;
   }
 
   // ---- vector unit ---------------------------------------------------------------
@@ -452,19 +554,25 @@ export class Rsp {
 
   /** Vector computes. Layout: fn = op[5:0], e = op[24:21],
    *  vt = op[20:16], vs = op[15:11], vd = op[10:6]. */
-  private vecOp(op: number): void {
+  vecOp(op: number): void {
     const fn = op & 0x3f;
     const e = (op >>> 21) & 15;
     const vt = (op >>> 16) & 31;
     const vs = (op >>> 11) & 31;
     const vd = (op >>> 6) & 31;
-    const sel = ELEM[e];
     const accLo = this.accLo;
+    // Latch the broadcast operand before any lane is written: with
+    // vd == vt (VMADH v21, v29, v21[0] is how F3D scales by the clip
+    // ratio) lane 0's result would otherwise feed lanes 1-7.
+    const tu = this.vtU;
+    const ts = this.vtS;
+    const sel = ELEM[e];
+    for (let n = 0; n < 8; n++) tu[n] = this.vpr[vt * 8 + sel[n]];
 
     switch (fn) {
       case 0x00: case 0x01: { // VMULF / VMULU
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.laneS(vs, n) * this.laneS(vt, sel[n]) * 2 + 0x8000);
+          this.accSet(n, this.laneS(vs, n) * ts[n] * 2 + 0x8000);
           if (fn === 0x00) this.setLane(vd, n, this.accSat(n, true, 0x8000, 0x7fff));
           else {
             const h = (this.accHi[n] << 16) >> 16;
@@ -477,7 +585,7 @@ export class Rsp {
       case 0x02: case 0x0a: { // VRNDP / VRNDN (MPEG rounding)
         const roundPositive = fn === 0x02;
         for (let n = 0; n < 8; n++) {
-          let product = this.laneS(vt, sel[n]);
+          let product = ts[n];
           if (vs & 1) product *= 0x10000;
           let acc = this.accGetS(n);
           if (roundPositive ? acc >= 0 : acc < 0) acc += product;
@@ -491,7 +599,7 @@ export class Rsp {
       }
       case 0x03: { // VMULQ
         for (let n = 0; n < 8; n++) {
-          let product = this.laneS(vs, n) * this.laneS(vt, sel[n]);
+          let product = this.laneS(vs, n) * ts[n];
           if (product < 0) product += 31;
           this.accHi[n] = (product >> 16) & 0xffff;
           this.accMd[n] = product & 0xffff;
@@ -502,35 +610,35 @@ export class Rsp {
       }
       case 0x04: { // VMUDL
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, Math.floor((this.lane(vs, n) * this.lane(vt, sel[n])) / 0x10000));
+          this.accSet(n, Math.floor((this.lane(vs, n) * tu[n]) / 0x10000));
           this.setLane(vd, n, this.accLo[n]);
         }
         return;
       }
       case 0x05: { // VMUDM
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.laneS(vs, n) * this.lane(vt, sel[n]));
+          this.accSet(n, this.laneS(vs, n) * tu[n]);
           this.setLane(vd, n, this.accMd[n]);
         }
         return;
       }
       case 0x06: { // VMUDN
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.lane(vs, n) * this.laneS(vt, sel[n]));
+          this.accSet(n, this.lane(vs, n) * ts[n]);
           this.setLane(vd, n, this.accLo[n]);
         }
         return;
       }
       case 0x07: { // VMUDH
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.laneS(vs, n) * this.laneS(vt, sel[n]) * 0x10000);
+          this.accSet(n, this.laneS(vs, n) * ts[n] * 0x10000);
           this.setLane(vd, n, this.accSat(n, true, 0x8000, 0x7fff));
         }
         return;
       }
       case 0x08: case 0x09: { // VMACF / VMACU
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * this.laneS(vt, sel[n]) * 2);
+          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * ts[n] * 2);
           if (fn === 0x08) this.setLane(vd, n, this.accSat(n, true, 0x8000, 0x7fff));
           else {
             const h = (this.accHi[n] << 16) >> 16;
@@ -553,35 +661,35 @@ export class Rsp {
       }
       case 0x0c: { // VMADL
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.accGetS(n) + Math.floor((this.lane(vs, n) * this.lane(vt, sel[n])) / 0x10000));
+          this.accSet(n, this.accGetS(n) + Math.floor((this.lane(vs, n) * tu[n]) / 0x10000));
           this.setLane(vd, n, this.accSat(n, false, 0x0000, 0xffff));
         }
         return;
       }
       case 0x0d: { // VMADM
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * this.lane(vt, sel[n]));
+          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * tu[n]);
           this.setLane(vd, n, this.accSat(n, true, 0x8000, 0x7fff));
         }
         return;
       }
       case 0x0e: { // VMADN
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.accGetS(n) + this.lane(vs, n) * this.laneS(vt, sel[n]));
+          this.accSet(n, this.accGetS(n) + this.lane(vs, n) * ts[n]);
           this.setLane(vd, n, this.accSat(n, false, 0x0000, 0xffff));
         }
         return;
       }
       case 0x0f: { // VMADH
         for (let n = 0; n < 8; n++) {
-          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * this.laneS(vt, sel[n]) * 0x10000);
+          this.accSet(n, this.accGetS(n) + this.laneS(vs, n) * ts[n] * 0x10000);
           this.setLane(vd, n, this.accSat(n, true, 0x8000, 0x7fff));
         }
         return;
       }
       case 0x10: { // VADD
         for (let n = 0; n < 8; n++) {
-          const result = this.laneS(vs, n) + this.laneS(vt, sel[n]) + ((this.vcoLo >> n) & 1);
+          const result = this.laneS(vs, n) + ts[n] + ((this.vcoLo >> n) & 1);
           accLo[n] = result & 0xffff;
           this.setLane(vd, n, clamp16(result));
         }
@@ -591,7 +699,7 @@ export class Rsp {
       }
       case 0x11: { // VSUB
         for (let n = 0; n < 8; n++) {
-          const result = this.laneS(vs, n) - this.laneS(vt, sel[n]) - ((this.vcoLo >> n) & 1);
+          const result = this.laneS(vs, n) - ts[n] - ((this.vcoLo >> n) & 1);
           accLo[n] = result & 0xffff;
           this.setLane(vd, n, clamp16(result));
         }
@@ -602,7 +710,7 @@ export class Rsp {
       case 0x13: { // VABS
         for (let n = 0; n < 8; n++) {
           const s = this.laneS(vs, n);
-          const t = this.laneS(vt, sel[n]);
+          const t = ts[n];
           if (s < 0) {
             if (t === -32768) {
               accLo[n] = 0x8000;
@@ -624,7 +732,7 @@ export class Rsp {
       case 0x14: { // VADDC
         this.vcoLo = 0;
         for (let n = 0; n < 8; n++) {
-          const result = this.lane(vs, n) + this.lane(vt, sel[n]);
+          const result = this.lane(vs, n) + tu[n];
           accLo[n] = result & 0xffff;
           if (result > 0xffff) this.vcoLo |= 1 << n;
           this.setLane(vd, n, accLo[n]);
@@ -636,7 +744,7 @@ export class Rsp {
         this.vcoLo = 0;
         this.vcoHi = 0;
         for (let n = 0; n < 8; n++) {
-          const result = this.lane(vs, n) - this.lane(vt, sel[n]);
+          const result = this.lane(vs, n) - tu[n];
           accLo[n] = result & 0xffff;
           if (result < 0) this.vcoLo |= 1 << n;
           if (result !== 0) this.vcoHi |= 1 << n;
@@ -653,7 +761,7 @@ export class Rsp {
         this.vccLo = 0;
         for (let n = 0; n < 8; n++) {
           const s = this.laneS(vs, n);
-          const t = this.laneS(vt, sel[n]);
+          const t = ts[n];
           const carry = (this.vcoLo >> n) & 1;
           const ne = (this.vcoHi >> n) & 1;
           const cond = s < t || (s === t && !!(carry && ne));
@@ -669,9 +777,9 @@ export class Rsp {
       case 0x21: { // VEQ
         this.vccLo = 0;
         for (let n = 0; n < 8; n++) {
-          const cond = !((this.vcoHi >> n) & 1) && this.lane(vs, n) === this.lane(vt, sel[n]);
+          const cond = !((this.vcoHi >> n) & 1) && this.lane(vs, n) === tu[n];
           if (cond) this.vccLo |= 1 << n;
-          accLo[n] = cond ? this.lane(vs, n) : this.lane(vt, sel[n]);
+          accLo[n] = cond ? this.lane(vs, n) : tu[n];
           this.setLane(vd, n, accLo[n]);
         }
         this.vccHi = 0;
@@ -682,9 +790,9 @@ export class Rsp {
       case 0x22: { // VNE
         this.vccLo = 0;
         for (let n = 0; n < 8; n++) {
-          const cond = this.lane(vs, n) !== this.lane(vt, sel[n]) || !!((this.vcoHi >> n) & 1);
+          const cond = this.lane(vs, n) !== tu[n] || !!((this.vcoHi >> n) & 1);
           if (cond) this.vccLo |= 1 << n;
-          accLo[n] = cond ? this.lane(vs, n) : this.lane(vt, sel[n]);
+          accLo[n] = cond ? this.lane(vs, n) : tu[n];
           this.setLane(vd, n, accLo[n]);
         }
         this.vccHi = 0;
@@ -696,7 +804,7 @@ export class Rsp {
         this.vccLo = 0;
         for (let n = 0; n < 8; n++) {
           const s = this.laneS(vs, n);
-          const t = this.laneS(vt, sel[n]);
+          const t = ts[n];
           const carry = (this.vcoLo >> n) & 1;
           const ne = (this.vcoHi >> n) & 1;
           const cond = s > t || (s === t && (!carry || !ne));
@@ -709,12 +817,12 @@ export class Rsp {
         this.vcoHi = 0;
         return;
       }
-      case 0x24: this.vcl(vd, vs, vt, sel); return;
-      case 0x25: this.vch(vd, vs, vt, sel); return;
-      case 0x26: this.vcr(vd, vs, vt, sel); return;
+      case 0x24: this.vcl(vd, vs); return;
+      case 0x25: this.vch(vd, vs); return;
+      case 0x26: this.vcr(vd, vs); return;
       case 0x27: { // VMRG
         for (let n = 0; n < 8; n++) {
-          accLo[n] = (this.vccLo >> n) & 1 ? this.lane(vs, n) : this.lane(vt, sel[n]);
+          accLo[n] = (this.vccLo >> n) & 1 ? this.lane(vs, n) : tu[n];
           this.setLane(vd, n, accLo[n]);
         }
         this.vcoLo = 0;
@@ -724,7 +832,7 @@ export class Rsp {
       case 0x28: case 0x29: case 0x2a: case 0x2b: case 0x2c: case 0x2d: { // logic
         for (let n = 0; n < 8; n++) {
           const s = this.lane(vs, n);
-          const t = this.lane(vt, sel[n]);
+          const t = tu[n];
           let v: number;
           switch (fn) {
             case 0x28: v = s & t; break;
@@ -744,8 +852,8 @@ export class Rsp {
       case 0x32: this.vrcpH(vd, vs, vt, e); return; //             VRCPH
       case 0x33: { // VMOV
         const de = vs & 7;
-        const v = this.lane(vt, sel[de]);
-        for (let n = 0; n < 8; n++) accLo[n] = this.lane(vt, sel[n]);
+        const v = tu[de];
+        for (let n = 0; n < 8; n++) accLo[n] = tu[n];
         this.setLane(vd, de, v);
         return;
       }
@@ -755,7 +863,7 @@ export class Rsp {
       case 0x37: case 0x3f: return; // VNOP / VNULL
       default: { // reserved compute ops = VZERO: ACC lo = s+t, vd = 0
         for (let n = 0; n < 8; n++) {
-          accLo[n] = (this.laneS(vs, n) + this.laneS(vt, sel[n])) & 0xffff;
+          accLo[n] = (this.laneS(vs, n) + ts[n]) & 0xffff;
           this.setLane(vd, n, 0);
         }
         return;
@@ -763,7 +871,8 @@ export class Rsp {
     }
   }
 
-  private vch(vd: number, vs: number, vt: number, sel: number[]): void {
+  private vch(vd: number, vs: number): void {
+    const { vtS: ts } = this;
     this.vcoLo = 0;
     this.vcoHi = 0;
     this.vccLo = 0;
@@ -771,7 +880,7 @@ export class Rsp {
     this.vce = 0;
     for (let n = 0; n < 8; n++) {
       const s = this.laneS(vs, n);
-      const t = this.laneS(vt, sel[n]);
+      const t = ts[n];
       if ((s ^ t) < 0) {
         const result = (s + t) << 16 >> 16;
         this.accLo[n] = (result <= 0 ? -t : s) & 0xffff;
@@ -791,10 +900,11 @@ export class Rsp {
     }
   }
 
-  private vcl(vd: number, vs: number, vt: number, sel: number[]): void {
+  private vcl(vd: number, vs: number): void {
+    const { vtU } = this;
     for (let n = 0; n < 8; n++) {
       const su = this.lane(vs, n);
-      const tu = this.lane(vt, sel[n]);
+      const tu = vtU[n];
       const col = (this.vcoLo >> n) & 1;
       const coh = (this.vcoHi >> n) & 1;
       if (col) {
@@ -826,12 +936,13 @@ export class Rsp {
     this.vce = 0;
   }
 
-  private vcr(vd: number, vs: number, vt: number, sel: number[]): void {
+  private vcr(vd: number, vs: number): void {
+    const { vtS: ts } = this;
     this.vccLo = 0;
     this.vccHi = 0;
     for (let n = 0; n < 8; n++) {
       const s = this.laneS(vs, n);
-      const t = this.laneS(vt, sel[n]);
+      const t = ts[n];
       if ((s ^ t) < 0) {
         if (t < 0) this.vccHi |= 1 << n;
         const le = s + t + 1 <= 0;
@@ -894,13 +1005,11 @@ export class Rsp {
 
   // ---- vector loads/stores --------------------------------------------------------
 
-  private lwc2(op: number): void {
-    const base = (op >>> 21) & 31;
+  lwc2(op: number, r: number): void {
     const vt = (op >>> 16) & 31;
     const type = (op >>> 11) & 31;
     const e = (op >>> 7) & 15;
     const off = (op << 25) >> 25; // signed 7-bit
-    const r = this.r[base];
     switch (type) {
       case 0x00: this.byteSet(vt, e, this.dread8(r + off)); return; // LBV
       case 0x01: { // LSV
@@ -993,13 +1102,11 @@ export class Rsp {
     }
   }
 
-  private swc2(op: number): void {
-    const base = (op >>> 21) & 31;
+  swc2(op: number, r: number): void {
     const vt = (op >>> 16) & 31;
     const type = (op >>> 11) & 31;
     const e = (op >>> 7) & 15;
     const off = (op << 25) >> 25;
-    const r = this.r[base];
     switch (type) {
       case 0x00: this.dwrite8(r + off, this.byteGet(vt, e)); return; // SBV
       case 0x01: { // SSV
@@ -1110,7 +1217,7 @@ export class Rsp {
     for (let i = 0; i < 32; i++) w.u32(this.r[i] >>> 0);
     w.u32(this.pc);
     w.u32(this.nextPc);
-    w.bool(this.branchNext);
+    w.bool(this.breakPending);
     w.bool(this.halted);
     w.bool(this.broke);
     w.bool(this.sstep);
@@ -1139,7 +1246,7 @@ export class Rsp {
     for (let i = 0; i < 32; i++) this.r[i] = r.u32() | 0;
     this.pc = r.u32();
     this.nextPc = r.u32();
-    this.branchNext = r.bool();
+    this.breakPending = r.bool();
     this.halted = r.bool();
     this.broke = r.bool();
     this.sstep = r.bool();
@@ -1162,5 +1269,6 @@ export class Rsp {
     this.divIn = r.u16();
     this.divOut = r.u16();
     this.divDp = r.u8();
+    this.imemDirty = true;
   }
 }

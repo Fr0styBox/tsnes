@@ -20,21 +20,26 @@
  * noted in docs/N64-PLAN.md.
  */
 
+import { CPU_FPR } from "../memory";
 import { EXC_CPU, type VR4300 } from "./cpu";
 
 export class Cop1 {
-  private readonly buf = new ArrayBuffer(32 * 8);
-  private readonly f64 = new Float64Array(this.buf); // 32 doubles
-  private readonly f32 = new Float32Array(this.buf); // 64 singles
-  private readonly u32 = new Uint32Array(this.buf); // 64 words
-  private readonly i32 = new Int32Array(this.buf);
+  private readonly f64: Float64Array; // 32 doubles
+  private readonly f32: Float32Array; // 64 singles
+  private readonly u32: Uint32Array; //  64 words
+  private readonly i32: Int32Array;
 
   /** Status.FR — 32 independent 64-bit regs when set. */
   fr = false;
   /** FCR31 (control/status): RM, flags/enables/cause, C (bit 23). */
   fcr31 = 0;
 
-  constructor(private readonly cpu: VR4300) {}
+  constructor(private readonly cpu: VR4300, private readonly buf: ArrayBuffer) {
+    this.f64 = new Float64Array(buf, CPU_FPR, 32);
+    this.f32 = new Float32Array(buf, CPU_FPR, 64);
+    this.u32 = new Uint32Array(buf, CPU_FPR, 64);
+    this.i32 = new Int32Array(buf, CPU_FPR, 64);
+  }
 
   // ---- register addressing ---------------------------------------------------
 
@@ -128,28 +133,28 @@ export class Cop1 {
     switch (fmt) {
       case 0x00: { // MFC1
         const v = this.getW(fs);
-        this.cpu.lo[ft] = v;
-        this.cpu.hi[ft] = v >> 31;
-        this.cpu.lo[0] = 0; this.cpu.hi[0] = 0;
+        this.cpu.gpr[2 * ft] = v;
+        this.cpu.gpr[2 * ft + 1] = v >> 31;
+        this.cpu.gpr[0] = 0; this.cpu.gpr[1] = 0;
         return;
       }
       case 0x01: { // DMFC1
         const [lo, hi] = this.getL(fs);
-        this.cpu.lo[ft] = lo;
-        this.cpu.hi[ft] = hi;
-        this.cpu.lo[0] = 0; this.cpu.hi[0] = 0;
+        this.cpu.gpr[2 * ft] = lo;
+        this.cpu.gpr[2 * ft + 1] = hi;
+        this.cpu.gpr[0] = 0; this.cpu.gpr[1] = 0;
         return;
       }
       case 0x02: { // CFC1
         const v = fs === 31 ? this.fcr31 : fs === 0 ? 0x00000b00 : 0;
-        this.cpu.lo[ft] = v | 0;
-        this.cpu.hi[ft] = this.cpu.lo[ft] >> 31;
-        this.cpu.lo[0] = 0; this.cpu.hi[0] = 0;
+        this.cpu.gpr[2 * ft] = v | 0;
+        this.cpu.gpr[2 * ft + 1] = this.cpu.gpr[2 * ft] >> 31;
+        this.cpu.gpr[0] = 0; this.cpu.gpr[1] = 0;
         return;
       }
-      case 0x04: this.setW(fs, this.cpu.lo[ft]); return; // MTC1
-      case 0x05: this.setL(fs, this.cpu.lo[ft], this.cpu.hi[ft]); return; // DMTC1
-      case 0x06: if (fs === 31) this.fcr31 = this.cpu.lo[ft] >>> 0; return; // CTC1
+      case 0x04: this.setW(fs, this.cpu.gpr[2 * ft]); return; // MTC1
+      case 0x05: this.setL(fs, this.cpu.gpr[2 * ft], this.cpu.gpr[2 * ft + 1]); return; // DMTC1
+      case 0x06: if (fs === 31) this.fcr31 = this.cpu.gpr[2 * ft] >>> 0; return; // CTC1
       case 0x08: { // BC1
         const c = !!(this.fcr31 & (1 << 23));
         const imm = (op << 16) >> 16;
@@ -287,6 +292,6 @@ export class Cop1 {
   // ---- savestate -----------------------------------------------------------------
 
   regsBytes(): Uint8Array {
-    return new Uint8Array(this.buf);
+    return new Uint8Array(this.buf, CPU_FPR, 32 * 8);
   }
 }

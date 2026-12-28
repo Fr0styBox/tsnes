@@ -385,6 +385,12 @@ export function MobileUI(props: {
                 · {host.frameMs.toFixed(1)} ms/frame
               </span>
             </div>
+            <div class="phone-row">
+              <button class="phone-btn" onClick={() => void host.measureSpeed()}>
+                Measure speed
+              </button>
+              <span class="text-ink-dim min-w-0 flex-1 self-center">{host.speedReport}</span>
+            </div>
             {props.error && <div class="text-accent">{props.error}</div>}
           </div>
         )}

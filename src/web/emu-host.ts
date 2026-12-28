@@ -30,6 +30,7 @@ import {
   MovieSession,
 } from "../cores/shared/movie";
 import { AudioPlayer } from "./audio";
+import { describeSpeed, measureSpeed } from "./benchmark";
 import { DEFAULT_BINDINGS, Input, type AllBindings } from "./input";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { sha256Hex, Storage } from "./storage";
@@ -93,6 +94,9 @@ export class EmuHost {
    *  bottleneck is elsewhere. */
   frameMs = 0;
   private workMs = 0;
+  /** Result of the last measureSpeed(), or its progress. */
+  speedReport = "";
+  private measuring = false;
 
   private drainBuf = new Float32Array(16384);
 
@@ -388,6 +392,29 @@ export class EmuHost {
       this.pendingMovieCmd |= MovieCommand.SoftReset;
     }
     this.machine.reset();
+  }
+
+  /** Time the game from this point on, on a copy of the machine; the
+   *  real one waits and then continues as if nothing happened. */
+  async measureSpeed(): Promise<void> {
+    if (!this.machine || !this.romBytes || this.measuring) return;
+    this.measuring = true;
+    const wasRunning = this.state === "running";
+    if (wasRunning) this.togglePause();
+    this.speedReport = "measuring…";
+    this.onChange();
+    try {
+      const copy = createMachine(this.romBytes, this.romName);
+      copy.loadState(this.machine.saveState());
+      if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
+      const report = await measureSpeed(copy, 300, () => new Promise((done) => setTimeout(done)));
+      this.speedReport = describeSpeed(report, copy.nominalFps());
+    } catch (e) {
+      this.speedReport = `could not measure: ${e instanceof Error ? e.message : String(e)}`;
+    }
+    this.measuring = false;
+    if (wasRunning && this.state === "paused") this.togglePause();
+    this.onChange();
   }
 
   /** Single-step one frame while paused (the TAS workhorse). */

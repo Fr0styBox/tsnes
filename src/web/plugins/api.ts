@@ -71,21 +71,23 @@ export interface PluginHostBridge {
  * before movie recording, so bots author real movies.
  */
 export class InputOverrides {
-  private next = new Int16Array([-1, -1]); // -1 = no override
+  // Pad words differ in width per system (the N64's fill all 32 bits),
+  // so "no override" can't be a number.
+  private next: [number | null, number | null] = [null, null];
 
   setNext(player: 0 | 1, buttons: number): void {
-    this.next[player] = buttons & 0xff;
+    this.next[player] = buttons >>> 0;
   }
 
   /** Host side: merge an override (if any) over the live input. */
   consume(player: 0 | 1, live: number): number {
     const v = this.next[player];
-    this.next[player] = -1;
-    return v >= 0 ? v : live;
+    this.next[player] = null;
+    return v ?? live;
   }
 
   clear(): void {
-    this.next[0] = this.next[1] = -1;
+    this.next[0] = this.next[1] = null;
   }
 }
 

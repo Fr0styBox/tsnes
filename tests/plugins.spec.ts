@@ -71,6 +71,9 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
     o.setNext(1, 0xff);
     expect(o.consume(0, 0)).toBe(0); // per-player isolation
     expect(o.consume(1, 0)).toBe(0xff);
+    // N64 words use all 32 bits (stick Y's sign is bit 31).
+    o.setNext(0, 0xac548000);
+    expect(o.consume(0, 0)).toBe(0xac548000);
   });
 
   it("cheats: api adds/toggles through to the console engine", () => {

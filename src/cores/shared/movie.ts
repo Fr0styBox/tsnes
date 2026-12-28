@@ -48,7 +48,8 @@ export interface MovieMeta {
 }
 
 export class Movie {
-  /** Per-frame controller bytes (bit order per controller.ts). */
+  /** Per-frame pad words, exactly as setButtons takes them: 8 bits on
+   *  the NES, 12 on the SNES, 32 on the N64 (buttons + analog stick). */
   p1: number[] = [];
   p2: number[] = [];
   /** Sparse frame → command map (resets mid-movie). */
@@ -65,8 +66,9 @@ export class Movie {
   }
 
   setFrame(frame: number, p1: number, p2: number, cmd = MovieCommand.None): void {
-    this.p1[frame] = p1 & 0xff;
-    this.p2[frame] = p2 & 0xff;
+    // Unsigned, full width: the N64's stick Y sign sits in bit 31.
+    this.p1[frame] = p1 >>> 0;
+    this.p2[frame] = p2 >>> 0;
     if (cmd !== MovieCommand.None) this.commands.set(frame, cmd);
     else this.commands.delete(frame);
   }

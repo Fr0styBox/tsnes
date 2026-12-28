@@ -296,8 +296,10 @@ export function App() {
           class="hidden"
           onChange={async (e) => {
             const f = e.currentTarget.files?.[0];
-            if (f) hostRef.current?.importMovie(await f.text());
+            // Reset before any await (currentTarget is null afterwards), so
+            // picking the same file again still counts as a change.
             e.currentTarget.value = "";
+            if (f) hostRef.current?.importMovie(await f.text());
           }}
         />
         <input
@@ -307,6 +309,7 @@ export function App() {
           class="hidden"
           onChange={async (e) => {
             const f = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
             if (f) {
               try {
                 hostRef.current?.importState(
@@ -317,7 +320,6 @@ export function App() {
                 setError(err instanceof Error ? err.message : String(err));
               }
             }
-            e.currentTarget.value = "";
           }}
         />
       </div>
@@ -512,8 +514,8 @@ export function App() {
         class="hidden"
         onChange={async (e) => {
           const f = e.currentTarget.files?.[0];
-          if (f) await loadPluginSource(await f.text(), f.name.replace(/\.m?js$/i, ""));
           e.currentTarget.value = "";
+          if (f) await loadPluginSource(await f.text(), f.name.replace(/\.m?js$/i, ""));
         }}
       />
 

@@ -194,7 +194,7 @@ export class EmuHost {
 
     this.machine = machine;
     this.input.setSystem(machine.system);
-    this.video.configure(machine.screenWidth, machine.screenHeight);
+    this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
     this.romBytes = bytes;
     this.romName = name;
     this.romHash = hash;
@@ -515,7 +515,7 @@ export class EmuHost {
     if (!this.machine) return;
     // Some machines change output size at runtime (N64 VI mode switch);
     // configure() is a no-op when the dimensions already match.
-    this.video.configure(this.machine.screenWidth, this.machine.screenHeight);
+    this.video.configure(this.machine.screenWidth, this.machine.screenHeight, this.machine.displayAspect);
     this.video.present(this.machine.framebuffer);
   }
 

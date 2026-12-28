@@ -14,8 +14,8 @@ export interface SpeedReport {
   /** Average of the slowest 5%: what decides whether a game stutters. */
   slowest: number;
   /** N64 only: milliseconds per frame by processor. */
-  parts: { cpu: number; rsp: number; rdp: number } | null;
-  /** N64 only: compiling microcode, warm-up included. Total and longest. */
+  parts: { cpu: number; rsp: number; rdp: number; video: number } | null;
+  /** N64 only: compiling microcode and drawing modes, warm-up included. Total and longest. */
   compile: { count: number; total: number; longest: number } | null;
 }
 
@@ -30,6 +30,7 @@ export async function measureSpeed(
   const times: number[] = [];
   let rsp = 0;
   let rdp = 0;
+  let video = 0;
   const compiles: number[] = [];
   /** Time calls to one method, by shadowing it on this instance. */
   const time = <K extends string>(on: Record<K, (...a: never[]) => unknown>, name: K, add: (ms: number) => void): void => {
@@ -45,13 +46,15 @@ export async function measureSpeed(
   if (n64) {
     time(machine.bus.rsp, "run", (ms) => (rsp += ms));
     time(machine.bus.rdp, "regWrite", (ms) => (rdp += ms)); // mostly called by the RSP
-    const { jit } = machine.bus.rsp;
-    if (jit) time(jit as unknown as { compile: () => void }, "compile", (ms) => compiles.push(ms));
+    time((machine as unknown as { video: { scan: () => void } }).video, "scan", (ms) => (video += ms));
+    for (const { jit } of [machine.bus.rsp, machine.bus.rdp]) {
+      if (jit) time(jit as unknown as { compile: () => void }, "compile", (ms) => compiles.push(ms));
+    }
   }
 
   const warmUp = 60;
   for (let f = -warmUp; f < frames; f++) {
-    if (f === 0) rsp = rdp = 0;
+    if (f === 0) rsp = rdp = video = 0;
     const t = performance.now();
     machine.runFrame();
     machine.drainSamples(samples);
@@ -67,7 +70,12 @@ export async function measureSpeed(
     average,
     slowest,
     parts: n64
-      ? { cpu: average - Math.max(rsp, rdp) / frames, rsp: Math.max(0, rsp - rdp) / frames, rdp: rdp / frames }
+      ? {
+          cpu: average - (Math.max(rsp, rdp) + video) / frames,
+          rsp: Math.max(0, rsp - rdp) / frames,
+          rdp: rdp / frames,
+          video: video / frames,
+        }
       : null,
     compile: n64
       ? { count: compiles.length, total: compiles.reduce((x, y) => x + y, 0), longest: Math.max(0, ...compiles) }
@@ -78,7 +86,7 @@ export async function measureSpeed(
 export function describeSpeed(r: SpeedReport, nominalFps: number): string {
   const ms = (v: number): string => v.toFixed(1);
   let text = `${ms(r.average)} ms/frame, slowest 5% ${ms(r.slowest)} (full speed needs ${ms(1000 / nominalFps)})`;
-  if (r.parts) text += ` · CPU ${ms(r.parts.cpu)}, RSP ${ms(r.parts.rsp)}, RDP ${ms(r.parts.rdp)}`;
+  if (r.parts) text += ` · CPU ${ms(r.parts.cpu)}, RSP ${ms(r.parts.rsp)}, RDP ${ms(r.parts.rdp)}, video ${ms(r.parts.video)}`;
   if (r.compile) text += ` · compiled ${r.compile.count}x in ${ms(r.compile.total)} ms, longest ${ms(r.compile.longest)}`;
   return text;
 }

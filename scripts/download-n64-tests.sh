@@ -31,7 +31,7 @@ TREE=$(curl -fsSL --retry 3 \
 echo "$TREE" \
   | grep -o '"path": "[^"]*\.N64"' \
   | sed 's/"path": "//;s/"$//' \
-  | grep -E '^(CPUTest|RSPTest|RDPTest|HelloWorld|Interrupt|Input/CPU|N64NICCC)/' \
+  | grep -E '^(CPUTest|RSPTest|RDPTest|RDP|HelloWorld|Interrupt|Input/CPU|N64NICCC)/' \
   | while read -r path; do
       echo "$path roms/n64-tests/$path"
     done \

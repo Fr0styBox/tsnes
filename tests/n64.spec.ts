@@ -116,7 +116,8 @@ describe("n64 machine plumbing (N0 skeleton)", () => {
     // A state must load into a brand-new console too.
     const fresh = new N64(z64);
     fresh.loadState(state);
-    expect(fresh.saveState()).toEqual(state);
+    // (toEqual would take half a minute over these 9 MB.)
+    expect(Buffer.compare(fresh.saveState(), state)).toBe(0);
   });
 
   it("pads store full 32-bit packed words for four ports", () => {

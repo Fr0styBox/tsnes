@@ -29,17 +29,11 @@
 
 import type { VR4300 } from "./cpu/cpu";
 import { CPU_LEFT, type N64Memory, RDRAM_MASK, RDRAM_SIZE, SPMEM_BASE } from "./memory";
-import { Rdp } from "./rdp";
+import { Rdp } from "./rdp/rdp";
+import { VI_CURRENT, VI_INTR, VI_STATUS, VI_V_SYNC } from "./vi";
+import { RdpJit } from "./jit/rdp";
 import { RspJit, simdSupported } from "./jit/rsp";
 import { Rsp } from "./rsp";
-
-// VI register word-indices (offsets from 0x04400000).
-export const VI_STATUS = 0; // aka VI_CONTROL: bits 0-1 = pixel format
-export const VI_ORIGIN = 1;
-export const VI_WIDTH = 2;
-export const VI_INTR = 3; //   half-line that fires the VI interrupt
-export const VI_CURRENT = 4; // current half-line; writing clears the IRQ
-export const VI_V_SYNC = 6;
 
 // MI interrupt bits (MI_INTR / MI_MASK).
 export const MI_SP = 1;
@@ -125,8 +119,11 @@ export class N64Bus {
     readonly rom: Uint8Array,
   ) {
     this.rsp = new Rsp(this);
-    if (simdSupported()) this.rsp.jit = new RspJit(this.rsp, this.mem);
     this.rdp = new Rdp(this);
+    if (simdSupported()) {
+      this.rsp.jit = new RspJit(this.rsp, this.mem);
+      this.rdp.jit = new RdpJit(this.mem, this.rdp.modes);
+    }
     this.romView = new DataView(rom.buffer, rom.byteOffset, rom.byteLength);
     this.vi[VI_INTR] = 256; // hardware reset default
     this.vi[VI_V_SYNC] = 0x20d;
@@ -436,7 +433,11 @@ export class N64Bus {
         return 0;
       case 0x04400000: { // VI
         const idx = (a >>> 2) & 15;
-        if (idx === VI_CURRENT) return (this.halfline() & ~1) >>> 0;
+        if (idx === VI_CURRENT) {
+          // While interlacing, bit 0 tells the two fields apart.
+          const field = this.vi[VI_STATUS] & 0x40 ? Math.floor(this.cycles / this.cyclesPerFrame) & 1 : 0;
+          return ((this.halfline() & ~1) | field) >>> 0;
+        }
         return this.vi[idx] >>> 0;
       }
       case 0x04500000: // AI

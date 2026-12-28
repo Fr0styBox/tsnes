@@ -18,11 +18,14 @@ import {
   StateWriter,
   writeEnvelope,
 } from "../shared/serialize";
-import { N64Bus, VI_ORIGIN, VI_STATUS, VI_WIDTH } from "./bus";
+import { N64Bus } from "./bus";
 import { cheatWidth, parseN64Cheat } from "./cheats";
 import { VR4300 } from "./cpu/cpu";
-import { N64Memory, RDRAM_MASK, RDRAM_SIZE, SPMEM_BASE } from "./memory";
+import { simdSupported } from "./jit/rsp";
+import { ViJit } from "./jit/vi";
+import { N64Memory, RDRAM_SIZE, SPMEM_BASE } from "./memory";
 import { parseN64Rom, type N64Rom } from "./rom";
+import { VideoOutput } from "./vi";
 
 /**
  * N64 pad bit layout — the high 16 bits of the joybus controller-state
@@ -74,7 +77,7 @@ export function padStickY(word: number): number {
 /** N64-only layout version ("64" + a counter), checked on load. Separate
  *  from STATE_VERSION so that N64 changes don't invalidate NES and SNES
  *  states. Bump on ANY change to what the N64 components serialize. */
-const N64_STATE_FORMAT = 0x36340003;
+const N64_STATE_FORMAT = 0x36340004;
 
 export class N64 implements Machine {
   readonly system = "n64" as const;
@@ -89,9 +92,7 @@ export class N64 implements Machine {
   readonly pads = new Uint32Array(4);
 
   private frame = 0;
-  private width = 320;
-  private height = 240;
-  private fb = new Uint32Array(320 * 240);
+  private readonly video: VideoOutput;
 
   private sampleRate = 48000;
   private resamplePos = 0;
@@ -105,22 +106,25 @@ export class N64 implements Machine {
     this.bus.onIrqChange = (pending) => this.cpu.setIrq(2, pending);
     this.bus.onTimer = () => this.cpu.timerFired();
     this.bus.readPad = (ch) => this.pads[ch & 3];
-    this.fb.fill(0xff000000);
+    this.video = new VideoOutput(this.mem);
+    if (simdSupported()) this.video.jit = new ViJit(this.mem);
     this.hleBoot();
   }
 
   // The VI decides output size at runtime; the host re-checks after
   // every presented frame (Machine contract).
   get screenWidth(): number {
-    return this.width;
+    return this.video.width;
   }
 
   get screenHeight(): number {
-    return this.height;
+    return this.video.height;
   }
 
+  readonly displayAspect = 4 / 3;
+
   get framebuffer(): Uint32Array {
-    return this.fb;
+    return this.video.pixels;
   }
 
   /**
@@ -204,50 +208,10 @@ export class N64 implements Machine {
     }
   }
 
-  /**
-   * VI scanout: convert the game's RDRAM framebuffer to ABGR32. The
-   * dimensions come from VI_WIDTH (240/480 lines inferred until real
-   * X/Y-scale handling lands in N2) — when they change, the exposed
-   * framebuffer is reallocated and the host reconfigures.
-   */
+  /** Present the frame that just ended. Doing it in one go ignores
+   *  registers changed while the beam moves, which games rarely do. */
   private scanout(): void {
-    const vi = this.bus.vi;
-    const fmt = vi[VI_STATUS] & 3;
-    let w = vi[VI_WIDTH] & 0xfff;
-    if (w < 8 || w > 640) w = this.width; // ignore nonsense during setup
-    const h = w >= 640 ? 480 : 240;
-    if (w !== this.width || h !== this.height) {
-      this.width = w;
-      this.height = h;
-      this.fb = new Uint32Array(w * h);
-    }
-    const fb = this.fb;
-    if (fmt !== 2 && fmt !== 3) {
-      fb.fill(0xff000000); // blanked
-      return;
-    }
-    const { u16, u32 } = this.mem;
-    let o = vi[VI_ORIGIN] & RDRAM_MASK;
-    const n = w * h;
-    if (fmt === 3) {
-      // 32bpp RGBA8888: red is the top byte of the word.
-      for (let i = 0; i < n; i++, o += 4) {
-        const p = u32[(o & RDRAM_MASK) >> 2];
-        fb[i] = (0xff000000 | ((p & 0xff00) << 8) | ((p >>> 8) & 0xff00) | (p >>> 24)) >>> 0;
-      }
-    } else {
-      // 16bpp RGBA5551.
-      for (let i = 0; i < n; i++, o += 2) {
-        const p = u16[((o & RDRAM_MASK) ^ 2) >> 1];
-        const r5 = (p >>> 11) & 31;
-        const g5 = (p >>> 6) & 31;
-        const b5 = (p >>> 1) & 31;
-        const r = (r5 << 3) | (r5 >>> 2);
-        const g = (g5 << 3) | (g5 >>> 2);
-        const b = (b5 << 3) | (b5 >>> 2);
-        fb[i] = (0xff000000 | (b << 16) | (g << 8) | r) >>> 0;
-      }
-    }
+    this.video.scan(this.bus.vi, (this.frame - 1) & 1);
   }
 
   /** Soft reset: on hardware the NMI restarts IPL; HLE reboots. RDRAM
@@ -327,7 +291,7 @@ export class N64 implements Machine {
   }
 
   statusText(): string {
-    return `${this.rom.gameCode} v1.${this.rom.version} (${this.rom.byteOrder}) ${this.width}x${this.height}`;
+    return `${this.rom.gameCode} v1.${this.rom.version} (${this.rom.byteOrder}) ${this.screenWidth}x${this.screenHeight}`;
   }
 
   saveState(): Uint8Array {
@@ -356,6 +320,7 @@ export class N64 implements Machine {
     this.bus.loadState(r);
     this.cheats.loadState(r);
     r.expectEnd();
+    this.video.reset();
     this.scanout(); // rebuild the presented frame from the loaded VI state
   }
 }

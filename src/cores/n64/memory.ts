@@ -59,7 +59,33 @@ export const CPU_FPR = CPU_GPR + 0x200;
  *  (N64Bus.cycles), so it is always exact, even mid-block. */
 export const CPU_LEFT = CPU_GPR + 0x300;
 
-export const PAGES = (SPMEM_BASE + 0x10000) >>> 16;
+// ---- RDP -------------------------------------------------------------------
+
+/** Everything about the primitive being drawn: rdp/setup.ts has the map. */
+export const RDP_SETUP = SPMEM_BASE + 0x7000;
+/** Lookup tables (rdp/tables.ts). */
+export const RDP_TABLES = SPMEM_BASE + 0x10000;
+
+/** Rows of pixels on their way to the screen (jit/vi.ts). */
+export const VI_ROWS = SPMEM_BASE + 0x20000;
+
+/**
+ * RDRAM chips store 9 bits per byte. The CPU never sees the ninth: it is
+ * written as a copy of bit 0. The RDP, however, uses the two ninth bits
+ * of each 16-bit pixel as data: the low bits of a pixel's coverage, or of
+ * a depth value's slope.
+ *
+ * One byte here per 16-bit halfword of RDRAM, holding the DIFFERENCE from
+ * what the CPU would have left there (bit 0, twice). So memory the RDP
+ * never drew to is all zeros, CPU writes over fully covered pixels need
+ * no bookkeeping, and
+ *
+ *   hidden bits = stored ^ (halfword & 1 ? 3 : 0)
+ */
+export const HIDDEN_BASE = SPMEM_BASE + 0x30000;
+export const HIDDEN_SIZE = RDRAM_SIZE / 2;
+
+export const PAGES = (HIDDEN_BASE + HIDDEN_SIZE) >>> 16;
 
 export class N64Memory {
   readonly memory: WebAssembly.Memory;

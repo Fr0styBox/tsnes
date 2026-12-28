@@ -53,7 +53,7 @@
 > unordered/less/equal/greater pair composition. Full matrix 1143
 > green. Next: N4 RDP.
 >
-> **N4 complete (2026-07-07):** RDP LLE (`src/cores/n64/rdp.ts`) — DPC
+> **N4 complete (2026-07-07):** RDP LLE (`src/cores/n64/rdp/`) — DPC
 > command consumption from RDRAM or DMEM (XBUS), all eight triangle
 > types (edge walk + shade/texture/Z attribute stepping, perspective
 > divide), fill/texture rectangles (fill/copy/1-cycle), TMEM with

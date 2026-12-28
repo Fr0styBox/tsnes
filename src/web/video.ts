@@ -22,6 +22,7 @@ export class Video {
   /** Crop overscan rows (top/bottom 8px) — NES-shaped screens only. */
   overscan = true;
 
+  private aspect = 0;
   /** The active filter; "off" is the plain 2D path. */
   filter: FilterId = "off";
   private glCanvas: HTMLCanvasElement | null = null;
@@ -35,11 +36,13 @@ export class Video {
 
   /** Sizes the canvas to a machine's output. Called on ROM load and
    *  before every present (machines like the N64 change VI modes at
-   *  runtime) — hence the cheap same-size early-out. */
-  configure(width: number, height: number): void {
-    if (width === this.width && height === this.height && this.image) return;
+   *  runtime) — hence the cheap same-size early-out. `aspect` is the
+   *  shape to show it in, if not that of its pixel grid. */
+  configure(width: number, height: number, aspect = 0): void {
+    if (width === this.width && height === this.height && aspect === this.aspect && this.image) return;
     this.width = width;
     this.height = height;
+    this.aspect = aspect;
     this.image = new ImageData(width, height);
     this.pixels = new Uint32Array(this.image.data.buffer);
     this.applySize();
@@ -55,7 +58,7 @@ export class Video {
   private applySize(): void {
     this.canvas.width = this.width;
     this.canvas.height = this.height - 2 * this.cropRows();
-    const ratio = `${this.canvas.width} / ${this.canvas.height}`;
+    const ratio = this.aspect ? `${this.aspect}` : `${this.canvas.width} / ${this.canvas.height}`;
     this.canvas.style.aspectRatio = ratio;
     if (this.glCanvas) this.glCanvas.style.aspectRatio = ratio;
   }

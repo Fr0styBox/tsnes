@@ -42,6 +42,9 @@ export interface Machine {
    *  always matches the CURRENT dimensions. */
   readonly screenWidth: number;
   readonly screenHeight: number;
+  /** Shape of the picture, width / height, if it isn't that of the pixel
+   *  grid: the N64 stretches whatever it rendered over a 4:3 screen. */
+  readonly displayAspect?: number;
   /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render. */
   readonly framebuffer: Uint32Array;
 

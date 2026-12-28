@@ -1,7 +1,7 @@
 /**
  * The phone UI: game on the left, tracker (or any plugin) on the right,
- * everything else behind one menu button. Made for a phone clipped to a
- * Bluetooth controller, so there are no on-screen game buttons.
+ * everything else behind one menu button. Best with a phone clipped to a
+ * Bluetooth controller; without one, on-screen controls (touch.tsx).
  *
  * Only the chrome differs from the desktop: EmuHost, input and plugins
  * are the same objects, handed over by App.
@@ -12,6 +12,7 @@ import { useEffect, useState } from "preact/hooks";
 import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
 import type { PluginManager } from "./plugins/manager";
+import { TouchControls } from "./touch";
 
 /** Phones get this UI; tablets and desktops keep the full one. Decided
  *  once per load. `?ui=mobile` or `?ui=desktop` forces either. */
@@ -90,6 +91,10 @@ async function goFullscreen(): Promise<void> {
 }
 
 const PANEL_KEY = "tsnes-phone-panel";
+const TOUCH_KEY = "tsnes-phone-touch";
+/** When to show the on-screen controls. "auto": while no controller is
+ *  connected. */
+const TOUCH_MODES = ["auto", "on", "off"];
 /** "off" once the player leaves full screen with the menu button; until
  *  then Continue and Resume enter it. */
 const FULLSCREEN_KEY = "tsnes-phone-fullscreen";
@@ -125,6 +130,8 @@ export function MobileUI(props: {
   const [fullscreen, setFullscreen] = useState(!!document.fullscreenElement);
   const controller = useController();
   const playing = !!host?.machine;
+  const [touch, setTouch] = useState(localStorage.getItem(TOUCH_KEY) ?? "auto");
+  const showTouch = touch === "on" || (touch === "auto" && !controller);
   useWakeLock(playing && host?.state === "running");
 
   useEffect(() => {
@@ -205,6 +212,10 @@ export function MobileUI(props: {
       <div class="phone-game">
         <canvas ref={props.canvasRef} />
 
+        {playing && !menu && showTouch && (
+          <TouchControls input={host.input} system={host.input.system} />
+        )}
+
         {playing && !menu && (
           <button class="phone-menu-btn" aria-label="Menu" onClick={openMenu}>
             ☰
@@ -236,7 +247,7 @@ export function MobileUI(props: {
             <div class={controller ? "text-ok" : "text-ink-dim"}>
               {controller
                 ? "Controller connected"
-                : "Pair your controller in the phone's Bluetooth settings, then press any button on it"}
+                : "Play with the on-screen buttons, or pair a controller in the phone's Bluetooth settings and press any button on it"}
             </div>
             {"standalone" in navigator && !navigator.standalone && (
               <div class="text-ink-dim">
@@ -309,6 +320,21 @@ export function MobileUI(props: {
                   onClick={() => void choosePlugin(name)}
                 >
                   {name}
+                </button>
+              ))}
+            </div>
+
+            <div class="phone-row">
+              <span class="phone-label">Touch buttons</span>
+              {TOUCH_MODES.map((mode) => (
+                <button
+                  class={`phone-btn capitalize ${touch === mode ? "btn-active" : ""}`}
+                  onClick={() => {
+                    localStorage.setItem(TOUCH_KEY, mode);
+                    setTouch(mode);
+                  }}
+                >
+                  {mode}
                 </button>
               ))}
             </div>

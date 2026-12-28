@@ -125,6 +125,8 @@ flip), MMC3 (fine banking + the A12 scanline counter).
 - [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
   Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
   default; chosen in Settings or the phone menu.
+- [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
+  feed the same per-frame controller word as keyboard and gamepads.
 - [movie.ts](../src/core/movie.ts): TAS recording = one byte per
   controller per frame; FM2 import/export for FCEUX interop.
 - [cheats.ts](../src/core/cheats.ts): the Game Genie's bit-transposed

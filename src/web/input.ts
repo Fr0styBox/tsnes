@@ -3,7 +3,7 @@
  * machine. Bit layouts are per system (NES: 8 buttons in a byte; SNES:
  * 12 buttons in the $4218 word) — see each core's button table. This
  * module tracks held keys per system, polls gamepads once per display
- * tick, and ORs the two sources; the host samples the result at frame
+ * tick, and ORs those with the phone's on-screen buttons; the host samples the result at frame
  * boundaries, which is also exactly what TAS recording needs.
  */
 
@@ -112,6 +112,7 @@ export class Input {
   bindings: AllBindings = structuredClone(DEFAULT_BINDINGS);
   private held = [0, 0];
   private padState = [0, 0];
+  private touch = 0;
 
   /** Hotkey hooks the app can attach (pause, savestate, etc.). */
   onHotkey: (code: string, down: boolean) => boolean = () => false;
@@ -250,13 +251,45 @@ export class Input {
     }
   }
 
-  /** Controller word for the coming frame (keyboard OR gamepad).
+  /**
+   * On-screen controls (touch.tsx), for player 1: the buttons held, plus
+   * how far the thumb is from the stick's centre (-1..1, y down). The
+   * N64 gets that as its analog stick, the others as 8-way directions.
+   * Returns the directions held ("U", "DR", ...) for display.
+   */
+  setTouch(buttons: number, dx: number, dy: number): string {
+    if (this.system === "n64") {
+      // Same ±84 full tilt as gamepads; see pollGamepads.
+      this.touch = packPad(buttons, Math.round(dx * 84), Math.round(-dy * 84));
+      return "";
+    }
+    const dir = this.system === "nes" ? NesButton : SnesButton;
+    let dirs = "";
+    if (Math.hypot(dx, dy) > 0.2) {
+      // Eight equal slices of 45 degrees: an axis counts unless the
+      // thumb is within 22.5 degrees of the other one. This can't press
+      // left and right together, which real D-pads rule out too.
+      const slice = Math.tan(Math.PI / 8);
+      if (Math.abs(dy) > Math.abs(dx) * slice) dirs += dy < 0 ? "U" : "D";
+      if (Math.abs(dx) > Math.abs(dy) * slice) dirs += dx < 0 ? "L" : "R";
+    }
+    if (dirs.includes("U")) buttons |= dir.Up;
+    if (dirs.includes("D")) buttons |= dir.Down;
+    if (dirs.includes("L")) buttons |= dir.Left;
+    if (dirs.includes("R")) buttons |= dir.Right;
+    this.touch = buttons;
+    return dirs;
+  }
+
+  /** Controller word for the coming frame (keyboard OR gamepad OR touch).
    *  Unsigned: N64 words use bit 31 (stick Y sign — see packPad). */
   poll(player: 0 | 1): number {
-    return (this.held[player] | this.padState[player]) >>> 0;
+    const touch = player === 0 ? this.touch : 0;
+    return (this.held[player] | this.padState[player] | touch) >>> 0;
   }
 
   releaseAll(): void {
     this.held[0] = this.held[1] = 0;
+    this.touch = 0;
   }
 }

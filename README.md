@@ -92,10 +92,11 @@ F1-F4 = save state · F5-F8 = load state
 
 Phones get their own landscape UI: the game on the left, a plugin such as
 the ALTTP tracker on the right, and a ☰ menu for save states, speed and
-the side panel. It's meant for a phone clipped to a Bluetooth controller,
-so there are no on-screen game buttons.
+the side panel. It's best with a phone clipped to a Bluetooth controller;
+without one, on-screen buttons appear (Touch buttons in the menu forces
+them on or off).
 
-1. Pair the controller in the phone's Bluetooth settings.
+1. Pair the controller, if you have one, in the phone's Bluetooth settings.
 2. Open the site. On Android, Continue and Resume go full screen (turn
    that off with Full screen in the menu). On an iPhone, use Share → Add
    to Home Screen.

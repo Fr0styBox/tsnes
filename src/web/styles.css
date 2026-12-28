@@ -266,3 +266,129 @@ canvas.screen {
   background: var(--color-accent);
   font-weight: 700;
 }
+
+/*
+ * On-screen controls (touch.tsx). They hug the sides, where a full-width
+ * game leaves black bars, and are see-through for when it doesn't. Only
+ * the controls themselves take touches.
+ */
+.touch {
+  --pad: clamp(116px, 38vmin, 156px);
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  font-weight: 700;
+  color: #fffc;
+}
+.touch-side {
+  position: absolute;
+  bottom: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+.touch-left {
+  left: 10px;
+}
+.touch-right {
+  right: 10px;
+}
+.touch-pad {
+  position: relative;
+  width: var(--pad);
+  height: var(--pad);
+}
+.touch-pad,
+.touch-btn {
+  pointer-events: auto;
+  touch-action: none;
+}
+.touch-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #8886;
+  border: 1px solid #fff6;
+}
+.touch-btn[data-down] {
+  background: #fffa;
+  color: #000;
+}
+.touch-face {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  font-size: 1.1rem;
+}
+.touch-c {
+  background: #cc06;
+  font-size: 0.75rem;
+}
+.touch-pill {
+  min-width: 76px;
+  height: 32px;
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+.touch-l,
+.touch-r {
+  position: absolute;
+  top: 6px;
+  height: 40px;
+}
+.touch-l {
+  left: 52px; /* clear of the menu button */
+}
+.touch-r {
+  right: 10px;
+}
+.touch-stick {
+  border-radius: 50%;
+  background: #8883;
+}
+/* The four arms; whichever directions are held light up. */
+.touch-dpad i {
+  position: absolute;
+  width: 34%;
+  height: 34%;
+  background: #8886;
+  border: 1px solid #fff6;
+}
+.touch-arm-up {
+  left: 33%;
+  top: 2%;
+  border-radius: 8px 8px 0 0;
+}
+.touch-arm-down {
+  left: 33%;
+  bottom: 2%;
+  border-radius: 0 0 8px 8px;
+}
+.touch-arm-left {
+  left: 2%;
+  top: 33%;
+  border-radius: 8px 0 0 8px;
+}
+.touch-arm-right {
+  right: 2%;
+  top: 33%;
+  border-radius: 0 8px 8px 0;
+}
+.touch-stick[data-dirs*="U"] .touch-arm-up,
+.touch-stick[data-dirs*="D"] .touch-arm-down,
+.touch-stick[data-dirs*="L"] .touch-arm-left,
+.touch-stick[data-dirs*="R"] .touch-arm-right {
+  background: #fffa;
+}
+.touch-knob {
+  position: absolute;
+  left: 28%;
+  top: 28%;
+  width: 44%;
+  height: 44%;
+  border-radius: 50%;
+  background: #aaa9;
+  border: 1px solid #fff6;
+  transform: translate(calc(var(--dx, 0) * 60%), calc(var(--dy, 0) * 60%));
+}

@@ -743,6 +743,18 @@ export class Bus implements BusArm7, BusDma {
     }
   }
 
+  /** A write by a cheat device, between two pictures. It takes no time, and only
+   *  reaches RAM, registers and the picture chip's memories.
+   *  チート機器が、フレームとフレームの間に行う書き込み。時間はかからず、届くのは
+   *  RAM、レジスタ、画面用チップのメモリだけ。 */
+  poke(address: number, value: number, size: 1 | 2 | 4): void {
+    const region = address >>> 24;
+    if (region < Region.LargeRam || region > Region.Oam) return;
+    if (size === 1) this.put8(address, value, Access.NonSequential);
+    else if (size === 2) this.put16(address, value, Access.NonSequential);
+    else this.put32(address, value, Access.NonSequential);
+  }
+
   // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {

@@ -193,6 +193,15 @@ export class Cart {
     return 2 * this.rom16.length <= SMALL_ROM || (address & 0x01ffff00) === 0x01ffff00;
   }
 
+  /** For cheats: change a byte of the ROM. (It is our own copy.)
+   *  チート用。ROM の 1 バイトを変える。（ここにあるのは自分用のコピー） */
+  patch(address: number, value: number): void {
+    const offset = address & 0x01ffffff;
+    if (offset >= 2 * this.rom16.length) return;
+    const shift = 8 * (offset & 1);
+    this.rom16[offset >>> 1] = (this.rom16[offset >>> 1] & ~(0xff << shift)) | (value << shift);
+  }
+
   /** What is at an address, without anybody noticing.
    *  誰にも気づかれずに、あるアドレスの中身を読む。 */
   peek16(address: number): number {

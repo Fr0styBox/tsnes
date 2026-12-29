@@ -41,7 +41,7 @@
  * 読む。
  */
 
-import type { Feature, Machine } from "../machine";
+import type { Machine } from "../machine";
 import { type Cheat, CheatEngine } from "../shared/cheats";
 import { StateReader, StateWriter } from "../shared/serialize";
 import { Apu } from "./apu/apu";
@@ -49,6 +49,7 @@ import { runBios, start } from "./bios/bios";
 import { buildBios, LAST_WORD_OF_START } from "./bios/program";
 import { BIOS_SIZE, Bus } from "./bus";
 import { Cart, type CartOptions, type SaveType } from "./cart/cart";
+import { CheatDevice, parseGbaCheat } from "./cheats";
 import { Arm7tdmi, Vector } from "./cpu/arm7tdmi";
 import { Dma } from "./dma";
 import { Timeline } from "./events";
@@ -115,7 +116,6 @@ const UNTIL_2000 = 946_684_800;
 
 export class Gba implements Machine {
   readonly system = "gba";
-  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats"]);
   readonly screenWidth = SCREEN_WIDTH;
   readonly screenHeight = SCREEN_HEIGHT;
 
@@ -139,9 +139,12 @@ export class Gba implements Machine {
   readonly biosSum: number;
   readonly hardware: GbaHardware;
   readonly soldWith: { readonly saveType: SaveType };
-  /** None yet (see `lacks`), but every console has one.
-   *  まだ使わない（`lacks` を参照）が、どのゲーム機にも必要。 */
   readonly cheats = new CheatEngine();
+  private readonly cheatDevice = new CheatDevice({
+    read: (address) => this.bus.peek(address),
+    write: (address, value, size) => this.bus.poke(address, value, size),
+    patch: (address, value) => this.cart.patch(address, value),
+  });
   /** A savestate from the moment the console was switched on.
    *  電源が入った瞬間のステートセーブ。 */
   private readonly atPowerOn: Uint8Array;
@@ -192,7 +195,9 @@ export class Gba implements Machine {
   runFrame(): void {
     const { ppu } = this;
     const { frame } = ppu;
+    this.cheatDevice.patchRom(this.cheats.cheats);
     while (ppu.frame === frame) this.step();
+    this.cheatDevice.run(this.cheats.cheats);
   }
 
   /** One instruction, or a piece of sleep.
@@ -288,8 +293,8 @@ export class Gba implements Machine {
     return parts.join(" + ");
   }
 
-  parseCheatInput(_input: string): Cheat {
-    throw new Error("the Game Boy Advance has no cheat codes yet");
+  parseCheatInput(input: string, label?: string): Cheat {
+    return parseGbaCheat(input, label);
   }
 
   // ---- saves and the clock / セーブデータと時計 ----------------------------------------
@@ -356,5 +361,6 @@ export class Gba implements Machine {
     this.cpu.loadState(r);
     this.cheats.loadState(r);
     r.expectEnd();
+    this.cheatDevice.patchRom(this.cheats.cheats);
   }
 }

@@ -37,7 +37,10 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
     hint: "GameShark: one code, or several that belong together, one after the other",
   },
   gamecube: { example: "", hint: "" },
-  gba: { example: "", hint: "" },
+  gba: {
+    example: "82025BC4 FFFF",
+    hint: "CodeBreaker, GameShark or Action Replay: one code, or several that belong together, one after the other. Or hex addr:value",
+  },
 };
 
 const PHONE = isPhone();
@@ -619,7 +622,7 @@ export function App() {
               />
               <span class="text-ink">{c.label}</span>
               <span class="text-ink-dim">
-                {host.machine!.system === "n64" ? (
+                {host.machine!.system === "n64" || host.machine!.system === "gba" ? (
                   c.source // says more than one address and value could
                            // アドレスと値を 1 組示すより、元のコードのほうが情報が多い
                 ) : (

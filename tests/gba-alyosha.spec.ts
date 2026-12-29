@@ -54,17 +54,16 @@ const PICTURES = [
   "ppu/Sprite_Disable_Midline", "ppu/Sprite_Disable_on_VRAM_Access",
 ];
 
-/** For hardware that has tests of its own, or, in unsafe/, tests that their
- *  author doesn't trust on every console.
- *  別のテストがあるハードウェア用のもの。または unsafe/ にあり、すべての
- *  本体で動くとは作者も保証していないもの。 */
-const ELSEWHERE = ["Serial", "save", "unsafe", "lib"];
+/** Not tests, or, in unsafe/, some that their author doesn't trust on every console.
+ *  テストではないもの。または unsafe/ にあり、すべての本体で動くとは作者も保証して
+ *  いないもの。 */
+const LEFT_OUT = ["unsafe", "lib"];
 
 const have = haveGbaTests("alyosha");
 const root = romPath("gba-tests/alyosha");
 const folders = have
   ? readdirSync(root, { withFileTypes: true })
-      .filter((entry) => entry.isDirectory() && !ELSEWHERE.includes(entry.name))
+      .filter((entry) => entry.isDirectory() && !LEFT_OUT.includes(entry.name))
       .map((entry) => entry.name)
   : [];
 

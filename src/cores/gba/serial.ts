@@ -34,8 +34,8 @@
  * What UART and JOY Bus need besides the registers is left out: without a partner,
  * nothing would come of it.
  *
- * (Test ROM: mGBA's "SIO register R/W tests" and "SIO timing tests", which are made
- * to run without a cable.)
+ * (Test ROMs: mGBA's "SIO register R/W tests" and "SIO timing tests", and alyosha's
+ * Serial/. All of them are made to run without a cable.)
  *
  * シリアルポート。通信ケーブルの差し込み口で、何もつながっていない状態。
  *
@@ -71,8 +71,8 @@
  * UART と JOY Bus については、レジスタだけを用意してある。相手がいなければ、それ以上の
  * ことは起きないため。
  *
- * （テスト ROM: mGBA の「SIO register R/W tests」と「SIO timing tests」。どちらも、
- * ケーブルなしで動かすように作られている）
+ * （テスト ROM: mGBA の「SIO register R/W tests」と「SIO timing tests」、alyosha の
+ * Serial/。どれも、ケーブルなしで動かすように作られている）
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
@@ -109,11 +109,13 @@ const enum Line {
 const SLOW_BIT = 64;
 const FAST_BIT = 8;
 /** And this many more for the whole transfer, whether it is slow or fast, long or
- *  short. So the port doesn't wait for a clock that is running anyway, as the
- *  timers do: that would make a different number each time. (SIO timing tests)
+ *  short. The clock begins with the transfer: one that starts a cycle later also ends
+ *  a cycle later. A timer, in contrast, uses a clock that is always running, and has
+ *  to wait for its next tick. (Test ROMs: SIO timing tests, Serial/serial_time*.)
  *  転送全体では、さらにこれだけかかる。遅くても速くても、長くても短くても同じ。
- *  つまりこのポートは、タイマーと違って、常に動いているクロックの区切りを待っては
- *  いない。待つなら、毎回違う数になるはず。（SIO timing tests） */
+ *  クロックは転送と同時に動き始めるので、1 サイクル遅く始めれば、終わりも 1
+ *  サイクル遅くなる。これに対してタイマーは、常に動いているクロックを使い、次の
+ *  区切りを待つ。（テスト ROM: SIO timing tests、Serial/serial_time*） */
 const EXTRA = 6;
 
 const enum Mode {
@@ -257,8 +259,10 @@ export class Serial {
     }
   }
 
-  /** The last bit has gone out. In exchange, as many ones have come in.
-   *  最後のビットが出た。代わりに、同じ数の 1 が入ってきた。 */
+  /** The last bit has gone out. In exchange, as many ones have come in. With 8 bits,
+   *  the upper half of the register stays as it was. (Serial/serial_read_data)
+   *  最後のビットが出た。代わりに、同じ数の 1 が入ってきた。8 ビットの場合、
+   *  レジスタの上位半分はそのまま残る。（Serial/serial_read_data） */
   private finish(): void {
     this.transferring = false;
     this.control &= ~BUSY;

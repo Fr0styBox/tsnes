@@ -42,9 +42,83 @@
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
-import { Sram } from "./sram";
+import type { Timeline } from "../events";
+import { EEPROM_SIZE, Eeprom } from "./eeprom";
+import { Flash } from "./flash";
+import { CLOCK_MEMORY, Rtc } from "./rtc";
+import { NO_CHIP, type SaveChip, Sram, SRAM_SIZE } from "./sram";
 
 const MAX_ROM = 32 * 1024 * 1024;
+
+/** How a cartridge keeps saves. / セーブデータの保存方法。 */
+export type SaveType = "none" | "sram" | "flash64" | "flash128" | "eeprom";
+
+const SAVE_SIZE: Record<SaveType, number> = {
+  none: 0,
+  sram: SRAM_SIZE,
+  flash64: 0x10000,
+  flash128: 0x20000,
+  eeprom: EEPROM_SIZE,
+};
+
+/**
+ * The header says nothing about saves or the clock. But games use Nintendo's
+ * library for them, and each part of it leaves its name and version in the ROM,
+ * at an address that is a multiple of 4: "FLASH1M_V103", for example. (List:
+ * GBATEK.)
+ *
+ * セーブや時計のことは、ヘッダーには書かれていない。しかし、ゲームは任天堂の
+ * ライブラリを使っていて、その各部分が名前とバージョンを ROM に残している。
+ * たとえば"FLASH1M_V103"。アドレスは 4 の倍数。（一覧は GBATEK による）
+ */
+const LIBRARIES: readonly [name: string, SaveType | "clock"][] = [
+  ["EEPROM_V", "eeprom"],
+  ["SRAM_V", "sram"],
+  ["SRAM_F_V", "sram"],
+  ["FLASH_V", "flash64"],
+  ["FLASH512_V", "flash64"],
+  ["FLASH1M_V", "flash128"],
+  ["SIIRTC_V", "clock"],
+];
+
+/** What the ROM says it needs. If there are several kinds of memory, the first
+ *  one counts.
+ *  ROM が必要としている部品。メモリの種類が複数見つかれば、最初のものを
+ *  選ぶ。 */
+export function findLibraries(rom: Uint8Array): { saveType: SaveType; clock: boolean } {
+  const words = new Int32Array(rom.buffer, rom.byteOffset, rom.length >>> 2);
+  const starts = new Map<number, [name: string, SaveType | "clock"][]>();
+  for (const library of LIBRARIES) {
+    const start = [...library[0].slice(0, 4)].reduce((word, c, i) => word | (c.charCodeAt(0) << (8 * i)), 0);
+    starts.set(start, [...(starts.get(start) ?? []), library]);
+  }
+  let saveType: SaveType = "none";
+  let clock = false;
+  for (let i = 0; i < words.length; i++) {
+    const candidates = starts.get(words[i]);
+    if (candidates === undefined) continue;
+    for (const [name, meaning] of candidates) {
+      if (String.fromCharCode(...rom.subarray(4 * i, 4 * i + name.length)) !== name) continue;
+      if (meaning === "clock") clock = true;
+      else if (saveType === "none") saveType = meaning;
+    }
+  }
+  return { saveType, clock };
+}
+
+/** A ROM up to this size leaves the whole range above 0D000000 to the EEPROM. A
+ *  larger one only the last 256 bytes.
+ *  ROM がこのサイズ以下なら、0D000000 以降はすべて EEPROM のもの。大きい ROM
+ *  では、最後の 256 バイトだけ。 */
+const SMALL_ROM = 16 * 1024 * 1024;
+
+export interface CartOptions {
+  /** Instead of what is found in the ROM. / ROM から判断する代わりに使う。 */
+  saveType?: SaveType;
+  /** Seconds from the beginning of 2000, local time, to now. For the clock.
+   *  2000 年の始まりから現在までの秒数。現地時間。時計のためのもの。 */
+  startTime?: number;
+}
 
 export class Cart {
   readonly rom16: Uint16Array;
@@ -53,12 +127,22 @@ export class Cart {
   /** Four letters. The last stands for the region.
    *  4 文字。最後の文字は地域を表す。 */
   readonly code: string;
-  readonly save = new Sram();
+  readonly saveType: SaveType;
+  /** Everything that survives without power: the save, and for a clock, its
+   *  16 bytes.
+   *  電源がなくても残るものすべて。セーブデータと、時計があればその 16
+   *  バイト。 */
+  readonly battery: Uint8Array;
+  /** On the lines for 0E000000. / 0E000000 の線につながっているもの。 */
+  readonly save: SaveChip;
+  /** These two are on the ROM's lines. / この 2 つは ROM の線につながっている。 */
+  private readonly eeprom: Eeprom | null;
+  private readonly rtc: Rtc | null;
   /** The counter: address of the unit that comes next in the sequence.
    *  カウンタ。連続アクセスで次に来る単位のアドレス。 */
   private counter = 0;
 
-  constructor(image: Uint8Array) {
+  constructor(image: Uint8Array, time: Timeline, options: CartOptions = {}) {
     if (image.length < 0xc0 || image.length > MAX_ROM) throw new Error("this isn't a GBA cartridge");
     // A copy, because the 32-bit view needs a length that is a multiple of 4.
     // コピーを作る。32 ビットで読むには、長さが 4 の
@@ -69,6 +153,23 @@ export class Cart {
     this.rom32 = new Int32Array(rom.buffer);
     this.title = text(rom.subarray(0xa0, 0xac));
     this.code = text(rom.subarray(0xac, 0xb0));
+
+    const { saveType, clock } = findLibraries(rom);
+    this.saveType = options.saveType ?? saveType;
+    const size = SAVE_SIZE[this.saveType];
+    this.battery = new Uint8Array(size + (clock ? CLOCK_MEMORY : 0)).fill(0xff);
+    const memory = this.battery.subarray(0, size);
+    this.save = NO_CHIP;
+    if (this.saveType === "sram") this.save = new Sram(memory);
+    else if (this.saveType === "flash64" || this.saveType === "flash128") this.save = new Flash(memory);
+    this.eeprom = this.saveType === "eeprom" ? new Eeprom(memory, time) : null;
+    this.rtc = clock ? new Rtc(this.battery.subarray(size), time, options.startTime ?? 0) : null;
+  }
+
+  /** Does the EEPROM listen at this address? / EEPROM が応答するアドレスか。 */
+  private isEeprom(address: number): boolean {
+    if (address >>> 24 !== 0x0d) return false;
+    return 2 * this.rom16.length <= SMALL_ROM || (address & 0x01ffff00) === 0x01ffff00;
   }
 
   /** What is at an address, without anybody noticing.
@@ -97,7 +198,12 @@ export class Cart {
    *  `restart`: 連続アクセスではなく、アドレスを送る。 */
   read16(address: number, restart: boolean): number {
     if (restart) this.counter = address;
-    const value = this.peek16(this.counter);
+    let value = this.peek16(this.counter);
+    if (this.eeprom !== null && this.isEeprom(address)) value = this.eeprom.read(restart);
+    else if (this.rtc !== null) {
+      const offset = this.counter & 0x01fffffe;
+      if (Rtc.at(offset)) value = this.rtc.read(offset, value);
+    }
     this.count();
     return value;
   }
@@ -107,10 +213,17 @@ export class Cart {
     return low | (this.read16(address + 2, false) << 16);
   }
 
-  /** ROM can't be written to, but the counter doesn't know.
-   *  ROM には書き込めないが、カウンタはそのことを知らない。 */
-  write16(address: number, _value: number, restart: boolean): void {
+  /** ROM can't be written to, but the counter doesn't know. And there may be other
+   *  things on its lines.
+   *  ROM には書き込めないが、カウンタはそのことを知らない。また、同じ線に
+   *  ほかの部品がつながっていることもある。 */
+  write16(address: number, value: number, restart: boolean): void {
     if (restart) this.counter = address;
+    if (this.eeprom !== null && this.isEeprom(address)) this.eeprom.write(value, restart);
+    else if (this.rtc !== null) {
+      const offset = this.counter & 0x01fffffe;
+      if (Rtc.at(offset)) this.rtc.write(offset, value);
+    }
     this.count();
   }
 
@@ -125,12 +238,20 @@ export class Cart {
 
   saveState(w: StateWriter): void {
     w.u32(this.counter);
-    this.save.saveState(w);
+    w.u32(this.battery.length);
+    w.bytes(this.battery);
+    this.save.saveState?.(w);
+    this.eeprom?.saveState(w);
+    this.rtc?.saveState(w);
   }
 
   loadState(r: StateReader): void {
     this.counter = r.u32();
-    this.save.loadState(r);
+    if (r.u32() !== this.battery.length) throw new Error("this savestate was made with another kind of save memory");
+    r.bytes(this.battery);
+    this.save.loadState?.(r);
+    this.eeprom?.loadState(r);
+    this.rtc?.loadState(r);
   }
 }
 

@@ -45,6 +45,14 @@ export function stop(cpu: Arm7tdmi): boolean {
   return true;
 }
 
+/** SWI 27h, CustomHalt: one of the two, as R2 says.
+ *  SWI 27h、CustomHalt: R2 に応じて、上の 2 つのどちらか。 */
+export function customHalt(cpu: Arm7tdmi): boolean {
+  spend(cpu, 7);
+  cpu.bus.write8(HALTCNT, cpu.r[2] & 0xff, Access.NonSequential);
+  return true;
+}
+
 /** What IntrWait does next, in R11.
  *  IntrWait が次にすること。R11 に入れる。 */
 const enum Next {

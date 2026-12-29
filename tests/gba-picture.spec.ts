@@ -106,7 +106,7 @@ describe.skipIf(!haveGbaTests("mgba"))("mGBA's video tests", () => {
   it.each([
     "Basic Mode 3", "Basic Mode 4", "Degenerate OBJ transforms", "Layer toggle", "Layer toggle 2", "OAM Update Delay",
     "Window offscreen reset",
-  ].map((name, i) => [name, i] as const).filter(([name]) => name !== "Degenerate OBJ transforms"))("%s", (name, i) => {
+  ].map((name, i) => [name, i] as const))("%s", (name, i) => {
     const gba = loadGba("mgba/suite.gba");
     const tap = (button: number) => {
       gba.keypad.press(button);

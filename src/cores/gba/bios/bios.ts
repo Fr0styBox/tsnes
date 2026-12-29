@@ -50,11 +50,16 @@
  */
 
 import { type Arm7tdmi, Mode } from "../cpu/arm7tdmi";
-import { divide, divideArm } from "./math";
+import { backgroundMatrix, spriteMatrix } from "./affine";
+import { arcTangent, arcTangent2, divide, divideArm, squareRoot } from "./math";
 import { cpuFastSet, cpuSet, registerRamReset } from "./memory";
 import { isStart } from "./program";
-import type { BiosFunction } from "./step";
-import { halt, interruptWait, stop, vblankWait } from "./wait";
+import { type BiosFunction, PROGRESS, wait } from "./step";
+import { midiKeyToFrequency, soundBias } from "./sound";
+import {
+  bitUnpack, differences16, differencesVram, differencesWram, huffman, lz77Vram, lz77Wram, runLengthsVram, runLengthsWram,
+} from "./unpack";
+import { customHalt, halt, interruptWait, stop, vblankWait } from "./wait";
 
 /** The register with the function's number.
  *  関数の番号が入っているレジスタ。 */
@@ -69,9 +74,28 @@ const FUNCTIONS: Readonly<Record<number, BiosFunction>> = {
   0x05: vblankWait,
   0x06: divide,
   0x07: divideArm,
+  0x08: squareRoot,
+  0x09: arcTangent,
+  0x0a: arcTangent2,
   0x0b: cpuSet,
   0x0c: cpuFastSet,
+  0x0d: checksum,
+  0x0e: backgroundMatrix,
+  0x0f: spriteMatrix,
+  0x10: bitUnpack,
+  0x11: lz77Wram,
+  0x12: lz77Vram,
+  0x13: huffman,
+  0x14: runLengthsWram,
+  0x15: runLengthsVram,
+  0x16: differencesWram,
+  0x17: differencesVram,
+  0x18: differences16,
+  0x19: soundBias,
+  0x1f: midiKeyToFrequency,
+  0x25: sendProgram,
   0x26: start,
+  0x27: customHalt,
 };
 
 /** The CPU has come to one of our special instructions.
@@ -134,5 +158,28 @@ function softReset(cpu: Arm7tdmi): boolean {
   prepareStacks(cpu);
   cpu.r[14] = inRam ? LARGE_RAM : ROM;
   cpu.jump(cpu.r[14]);
+  return true;
+}
+
+// ---- the rest / そのほか ---------------------------------------------------------------
+
+/** SWI 0Dh: the sum of all words of the BIOS. A program can find out with it
+ *  whether it runs on a GBA or on a DS, whose copy differs in one byte. We say
+ *  what a GBA would. The time is an estimate.
+ *  SWI 0Dh: BIOS の全ワードの合計。GBA で動いているのか DS で動いているのかを、
+ *  これで見分けられる。DS の BIOS は 1 バイトだけ違うため。ここでは GBA の値を
+ *  返す。時間は推定。 */
+function checksum(cpu: Arm7tdmi): boolean {
+  if (cpu.r[PROGRESS] > 0) return wait(cpu);
+  cpu.r[0] = 0xbaae187f;
+  return wait(cpu, 7 * (0x4000 / 4));
+}
+
+/** SWI 25h, MultiBoot: send a program to other consoles through the link cable.
+ *  There is no cable here, so it always fails, which is 1.
+ *  SWI 25h、MultiBoot: 通信ケーブルで、ほかの本体にプログラムを送る。ここには
+ *  ケーブルがないので、必ず失敗する。失敗は 1。 */
+function sendProgram(cpu: Arm7tdmi): boolean {
+  cpu.r[0] = 1;
   return true;
 }

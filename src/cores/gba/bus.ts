@@ -102,7 +102,7 @@ const enum Region {
   SaveMirror = 0xf,
 }
 
-const BIOS_SIZE = 0x4000;
+export const BIOS_SIZE = 0x4000;
 const BLOCK = 0x20000;
 
 /** Cycles that WAITCNT adds to an access: to the first of a sequence...

@@ -44,6 +44,21 @@ describe.skipIf(!haveGbaTests("alyosha"))("GBA savestates", () => {
   });
 });
 
+describe("GBA savestates of another console", () => {
+  const rom = new Uint8Array(0x100);
+
+  it("another BIOS", () => {
+    const [ours, other] = [new Gba(rom), new Gba(rom, { bios: new Uint8Array(0x4000).fill(1) })];
+    expect(() => other.loadState(ours.saveState())).toThrow("another BIOS");
+    expect(() => new Gba(rom, { bios: new Uint8Array(100) })).toThrow("16 KB");
+  });
+
+  it("another kind of save memory", () => {
+    const [sram, flash] = [new Gba(rom, { saveType: "sram" }), new Gba(rom, { saveType: "flash64" })];
+    expect(() => flash.loadState(sram.saveState())).toThrow("save memory");
+  });
+});
+
 /** Save, and see whether a second console goes on in the same way.
  *  保存し、もう 1 つの本体が同じように続くかを見る。 */
 function compareFromHere(original: Gba): void {

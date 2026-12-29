@@ -106,14 +106,14 @@ const SUITES = [
  * 本体でもありえない。
  */
 const KNOWN_FAILURES: Record<string, string[]> = {
-  "Timing tests": ["BIOS ArcTan: *", "BIOS Sqrt: *", "BIOS Sqrt 2: *", "BIOS Sqrt 3: *"],
   "Misc. edge case tests": ["Hblank", "Flip 1", "Flip 2", "Flip 3", "Flip 4", "Flip 6"],
 };
 
 describe.skipIf(!haveGbaTests("mgba"))("mGBA's test suite", () => {
   it.each([
     ["Memory tests", 1552], ["Timing tests", 2020], ["Timer count-up tests", 936], ["Timer IRQ tests", 90],
-    ["Shifter tests", 140], ["Carry tests", 93], ["Multiply long tests", 72], ["DMA tests", 1244],
+    ["Shifter tests", 140], ["Carry tests", 93], ["Multiply long tests", 72], ["BIOS math tests", 615],
+    ["DMA tests", 1244],
     ["Misc. edge case tests", 12],
   ])("%s", (suite, count) => {
     const gba = loadGba("mgba/suite.gba");
@@ -125,7 +125,7 @@ describe.skipIf(!haveGbaTests("mgba"))("mGBA's test suite", () => {
 
     // It also writes a report where a game would save.
     // ゲームがセーブする場所にも、結果を書き出す。
-    const report = Buffer.from(gba.cart.save.data).toString("latin1").split("\0")[0];
+    const report = Buffer.from(gba.cart.battery).toString("latin1").split("\0")[0];
     const failed = new Set<string>();
     let test = "";
     for (const line of report.split("\n")) {

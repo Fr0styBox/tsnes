@@ -5,7 +5,7 @@
  */
 
 import { Access, type Arm7tdmi } from "../cpu/arm7tdmi";
-import { type BiosFunction, PROGRESS, spend } from "./step";
+import { type BiosFunction, FETCH, PROGRESS, readsBios, spend } from "./step";
 
 // R2 for the two copying functions: / 2 つのコピー関数での R2:
 const COUNT = 0x1fffff;
@@ -29,17 +29,6 @@ const WORDS = 1 << 26;
  */
 const SET = { before: 33, copy: 9, fill: 7, after: 15 };
 const FAST_SET = { before: 27, copy: 7, fill: 5, after: 18 };
-/** One cycle of each step is for fetching our special instruction.
- *  1 回ごとに、1 サイクルはこちらの特別な命令を読むのに使う。 */
-const FETCH = 1;
-
-/** The functions refuse to read from the BIOS. Otherwise they would be a way
- *  around its protection.
- *  この 2 つの関数は、BIOS から読むことを断る。そうしないと、BIOS の保護を
- *  回避できてしまう。 */
-function readsBios(source: number, bytes: number): boolean {
-  return (source & 0x0e000000) === 0 || ((source + bytes) & 0x0e000000) === 0;
-}
 
 /**
  * SWI 0Bh, CpuSet: copy from R0 to R1. R2 has the number of units, and whether

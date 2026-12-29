@@ -44,8 +44,8 @@
 import { StateReader, StateWriter } from "../shared/serialize";
 import { runBios, start } from "./bios/bios";
 import { buildBios, LAST_WORD_OF_START } from "./bios/program";
-import { Bus } from "./bus";
-import { Cart } from "./cart/cart";
+import { BIOS_SIZE, Bus } from "./bus";
+import { Cart, type CartOptions } from "./cart/cart";
 import { Arm7tdmi, Vector } from "./cpu/arm7tdmi";
 import { Dma } from "./dma";
 import { Timeline } from "./events";
@@ -88,7 +88,7 @@ const GBA_STATE_FORMAT = 0x47420001;
 const START_OF_GAME = 156_056;
 const PICTURE_AHEAD = 17;
 
-export interface GbaOptions {
+export interface GbaOptions extends CartOptions {
   /** Nintendo's BIOS, 16 KB. Without it, ours is used (bios/).
    *  任天堂の BIOS（16 KB）。なければ自作のものを使う（bios/）。 */
   bios?: Uint8Array;
@@ -108,9 +108,18 @@ export class Gba {
   readonly cart: Cart;
   readonly bus: Bus;
   readonly cpu: Arm7tdmi;
+  /** Which BIOS this is: the sum of its words, or 0 for ours. A program may be in
+   *  the middle of it when a savestate is made, so the state only fits the same
+   *  one.
+   *  どの BIOS か。全ワードの合計で表し、自作のものは 0。ステートセーブを作る
+   *  とき、プログラムが BIOS の途中にいることもあるので、同じ BIOS でしか
+   *  読み込めない。 */
+  readonly biosSum: number;
 
   constructor(rom: Uint8Array, options: GbaOptions = {}) {
-    this.cart = new Cart(rom);
+    if (options.bios && options.bios.length !== BIOS_SIZE) throw new Error("a GBA BIOS has 16 KB");
+    this.biosSum = options.bios ? sumOfWords(options.bios) : 0;
+    this.cart = new Cart(rom, this.time, options);
     this.bus = new Bus(this.time, this.irq, this.dma, this.io, this.ppu, this.cart, options.bios ?? buildBios());
     this.cpu = new Arm7tdmi(this.bus);
     this.bus.connect(this.cpu);
@@ -182,6 +191,7 @@ export class Gba {
   saveState(): Uint8Array {
     const w = new StateWriter();
     w.u32(GBA_STATE_FORMAT);
+    w.u32(this.biosSum);
     this.time.saveState(w);
     this.irq.saveState(w);
     this.dma.saveState(w);
@@ -198,6 +208,7 @@ export class Gba {
   loadState(data: Uint8Array): void {
     const r = new StateReader(data);
     if (r.u32() !== GBA_STATE_FORMAT) throw new Error("this savestate is from another version");
+    if (r.u32() !== this.biosSum) throw new Error("this savestate was made with another BIOS");
     this.time.loadState(r);
     this.irq.loadState(r);
     this.dma.loadState(r);
@@ -210,4 +221,14 @@ export class Gba {
     this.cpu.loadState(r);
     r.expectEnd();
   }
+}
+
+/** What the BIOS itself calculates with SWI 0Dh. For a GBA's it is BAAE187Fh.
+ *  BIOS 自身が SWI 0Dh で計算するのと同じもの。GBA の BIOS なら BAAE187Fh に
+ *  なる。 */
+function sumOfWords(bios: Uint8Array): number {
+  const view = new DataView(bios.buffer, bios.byteOffset, bios.length);
+  let sum = 0;
+  for (let i = 0; i < bios.length; i += 4) sum = (sum + view.getUint32(i, true)) >>> 0;
+  return sum;
 }

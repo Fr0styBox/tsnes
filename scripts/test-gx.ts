@@ -3,7 +3,22 @@
  * here and in Dolphin, and lists the tiles that differ.
  *
  *   npx esbuild scripts/test-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<somewhere>.mjs
- *   node <somewhere>.mjs <Dolphin.app> <Chromium browser> <new folder> [part of a scene's name]
+ *   node <somewhere>.mjs <Dolphin.app> <Chromium browser> <new folder> [part,part,...]
+ *
+ * The parts are the names of the functions there, such as "light" or "fog"; without any, all
+ * are tested. Of a tile that differs, it prints how many pixels do, and by how much at
+ * most: from the software renderer, from Dolphin's other one, and those two from each other.
+ *
+ * グラフィックスチップの設定は、すべて正しく動いているか。gx/all-scenes.ts の場
+ * 面を、このエミュレーターと Dolphin の両方に描かせ、違うタイルを一覧にする。
+ *
+ *   npx esbuild scripts/test-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<出力先>.mjs
+ *   node <出力先>.mjs <Dolphin.app> <Chromium 系ブラウザ> <新しいフォルダ> [part,part,...]
+ *
+ * part は、そこにある関数の名前（"light" や "fog" など）。指定しなければ、すべてを調べ
+ * る。違うタイルについては、違うピクセルの数と、最大でどれだけ違うかを表示する。順に、
+ * ソフトウェアレンダラーとの差、Dolphin のもう 1 つのレンダラーとの差、その 2 つどうし
+ * の差。
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
@@ -15,7 +30,9 @@ import { ACROSS, NUMBER_FIELDS, NUMBER_HEIGHT, peekPlace, PEEKS, type Rules, TIL
 
 const [dolphin, browser, folder, only = ""] = process.argv.slice(2);
 /** METAL=0: without Dolphin's renderer for the graphics card, which takes long if
- *  there are many programs to compile. */
+ *  there are many programs to compile.
+ *  METAL=0: Dolphin のグラフィックスカード用レンダラーを使わない。コンパイルする
+ *  プログラムが多いと、時間がかかるため。 */
 const both = process.env.METAL !== "0";
 const work = resolve(folder);
 mkdirSync(work, { recursive: true });
@@ -23,7 +40,8 @@ const scenes = allScenes(only ? only.split(",") : []);
 const recording = join(work, "scenes.dff");
 writeFileSync(recording, scenes.file());
 const numbers = scenes.list.flatMap((_, i) => [3 * i + 1, 3 * i + 2, 3 * i + 3]);
-/** Red, green and blue of a scene are three pictures: see showChannels(). */
+/** Red, green and blue of a scene are three pictures: see showChannels().
+ *  1 つの場面の赤、緑、青は、3 枚の画像になっている。showChannels()を参照。 */
 function together(pictures: Pixels[]): Pixels[] {
   return scenes.list.map((_, i) => {
     const [r, g, b] = pictures.slice(3 * i, 3 * i + 3);
@@ -33,13 +51,13 @@ function together(pictures: Pixels[]): Pixels[] {
   });
 }
 
-/** The number of a picture, from its lowest rows. */
+/** The number of a picture, from its lowest rows. / 画像の番号。いちばん下の数行に入っている。 */
 function numberOf({ width, height, rgb }: Pixels): number {
   let n = 0;
   for (let i = 0; i < NUMBER_FIELDS; i++) {
     const white = rgb[3 * ((height - NUMBER_HEIGHT / 2) * width + Math.floor(((i + 0.5) * width) / NUMBER_FIELDS))] > 128;
     if (i < 2) {
-      if (white !== (i === 0)) return -1; // an empty one
+      if (white !== (i === 0)) return -1; // an empty one / 空の画像
     } else if (white) n |= 1 << (i - 2);
   }
   return n;
@@ -59,9 +77,12 @@ const [ours, software, chip] = await Promise.all([
 console.log(`${scenes.list.length} scenes, ${Math.round((performance.now() - start) / 1000)} s`);
 
 /** So many pixels on slanted edges may be different: a line that is thinner than a pixel
- *  is missing somewhere in every renderer, but not in the same places. */
+ *  is missing somewhere in every renderer, but not in the same places.
+ *  斜めの辺では、この数までのピクセルが違ってもよい。1 ピクセルより細い線は、ど
+ *  のレンダラーでもどこかで途切れるが、その場所は同じではない。 */
 const STRAY = 8;
-/** Of the pixels of a tile: how many are different, and by how much at most. */
+/** Of the pixels of a tile: how many are different, and by how much at most.
+ *  タイルのうち、違うピクセルがいくつあり、最大でどれだけ違うか。 */
 function differ(a: Pixels, b: Pixels, tile: number, { close = 3, edges = false }: Rules): { most: number; pixels: number } {
   const [left, top] = [(tile % ACROSS) * TILE_WIDTH, Math.floor(tile / ACROSS) * TILE_HEIGHT];
   const difference = (x: number, y: number, u: number, v: number): number => {
@@ -84,7 +105,9 @@ function differ(a: Pixels, b: Pixels, tile: number, { close = 3, edges = false }
 }
 
 /** The core's own answers for single pixels (gx/peek.ts). They count as right if one of the
- *  three pictures has that colour there, or next to it. */
+ *  three pictures has that colour there, or next to it.
+ *  1 つ 1 つのピクセルについての、コア自身の答え（gx/peek.ts）。3 枚の絵のどれか
+ *  で、その場所か隣に同じ色があれば、正しいとみなす。 */
 function peeks(i: number): void {
   const { tiles, close = 3 } = scenes.list[i];
   const pictures = [software[i], ...(chip ? [chip[i]] : []), ours[i]];
@@ -121,6 +144,7 @@ scenes.list.forEach((scene, i) => {
     const b = chip && differ(ours[i], chip[i], k, scene);
     const c = chip && differ(chip[i], software[i], k, scene);
     // "Between": closer to one of them than they are to each other.
+    // "between": Dolphin の 2 つの絵どうしの違いよりも、どちらか一方に近い。
     const kind = !a.pixels ? (b?.pixels ? "software" : "both") : b && !b.pixels ? "metal" : b && c && Math.min(a.pixels, b.pixels) <= c.pixels ? "between" : "neither";
     same[kind]++;
     if (kind !== "neither" && !(process.env.ALL && kind !== "both")) return;

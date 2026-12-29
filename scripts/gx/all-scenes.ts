@@ -1,4 +1,5 @@
-/** What the scenes test: one function for each part of the chip. */
+/** What the scenes test: one function for each part of the chip.
+ *  場面で調べること。チップの部分ごとに 1 つの関数がある。 */
 
 import { COLOUR, NUMBER } from "../../src/cores/gamecube/gx/parser";
 import { paletteSize, textureBytes } from "../../src/cores/gamecube/gx/texture";
@@ -8,20 +9,26 @@ import {
 } from "./scenes";
 
 /** Show a tile's colour on the left and its alpha on the right, as brightness. For
- *  the latter, white is drawn first, and then multiplied by the new alpha. */
+ *  the latter, white is drawn first, and then multiplied by the new alpha.
+ *  タイルの左に色を、右にアルファを明るさとして見せる。アルファを見せるには、ま
+ *  ず白を描き、それに新しいアルファを掛ける。 */
 function withAlpha(t: Tile, draw: (place: Place) => void): void {
   draw(LEFT);
   t.plain().rectangle(() => ({ c: [[255, 255, 255, 255]] }), RIGHT);
   t.bp[0x41] = 1 | 8 | (4 << 5); // nothing of the new colour, and the old one times its alpha
+                                 // 新しい色は使わず、今の色にアルファを掛ける
   draw(RIGHT);
 }
 
 /** A texture with a different colour everywhere: red grows to the right, green
- *  downwards, blue in smaller steps, and alpha along the diagonal. */
+ *  downwards, blue in smaller steps, and alpha along the diagonal.
+ *  どこを見ても色が違うテクスチャ。赤は右へ、緑は下へ行くほど強くなり、青はもっ
+ *  と細かく変わり、アルファは対角線に沿って変わる。 */
 const gradient = (s: Scenes, width = 64, height = 64): Texture =>
   s.painted(width, height, (x, y) => [(255 * x) / (width - 1), (255 * y) / (height - 1), ((x >> 2) ^ (y >> 2)) & 1 ? 200 : 40, (255 * (x + y)) / (width + height - 2)]);
 
-/** Four corner colours that make gradients across a rectangle. */
+/** Four corner colours that make gradients across a rectangle.
+ *  長方形にグラデーションを作るための、4 つの角の色。 */
 const corners = (u: number, v: number): number[][] => [
   [Math.round(255 * u), Math.round(255 * v), Math.round(255 * (1 - u)), Math.round(255 * (u + v) / 2)],
   [Math.round(255 * (1 - v)), 255, Math.round(255 * u * v), Math.round(255 * (1 - u))],
@@ -29,7 +36,8 @@ const corners = (u: number, v: number): number[][] => [
 
 const FORMATS: Record<number, string> = { 0: "I4", 1: "I8", 2: "IA4", 3: "IA8", 4: "RGB565", 5: "RGB5A3", 6: "RGBA8", 8: "CI4", 9: "CI8", 10: "CI14", 14: "CMPR" };
 
-/** All formats of textures, in sizes that fill their tiles and in others. */
+/** All formats of textures, in sizes that fill their tiles and in others.
+ *  テクスチャの全形式。タイルがちょうど埋まるサイズと、そうでないサイズで試す。 */
 function formats(s: Scenes): void {
   const random = new Random(1);
   s.scene("texture formats");
@@ -51,7 +59,7 @@ function formats(s: Scenes): void {
   }
 }
 
-/** Beyond the edges of a texture, and smoothing. */
+/** Beyond the edges of a texture, and smoothing. / テクスチャの端の外側と、滑らかにする処理。 */
 function wrapping(s: Scenes): void {
   s.scene("wrapping and smoothing", { close: 5 });
   const random = new Random(2);
@@ -61,6 +69,7 @@ function wrapping(s: Scenes): void {
       for (const across of [0, 1, 2]) {
         for (const down of [0, 1, 2]) {
           if (w === 12 && (across || down)) continue; // the chip can only repeat powers of two
+                                                      // チップが繰り返せるのは、2 の累乗のサイズだけ
           s.tile(`${w}x${h} wrap ${across} ${down}${smooth ? " smooth" : ""}`, (t) => {
             t.count({ textures: 1, colours: 0 });
             t.stage(0, { colour: TEXTURE_COLOUR, alpha: TEXTURE_ALPHA, map: 0 });
@@ -72,6 +81,8 @@ function wrapping(s: Scenes): void {
     }
   }
   // What the size of the texture coordinates says may differ from the texture's own.
+  // テクスチャ座標の単位になるサイズは、テクスチャ自身のサイズと違っていてもよ
+  // い。
   const texture = gradient(s, 32, 32);
   for (const [width, height] of [[32, 32], [64, 32], [16, 16], [100, 7], [1000, 1000]]) {
     s.tile(`coordinates in ${width}x${height}`, (t) => {
@@ -84,7 +95,8 @@ function wrapping(s: Scenes): void {
   }
 }
 
-/** Smaller versions of a texture: which one is taken. */
+/** Smaller versions of a texture: which one is taken.
+ *  テクスチャの縮小版のうち、どれが使われるか。 */
 function levels(s: Scenes): void {
   const palette = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0], [0, 255, 255], [255, 0, 255], [255, 255, 255]];
   const texture = s.painted(64, 64, (_x, _y, level) => [...palette[level], 255], 7);
@@ -105,7 +117,7 @@ function levels(s: Scenes): void {
     for (const more of [0, 1 << 8]) {
       tile(`${across} texels across, ${down} down${more ? ", edge" : ""}`, (1 << 5) | 0x80 | more, (t) => t.rectangle((u, v) => ({ t: [[u * across, (v * down) / 2]] })));
     }
-    // Turned: the texture's x goes down.
+    // Turned: the texture's x goes down. / 向きを変えて、テクスチャの x が下へ進むようにする。
     tile(`${across} texels across, ${down} down, turned by 45 degrees`, (1 << 5) | 0x80, (t) => t.rectangle((u, v) => ({ t: [[(u + v / 2) * across * Math.SQRT1_2, ((v / 2 - u) * down) * Math.SQRT1_2]] })));
   }
   for (const bias of [-64, -32, -16, -5, 5, 16, 32, 64]) {
@@ -116,11 +128,14 @@ function levels(s: Scenes): void {
   }
 }
 
-/** The colour stages: each operation by itself, and then random programs. */
+/** The colour stages: each operation by itself, and then random programs.
+ *  色を作るステージ。まず演算を 1 つずつ、次にランダムなプログラムを試す。 */
 function stages(s: Scenes): void {
   const random = new Random(3);
   // Without smoothing and gradients: they are never quite the same in two renderers,
   // and some programs make large differences out of small ones.
+  // 滑らかにする処理もグラデーションも使わない。どちらもレンダラーによってわずか
+  // に違い、その小さな違いを大きくしてしまうプログラムもあるため。
   const texture = s.painted(32, 32, () => [0, 1, 2, 3].map(() => random.bits(8)));
   const inputs = (t: Tile): void => {
     t.count({ textures: 1, colours: 2 });
@@ -130,7 +145,8 @@ function stages(s: Scenes): void {
       t.constants[i] = [0, 1, 2, 3].map(() => random.bits(8));
     }
   };
-  /** 4 x 2 smaller rectangles, each with its own two colours. */
+  /** 4 x 2 smaller rectangles, each with its own two colours.
+   *  4 x 2 個の小さな長方形。それぞれが自分の色を 2 つ持つ。 */
   const draw = (t: Tile): void => {
     const colours = Array.from({ length: 8 }, () => [0, 1].map(() => [0, 1, 2, 3].map(() => random.bits(8))));
     withAlpha(t, ([left, top, right, bottom]) => t.draw(QUADS, colours.flatMap((c, i) => [[0, 0], [1, 0], [1, 1], [0, 1]].map(([x, y]) => {
@@ -148,6 +164,8 @@ function stages(s: Scenes): void {
       s.tile(`${bias === 3 ? "compare" : `add ${bias}`}${minus ? " minus" : ""} scale ${scale}${clamp ? " clamped" : ""}`, (t) => {
         inputs(t);
         // Texture and light, and a second stage that brings the result where it's seen.
+        // テクスチャと光に加えて、結果を見える場所へ移す 2 つ目のステージを使
+        // う。
         t.stage(0, { map: 0, light: 0, colour: colourOf(8, 10, 9, 12, bits), alpha: alphaOf(4, 5, 4, 7, bits) });
         t.count({ stages: 2 });
         t.stage(1, { colour: colourOf(0, 15, 15, 15, (3 << 20) | (1 << 19)), alpha: alphaOf(0, 7, 7, 7, (3 << 20) | (1 << 19)) });
@@ -173,10 +191,12 @@ function stages(s: Scenes): void {
   }
 }
 
-/** Light: every kind by itself, then random combinations. */
+/** Light: every kind by itself, then random combinations.
+ *  光。まず種類ごとに、次にランダムな組み合わせで試す。 */
 function light(s: Scenes): void {
   const random = new Random(4);
-  /** A surface that is bent like a part of a ball, of 8 x 4 rectangles. */
+  /** A surface that is bent like a part of a ball, of 8 x 4 rectangles.
+   *  球の一部のように曲がった面。8 x 4 個の長方形でできている。 */
   const ball = (t: Tile, [left, top, right, bottom]: Place, more: (u: number, v: number) => Partial<Corner>): void => {
     const all: Corner[] = [];
     const corner = (u: number, v: number): Corner => {
@@ -193,6 +213,7 @@ function light(s: Scenes): void {
     t.xf[at + 3] = (random.bits(8) * 0x1000000 + random.bits(24)) >>> 0;
     const near = (): number => random.between(-1.5, 1.5);
     if (kind === 1) { // a highlight: position is the direction, and "direction" is halfway
+                      // ハイライト。position が光の向きで、"direction"は光と視線の中間の向き
       t.floats(at + 4, 0, 0, 1, random.between(1, 8), 0, 1 - random.between(0, 0.9));
       const [x, y, z] = [near(), near(), 1.5];
       const n = Math.hypot(x, y, z);
@@ -230,7 +251,7 @@ function light(s: Scenes): void {
   }
 }
 
-/** How texture coordinates are made. */
+/** How texture coordinates are made. / テクスチャ座標の作り方。 */
 function coordinates(s: Scenes): void {
   const random = new Random(5);
   const texture = gradient(s);
@@ -254,8 +275,8 @@ function coordinates(s: Scenes): void {
     for (const three of [0, 1]) {
       for (const second of [-1, 0, 1]) {
         for (const form of [0, 1]) {
-          if (input === 2) continue; // colours, only for the other kinds
-          if (input === 3 || input === 4) continue; // tangents, see below
+          if (input === 2) continue; // colours, only for the other kinds / 色。別の種類だけで使う
+          if (input === 3 || input === 4) continue; // tangents, see below / 接線。下を参照
           tile(`input ${input}, ${three ? "three" : "two"} numbers${form ? " of input" : ""}, second step ${second}`, (t) => {
             t.xf[0x1040] = (three << 1) | (form << 2) | (input << 7);
             t.xf[0x1012] = second < 0 ? 0 : 1;
@@ -282,6 +303,7 @@ function coordinates(s: Scenes): void {
   }
   for (let n = 2; n <= 8; n++) {
     // The last one is seen, and all others in smaller parts.
+    // 最後のものがそのまま見え、ほかは小さな割合で混ざる。
     s.tile(`${n} coordinates, each with its own matrix`, (t) => {
       t.count({ textures: n, colours: 0, stages: n });
       for (let i = 0; i < n; i++) {
@@ -306,6 +328,7 @@ function coordinates(s: Scenes): void {
     });
   }
   // Positions with a matrix for each corner, and with perspective.
+  // 位置の行列を角ごとに変え、遠近感も付ける。
   s.tile("matrices for positions per vertex", (t) => {
     for (let i = 0; i < 4; i++) t.matrix(3 * i, [0.8, 0, 0, 0.1 * i, 0, 0.8, 0, -0.1 * i, 0, 0, 1, 0]);
     t.rectangle((u, v) => ({ m: 3 * (2 * u + v), c: corners(u, v).slice(0, 1) }));
@@ -325,7 +348,7 @@ function coordinates(s: Scenes): void {
   }
 }
 
-/** Indirect textures. */
+/** Indirect textures. / インダイレクトテクスチャ。 */
 function indirect(s: Scenes): void {
   const random = new Random(6);
   const texture = gradient(s);
@@ -340,6 +363,8 @@ function indirect(s: Scenes): void {
     t.bp[0x26] = random.pick([0, 0x11, 0x2101, 0x1032]);
     for (let i = 0; i < 9; i++) t.bp[6 + i] = random.bits(22) | (random.pick([1, 1, 1, 0, 2]) << 22);
     // The exponent is 6 bits, two in each of three registers. 17 is 1; near that.
+    // 指数は 6 ビットで、3 つのレジスタに 2 ビットずつ入る。17 が 1 倍で、その前
+    // 後を試す。
     for (let m = 0; m < 3; m++) {
       const exponent = 12 + random.below(9);
       for (let k = 0; k < 3; k++) t.bp[6 + 3 * m + k] = (t.bp[6 + 3 * m + k] & 0x3fffff) | (((exponent >> (2 * k)) & 3) << 22);
@@ -350,6 +375,8 @@ function indirect(s: Scenes): void {
     }
     more(t);
     // A little more than whole 128ths of a texel, so that rounding is no question.
+    // テクセルの 128 分の 1 の整数倍より、少しだけ大きくする。丸め方で結果が変わ
+    // らないようにするため。
     const bit = 0.4 / 128 / 64;
     t.rectangle((u, v) => ({ c: [[40, 20, 0, 255]], t: [[u + bit, v + bit], [u + bit, v + bit]] }));
   });
@@ -378,17 +405,20 @@ function indirect(s: Scenes): void {
   tile("level as if not moved", () => (1 << 9) | (1 << 19));
   for (let i = 0; i < 64; i++) {
     // Bits 11 and 12 together mean nothing.
+    // ビット 11 と 12 を両方とも 1 にした場合の意味は、決まっていない。
     const commands = Array.from({ length: 1 + random.below(4) }, () => random.bits(21) & ~(random.bits(1) ? 3 : 0)).map((c) => ((c >> 11) & 3) === 3 ? c & ~(3 << 11) : c);
     tile(`random: ${commands.map((c) => c.toString(16)).join(" ")}`, (k) => commands[k], commands.length);
   }
 }
 
-/** Everything that happens between the new colour and the one on the screen. */
+/** Everything that happens between the new colour and the one on the screen.
+ *  新しい色と、画面にある色の間で起きることのすべて。 */
 function blending(s: Scenes): void {
   const names = ["8 bits each", "with alpha", "565"];
   for (const format of [0, 1, 2]) {
     s.scene(`blending, ${names[format]}`, { format, close: format ? 9 : 3 });
-    /** What is there before: a gradient, with alpha. */
+    /** What is there before: a gradient, with alpha.
+     *  前もって描いておくもの。アルファも変化するグラデーション。 */
     const below = (t: Tile): void => t.plain().rectangle((u, v) => ({ c: [[Math.round(255 * v), Math.round(255 * (1 - v)), 128, Math.round(255 * u)]] }));
     const tile = (name: string, blend: number, more = 0): void => s.tile(name, (t) => {
       below(t);
@@ -396,6 +426,8 @@ function blending(s: Scenes): void {
       t.bp[0x42] = more;
       t.rectangle((u, v) => ({ c: [corners(u, v)[0]] }));
       // Alpha can't be seen, so show it on the right: white times what is there.
+      // アルファは目に見えないので、右側に表示する。白に、そこにあるアルファを掛
+      // ける。
       if (format !== 1) return;
       const p = t.plain();
       p.bp[0x41] = 1 | 8 | (6 << 8);
@@ -420,7 +452,8 @@ function blending(s: Scenes): void {
   }
 }
 
-/** Which pixels are left out because of their alpha. */
+/** Which pixels are left out because of their alpha.
+ *  アルファによって、どのピクセルが描かれないか。 */
 function alphaTest(s: Scenes): void {
   s.scene("alpha test");
   for (let a = 0; a < 8; a++) {
@@ -434,10 +467,11 @@ function alphaTest(s: Scenes): void {
   }
 }
 
-/** Depth: comparisons, depth from textures, formats, fog. */
+/** Depth: comparisons, depth from textures, formats, fog.
+ *  深度。比較、テクスチャから取る深度、形式、フォグ。 */
 function depth(s: Scenes): void {
   const random = new Random(7);
-  /** A slope: depth 0.2 on the left, 0.8 on the right. */
+  /** A slope: depth 0.2 on the left, 0.8 on the right. / 斜面。深度は左端が 0.2、右端が 0.8。 */
   const slope = (t: Tile, colour: number[], [from, to]: number[], down = false): void => {
     const [left, top, right, bottom] = MIDDLE;
     const at = (u: number, v: number): number => from + (to - from) * (down ? v : u);
@@ -455,6 +489,7 @@ function depth(s: Scenes): void {
             t.bp[0x40] = 1 | (compare << 1) | (write << 4);
             slope(t, [0, 255, 0, 255], [0.6, 0.1], true);
             // And a third one, which shows what the second has left.
+            // さらに 3 つ目を描いて、2 つ目が残した深度を見えるようにする。
             t.bp[0x40] = 1 | (1 << 1) | 16;
             slope(t, [0, 0, 255, 255], [0.45, 0.45]);
           });
@@ -513,7 +548,9 @@ function depth(s: Scenes): void {
 
 function fog(s: Scenes): void {
   s.scene("fog", { close: 5 });
-  /** Its numbers from start and end, as games do it (the SDK calls it GXSetFog). */
+  /** Its numbers from start and end, as games do it (the SDK calls it GXSetFog).
+   *  始まりと終わりの距離から、フォグの数値を求める。ゲームと同じ方法（SDK では
+   *  GXSetFog という関数）。 */
   const numbers = (t: Tile, kind: number, start: number, end: number, near: number, far: number): void => {
     const flat = kind & 1;
     let [a, b, c] = flat ? [(far - near) / (end - start), 0, (start - near) / (end - start)] : [(far * near) / ((far - near) * (end - start)), far / (far - near), start / (end - start)];
@@ -535,6 +572,9 @@ function fog(s: Scenes): void {
       for (const [start, end] of [[1, 10], [3, 6], [5, 5.5]]) {
         // (Nothing here has the table for the left and right of the screen, registers e8 to
         // ed: what Dolphin does with it is a guess, by its own words.)
+        // （画面の左右のための表、つまりレジスタ e8〜ed は、ここでは使わない。
+        // Dolphin での扱いは、本人たちの言葉によれば推測なので、比べる相手になら
+        // ない。）
         s.tile(`kind ${kind}${flat ? ", flat" : ""}, ${start} to ${end}`, (t) => {
           const [near, far] = [1, 10];
           t.xf[0x1026] = flat;
@@ -552,7 +592,8 @@ function fog(s: Scenes): void {
   }
 }
 
-/** Triangles in all their forms, and what isn't one. */
+/** Triangles in all their forms, and what isn't one.
+ *  あらゆる形で指定した三角形と、三角形ではないもの。 */
 function primitives(s: Scenes): void {
   const random = new Random(8);
   const texture = gradient(s);
@@ -586,6 +627,7 @@ function primitives(s: Scenes): void {
       t.draw(POINTS, [[-0.5, 0.4], [0.5, 0.4], [0, -0.3]].map((p, i) => ({ p: [...p, 0.5], c: [[255, 100 * i, 0, 255]] })));
     });
     // A texture across a line or a point: its coordinates get something added.
+    // 線や点の上に張ったテクスチャ。座標が、端から端までの間に変化する。
     for (const offset of [0, 1, 2, 3, 4, 5]) {
       if (size < 12) continue;
       s.tile(`points with texture, ${size} / 6 wide, offset ${offset}`, (t) => {
@@ -608,7 +650,8 @@ function primitives(s: Scenes): void {
   }
 }
 
-/** Parts of the screen, and what is behind the viewer. */
+/** Parts of the screen, and what is behind the viewer.
+ *  画面の一部だけに描く場合と、視点の後ろにあるもの。 */
 function clipping(s: Scenes): void {
   const random = new Random(9);
   s.scene("clipping", { close: 5, edges: true });
@@ -622,7 +665,7 @@ function clipping(s: Scenes): void {
     });
   }
   s.tile("scissor with another offset", (t) => {
-    // What is drawn moves by the difference.
+    // What is drawn moves by the difference. / 描かれるものは、差の分だけ動く。
     t.bp[0x59] = 175 | (169 << 10);
     t.bp[0x20] += 8 << 12;
     t.bp[0x21] += 8 << 12;
@@ -635,6 +678,7 @@ function clipping(s: Scenes): void {
     });
   }
   // With perspective: some corners are behind the viewer, or nearer than allowed.
+  // 遠近感あり。いくつかの角は視点の後ろか、描ける範囲より手前にある。
   for (let i = 0; i < 40; i++) {
     for (const cull of [0, 1]) {
       s.tile(`perspective${cull ? ", cull 1" : ""}`, (t) => {
@@ -647,7 +691,7 @@ function clipping(s: Scenes): void {
   }
 }
 
-/** All ways to write the numbers of a vertex. */
+/** All ways to write the numbers of a vertex. / 頂点の数の、あらゆる書き方。 */
 function vertices(s: Scenes): void {
   const random = new Random(10);
   const texture = gradient(s);
@@ -659,7 +703,9 @@ function vertices(s: Scenes): void {
     return whole(Math.round(v * 2 ** shift), NUMBER[type]);
   };
   /** Four corners. Each part is given as bytes per corner, and is written directly or
-   *  into an array, at a random place of it. */
+   *  into an array, at a random place of it.
+   *  4 つの角。各部分は角ごとのバイト列で渡され、頂点に直接書くか、配列の適当な
+   *  位置に置く。 */
   const quad = (t: Tile, parts: { kind: number; array: number; bytes: number[][]; indices?: number }[]): void => {
     const all: number[][] = [[], [], [], []];
     for (const { kind, array, bytes, indices = 1 } of parts) {
@@ -677,7 +723,6 @@ function vertices(s: Scenes): void {
         memory.set(b, index * step);
         for (let k = 0; k < indices; k++) all[i].push(...whole(index, kind - 1));
       });
-      void part;
       t.cp[0xa0 + array] = s.store(memory);
       t.cp[0xb0 + array] = step;
     }
@@ -698,6 +743,7 @@ function vertices(s: Scenes): void {
             t.cp[0x50] = (kind << 9) | (1 << 13);
             t.cp[0x73] = three | (type << 1) | (shift << 4) | (5 << 14) | (1 << 30);
             // As large as the numbers allow, and the matrix makes the tile out of it.
+            // 表せる範囲いっぱいの数を使い、行列でタイルの大きさに直す。
             const most = Math.min(2 ** ([8, 7, 16, 15, 4][type] - shift) - 1, 20);
             const small = type & 1 || type === 4 ? -most : 0;
             const size = 2 / (most - small);
@@ -774,6 +820,8 @@ function vertices(s: Scenes): void {
             for (const [reg, at, from] of [[0x73, 21, 0], [0x83, 0, 1], [0x83, 9, 2], [0x83, 18, 3], [0x83, 27, 4], [0x93, 5, 5], [0x93, 14, 6], [0x93, 23, 7]]) t.cp[reg] = (t.cp[reg] | (format << at)) >>> 0 || from;
             t.cp[0x83] = (t.cp[0x83] | (1 << 31)) >>> 0;
             // The fifth begins at bit 27 of one register and has its last part in the next.
+            // 5 つ目はレジスタのビット 27 から始まり、最後の部分は次のレジスタに
+            // 入る。
             t.cp[0x93] = (t.cp[0x93] & ~31) | (format >> 4);
             t.cp[0x60] = 0;
             for (let i = 0; i <= which; i++) t.cp[0x60] |= kind << (2 * i);
@@ -788,13 +836,13 @@ function vertices(s: Scenes): void {
   }
 }
 
-/** Copies of the screen to textures. */
+/** Copies of the screen to textures. / 画面からテクスチャへのコピー。 */
 function copies(s: Scenes): void {
   const names = ["8 bits each", "with alpha", "565", "depth"];
   for (const screen of [0, 1, 2, 3]) {
     s.scene(`copies of a screen ${names[screen]}`, { format: screen === 3 ? 0 : screen, close: 5, edges: true });
     const tile = (name: string, format: number, more = 0, coefficients?: number[]): void => s.tile(name, (t) => {
-      // Something with colours, alpha, and depth.
+      // Something with colours, alpha, and depth. / 色とアルファと深度がすべて変化するもの。
       t.bp[0x40] = 1 | (7 << 1) | 16;
       const place = (u: number, v: number, z: number): Corner => ({ p: [2 * u - 1, 1 - 2 * v, z], c: [corners(u, v)[0]] });
       t.draw(QUADS, [place(0, 0, 0.1), place(1, 0, 0.9), place(1, 1, 0.7), place(0, 1, 0.3)]);
@@ -814,9 +862,11 @@ function copies(s: Scenes): void {
       p.stage(0, { colour: TEXTURE_COLOUR, alpha: TEXTURE_ALPHA, map: 0 });
       p.map(0, texture);
       // Half of the texels are seen. A little to the side, so that it's clear which.
+      // テクセルの半分だけが見える。どれが見えるかがはっきりするように、少し横に
+      // ずらす。
       withAlpha(p, (where) => p.rectangle((u, v) => ({ t: [[u + 0.25 / 64, v]] }), where));
     });
-    // Not all of them exist for depth.
+    // Not all of them exist for depth. / 深度では使えない形式もある。
     for (const format of screen === 3 ? [0, 1, 6, 8, 9, 10, 11, 12] : [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]) {
       tile(`format ${format}`, format);
       if (screen === 3) continue;
@@ -831,14 +881,13 @@ function copies(s: Scenes): void {
   }
 }
 
-void LIGHT_ALPHA;
-void LIGHT_COLOUR;
 
 const PARTS: Record<string, (s: Scenes) => void> = {
   formats, wrapping, levels, stages, light, coordinates, indirect, blending, alphaTest, depth, fog, primitives, clipping, vertices, copies,
 };
 
-/** All of them, or those whose names are in `only`. */
+/** All of them, or those whose names are in `only`.
+ *  すべての場面。`only` に名前があれば、その場面だけ。 */
 export function allScenes(only: readonly string[]): Scenes {
   const s = new Scenes();
   for (const [name, make] of Object.entries(PARTS)) if (!only.length || only.includes(name)) make(s);

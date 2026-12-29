@@ -5,6 +5,7 @@
  */
 
 import type { Message } from "./bench-worker";
+import { KeepAwake } from "./keep-awake";
 
 const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const now = find("now");
@@ -24,9 +25,10 @@ function start(full: boolean): void {
   copy.hidden = true;
   report.hidden = false;
   report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, ${navigator.hardwareConcurrency} cores\n\n`;
-  // Keep the screen on, where that is allowed (only on secure pages).
-  let lock: WakeLockSentinel | undefined;
-  navigator.wakeLock?.request("screen").then((l) => (lock = l), () => {});
+  const awake = new KeepAwake();
+  void awake.start().then((method) => {
+    if (!method) report.textContent += "This browser can't keep the screen on. Please touch it now and then.\n";
+  });
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
@@ -38,7 +40,7 @@ function start(full: boolean): void {
     for (const b of buttons) b.disabled = false;
     copy.hidden = false;
     document.removeEventListener("visibilitychange", watch);
-    void lock?.release();
+    awake.stop();
     worker.terminate();
   };
   worker.onmessage = (e: MessageEvent<Message>) => {

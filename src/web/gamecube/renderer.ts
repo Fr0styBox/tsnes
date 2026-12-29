@@ -77,6 +77,7 @@ import { mapsOf, pixelShader, readsScreen, vertexShader } from "../../cores/game
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { EXTRA_WORDS, VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 import { StateReader, StateWriter } from "../../cores/shared/serialize";
+import { type FilterId, FilterRenderer } from "../filters";
 
 const WIDTH = 640;
 const HEIGHT = 528;
@@ -162,7 +163,18 @@ export interface Look {
    *  gx/picture.ts.
    *  各行を、ゲームが決めた割合で上下の行と混ぜる。gx/picture.ts の copy()を参照。 */
   flickerFilter: boolean;
+  /** Over the whole picture, like an old television (../filters.ts). For that, the canvas
+   *  has as many pixels as the display has there: `width` and `height`. Otherwise, it has
+   *  those of the console, and the browser enlarges it.
+   *  画面全体にかけるフィルタ。古いテレビのような見た目など（../filters.ts）。使うときは、
+   *  キャンバスのピクセル数を、ディスプレイ上での数（`width` と `height`）に合わせる。使わ
+   *  ないときは本体のピクセル数のままで、ブラウザが拡大する。 */
+  filter: FilterId;
+  width: number;
+  height: number;
 }
+/** As the console draws, without anything added. / 本体が描くとおりで、何も加えない。 */
+export const PLAIN: Look = { antialias: false, flickerFilter: false, filter: "off", width: 0, height: 0 };
 
 /** One triangle that is twice as wide and high as what is drawn to, and so covers
  *  all of it. Its corners are made from the numbers 0 to 2, without a buffer.
@@ -306,6 +318,11 @@ export class Renderer {
    *  プルがあり、テクスチャとしては読めない。resolve()を参照。 */
   private samples: { target: WebGLFramebuffer; buffers: WebGLRenderbuffer[] } | null = null;
   private flickerFilter = false;
+  private filter: FilterId = "off";
+  private filters: FilterRenderer | null = null;
+  /** What such a filter reads: the picture, with smaller copies of it.
+   *  フィルタが読み取る画像。縮小版も付いている。 */
+  private frame: Image | null = null;
   /** The last SHOW, and whether its picture is still on the screen: it's cleared only when
    *  the next picture begins. That way, it can be saved for as long as it's seen.
    *  最後の SHOW と、その画像がまだスクリーンに残っているかどうか。消去するのは、次の画像
@@ -563,9 +580,9 @@ export class Renderer {
     return texture;
   }
   /** A texture that can be drawn to. / 描画先にもなるテクスチャ。 */
-  private newTarget(width: number, height: number): Image {
+  private newTarget(width: number, height: number, levels = 1): Image {
     const { gl } = this;
-    const texture = this.newTexture(width, height);
+    const texture = this.newTexture(width, height, levels);
     const target = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
@@ -708,7 +725,7 @@ export class Renderer {
         } else {
           this.shown = r.slice(at, at + RECORD);
           this.uncleared = true;
-          this.show(this.shown, null);
+          this.present();
         }
         gl.bindVertexArray(turn.array);
         this.toScreen();
@@ -948,6 +965,31 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
+  /** Put the picture on the canvas, through the filter if there is one.
+   *  画像をキャンバスに出す。フィルタがあれば、それを通す。 */
+  private present(): void {
+    const { gl, shown, filter, scale } = this;
+    if (!shown) return;
+    if (filter === "off") {
+      this.show(shown, null);
+      return;
+    }
+    if (!this.frame) {
+      this.frame = this.newTarget(WIDTH * scale, SHOWN_HEIGHT * scale, Math.floor(Math.log2(WIDTH * scale)) + 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    }
+    this.show(shown, this.frame);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE]) gl.disable(x);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(0, 0, 0, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.frame.texture);
+    gl.bindSampler(0, null);
+    gl.bindVertexArray(this.nothing);
+    this.filters!.paint(filter, this.frame.width, this.frame.height);
+  }
+
   /** With anti-aliasing: make one of four samples, in this part of `screen`. Before
    *  anything is read from there. (What to read isn't stretched or moved, as WebGL can't do
    *  that at the same time.)
@@ -1003,6 +1045,11 @@ export class Renderer {
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to?.target ?? null);
+    // A canvas that has a new size counts as empty until something is drawn or cleared, and
+    // in Chrome, a blit alone isn't enough: it stays black.
+    // 大きさを変えたキャンバスは、描画か消去をするまで空とみなされる。Chrome では、ブリット
+    // だけでは足りず、黒いままになる。
+    if (!to) gl.clear(gl.COLOR_BUFFER_BIT);
     gl.blitFramebuffer(x, y, x + w, y + h, 0, to ? 0 : height, width, to ? height : 0, gl.COLOR_BUFFER_BIT, gl.LINEAR);
   }
 
@@ -1092,8 +1139,8 @@ export class Renderer {
 
   /** Between two pictures. What is on the screen stays there.
    *  画像と画像の間に呼ぶ。スクリーンの内容はそのまま残る。 */
-  setLook({ antialias, flickerFilter }: Look): void {
-    const { gl, scale, samples } = this;
+  setLook({ antialias, flickerFilter, filter, width, height }: Look): void {
+    const { gl, canvas, scale, samples } = this;
     if (antialias !== (samples !== null)) {
       this.keepShown();
       if (samples) {
@@ -1118,6 +1165,18 @@ export class Renderer {
       }
     }
     this.flickerFilter = flickerFilter;
+    this.filter = "off";
+    if (filter !== "off" && width && height) {
+      try {
+        (this.filters ??= FilterRenderer.within(gl)).prepare(filter);
+        this.filter = filter;
+      } catch (error) {
+        this.problems.add(String(error));
+      }
+    }
+    const [w, h] = this.filter === "off" ? [WIDTH, SHOWN_HEIGHT] : [width, height];
+    if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h]; // empties it / 中身は消える
+    this.present();
   }
 
   private discard({ texture, target }: Image): void {
@@ -1214,6 +1273,6 @@ export class Renderer {
     this.discard(depths);
     if (!shown) return;
     this.showLater(shown);
-    this.show(this.shown!, null);
+    this.present();
   }
 }

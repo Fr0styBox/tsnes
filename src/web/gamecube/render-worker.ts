@@ -71,11 +71,11 @@
 import type { Meters } from "../../cores/machine";
 import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/records";
 import { recall, remember } from "./remember";
-import { Renderer } from "./renderer";
+import { type Look, Renderer } from "./renderer";
 
-/** The page's only message. A canvas that was given away ("offscreen") can be
+/** The page's first message. A canvas that was given away ("offscreen") can be
  *  drawn on by a worker, without the page having to do anything.
- *  ページから届く唯一のメッセージ。所有権を渡されたキャンバス（"offscreen"）に
+ *  ページから最初に届くメッセージ。所有権を渡されたキャンバス（"offscreen"）に
  *  は、ページが何もしなくても、ワーカーが描ける。 */
 export interface Start {
   canvas: OffscreenCanvas;
@@ -84,6 +84,14 @@ export interface Start {
   /** Pixels to draw for each of the console's, in both directions.
    *  本体の 1 ピクセルに対して描くピクセル数。縦横とも同じ。 */
   scale: number;
+  look: Look;
+}
+/** All later ones: the player has chosen something else, or the canvas has another size on
+ *  the page.
+ *  2 つ目以降のメッセージはすべてこれ。プレイヤーが設定を変えたか、ページ上でのキャンバスの
+ *  大きさが変わった。 */
+export interface NewLook {
+  look: Look;
 }
 /** What comes from the game's worker. First of all, which game it is. The
  *  answer to that is "ready", when all programs are compiled that it used the
@@ -223,14 +231,16 @@ class Pace {
 /** Everything begins with the page's message.
  *  すべてはページからのメッセージで始まる。 */
 onmessage = (e: MessageEvent<Start>) => {
-  const { canvas, pictures, scale } = e.data;
+  const { canvas, pictures, scale, look } = e.data;
   let renderer: Renderer;
   try {
     renderer = new Renderer(canvas, scale);
+    renderer.setLook(look);
   } catch (error) {
     send({ type: "failed", text: error instanceof Error ? error.message : String(error) });
     return;
   }
+  onmessage = (m: MessageEvent<NewLook>) => renderer.setLook(m.data.look);
   let [second, minute] = [new Pace(), new Pace()];
   const all = new Pace();
   const totals = { drawn: 0, drawing: 0, late: 0 };

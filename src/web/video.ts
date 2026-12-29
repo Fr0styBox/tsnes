@@ -34,6 +34,27 @@
 import { type FilterId, FilterRenderer } from "./filters";
 import type { PictureArea } from "./plugins/overlay";
 
+/** Tells how many pixels of the display a canvas covers, now and whenever the layout changes.
+ *  With as many pixels of its own, nothing has to be enlarged.
+ *  canvas がディスプレイの何ピクセルを占めているかを、最初と、レイアウトが変わるたびに
+ *  知らせる。canvas 自身のピクセル数をこれに合わせれば、拡大の必要がなくなる。 */
+function watchPixels(canvas: HTMLCanvasElement, changed: (width: number, height: number) => void): void {
+  const observer = new ResizeObserver(([entry]) => {
+    const exact = entry.devicePixelContentBoxSize?.[0];
+    if (exact) changed(exact.inlineSize, exact.blockSize);
+    else changed(...pixelsOf(canvas));
+  });
+  try {
+    observer.observe(canvas, { box: "device-pixel-content-box" });
+  } catch {
+    observer.observe(canvas); // Safari
+  }
+}
+function pixelsOf(canvas: HTMLCanvasElement): [number, number] {
+  const box = canvas.getBoundingClientRect();
+  return [Math.round(box.width * devicePixelRatio), Math.round(box.height * devicePixelRatio)];
+}
+
 export class Video {
   private ctx: CanvasRenderingContext2D;
   private image: ImageData | null = null;
@@ -55,6 +76,10 @@ export class Video {
   /** A canvas that a console draws on by itself. / ゲーム機が自分で描画する canvas。 */
   private foreign: HTMLCanvasElement | null = null;
   private foreignAspect = 0;
+  /** So many pixels of the display it covers. Whoever draws on it may want to know.
+   *  それがディスプレイ上で占めるピクセル数と、変わったときの通知先。描画する側が使う。 */
+  foreignSize: [number, number] = [0, 0];
+  onForeignSize: () => void = () => {};
   /** Another canvas is visible now, or it has another shape.
    *  表示する canvas が変わったか、その形が変わった。 */
   onLayout: () => void = () => {};
@@ -163,6 +188,11 @@ export class Video {
     canvas.className = `${this.canvas.className} smooth`;
     canvas.style.display = "none";
     this.canvas.before(canvas);
+    watchPixels(canvas, (width, height) => {
+      if (this.foreign !== canvas || !width || !height) return;
+      this.foreignSize = [width, height];
+      this.onForeignSize();
+    });
     return canvas;
   }
 
@@ -217,24 +247,7 @@ export class Video {
     // One canvas pixel per display pixel, whatever the layout does.
     // レイアウトがどうなっても、canvas の 1 ピクセルがディスプレイの 1 ピクセル
     // に対応するようにする。
-    const observer = new ResizeObserver(([entry]) => {
-      const exact = entry.devicePixelContentBoxSize?.[0];
-      if (exact) this.resizeGl(exact.inlineSize, exact.blockSize);
-      else this.measureGl();
-    });
-    try {
-      observer.observe(gl, { box: "device-pixel-content-box" });
-    } catch {
-      observer.observe(gl); // Safari
-    }
-  }
-
-  private measureGl(): void {
-    const box = this.glCanvas!.getBoundingClientRect();
-    this.resizeGl(
-      Math.round(box.width * devicePixelRatio),
-      Math.round(box.height * devicePixelRatio),
-    );
+    watchPixels(gl, (width, height) => this.resizeGl(width, height));
   }
 
   private resizeGl(width: number, height: number): void {
@@ -256,7 +269,7 @@ export class Video {
     if (this.glCanvas) {
       const visible = this.filtering && !this.foreign;
       this.glCanvas.style.display = visible ? "" : "none";
-      if (visible) this.measureGl();
+      if (visible) this.resizeGl(...pixelsOf(this.glCanvas));
     }
     this.draw();
     this.onLayout();

@@ -17,6 +17,8 @@
  * twice, with its software renderer and with the graphics chip, and how much
  * those two differ from each other is what we are measured by.
  *
+ * FLICKER=1 and ANTIALIAS=1 switch the player's settings on, see gx/draw.ts.
+ *
  * Three programs take part. This one runs the game up to a field, without
  * drawing, and writes the recording. A browser draws it with our renderer
  * (gx/page.ts). Dolphin plays it, too: the format is its own, meant for
@@ -45,6 +47,8 @@
  * ソフトウェアレンダラーとグラフィックスチップで 2 回描かせる。その 2 つがどれ
  * だけ違うかを、このエミュレーターを評価する物差しにする。
  *
+ * FLICKER=1 と ANTIALIAS=1 で、プレイヤーの設定を有効にできる。gx/draw.ts を参照。
+ *
  * 3 つのプログラムが関わる。このプログラムは、絵を描かずにゲームを目的の
  * フィールドまで進め、記録を書き出す。ブラウザは、それをこのエミュレーターの
  * レンダラーで描く（gx/page.ts）。Dolphin も同じ記録を再生する。記録の
@@ -62,7 +66,7 @@ import { Disc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter } from "../src/cores/gamecube/gx/log";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
-import { drawOurs, playInDolphin } from "./gx/draw";
+import { drawOurs, lookFromEnvironment, playInDolphin } from "./gx/draw";
 import { compare, sideBySide, writePng } from "./gx/pictures";
 
 /** `list`: fields, or names of recordings.
@@ -118,15 +122,16 @@ function record(): void {
 
 mkdirSync(work, { recursive: true });
 record();
-const ours = await drawOurs(browser, new Map(names.map((name) => [name, recording(name)])), [COMPARED], work);
+const look = lookFromEnvironment();
+const ours = await drawOurs(browser, new Map(names.map((name) => [name, recording(name)])), [COMPARED], work, look);
 if (dolphin === "-") {
   for (const [name, [mine]] of ours) writeFileSync(join(work, `${name}.png`), writePng(mine));
   process.exit();
 }
 console.log("Average difference of 255 (share of pixels above 8, above 40):");
 for (const field of names) {
-  const [software] = await playInDolphin(dolphin, recording(field), "Software Renderer", join(work, `${field}-Software`), [COMPARED]);
-  const [chip] = await playInDolphin(dolphin, recording(field), "Metal", join(work, `${field}-Metal`), [COMPARED]);
+  const [software] = await playInDolphin(dolphin, recording(field), "Software Renderer", join(work, `${field}-Software`), [COMPARED], undefined, look);
+  const [chip] = await playInDolphin(dolphin, recording(field), "Metal", join(work, `${field}-Metal`), [COMPARED], undefined, look);
   const [mine] = ours.get(field)!;
   writeFileSync(join(work, `${field}.png`), writePng(sideBySide(mine, chip)));
   console.log(`${field}: ours to Dolphin ${compare(mine, chip)}, to its software renderer ${compare(mine, software)}; those two ${compare(chip, software)}`);

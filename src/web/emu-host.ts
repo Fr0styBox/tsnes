@@ -93,6 +93,7 @@ import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./in
 import type { FrameReply } from "./n64-server";
 import type { DiscInfo } from "./gamecube/discs";
 import { RemoteGameCube } from "./gamecube/remote-gamecube";
+import type { Look } from "./gamecube/renderer";
 import type { GameSource } from "./gamecube/session";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
@@ -235,6 +236,13 @@ export class EmuHost {
    *  ので、選ばれない限りオフ。ムービーには決して適用しない。 */
   fastMode = false;
 
+  /** The GameCube's pictures: smoother edges, and rows mixed as on the console. Both are
+   *  explained in gamecube/renderer.ts.
+   *  ゲームキューブの画像の設定。輪郭を滑らかにする機能と、本体と同じように行を混ぜる機能。
+   *  どちらも gamecube/renderer.ts に説明がある。 */
+  antialias = false;
+  flickerFilter = false;
+
   private romBytes: Uint8Array | null = null;
   /** ... or its disc, to start it again.
    *  ディスクの場合。もう一度始めるために持っておく。 */
@@ -326,6 +334,7 @@ export class EmuHost {
     this.video.onLayout = () => {
       if (this.state !== "running") this.onPluginDraw();
     };
+    this.video.onForeignSize = () => this.applyLook();
     this.loop = this.loop.bind(this);
     // Don't lose battery saves to a closed tab.
     // タブを閉じたときに、バッテリーバックアップのセーブデータを失わないように
@@ -355,6 +364,8 @@ export class EmuHost {
       filter?: string;
       fastMode?: boolean;
       monitor?: string;
+      antialias?: boolean;
+      flickerFilter?: boolean;
     }>("prefs");
     if (!s) return;
     if (s.bindings) {
@@ -380,6 +391,8 @@ export class EmuHost {
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
     if (isFilterId(s.filter)) this.applyFilter(s.filter);
     this.fastMode = s.fastMode ?? false;
+    this.antialias = s.antialias ?? false;
+    this.flickerFilter = s.flickerFilter ?? false;
     if (isMonitorMode(s.monitor)) this.applyMonitor(s.monitor);
     this.onChange();
   }
@@ -395,6 +408,8 @@ export class EmuHost {
       filter: this.video.filter,
       fastMode: this.fastMode,
       monitor: this.monitor.mode,
+      antialias: this.antialias,
+      flickerFilter: this.flickerFilter,
     });
   }
 
@@ -427,6 +442,22 @@ export class EmuHost {
     this.onChange();
   }
 
+  setLook(look: Partial<Pick<Look, "antialias" | "flickerFilter">>): void {
+    Object.assign(this, look);
+    this.applyLook();
+    this.persistSettings();
+    this.onChange();
+  }
+  private get look(): Look {
+    const { antialias, flickerFilter, video } = this;
+    const [width, height] = video.foreignSize;
+    return { antialias, flickerFilter, filter: video.filter, width, height };
+  }
+  /** Tell whoever draws for the GameCube. / ゲームキューブの描画担当に伝える。 */
+  private applyLook(): void {
+    if (this.remote instanceof RemoteGameCube) this.remote.setLook(this.look);
+  }
+
   private applyFilter(filter: FilterId): void {
     try {
       this.video.setFilter(filter);
@@ -434,6 +465,7 @@ export class EmuHost {
       console.warn(e);
       this.setNotice("this browser can't show picture filters");
     }
+    this.applyLook();
   }
 
   get machine(): MachineHandle | null {
@@ -571,7 +603,7 @@ export class EmuHost {
     let machine: RemoteGameCube;
     try {
       machine = await RemoteGameCube.start(
-        source, canvas,
+        source, canvas, this.look,
         (text) => {
           this.starting = text;
           this.onChange();

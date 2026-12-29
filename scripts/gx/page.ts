@@ -18,7 +18,7 @@ import { Parser } from "../../src/cores/gamecube/gx/parser";
 import { PictureMaker } from "../../src/cores/gamecube/gx/picture";
 import { C, type Picture, RECORD, trimmed } from "../../src/cores/gamecube/gx/records";
 import { GameCubeMemory } from "../../src/cores/gamecube/memory";
-import { Renderer } from "../../src/web/gamecube/renderer";
+import { PLAIN, Renderer } from "../../src/web/gamecube/renderer";
 
 /** Names of the recordings, and which pictures of each to keep, from 1 on.
  *  記録の名前と、それぞれ何枚目の絵を残すか（1 から数える）。 */
@@ -43,6 +43,7 @@ async function draw(name: string): Promise<void> {
 
   const canvas = new OffscreenCanvas(640, 480);
   const renderer = new Renderer(canvas, 1);
+  renderer.setLook({ ...PLAIN, ...JSON.parse(document.body.dataset.look!) });
   // Programs that aren't ready would be left out.
   // 準備のできていないプログラムがあると、その部分が描かれない。
   const goOn = renderer.compileAhead(pictures.flatMap((p) => p.programs.map(({ key }) => JSON.stringify(key))));

@@ -42,7 +42,8 @@ import type { AudioRing } from "../audio-ring";
 import { WorkerFailure } from "../remote-n64";
 import type { Condition, FieldReply, Now, Reply, Request } from "./gamecube-server";
 import { Packer } from "./pack";
-import type { RenderMessage, Start } from "./render-worker";
+import type { NewLook, RenderMessage, Start } from "./render-worker";
+import type { Look } from "./renderer";
 import type { GameSource, SavedState } from "./session";
 
 /** Pixels of the canvas: what a TV showed. The page stretches it.
@@ -53,7 +54,7 @@ const HEIGHT = 480;
 
 export class RemoteGameCube implements MachineHandle {
   readonly system = "gamecube" as const;
-  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats", "filters", "measuring"]);
+  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats", "measuring"]);
   readonly displayAspect = 4 / 3;
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
@@ -143,7 +144,7 @@ export class RemoteGameCube implements MachineHandle {
    * `started` には、それを中止する関数を渡す。
    */
   static async start(
-    source: GameSource, canvas: HTMLCanvasElement, progress: (text: string) => void, started: (stop: () => void) => void = () => {},
+    source: GameSource, canvas: HTMLCanvasElement, look: Look, progress: (text: string) => void, started: (stop: () => void) => void = () => {},
   ): Promise<RemoteGameCube> {
     // Vite recognizes this exact form and bundles the workers' code.
     // Vite はこの形をそのまま認識し、ワーカーのコードをまとめる。
@@ -164,7 +165,7 @@ export class RemoteGameCube implements MachineHandle {
       // ワーカーが 1 つずつ持ち、そのあとはページを通さずに直接やり取りする。
       const { port1, port2 } = new MessageChannel();
       const offscreen = canvas.transferControlToOffscreen();
-      const start: Start = { canvas: offscreen, pictures: port1, scale: 1 };
+      const start: Start = { canvas: offscreen, pictures: port1, scale: 1, look };
       render.postMessage(start, [offscreen, port1]);
       gc.condition = await gc.ask<Condition>({ type: "start", id: 0, source, pictures: port2 }, [port2]);
       gc.count = gc.condition.count;
@@ -174,6 +175,12 @@ export class RemoteGameCube implements MachineHandle {
       gc.stop();
       throw e;
     }
+  }
+
+  /** How to draw from now on. / これからの描き方。 */
+  setLook(look: Look): void {
+    const message: NewLook = { look };
+    this.render.postMessage(message);
   }
 
   /** Switch off. A worker doesn't have to be asked: whatever it's doing, it

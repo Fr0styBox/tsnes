@@ -414,6 +414,18 @@ export function MobileUI(props: {
               ))}
             </div>}
 
+            {host.input.system === "gamecube" && (
+              <div class="phone-row">
+                <span class="phone-label">Picture</span>
+                <button class={`phone-btn ${host.antialias ? "btn-active" : ""}`} onClick={() => host.setLook({ antialias: !host.antialias })}>
+                  Anti-aliasing
+                </button>
+                <button class={`phone-btn ${host.flickerFilter ? "btn-active" : ""}`} onClick={() => host.setLook({ flickerFilter: !host.flickerFilter })}>
+                  Flicker filter
+                </button>
+              </div>
+            )}
+
             {host.input.system === "n64" && (
               <div class="phone-row">
                 <span class="phone-label">When too slow</span>

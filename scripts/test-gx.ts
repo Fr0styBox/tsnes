@@ -8,6 +8,7 @@
  * The parts are the names of the functions there, such as "light" or "fog"; without any, all
  * are tested. Of a tile that differs, it prints how many pixels do, and by how much at
  * most: from the software renderer, from Dolphin's other one, and those two from each other.
+ * With FLICKER=1 before the command, the flicker filter is on.
  *
  * グラフィックスチップの設定は、すべて正しく動いているか。gx/all-scenes.ts の場
  * 面を、このエミュレーターと Dolphin の両方に描かせ、違うタイルを一覧にする。
@@ -18,13 +19,13 @@
  * part は、そこにある関数の名前（"light" や "fog" など）。指定しなければ、すべてを調べ
  * る。違うタイルについては、違うピクセルの数と、最大でどれだけ違うかを表示する。順に、
  * ソフトウェアレンダラーとの差、Dolphin のもう 1 つのレンダラーとの差、その 2 つどうし
- * の差。
+ * の差。コマンドの前に FLICKER=1 を付けると、ちらつき防止フィルターが有効になる。
  */
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { allScenes } from "./gx/all-scenes";
-import { drawOurs, playInDolphin } from "./gx/draw";
+import { drawOurs, lookFromEnvironment, playInDolphin } from "./gx/draw";
 import { type Pixels, sideBySide, writePng } from "./gx/pictures";
 import { ACROSS, NUMBER_FIELDS, NUMBER_HEIGHT, peekPlace, PEEKS, type Rules, TILE_HEIGHT, TILE_WIDTH } from "./gx/scenes";
 
@@ -63,6 +64,7 @@ function numberOf({ width, height, rgb }: Pixels): number {
   return n;
 }
 
+const look = lookFromEnvironment();
 const start = performance.now();
 const timed = async <T>(name: string, p: Promise<T>): Promise<T> => {
   const result = await p;
@@ -70,9 +72,9 @@ const timed = async <T>(name: string, p: Promise<T>): Promise<T> => {
   return result;
 };
 const [ours, software, chip] = await Promise.all([
-  timed("ours", drawOurs(browser, new Map([["scenes", recording]]), numbers.map((n) => 2 * n), work).then((m) => together(m.get("scenes")!))),
-  timed("software", playInDolphin(dolphin, recording, "Software Renderer", join(work, "software"), numbers, numberOf).then(together)),
-  both ? timed("metal", playInDolphin(dolphin, recording, "Metal", join(work, "metal"), numbers, numberOf).then(together)) : null,
+  timed("ours", drawOurs(browser, new Map([["scenes", recording]]), numbers.map((n) => 2 * n), work, look).then((m) => together(m.get("scenes")!))),
+  timed("software", playInDolphin(dolphin, recording, "Software Renderer", join(work, "software"), numbers, numberOf, look).then(together)),
+  both ? timed("metal", playInDolphin(dolphin, recording, "Metal", join(work, "metal"), numbers, numberOf, look).then(together)) : null,
 ]);
 console.log(`${scenes.list.length} scenes, ${Math.round((performance.now() - start) / 1000)} s`);
 

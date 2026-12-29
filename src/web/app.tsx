@@ -486,6 +486,21 @@ export function App() {
                 </button>
               ))}
             </div>
+            {host.input.system === "gamecube" && (
+              <>
+                <label class="flex items-center gap-2" title="Smoother edges. More work for the graphics chip.">
+                  <input type="checkbox" checked={host.antialias} onChange={(e) => host.setLook({ antialias: e.currentTarget.checked })} />
+                  <span class="text-ink-dim">anti-aliasing</span>
+                </label>
+                <label
+                  class="flex items-center gap-2"
+                  title="Mix each row with its neighbours, as the console did against flickering on old TVs. The picture is softer."
+                >
+                  <input type="checkbox" checked={host.flickerFilter} onChange={(e) => host.setLook({ flickerFilter: e.currentTarget.checked })} />
+                  <span class="text-ink-dim">flicker filter</span>
+                </label>
+              </>
+            )}
             <div class="flex flex-wrap items-center gap-2" title="Frames per second, time per frame and more, over the game">
               <span class="text-ink-dim">performance monitor</span>
               <MonitorChoice host={host} button="btn text-sm" />

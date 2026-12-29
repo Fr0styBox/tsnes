@@ -28,7 +28,7 @@ export const FILTERS = [
 ] as const;
 
 export type FilterId = (typeof FILTERS)[number]["id"];
-type ShaderId = Exclude<FilterId, "off">;
+export type ShaderId = Exclude<FilterId, "off">;
 
 /** Guards against stale or hand-edited saved settings.
  *  古い設定や、手で書き換えられた設定が保存されている場合に備えた確認。 */
@@ -285,9 +285,7 @@ export class FilterRenderer {
   private texWidth = 0;
   private texHeight = 0;
 
-  private constructor(private gl: WebGL2RenderingContext) {
-    this.init();
-  }
+  private constructor(private gl: WebGL2RenderingContext) {}
 
   /** Null when the browser has no (working) WebGL2.
    *  ブラウザで WebGL2 が使えない（または正しく動かない）場合は null。 */
@@ -298,7 +296,16 @@ export class FilterRenderer {
       depth: false,
       stencil: false,
     });
-    return gl && new FilterRenderer(gl);
+    const renderer = gl && new FilterRenderer(gl);
+    renderer?.init();
+    return renderer;
+  }
+  /** For somebody who draws with WebGL already and has the frame in a texture: the
+   *  GameCube (gamecube/renderer.ts). Only paint() is of use then.
+   *  すでに WebGL で描画していて、フレームがテクスチャにある場合のためのもの。ゲームキュー
+   *  ブ（gamecube/renderer.ts）が使う。この場合に使えるのは paint()だけ。 */
+  static within(gl: WebGL2RenderingContext): FilterRenderer {
+    return new FilterRenderer(gl);
   }
 
   /** Also called after the browser hands back a lost GPU context, which
@@ -363,7 +370,6 @@ export class FilterRenderer {
     height: number,
   ): void {
     const gl = this.gl;
-    const p = this.prepare(id);
     if (width !== this.texWidth || height !== this.texHeight) {
       this.texWidth = width;
       this.texHeight = height;
@@ -377,6 +383,14 @@ export class FilterRenderer {
         rgba, firstRow * width * 4,
       );
     }
+    this.paint(id, width, height);
+  }
+
+  /** The same with a frame that is in the bound texture already.
+   *  バインドされているテクスチャにすでにあるフレームを、同じように描く。 */
+  paint(id: ShaderId, width: number, height: number): void {
+    const gl = this.gl;
+    const p = this.prepare(id);
     // The smaller copies feed the CRT's glow. A texture without them is
     // incomplete and reads as black, so the others need them once too;
     // redoing it every frame costs next to nothing at this size.

@@ -1,14 +1,15 @@
 # GameCube: a feasibility study
 
 Can a recent flagship phone run GameCube games in tsnes, well enough to play?
-This is worked out in three stages, each with a limit that was set before
-measuring. Nothing of it is in the app yet.
+This was worked out in three stages, each with a limit that was set before
+measuring. The answer is **yes** (see Conclusion). Nothing of it is in the app
+yet.
 
 | Stage | Question | Limit | State |
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
-| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | **Melee is drawn**, at 60 pictures per second on an M4; phone not measured yet |
+| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | **passed**, on a Pixel 7a: 60 pictures per second after the first minute, slowest 5% from about 14 ms; the pictures match Dolphin's |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
@@ -462,7 +463,7 @@ moment of a game, but they can draw the same commands: `scripts/compare-gx.ts`
 records what Melee sends to the graphics chip (`gx/log.ts`), in the file format
 of Dolphin's FIFO player, and has both draw it. Dolphin does it twice, with its
 Metal renderer and with its software renderer. Eleven moments from the title
-screen and six fights, each pixel's largest difference in a colour, of 255:
+screen and five fights, each pixel's largest difference in a colour, of 255:
 
 | | Average | Pixels that differ by more than 40 |
 |---|---|---|

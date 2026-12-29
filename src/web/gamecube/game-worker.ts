@@ -8,8 +8,19 @@ import { describe, GameBench } from "../../cores/gamecube/bench/game";
 import { boot } from "../../cores/gamecube/boot";
 import { Disc, type ReadFile } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
+import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
 import { CpuJit } from "../../cores/gamecube/jit/cpu";
 import { optimizerWarning } from "./optimized";
+
+export interface StartGame {
+  source: File | string;
+  minutes: number;
+  /** Where to send pictures; null: don't draw. */
+  pictures: MessagePort | null;
+  /** Fields to run as fast as possible, without drawing, before anything
+   *  else. For looking at something late in the game. */
+  skip: number;
+}
 
 export type Message =
   | { type: "now"; text: string }
@@ -70,7 +81,36 @@ function reader(source: File | string): ReadFile {
   };
 }
 
-async function test(source: File | string, minutes: number): Promise<void> {
+/** Pictures that may be on their way or being drawn at the same time. */
+const AHEAD = 2;
+
+function startDrawing(gc: GameCube, port: MessagePort): { maker: PictureMaker; ready: () => Promise<void> } {
+  const maker = new PictureMaker(gc.mem, gc.parser);
+  let ahead = 0;
+  let wake = (): void => {};
+  maker.onPicture = (p) => {
+    ahead++;
+    // Not copied, but handed over: afterwards, we don't have the arrays any
+    // more. They come back when the picture is drawn.
+    port.postMessage(p, [...buffersOf(p), ...p.textures.map((t) => t.bytes.buffer)]);
+  };
+  port.onmessage = (e: MessageEvent<Buffers>) => {
+    ahead--;
+    maker.spare.push(e.data);
+    wake();
+  };
+  gc.parser.drawing = maker;
+  return {
+    maker,
+    /** If drawing doesn't keep up, the game has to wait. Pictures can't be
+     *  left out: the next ones may use a texture that was drawn in them. */
+    async ready() {
+      while (ahead > AHEAD) await new Promise<void>((resolve) => (wake = resolve));
+    },
+  };
+}
+
+async function test({ source, minutes, pictures, skip }: StartGame): Promise<void> {
   const gc = new GameCube(new Disc(reader(source)));
   const jit = new CpuJit(gc.cpu, gc.mem);
   gc.runner = jit;
@@ -79,6 +119,15 @@ async function test(source: File | string, minutes: number): Promise<void> {
   if (warning) send({ type: "line", text: warning });
   send({ type: "line", text: `${gc.disc.id}. Times are per field (60 per second), of fields with many draw calls only.` });
   const bench = new GameBench(gc, jit, () => performance.now(), () => waited);
+  for (let i = 0; i < skip; i++) {
+    bench.run();
+    if (i % 100 === 0) {
+      send({ type: "now", text: `skipping: ${i} of ${skip}` });
+      await sleep(0);
+    }
+  }
+  if (skip) bench.lap();
+  const drawing = pictures && startDrawing(gc, pictures);
   const start = performance.now();
   let due = start; //    when the next field should start
   let shown = start;
@@ -108,7 +157,9 @@ async function test(source: File | string, minutes: number): Promise<void> {
     }
     // Also lets messages in and out.
     await sleep(Math.max(due - now, 0));
+    if (drawing) await drawing.ready();
   }
+  if (drawing?.maker.missing.size) send({ type: "line", text: `not drawn: ${[...drawing.maker.missing].join(", ")}` });
   const s = bench.all.summary;
   const { stats } = jit;
   if (s) send({ type: "line", text: `all ${s.fields} fields: ${describe(s)}` });
@@ -120,12 +171,12 @@ async function test(source: File | string, minutes: number): Promise<void> {
   send({ type: "done", slow: s?.slow ?? NaN, minutes: (performance.now() - start) / 60_000 });
 }
 
-onmessage = (e: MessageEvent<{ source: File | string; minutes: number } | "stop">) => {
+onmessage = (e: MessageEvent<StartGame | "stop">) => {
   if (e.data === "stop") {
     stopped = true;
     return;
   }
-  test(e.data.source, e.data.minutes).catch((error: unknown) => {
+  test(e.data).catch((error: unknown) => {
     send({ type: "line", text: `failed: ${error instanceof Error ? error.message : String(error)}` });
     send({ type: "done", slow: NaN, minutes: 0 });
   });

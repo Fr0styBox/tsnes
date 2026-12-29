@@ -14,20 +14,24 @@
       .file input { position: absolute; opacity: 0; width: 1px; }
       [hidden] { display: none !important; }
       pre { font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; padding: 0.8rem; border: 1px solid; border-radius: 0.5rem; }
+      canvas { width: 100%; height: auto; border-radius: 0.5rem; background: #000; }
       #now { min-height: 3rem; font-weight: 600; }
     </style>
   </head>
   <body>
     <h1>GameCube game speed test</h1>
     <p>
-      Runs a real game without picture or sound, at its normal speed, and measures how much time the processor needs.
+      Runs a real game without sound, at its normal speed, and measures how much time that takes.
       Melee starts by itself and shows its demo fights. Unplug the charger, close other apps, and keep this page in
       front. It stops after 12 minutes.
     </p>
+    <p id="options"><label><input type="checkbox" id="draw" checked /> Draw the picture</label></p>
     <label class="file" id="choose">Choose a disc image<input type="file" id="file" /></label>
     <button id="served" hidden>Use the one on the computer</button>
     <button id="stop" hidden>Stop</button>
+    <div id="screen"></div>
     <p id="now" role="status"></p>
+    <p id="drawing"></p>
     <pre id="report" hidden></pre>
     <button id="copy" hidden>Copy results</button>
     <script type="module" src="/src/web/gamecube/game-page.ts"></script>

@@ -1,12 +1,15 @@
 /**
- * gamecube.html: the second stage of the GameCube feasibility study. Is this
- * device fast enough for a real game's processor work? Nothing is drawn. The
- * page only starts the worker and shows what it reports; like gekko.html, it
- * isn't linked from the app.
+ * gamecube.html: the second and third stage of the GameCube feasibility
+ * study. Is this device fast enough for a real game's processor work, and for
+ * drawing it? Two workers do that, and the page only shows what they report;
+ * like gekko.html, it isn't linked from the app.
+ *
+ * For development: #skip=1000 goes to that field as fast as possible.
  */
 
-import type { Message } from "./game-worker";
+import type { Message, StartGame } from "./game-worker";
 import { KeepAwake } from "./keep-awake";
+import type { RenderMessage, Start } from "./render-worker";
 
 const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const now = find("now");
@@ -16,6 +19,10 @@ const choose = find("choose");
 const file = find<HTMLInputElement>("file");
 const served = find<HTMLButtonElement>("served");
 const stop = find<HTMLButtonElement>("stop");
+const draw = find<HTMLInputElement>("draw");
+const options = find("options");
+const screenPlace = find("screen");
+const drawingNow = find("drawing");
 
 /** Where the development server offers a disc image (vite.config.ts). */
 const DISC = "/gamecube-disc";
@@ -31,8 +38,27 @@ function verdict(slow: number, minutes: number): string {
 }
 
 let hasServed = false;
+/** Start the worker that draws. Returns the other end of its channel. */
+function startDrawing(): { worker: Worker; pictures: MessagePort } {
+  const canvas = document.createElement("canvas");
+  canvas.width = 640;
+  canvas.height = 480;
+  screenPlace.replaceChildren(canvas);
+  const worker = new Worker(new URL("./render-worker.ts", import.meta.url), { type: "module" });
+  worker.onmessage = (e: MessageEvent<RenderMessage>) => {
+    drawingNow.textContent = e.data.text;
+    if (e.data.type === "failed") report.textContent += `drawing failed: ${e.data.text}\n`;
+  };
+  worker.onerror = (e) => (drawingNow.textContent = `Drawing failed: ${e.message}`);
+  const { port1, port2 } = new MessageChannel();
+  const offscreen = canvas.transferControlToOffscreen();
+  const message: Start = { canvas: offscreen, pictures: port1, scale: 1 };
+  worker.postMessage(message, [offscreen, port1]);
+  return { worker, pictures: port2 };
+}
+
 function start(source: File | string): void {
-  choose.hidden = served.hidden = copy.hidden = true;
+  choose.hidden = served.hidden = copy.hidden = options.hidden = true;
   stop.hidden = report.hidden = false;
   report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, ${navigator.hardwareConcurrency} cores\n\n`;
   const awake = new KeepAwake();
@@ -43,11 +69,14 @@ function start(source: File | string): void {
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
   const worker = new Worker(new URL("./game-worker.ts", import.meta.url), { type: "module" });
+  const drawing = draw.checked ? startDrawing() : null;
   const finish = (text: string): void => {
     now.textContent = text;
+    if (drawing) report.textContent += `at the end: ${drawingNow.textContent}\n`;
+    drawing?.worker.terminate();
     report.textContent += `\n${text}\n`;
     if (hidden) report.textContent += "The page was in the background for a while: please repeat.\n";
-    choose.hidden = copy.hidden = false;
+    choose.hidden = copy.hidden = options.hidden = false;
     served.hidden = !hasServed;
     stop.hidden = true;
     document.removeEventListener("visibilitychange", watch);
@@ -62,7 +91,9 @@ function start(source: File | string): void {
   };
   worker.onerror = (e) => finish(`Failed: ${e.message}`);
   stop.onclick = () => worker.postMessage("stop");
-  worker.postMessage({ source, minutes: MINUTES });
+  const pictures = drawing?.pictures ?? null;
+  const message: StartGame = { source, minutes: MINUTES, pictures, skip: Number(/skip=(\d+)/.exec(location.hash)?.[1] ?? 0) };
+  worker.postMessage(message, pictures ? [pictures] : []);
 }
 
 file.onchange = () => file.files?.[0] && start(file.files[0]);

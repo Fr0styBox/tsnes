@@ -1,0 +1,117 @@
+/**
+ * The GameCube's texture formats.
+ *
+ * Textures are stored in TILES of 32 bytes (64 for RGBA8), because that is
+ * what the graphics chip's texture memory reads at a time: neighbours on the
+ * screen are then also neighbours in memory. How many texels fit into a tile
+ * depends on the format. Rows and columns that aren't a multiple of a tile
+ * are filled up.
+ *
+ *   number  name    bits  tile
+ *   0       I4      4     8 x 8   intensity: the same in red, green, blue, alpha
+ *   1       I8      8     8 x 4
+ *   2       IA4     8     8 x 4   alpha and intensity, 4 bits each
+ *   3       IA8     16    4 x 4
+ *   4       RGB565  16    4 x 4
+ *   5       RGB5A3  16    4 x 4   1 rrrrr ggggg bbbbb, or 0 aaa rrrr gggg bbbb
+ *   6       RGBA8   32    4 x 4   first all alpha and red, then green and blue
+ *   8       CI4     4     8 x 8   numbers of colours in a palette
+ *   9       CI8     8     8 x 4
+ *   10      CI14    16    4 x 4
+ *   14      CMPR    4     8 x 8   compressed: four blocks of 4 x 4
+ *
+ * Compressed is S3's method, like DXT1 on PCs: 8 bytes for 4 x 4 texels, two
+ * colours and per texel two bits, that choose one of them or a mixture.
+ */
+
+export const CI4 = 8;
+export const CI8 = 9;
+export const CI14 = 10;
+const CMPR = 14;
+
+/** Bits per texel, and texels in a tile, by format. */
+const BITS = [4, 8, 8, 16, 16, 16, 32, 0, 4, 8, 16, 0, 0, 0, 4, 0];
+const TILE_WIDTH = [8, 8, 8, 4, 4, 4, 4, 0, 8, 8, 4, 0, 0, 0, 8, 0];
+const TILE_HEIGHT = [8, 4, 4, 4, 4, 4, 4, 0, 8, 4, 4, 0, 0, 0, 8, 0];
+
+/** Bytes of a texture in RAM; 0 for a format that doesn't exist. */
+export function textureBytes(format: number, width: number, height: number): number {
+  const [w, h] = [TILE_WIDTH[format], TILE_HEIGHT[format]];
+  return w ? (Math.ceil(width / w) * w * Math.ceil(height / h) * h * BITS[format]) >> 3 : 0;
+}
+/** Colours that a texture can have in its palette. */
+export const paletteSize = (format: number): number => (format === CI4 ? 16 : format === CI8 ? 256 : format === CI14 ? 16384 : 0);
+
+// Colours are red, green, blue, alpha from the lowest byte up, as WebGL wants.
+const rgba = (r: number, g: number, b: number, a: number): number => (r | (g << 8) | (b << 16) | (a << 24)) >>> 0;
+// More bits out of few: repeat them, so that all ones stay all ones.
+const from3 = (x: number): number => (x << 5) | (x << 2) | (x >> 1);
+const from4 = (x: number): number => x * 17;
+const from5 = (x: number): number => (x << 3) | (x >> 2);
+const from6 = (x: number): number => (x << 2) | (x >> 4);
+
+export const rgb565 = (v: number): number => rgba(from5(v >> 11), from6((v >> 5) & 63), from5(v & 31), 255);
+export const ia8 = (v: number): number => rgba(v & 255, v & 255, v & 255, v >> 8);
+export const rgb5a3 = (v: number): number => v & 0x8000
+  ? rgba(from5((v >> 10) & 31), from5((v >> 5) & 31), from5(v & 31), 255)
+  : rgba(from4((v >> 8) & 15), from4((v >> 4) & 15), from4(v & 15), from3((v >> 12) & 7));
+/** Palettes have one of three formats. */
+const PALETTE = [ia8, rgb565, rgb5a3];
+
+/** To 4 bytes per texel. `bytes` is in the GameCube's order. */
+export function decodeTexture(
+  format: number, width: number, height: number, bytes: Uint8Array, palette: Uint16Array | null, paletteFormat: number,
+): Uint32Array<ArrayBuffer> {
+  const out = new Uint32Array(width * height);
+  const colours = palette && Uint32Array.from(palette, PALETTE[paletteFormat] ?? ia8);
+  const [w, h] = [TILE_WIDTH[format], TILE_HEIGHT[format]];
+  if (!w) return out;
+  const put = (x: number, y: number, v: number): void => {
+    if (x < width && y < height) out[y * width + x] = v;
+  };
+  let at = 0;
+  for (let top = 0; top < height; top += h) {
+    for (let left = 0; left < width; left += w) {
+      if (format === CMPR) {
+        for (let block = 0; block < 4; block++, at += 8) compressed(bytes, at, left + 4 * (block & 1), top + 4 * (block >> 1), put);
+        continue;
+      }
+      for (let y = top; y < top + h; y++) {
+        for (let x = left; x < left + w; x++) {
+          const i = (y - top) * w + x - left;
+          if (BITS[format] === 4) {
+            const v = (bytes[at + (i >> 1)] >> (i & 1 ? 0 : 4)) & 15;
+            put(x, y, format === CI4 ? colours![v] : rgba(from4(v), from4(v), from4(v), from4(v)));
+          } else if (BITS[format] === 8) {
+            const v = bytes[at + i];
+            const light = from4(v & 15);
+            put(x, y, format === CI8 ? colours![v] : format === 1 ? rgba(v, v, v, v) : rgba(light, light, light, from4(v >> 4)));
+          } else {
+            const v = (bytes[at + 2 * i] << 8) | bytes[at + 2 * i + 1];
+            if (format === 3) put(x, y, ia8(v));
+            else if (format === 4) put(x, y, rgb565(v));
+            else if (format === 5) put(x, y, rgb5a3(v));
+            else if (format === 6) put(x, y, rgba(v & 255, bytes[at + 32 + 2 * i], bytes[at + 33 + 2 * i], v >> 8));
+            else put(x, y, colours![v & 0x3fff]);
+          }
+        }
+      }
+      at += (w * h * BITS[format]) >> 3;
+    }
+  }
+  return out;
+}
+
+function compressed(b: Uint8Array, at: number, left: number, top: number, put: (x: number, y: number, v: number) => void): void {
+  const [c0, c1] = [(b[at] << 8) | b[at + 1], (b[at + 2] << 8) | b[at + 3]];
+  const [x, y] = [rgb565(c0), rgb565(c1)];
+  const mix = (p: number, q: number, alpha: number): number => {
+    const one = (shift: number): number => (((x >>> shift) & 255) * p + ((y >>> shift) & 255) * q) >> 3;
+    return rgba(one(0), one(8), one(16), alpha);
+  };
+  // The first colour being the larger number means: two mixtures. Else there
+  // is only the middle, and "transparent". This chip mixes 5 to 3, not 2 to
+  // 1 as PCs do.
+  const colours = c0 > c1 ? [x, y, mix(5, 3, 255), mix(3, 5, 255)] : [x, y, mix(4, 4, 255), mix(4, 4, 0)];
+  for (let i = 0; i < 16; i++) put(left + (i & 3), top + (i >> 2), colours[(b[at + 4 + (i >> 2)] >> (6 - 2 * (i & 3))) & 3]);
+}

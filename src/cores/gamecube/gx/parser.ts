@@ -33,10 +33,20 @@ export interface Listener {
   pixel(reg: number, value: number): void;
 }
 
+/** Whoever draws: is told what changes, and what to draw. See picture.ts. */
+export interface Drawing {
+  /** Something in CP, XF or BP has a new value; `count` words of XF. */
+  cp(reg: number): void;
+  xf(from: number, count: number): void;
+  bp(reg: number, before: number): void;
+  /** Vertices: `count` of them, `size` bytes each, in `b` from `at` on. */
+  primitive(kind: number, format: number, count: number, b: Uint8Array, view: DataView, at: number, size: number): void;
+}
+
 /** Bytes of one coordinate: u8, s8, u16, s16, float. */
-const NUMBER = [1, 1, 2, 2, 4, 4, 4, 4];
+export const NUMBER = [1, 1, 2, 2, 4, 4, 4, 4];
 /** Bytes of a colour: 565, 888, 888x, 4444, 6666, 8888. */
-const COLOUR = [2, 3, 4, 2, 3, 4, 4, 4];
+export const COLOUR = [2, 3, 4, 2, 3, 4, 4, 4];
 
 export class Parser {
   readonly cp = new Uint32Array(256);
@@ -48,6 +58,11 @@ export class Parser {
   private length = 0;
   /** Sizes of vertices per format, or 0 if they have to be calculated. */
   private readonly sizes = new Uint16Array(8);
+
+  /** Null: commands are only followed, not drawn. */
+  drawing: Drawing | null = null;
+  /** Which bits the next write to BP changes: register fe, for once only. */
+  private mask = 0xffffff;
 
   /** For statistics. */
   draws = 0;
@@ -98,6 +113,7 @@ export class Parser {
         if (left < 5 + 4 * count) break;
         const to = view.getUint16(at + 3);
         for (let i = 0; i < count; i++) if (to + i < this.xf.length) this.xf[to + i] = view.getUint32(at + 5 + 4 * i);
+        this.drawing?.xf(to, count);
         at += 5 + 4 * count;
       } else if (op >= 0x20 && op < 0x40 && (op & 7) === 0) {
         if (left < 5) break;
@@ -110,8 +126,12 @@ export class Parser {
       } else if (op === 0x61) {
         if (left < 5) break;
         const v = view.getUint32(at + 1);
-        this.bp[v >>> 24] = v & 0xffffff;
-        this.listener.pixel(v >>> 24, v & 0xffffff);
+        const reg = v >>> 24;
+        const before = this.bp[reg];
+        this.bp[reg] = (before & ~this.mask) | (v & this.mask);
+        this.mask = reg === 0xfe ? v & 0xffffff : 0xffffff;
+        this.listener.pixel(reg, this.bp[reg]);
+        this.drawing?.bp(reg, before);
         at += 5;
       } else if (op >= 0x80 && op < 0xc0) {
         if (left < 3) break;
@@ -120,6 +140,7 @@ export class Parser {
         if (left < 3 + size) break;
         this.draws++;
         this.vertices += count;
+        if (this.drawing && count) this.drawing.primitive((op >> 3) & 7, op & 7, count, b, view, at + 3, size / count);
         at += 3 + size;
       } else throw new Error(`gx: unknown command ${op.toString(16)}`);
     }
@@ -137,6 +158,7 @@ export class Parser {
   private setCp(reg: number, v: number): void {
     this.cp[reg] = v;
     if (reg >= 0x50 && reg < 0xa0) this.sizes.fill(0);
+    this.drawing?.cp(reg);
   }
 
   /** Load matrices or lights from an array in RAM. `which` has its own array:
@@ -148,6 +170,7 @@ export class Parser {
     const count = ((v >>> 12) & 15) + 1;
     const to = v & 0xfff;
     for (let i = 0; i < count; i++) if (to + i < this.xf.length) this.xf[to + i] = this.mem.readPhysical(from + 4 * i);
+    this.drawing?.xf(to, count);
   }
 
   /**

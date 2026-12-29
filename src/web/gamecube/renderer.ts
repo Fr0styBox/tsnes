@@ -1,0 +1,389 @@
+/**
+ * Draws the pictures that gx/picture.ts makes, with WebGL 2.
+ *
+ * The GameCube's graphics chip draws into 2 MB of memory of its own, EFB,
+ * 640 x 528 pixels. That is `screen` here, a texture. Its first row is the
+ * top one, as on the GameCube, while WebGL thinks of it as the bottom one.
+ * As long as everybody agrees, it doesn't matter, and copies from the screen
+ * can be used like all other textures. Only what goes to the canvas is
+ * turned around.
+ *
+ * (gl-bench.ts explains some of WebGL's peculiarities.)
+ */
+
+import { C, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW, VERTEX_WORDS } from "../../cores/gamecube/gx/picture";
+import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
+import { decodeTexture } from "../../cores/gamecube/gx/texture";
+
+const WIDTH = 640;
+const HEIGHT = 528;
+/** Matrices per row of the texture that holds them. */
+const PER_ROW = 128;
+const TURNS = 3;
+
+interface Program {
+  program: WebGLProgram;
+  shaders: WebGLShader[];
+  /** Becomes true when it's compiled and set up. */
+  ready: boolean;
+  maps: number[];
+  /** Sizes of its blocks. */
+  transform: number;
+}
+interface Image {
+  texture: WebGLTexture;
+  width: number;
+  height: number;
+  /** For drawing into it, if it's a copy of the screen. */
+  target: WebGLFramebuffer | null;
+}
+
+const COPY_VERTEX = `#version 300 es
+uniform vec4 part; out vec2 at;
+void main() {
+  vec2 p = vec2((gl_VertexID & 1) * 2, gl_VertexID & 2);
+  at = part.xy + p * part.zw;
+  gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
+}`;
+/** Which parts of the screen's colour go where, by format. The screen has no
+ *  alpha in the format that Melee uses. 16 and up: brightness. */
+const COPY_PIXEL = `#version 300 es
+precision highp float;
+uniform sampler2D screen; uniform int format; in vec2 at; out vec4 result;
+void main() {
+  vec4 c = texture(screen, at);
+  int f = format & 15;
+  if (format >= 16) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
+  result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 2 || f == 3 ? c.rrra : f == 7 ? c.aaaa :
+    f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : f == 4 ? vec4(c.rgb, 1) : c;
+}`;
+
+export class Renderer {
+  /** For measurements. */
+  stats = { programs: 0, compiling: 0, draws: 0, textures: 0 };
+  readonly problems = new Set<string>();
+  readonly gl: WebGL2RenderingContext;
+
+  private readonly programs = new Map<number, Program>();
+  private readonly images = new Map<number, Image>();
+  private readonly samplers = new Map<number, WebGLSampler>();
+  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: WebGLTexture; rows: number }[];
+  private turn = 0;
+  private readonly screen: Image;
+  private readonly copyProgram: WebGLProgram;
+  private readonly copyPlaces: { part: WebGLUniformLocation | null; format: WebGLUniformLocation | null };
+  private readonly nothing: WebGLVertexArrayObject;
+  private readonly white: WebGLTexture;
+
+  /** `scale`: how many pixels to draw for each of the console's, in both
+   *  directions. */
+  constructor(private readonly canvas: OffscreenCanvas | HTMLCanvasElement, private readonly scale: number) {
+    const gl = canvas.getContext("webgl2", {
+      alpha: false, antialias: false, depth: false, powerPreference: "high-performance",
+    }) as WebGL2RenderingContext | null;
+    if (!gl) throw new Error("there is no WebGL 2 here");
+    this.gl = gl;
+    this.screen = this.newTarget(WIDTH * scale, HEIGHT * scale);
+    const depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, WIDTH * scale, HEIGHT * scale);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    this.nothing = gl.createVertexArray();
+    this.white = this.newTexture(1, 1);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+
+    this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
+    this.copyPlaces = { part: gl.getUniformLocation(this.copyProgram, "part"), format: gl.getUniformLocation(this.copyProgram, "format") };
+
+    // Vertices, see picture.ts. Three of everything: while the graphics chip
+    // reads one, the next can be filled.
+    this.turns = Array.from({ length: TURNS }, () => {
+      const [array, vertices, indices, blocks] = [gl.createVertexArray(), gl.createBuffer(), gl.createBuffer(), gl.createBuffer()];
+      const size = 4 * VERTEX_WORDS;
+      gl.bindVertexArray(array);
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, indices);
+      gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+      for (let i = 0; i < 7; i++) gl.enableVertexAttribArray(i);
+      gl.vertexAttribPointer(0, 3, gl.FLOAT, false, size, 0);
+      gl.vertexAttribPointer(1, 4, gl.SHORT, true, size, 12);
+      gl.vertexAttribPointer(2, 4, gl.UNSIGNED_BYTE, true, size, 20);
+      gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, size, 24);
+      gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, size, 28);
+      gl.vertexAttribPointer(5, 2, gl.FLOAT, false, size, 32);
+      gl.vertexAttribPointer(6, 2, gl.FLOAT, false, size, 40);
+      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: gl.createTexture(), rows: 0 };
+    });
+  }
+
+  // ---- programs ----------------------------------------------------------------------
+
+  private link(vertex: string, pixel: string): { program: WebGLProgram; shaders: WebGLShader[] } {
+    const { gl } = this;
+    const program = gl.createProgram();
+    const shaders = [[gl.VERTEX_SHADER, vertex], [gl.FRAGMENT_SHADER, pixel]].map(([type, text]) => {
+      const shader = gl.createShader(type as number)!;
+      gl.shaderSource(shader, text as string);
+      gl.compileShader(shader);
+      gl.attachShader(program, shader);
+      return shader;
+    });
+    gl.linkProgram(program);
+    return { program, shaders };
+  }
+
+  private add(id: number, key: ProgramKey): void {
+    this.programs.set(id, {
+      ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
+      transform: 64 + 96 * Math.max(key.coordinates.length, 1),
+    });
+    this.stats.programs++;
+  }
+
+  /** Waits until it is compiled. */
+  private prepare(p: Program): void {
+    const { gl } = this;
+    const start = performance.now();
+    p.ready = true;
+    if (!gl.getProgramParameter(p.program, gl.LINK_STATUS)) {
+      this.problems.add(`program: ${gl.getProgramInfoLog(p.program) ?? ""} ${p.shaders.map((s) => gl.getShaderInfoLog(s) ?? "").join(" ")}`);
+    }
+    gl.useProgram(p.program);
+    ["Transform", "Lights", "Pixels"].forEach((name, i) => {
+      const block = gl.getUniformBlockIndex(p.program, name);
+      if (block !== gl.INVALID_INDEX) gl.uniformBlockBinding(p.program, block, i);
+    });
+    for (const map of p.maps) gl.uniform1i(gl.getUniformLocation(p.program, `map${map}`), map);
+    gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
+    for (const s of p.shaders) gl.deleteShader(s);
+    this.stats.compiling += performance.now() - start;
+  }
+
+  // ---- textures ----------------------------------------------------------------------
+
+  private newTexture(width: number, height: number): WebGLTexture {
+    const { gl } = this;
+    const texture = gl.createTexture();
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
+  private newTarget(width: number, height: number): Image {
+    const { gl } = this;
+    const texture = this.newTexture(width, height);
+    const target = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+    return { texture, width, height, target };
+  }
+  private remove(id: number): void {
+    const image = this.images.get(id);
+    if (!image) return;
+    this.gl.deleteTexture(image.texture);
+    if (image.target) this.gl.deleteFramebuffer(image.target);
+    this.images.delete(id);
+  }
+
+  /** How a texture goes on beyond its edges, and if it's smoothed. */
+  private sampler(mode: number): WebGLSampler {
+    const { gl } = this;
+    let s = this.samplers.get(mode);
+    if (!s) {
+      s = gl.createSampler();
+      const wrap = (v: number): number => (v === 1 ? gl.REPEAT : v === 2 ? gl.MIRRORED_REPEAT : gl.CLAMP_TO_EDGE);
+      gl.samplerParameteri(s, gl.TEXTURE_WRAP_S, wrap(mode & 3));
+      gl.samplerParameteri(s, gl.TEXTURE_WRAP_T, wrap((mode >> 2) & 3));
+      gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, mode & 16 ? gl.LINEAR : gl.NEAREST);
+      gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, mode & 128 ? gl.LINEAR : gl.NEAREST);
+      this.samplers.set(mode, s);
+    }
+    return s;
+  }
+
+  // ---- a picture ---------------------------------------------------------------------
+
+  private fill(kind: number, at: number, bytes: ArrayBuffer, length: number): void {
+    const { gl } = this;
+    const turn = this.turns[this.turn];
+    const target = [gl.ARRAY_BUFFER, gl.ELEMENT_ARRAY_BUFFER, gl.UNIFORM_BUFFER][kind];
+    gl.bindBuffer(target, [turn.vertices, turn.indices, turn.blocks][kind]);
+    if (length > turn.sizes[kind]) gl.bufferData(target, (turn.sizes[kind] = Math.ceil(length * 1.5)), gl.DYNAMIC_DRAW);
+    if (length) gl.bufferSubData(target, at, new Uint8Array(bytes, 0, length));
+  }
+
+  draw(p: Picture): void {
+    const { gl, stats } = this;
+    for (const { id, key } of p.programs) this.add(id, key);
+    for (const t of p.textures) {
+      const texture = this.newTexture(t.width, t.height);
+      const texels = decodeTexture(t.format, t.width, t.height, t.bytes, t.palette, t.paletteFormat);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, t.width, t.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(texels.buffer));
+      this.images.set(t.id, { texture, width: t.width, height: t.height, target: null });
+      stats.textures++;
+    }
+
+    this.turn = (this.turn + 1) % TURNS;
+    const turn = this.turns[this.turn];
+    gl.bindVertexArray(turn.array);
+    this.fill(0, 0, p.vertices, 4 * VERTEX_WORDS * p.vertexCount);
+    this.fill(1, 0, p.indices, 4 * p.indexCount);
+    this.fill(2, 0, p.blocks, p.blockBytes);
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, turn.matrices);
+    const rows = Math.max(Math.ceil(p.matrixCount / PER_ROW), 1);
+    const width = (PER_ROW * MATRIX_FLOATS) / 4;
+    if (rows > turn.rows) {
+      turn.rows = rows * 2;
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, turn.rows, 0, gl.RGBA, gl.FLOAT, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    const whole = rows * PER_ROW * MATRIX_FLOATS;
+    // The array may end before the last row does.
+    const matrices = 4 * whole <= p.matrices.byteLength ? new Float32Array(p.matrices, 0, whole) : new Float32Array(whole);
+    if (matrices.buffer !== p.matrices) matrices.set(new Float32Array(p.matrices));
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT, matrices);
+
+    this.toScreen();
+    const r = new Int32Array(p.records, 0, p.recordCount * RECORD);
+    for (let at = 0; at < r.length; at += RECORD) {
+      if (r[at] === DRAW) this.drawTriangles(r, at, turn.blocks);
+      else {
+        if (r[at] === COPY) this.copy(r, at);
+        else if (r[at] === SHOW) this.show(r, at);
+        this.clear(r, at);
+        gl.bindVertexArray(turn.array);
+        this.toScreen();
+      }
+    }
+    for (const id of p.gone) this.remove(id);
+  }
+
+  /** What was last set, so as not to set it again. */
+  private last = { program: -1, state: "" };
+  private toScreen(): void {
+    const { gl, scale } = this;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
+    gl.viewport(0, 0, WIDTH * scale, HEIGHT * scale);
+    gl.enable(gl.SCISSOR_TEST);
+    this.last = { program: -1, state: "" };
+  }
+
+  private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
+    const { gl, last } = this;
+    if (!r[at + R.count]) return;
+    const program = this.programs.get(r[at + R.program])!;
+    if (!program.ready) this.prepare(program);
+    if (last.program !== r[at + R.program]) {
+      gl.useProgram(program.program);
+      last.program = r[at + R.program];
+    }
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, blocks, r[at + R.transform], program.transform);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, blocks, r[at + R.lights], 704);
+    gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, r[at + R.pixels], 240);
+    for (const map of program.maps) {
+      const image = this.images.get(r[at + R.texture + map]);
+      gl.activeTexture(gl.TEXTURE0 + map);
+      gl.bindTexture(gl.TEXTURE_2D, image ? image.texture : this.white);
+      gl.bindSampler(map, this.sampler(r[at + R.sampler + map]));
+    }
+    if (!this.setState(r, at)) return;
+    gl.drawElements(gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+    this.stats.draws++;
+  }
+
+  /** Depth, blending and so on. False if nothing would be seen. */
+  private setState(r: Int32Array, at: number): boolean {
+    const { gl, scale } = this;
+    const [depth, blend, cull] = [r[at + R.depth], r[at + R.blend], r[at + R.cull]];
+    if (cull === 3) return false;
+    const x = Math.max(r[at + R.x], 0);
+    const y = Math.max(r[at + R.y], 0);
+    const [w, h] = [r[at + R.x] + r[at + R.width] - x, r[at + R.y] + r[at + R.height] - y];
+    if (w <= 0 || h <= 0) return false;
+    const state = `${depth},${blend},${cull},${x},${y},${w},${h}`;
+    if (state === this.last.state) return true;
+    this.last.state = state;
+    gl.scissor(x * scale, y * scale, w * scale, h * scale);
+    if (cull) {
+      gl.enable(gl.CULL_FACE);
+      gl.cullFace(cull === 1 ? gl.BACK : gl.FRONT);
+    } else gl.disable(gl.CULL_FACE);
+    if (depth & 1) {
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.NEVER + ((depth >> 1) & 7)); // the same order: never, <, =, <=, >, !=, >=, always
+      gl.depthMask((depth & 16) !== 0);
+    } else gl.disable(gl.DEPTH_TEST); // which also means that no depth is written
+    const colour = (blend & 8) !== 0;
+    gl.colorMask(colour, colour, colour, (blend & 16) !== 0);
+    if (blend & 1) {
+      gl.enable(gl.BLEND);
+      if (blend & 0x800) {
+        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
+        gl.blendFunc(gl.ONE, gl.ONE);
+      } else {
+        gl.blendEquation(gl.FUNC_ADD);
+        const factors = (other: number): number[] =>
+          [gl.ZERO, gl.ONE, other, other + 1, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA];
+        gl.blendFunc(factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]);
+      }
+    } else gl.disable(gl.BLEND);
+    return true;
+  }
+
+  /** From the screen to a texture. */
+  private copy(r: Int32Array, at: number): void {
+    const { gl, scale } = this;
+    const half = r[at + C.half];
+    const [width, height] = [(r[at + C.width] >> half) * scale, (r[at + C.height] >> half) * scale];
+    let image = this.images.get(r[at + C.texture]);
+    if (!image || image.width !== width || image.height !== height || !image.target) {
+      this.remove(r[at + C.texture]);
+      this.images.set(r[at + C.texture], (image = this.newTarget(width, height)));
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, image.target);
+    gl.viewport(0, 0, width, height);
+    for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE]) gl.disable(x);
+    gl.colorMask(true, true, true, true);
+    gl.useProgram(this.copyProgram);
+    gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, r[at + C.y] / HEIGHT, r[at + C.width] / WIDTH, r[at + C.height] / HEIGHT);
+    gl.uniform1i(this.copyPlaces.format, r[at + C.format]);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
+    gl.bindSampler(0, null);
+    gl.bindVertexArray(this.nothing);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** To the canvas, turned around: its first row is the bottom one. */
+  private show(r: Int32Array, at: number): void {
+    const { gl, scale, canvas } = this;
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.screen.target);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    const [x, y] = [r[at + C.x] * scale, r[at + C.y] * scale];
+    gl.blitFramebuffer(
+      x, y, x + r[at + C.width] * scale, y + r[at + C.height] * scale, 0, canvas.height, canvas.width, 0,
+      gl.COLOR_BUFFER_BIT, gl.LINEAR,
+    );
+  }
+
+  private clear(r: Int32Array, at: number): void {
+    if (!r[at + C.clear]) return;
+    const { gl, scale } = this;
+    this.toScreen();
+    const colour = r[at + C.colour];
+    gl.scissor(r[at + C.x] * scale, r[at + C.y] * scale, r[at + C.width] * scale, r[at + C.height] * scale);
+    gl.clearColor(((colour >> 16) & 255) / 255, ((colour >> 8) & 255) / 255, (colour & 255) / 255, (colour >>> 24) / 255);
+    gl.clearDepth(r[at + C.depthValue] / 0xffffff);
+    const visible = (r[at + C.blend] & 8) !== 0;
+    gl.colorMask(visible, visible, visible, (r[at + C.blend] & 16) !== 0);
+    gl.depthMask((r[at + C.depth] & 16) !== 0);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+}

@@ -68,25 +68,28 @@ describe.skipIf(all.length === 0)("n64 krom CPU test ROMs", () => {
   // them NaN, giving U=13 unordered / L=14 less / E=8 equal / G=14
   // greater — through all 16 IEEE conditions (un=U, eq=E, lt=L,
   // le=L+E, ueq=U+E, ult=U+L, ule/ngt=U+L+E, ngle=U, ngl=U+E,
-  // nge=U+L, f=sf=0), and each signaling variant matches its quiet
-  // twin exactly.
+  // nge=U+L, f=sf=0).
+  //
+  // The second eight also report NaN as "invalid". The ROMs compare all of
+  // FCR31 with "true" and "false", and if it is neither they print it in
+  // white: those 13 pairs then have no color.
   const COMPARE_EXPECT: Record<string, { pass: number; fail: number }> = {
-    eq: { pass: 8, fail: 41 },
     f: { pass: 0, fail: 49 },
-    le: { pass: 22, fail: 27 },
-    lt: { pass: 14, fail: 35 },
-    nge: { pass: 27, fail: 22 },
-    ngl: { pass: 21, fail: 28 },
-    ngle: { pass: 13, fail: 36 },
-    ngt: { pass: 35, fail: 14 },
-    ole: { pass: 22, fail: 27 },
-    olt: { pass: 14, fail: 35 },
-    seq: { pass: 8, fail: 41 },
-    sf: { pass: 0, fail: 49 },
-    ueq: { pass: 21, fail: 28 },
-    ule: { pass: 35, fail: 14 },
-    ult: { pass: 27, fail: 22 },
     un: { pass: 13, fail: 36 },
+    eq: { pass: 8, fail: 41 },
+    ueq: { pass: 21, fail: 28 },
+    olt: { pass: 14, fail: 35 },
+    ult: { pass: 27, fail: 22 },
+    ole: { pass: 22, fail: 27 },
+    ule: { pass: 35, fail: 14 },
+    sf: { pass: 0, fail: 36 },
+    ngle: { pass: 0, fail: 36 },
+    seq: { pass: 8, fail: 28 },
+    ngl: { pass: 8, fail: 28 },
+    lt: { pass: 14, fail: 22 },
+    nge: { pass: 14, fail: 22 },
+    le: { pass: 22, fail: 14 },
+    ngt: { pass: 22, fail: 14 },
   };
 
   it.skipIf(compareRoms.length === 0).each(compareRoms)(

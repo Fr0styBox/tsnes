@@ -122,10 +122,10 @@ export const Op = {
   i32_wrap_i64: 0xa7, i64_extend_i32_s: 0xac, i64_extend_i32_u: 0xad,
   // Floats, single and double. `nearest` rounds to an integer, ties to
   // even, which is what the N64 does too (and Math.round() doesn't).
-  f32_eq: 0x5b, f32_ne: 0x5c, f32_lt: 0x5d, f32_abs: 0x8b, f32_neg: 0x8c, f32_ceil: 0x8d,
+  f32_eq: 0x5b, f32_ne: 0x5c, f32_lt: 0x5d, f32_le: 0x5f, f32_abs: 0x8b, f32_neg: 0x8c, f32_ceil: 0x8d,
   f32_floor: 0x8e, f32_trunc: 0x8f, f32_nearest: 0x90, f32_sqrt: 0x91, f32_add: 0x92, f32_sub: 0x93,
   f32_mul: 0x94, f32_div: 0x95,
-  f64_eq: 0x61, f64_ne: 0x62, f64_lt: 0x63, f64_abs: 0x99, f64_neg: 0x9a, f64_ceil: 0x9b,
+  f64_eq: 0x61, f64_ne: 0x62, f64_lt: 0x63, f64_le: 0x65, f64_abs: 0x99, f64_neg: 0x9a, f64_ceil: 0x9b,
   f64_floor: 0x9c, f64_trunc: 0x9d, f64_nearest: 0x9e, f64_sqrt: 0x9f, f64_add: 0xa0, f64_sub: 0xa1,
   f64_mul: 0xa2, f64_div: 0xa3,
   // "convert", "promote" and "demote" keep the number and change the
@@ -288,6 +288,19 @@ export class Func {
       if ((v === 0n && !(b & 0x40)) || (v === -1n && b & 0x40)) return this.byte(b);
       this.byte(b | 0x80);
     }
+  }
+
+  /** Float constants are stored as they are, unlike integers. */
+  f32(v: number): this {
+    this.byte(0x43);
+    for (const b of new Uint8Array(new Float32Array([v]).buffer)) this.byte(b);
+    return this;
+  }
+
+  f64(v: number): this {
+    this.byte(0x44);
+    for (const b of new Uint8Array(new Float64Array([v]).buffer)) this.byte(b);
+    return this;
   }
 
   /** Float to 32-bit integer, saturating instead of trapping. */

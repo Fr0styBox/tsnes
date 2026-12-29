@@ -27,6 +27,11 @@ import {
   writeEnvelope,
 } from "../shared/serialize";
 
+/** NES-only layout version ("NE" + a counter), checked on load, so that NES
+ *  changes don't invalidate SNES states. Bump on ANY change to what the NES
+ *  components serialize. */
+const NES_STATE_FORMAT = 0x4e450001;
+
 export class Nes implements Machine {
   readonly system = "nes" as const;
   readonly screenWidth = 256;
@@ -60,9 +65,6 @@ export class Nes implements Machine {
     this.cpu = new Cpu(this.bus);
     this.bus.attachCpu(this.cpu);
     this.bus.cheats = this.cheats;
-    // The $2002-read NMI race reaches from the PPU into the CPU's edge
-    // latch; wire that one narrow channel explicitly.
-    this.ppu.cancelNmi = () => this.cpu.cancelNmi();
 
     // Power-on: run the CPU's 7-cycle reset sequence (the PPU/APU tick
     // along inside it — nestest's first line reads CYC:7, PPU 0,21).
@@ -162,6 +164,11 @@ export class Nes implements Machine {
     return this.rom.battery ? this.mapper.prgRam : null;
   }
 
+  loadBattery(saved: Uint8Array): void {
+    const ram = this.batteryRam();
+    if (ram?.length === saved.length) ram.set(saved);
+  }
+
   parseCheatInput(input: string, label?: string): Cheat {
     return parseCheat(input, label);
   }
@@ -175,6 +182,7 @@ export class Nes implements Machine {
   saveState(): Uint8Array {
     const w = new StateWriter();
     writeEnvelope(w);
+    w.u32(NES_STATE_FORMAT);
     // Every chip writes its own fields. loadState() must go through them in
     // the same order.
     w.f64(this.clock.cpuCycles);
@@ -192,6 +200,9 @@ export class Nes implements Machine {
   loadState(data: Uint8Array): void {
     const r = new StateReader(data);
     readEnvelope(r);
+    if (r.u32() !== NES_STATE_FORMAT) {
+      throw new Error("this NES savestate was made by a different version of the emulator");
+    }
     this.clock.cpuCycles = r.f64();
     this.cpu.loadState(r);
     this.ppu.loadState(r);

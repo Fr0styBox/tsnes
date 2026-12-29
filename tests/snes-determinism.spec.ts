@@ -73,8 +73,8 @@ describe.skipIf(!haveRom(ROM))("SNES determinism", () => {
     const session = new MovieSession();
     session.startRecording({ romFilename: "test" });
     for (let f = 0; f < 120; f++) {
-      const { p1 } = session.record(scripted(f), 0);
-      rec.setButtons(0, p1);
+      session.record([scripted(f)]);
+      rec.setButtons(0, scripted(f));
       rec.runFrame();
     }
     const recorded = hashFrame(rec);
@@ -85,7 +85,7 @@ describe.skipIf(!haveRom(ROM))("SNES determinism", () => {
     for (;;) {
       const r = playback.play();
       if (!r) break;
-      play.setButtons(0, r.p1);
+      play.setButtons(0, r.pads[0]);
       play.runFrame();
     }
     expect(hashFrame(play)).toBe(recorded);
@@ -96,14 +96,13 @@ describe.skipIf(!haveRom(ROM))("SNES determinism", () => {
     movie.meta.romFilename = "smw";
     movie.meta.rerecordCount = 7;
     for (let f = 0; f < 50; f++) {
-      movie.setFrame(f, (f * 0x1111) & 0xfff0, (f * 7) & 0xffff, f === 9 ? 1 : 0);
+      movie.setFrame(f, [(f * 0x1111) & 0xfff0, (f * 7) & 0xffff], f === 9 ? 1 : 0);
     }
     const text = exportTsm(movie, "snes");
     const back = importTsm(text);
     expect(back.system).toBe("snes");
     expect(back.movie.length).toBe(50);
-    expect([...back.movie.p1]).toEqual([...movie.p1]);
-    expect([...back.movie.p2]).toEqual([...movie.p2]);
+    expect(back.movie.pads).toEqual(movie.pads);
     expect(back.movie.commands.get(9)).toBe(1);
   });
 });

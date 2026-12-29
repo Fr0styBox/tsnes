@@ -6,10 +6,8 @@
 # headlessly by scraping VI output. The prebuilt .N64 images are
 # committed to the repo (big-endian .z64 layout despite the name).
 #
-# n64-systemtest (lemmy-64) has no prebuilt release — it needs a Rust
-# nightly cross build. scripts note: build it manually and drop
-# n64-systemtest.z64 into roms/n64-tests/ when the N2 bus work needs
-# it; the specs skip when it's absent.
+# nemu64-test (thelemmy), formerly n64-systemtest: thousands of checks
+# whose expected results were measured on consoles.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p roms/n64-tests
@@ -38,3 +36,30 @@ echo "$TREE" \
   | xargs -P 8 -L1 bash -c 'fetch "$@"' _
 
 echo "n64 test roms: $(find roms/n64-tests -name '*.N64' | wc -l | tr -d ' ') images under roms/n64-tests/"
+
+# nemu64-test has no releases, but GitHub builds the ROM for every
+# change. GitHub only gives those files to users who are logged in;
+# nightly.link passes them on to everybody. So ask GitHub itself which
+# build is the newest and what its checksum is, and compare.
+ROM=roms/n64-tests/n64-systemtest.z64
+if [ ! -s "$ROM" ]; then
+  read -r ID SHA < <(curl -fsSL --retry 3 \
+    "https://api.github.com/repos/thelemmy/nemu64-test/actions/artifacts?name=n64-systemtest-base-z64&per_page=100" \
+    | node -e '
+      const { artifacts } = JSON.parse(require("fs").readFileSync(0, "utf8"));
+      const [newest] = artifacts
+        .filter((a) => !a.expired && a.workflow_run.head_branch === "main")
+        .sort((a, b) => b.created_at.localeCompare(a.created_at));
+      if (newest) console.log(newest.id, newest.digest.replace("sha256:", ""));
+    ') || true
+  if [ -z "${SHA:-}" ]; then
+    echo "nemu64-test: no build of it to download at the moment; its specs will be skipped"
+  else
+    curl -fsSL --retry 3 "https://nightly.link/thelemmy/nemu64-test/actions/artifacts/$ID.zip" -o "$ROM.zip"
+    echo "$SHA  $ROM.zip" | shasum -a 256 -c - >/dev/null
+    unzip -p "$ROM.zip" n64-systemtest.z64 > "$ROM.tmp"
+    mv "$ROM.tmp" "$ROM"
+    rm "$ROM.zip"
+    echo "nemu64-test: build $ID"
+  fi
+fi

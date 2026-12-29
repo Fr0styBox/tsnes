@@ -95,6 +95,7 @@ describe("N64 CPU recompiler", () => {
     ["floating point", { float: 60, system: 0, selfModifying: false }],
     ["TLB, status and timer", { float: 10, system: 12, selfModifying: false }],
     ["programs that overwrite themselves", { float: 10, system: 2, selfModifying: true }],
+    ["stores in repeat mode", { float: 10, system: 0, selfModifying: true, repeat: true }],
   ])("random programs: %s", (label, options) => {
     for (let seed = 1; seed <= 60; seed++) race(seed, label, options);
     // All that proves nothing if hardly any of it was compiled.
@@ -186,6 +187,8 @@ describe("N64 CPU recompiler", () => {
     program(3).forEach((op, i) => bus.write32(0x1fc007c0 + 4 * i, op));
     bus.write32(0x04800000, at);
     bus.write32(0x04800004, 0);
+    expect(run()).toBe(2); // the data isn't there yet
+    while (bus.read32(0x04800018) & 1) run();
     expect(run()).toBe(3);
     // PI DMA, from the cartridge, which is empty: zeros are NOPs.
     const { dropped } = stats;

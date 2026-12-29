@@ -62,7 +62,10 @@ export default defineConfig(({ command }) => ({
     // The emulator core is DOM-free by design, so accuracy tests run in
     // plain node — no browser, no jsdom. See tests/.
     environment: "node",
+    // Not the copies in other worktrees of this repository.
+    include: ["tests/**/*.spec.ts"],
     // Test-ROM suites emulate minutes of NES time; give them headroom.
     testTimeout: 120_000,
+    setupFiles: ["tests/setup.ts"],
   },
 }));

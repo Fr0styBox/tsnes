@@ -56,7 +56,15 @@ export class Rdp {
   start = 0;
   current = 0;
   end = 0;
+  /** START has been written, but END hasn't since. */
+  private startPending = false;
+  /** Commands come from the RSP's DMEM instead of RDRAM. */
   xbus = false;
+  /** Told to stop taking commands. */
+  private frozen = false;
+  /** Not known to be finished: that takes a "full sync" (0x29), and until one
+   *  comes the pipeline keeps waiting for more, however long ago it drew. */
+  busy = false;
 
   /** The command being received. A list may end in the middle of one. */
   private readonly command = new Int32Array(44);
@@ -119,13 +127,18 @@ export class Rdp {
   /**
    * DPC_*: a ring of commands. The CPU or the RSP writes them to memory and
    * then moves DPC_END forward; the RDP follows with DPC_CURRENT.
+   *
+   * To begin a new ring somewhere else, START is written and then END. START
+   * alone changes nothing yet: the RDP may still be busy with the old one.
    */
   regRead(idx: number): number {
     switch (idx & 7) {
       case 0: return this.start >>> 0;
       case 1: return this.end >>> 0;
       case 2: return this.current >>> 0;
-      case 3: return 0x80 | (this.xbus ? 1 : 0); // command buffer ready
+      case 3: // DPC_STATUS. Bit 7: ready for commands. 5 and 3: pipe busy, and its clock runs.
+        return 0x80 | (this.xbus ? 1 : 0) | (this.frozen ? 2 : 0) | (this.busy ? 0x28 : 0) |
+          (this.startPending ? 0x400 : 0);
       default: return 0; // CLOCK/BUSY counters — timing outside scope
     }
   }
@@ -133,22 +146,34 @@ export class Rdp {
   regWrite(idx: number, v: number): void {
     switch (idx & 7) {
       case 0:
-        this.start = v & 0xfffff8;
-        this.current = this.start;
+        if (!this.startPending) this.start = v & 0xfffff8;
+        this.startPending = true;
         return;
       case 1:
         this.end = v & 0xfffff8;
+        if (this.startPending) this.current = this.start;
+        this.startPending = false;
+        this.busy = true;
         this.process();
         return;
       case 3:
         if (v & 1) this.xbus = false;
         if (v & 2) this.xbus = true;
+        if (v & 4) this.frozen = false;
+        if (v & 8) this.frozen = true;
+        this.process();
         return;
     }
   }
 
-  /** Take in commands up to DPC_END, running each once it is complete. */
+  /**
+   * Take in commands up to DPC_END, running each once it is complete.
+   *
+   * An END before CURRENT is no reason to go back. Zelda relies on it: when it
+   * begins a ring, it writes START and then the same address to END, twice.
+   */
   private process(): void {
+    if (this.frozen) return;
     const { command } = this;
     const { u32 } = this.bus.mem;
     for (; this.current < this.end; this.current += 8) {
@@ -163,10 +188,10 @@ export class Rdp {
       const op = (command[0] >>> 24) & 0x3f;
       if (this.received === commandWords(op)) {
         this.received = 0;
+        this.busy = op !== 0x29;
         this.execute(op, command);
       }
     }
-    this.current = this.end;
   }
 
   // ---- commands --------------------------------------------------------------------
@@ -529,7 +554,9 @@ export class Rdp {
     w.u32(this.start);
     w.u32(this.current);
     w.u32(this.end);
+    w.bool(this.startPending);
     w.bool(this.xbus);
+    w.u8((this.frozen ? 1 : 0) | (this.busy ? 2 : 0));
     w.i32s(this.command);
     w.u8(this.received);
     for (const v of [
@@ -558,7 +585,11 @@ export class Rdp {
     this.start = r.u32();
     this.current = r.u32();
     this.end = r.u32();
+    this.startPending = r.bool();
     this.xbus = r.bool();
+    const flags = r.u8();
+    this.frozen = (flags & 1) !== 0;
+    this.busy = (flags & 2) !== 0;
     r.i32s(this.command);
     this.received = r.u8();
     this.otherHi = r.u32();

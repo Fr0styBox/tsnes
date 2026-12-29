@@ -12,7 +12,7 @@
 
 import { AudioRing } from "./audio-ring";
 
-const RING_SAMPLES = 16384; // ~340 ms @ 48 kHz
+const RING_PAIRS = 16384; // ~340 ms @ 48 kHz
 
 export class AudioPlayer {
   private ctx: AudioContext | null = null;
@@ -27,6 +27,9 @@ export class AudioPlayer {
   private pushedTotal = 0;
   private playStartTime = 0;
   private reportedGaps = 0;
+
+  /** A mono console's sound, made into pairs. */
+  private readonly doubled = new Float32Array(2 * 8192);
 
   volume = 0.5;
   muted = false;
@@ -58,19 +61,22 @@ export class AudioPlayer {
       return;
     }
     // An AudioWorklet is a small program that the browser runs on its audio
-    // thread. It must deliver 128 samples about every 2.7 ms, and keeps doing
-    // so while this page is busy emulating.
+    // thread. It must deliver 128 samples per speaker about every 2.7 ms, and
+    // keeps doing so while this page is busy emulating.
     this.ctx = new AudioContext({ latencyHint: "interactive" });
     await this.ctx.audioWorklet.addModule(
-      `${import.meta.env.BASE_URL}audio-worklet.js`,
+      // Browsers may keep a copy of this file for a while. The part after
+      // the "?" makes it another file to them: change it whenever the two
+      // sides no longer fit together.
+      `${import.meta.env.BASE_URL}audio-worklet.js?stereo`,
     );
 
     if (typeof SharedArrayBuffer !== "undefined" && crossOriginIsolated) {
-      this.ring = AudioRing.withRoomFor(RING_SAMPLES);
+      this.ring = AudioRing.withRoomFor(RING_PAIRS);
     }
 
     this.node = new AudioWorkletNode(this.ctx, "tsnes-audio", {
-      outputChannelCount: [1],
+      outputChannelCount: [2],
       processorOptions: { sab: this.ring?.buffer },
     });
     this.node.port.onmessage = () => this.reportedGaps++;
@@ -93,13 +99,22 @@ export class AudioPlayer {
     if (this.gain) this.gain.gain.value = m ? 0 : this.volume;
   }
 
-  // Queue n samples for playing. What doesn't fit is dropped.
-  push(samples: Float32Array, n: number): void {
+  /** Queue the first n values for playing: left and right in turn, or
+   *  without `stereo`, one for both. What doesn't fit is dropped. */
+  push(samples: Float32Array, n: number, stereo: boolean): void {
     if (!this.node || n === 0) return;
+    if (!stereo) {
+      const { doubled } = this;
+      n = Math.min(n, doubled.length / 2);
+      for (let i = 0; i < n; i++) doubled[2 * i] = doubled[2 * i + 1] = samples[i];
+      samples = doubled;
+    } else {
+      n >>= 1; // pairs, from here on
+    }
     if (this.ring) {
       this.ring.push(samples, n);
     } else {
-      const chunk = samples.slice(0, n);
+      const chunk = samples.slice(0, 2 * n);
       this.node.port.postMessage(chunk, [chunk.buffer]);
       // After a gap, count from here: silence didn't use up any samples.
       this.pushedTotal = Math.max(this.pushedTotal, this.consumed()) + n;
@@ -111,7 +126,7 @@ export class AudioPlayer {
     return this.ring ? this.ring.gaps : this.reportedGaps;
   }
 
-  /** What time says has been played since playStartTime, in samples. */
+  /** What time says has been played since playStartTime, in pairs. */
   private consumed(): number {
     return (this.ctx!.currentTime - this.playStartTime) * this.ctx!.sampleRate;
   }

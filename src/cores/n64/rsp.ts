@@ -85,6 +85,13 @@ for (let i = 0; i < 512; i++) {
 // difference between slight distortion and a loud crack.
 const clamp16 = (v: number): number => (v < -32768 ? -32768 : v > 32767 ? 32767 : v) & 0xffff;
 
+/** What the two bits for a flag in SP_STATUS, from `bit` up, ask for. */
+const enum Command { None, Clear, Set }
+function command(status: number, bit: number): Command {
+  const both = (status >>> bit) & 3;
+  return both === 3 ? Command.None : both;
+}
+
 export class Rsp {
   /** Scalar GPRs (r0 pinned zero like the VR4300). */
   readonly r: Int32Array;
@@ -184,24 +191,26 @@ export class Rsp {
    * Writing doesn't set the register but gives commands: each flag has one
    * bit that clears it and another that sets it. So either side can change
    * one flag without reading the others first, which two processors could not
-   * do safely at the same time.
+   * do safely at the same time. With both bits, the flag stays as it is.
    */
   statusWrite(v: number): void {
-    if (v & 1 && !(v & 2)) {
+    const halt = command(v, 0);
+    if (halt === Command.Clear) {
       this.halted = false;
       this.bus.rspWoke();
-    }
-    if (v & 2) this.halted = this.stopped = true;
-    if (v & 4) this.broke = false;
-    if (v & 8) this.bus.lower(MI_SP);
-    if (v & 16) this.bus.raise(MI_SP);
-    if (v & 32) this.sstep = false;
-    if (v & 64) this.sstep = true;
-    if (v & 128) this.intrOnBreak = false;
-    if (v & 256) this.intrOnBreak = true;
+    } else if (halt === Command.Set) this.halted = this.stopped = true;
+    if (v & 4) this.broke = false; // no bit to set this one
+    const interrupt = command(v, 3);
+    if (interrupt === Command.Clear) this.bus.lower(MI_SP);
+    else if (interrupt === Command.Set) this.bus.raise(MI_SP);
+    const sstep = command(v, 5);
+    if (sstep !== Command.None) this.sstep = sstep === Command.Set;
+    const onBreak = command(v, 7);
+    if (onBreak !== Command.None) this.intrOnBreak = onBreak === Command.Set;
     for (let s = 0; s < 8; s++) {
-      if (v & (1 << (9 + s * 2))) this.signals &= ~(1 << s);
-      if (v & (1 << (10 + s * 2))) this.signals |= 1 << s;
+      const signal = command(v, 9 + s * 2);
+      if (signal === Command.Clear) this.signals &= ~(1 << s);
+      else if (signal === Command.Set) this.signals |= 1 << s;
     }
   }
 
@@ -378,6 +387,8 @@ export class Rsp {
   /**
    * One instruction. `pc` and `nextPc` are the two instructions that are
    * already decided: a branch only changes what comes after its delay slot.
+   * The program counter has 12 bits, so behind the end of IMEM comes its
+   * start, also for the return address of a call down there.
    */
   step(): void {
     const op = this.fetch(this.pc);
@@ -413,7 +424,7 @@ export class Rsp {
           case 0x06: r[rd] = r[rt] >>> (r[rs] & 31); return;
           case 0x07: r[rd] = r[rt] >> (r[rs] & 31); return;
           case 0x08: this.nextPc = r[rs] & 0xffc; this.branchNext = true; return; // JR
-          case 0x09: { const t = r[rs] & 0xffc; r[rd] = (thisPc + 8) | 0; this.nextPc = t; this.branchNext = true; return; } // JALR
+          case 0x09: { const t = r[rs] & 0xffc; r[rd] = (thisPc + 8) & 0xfff; this.nextPc = t; this.branchNext = true; return; } // JALR
           case 0x0d: { // BREAK
             this.brk();
             return;
@@ -432,12 +443,13 @@ export class Rsp {
         switch (rt) {
           case 0x00: this.branch(r[rs] < 0, thisPc + 4 + (imm << 2)); return;
           case 0x01: this.branch(r[rs] >= 0, thisPc + 4 + (imm << 2)); return;
-          case 0x10: r[31] = (thisPc + 8) | 0; this.branch(r[rs] < 0, thisPc + 4 + (imm << 2)); return;
-          case 0x11: r[31] = (thisPc + 8) | 0; this.branch(r[rs] >= 0, thisPc + 4 + (imm << 2)); return;
+          // BLTZAL, BGEZAL: test first, in case it is r31 they test.
+          case 0x10: this.branch(r[rs] < 0, thisPc + 4 + (imm << 2)); r[31] = (thisPc + 8) & 0xfff; return;
+          case 0x11: this.branch(r[rs] >= 0, thisPc + 4 + (imm << 2)); r[31] = (thisPc + 8) & 0xfff; return;
           default: return;
         }
       case 0x02: this.nextPc = (op << 2) & 0xffc; this.branchNext = true; return; // J
-      case 0x03: r[31] = (thisPc + 8) | 0; this.nextPc = (op << 2) & 0xffc; this.branchNext = true; return; // JAL
+      case 0x03: r[31] = (thisPc + 8) & 0xfff; this.nextPc = (op << 2) & 0xffc; this.branchNext = true; return; // JAL
       case 0x04: this.branch(r[rs] === r[rt], thisPc + 4 + (imm << 2)); return;
       case 0x05: this.branch(r[rs] !== r[rt], thisPc + 4 + (imm << 2)); return;
       case 0x06: this.branch(r[rs] <= 0, thisPc + 4 + (imm << 2)); return;

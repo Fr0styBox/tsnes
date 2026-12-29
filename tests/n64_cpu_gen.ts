@@ -45,6 +45,8 @@ export interface Options {
   readonly system: number;
   /** Lets some stores hit the program. */
   readonly selfModifying: boolean;
+  /** Turns on MI repeat mode now and then, for whatever is stored next. */
+  readonly repeat?: boolean;
 }
 
 /** Registers 16-23 hold addresses and are rarely overwritten. */
@@ -79,7 +81,7 @@ function floatOp(r: Rng): number {
   switch (r.below(8)) {
     case 0: return memoryOp(r, r.pick([0x31, 0x35, 0x39, 0x3d]), f());
     case 1: return cop(1, r.pick([0, 1, 2, 4, 5]), register(r), f());
-    case 2: return cop(1, r.pick([2, 6]), r.below(4) ? 0 : register(r), 31); // FCR31
+    case 2: return r.below(3) ? cop(1, format, f(), f(), (f() << 6) | r.below(4)) : cop(1, r.pick([2, 2, 6]), r.below(4) ? 28 : register(r), 31); // FCR31
     case 3: return cop(1, r.pick([0x14, 0x15]), 0, f(), (f() << 6) | r.pick([0x20, 0x21]));
     case 4: return cop(1, format, f(), f(), 0x30 | r.below(16));
     case 5: return cop(1, format, 0, f(), (f() << 6) | r.pick([8, 9, 10, 11, 12, 13, 14, 15, 0x20, 0x21, 0x24, 0x25]));
@@ -90,13 +92,14 @@ function floatOp(r: Rng): number {
 function systemOp(r: Rng): number {
   switch (r.below(6)) {
     case 0: return cop(0, 0x10, 0, 0, r.pick([1, 2, 6, 8])); // TLB
-    case 1: case 2: // MTC0: EntryLo0/1, PageMask, EntryHi, Index, Count, Compare, Cause, Status
-      return cop(0, 4, r.below(2) ? 24 + r.below(4) : register(r), r.pick([2, 3, 5, 10, 0, 9, 11, 13, 12]));
+    case 1: case 2: // (D)MTC0: EntryLo0/1, PageMask, EntryHi, Index, Count, Compare, Cause, Status...
+      return cop(0, r.pick([4, 4, 5]), r.below(2) ? 24 + r.below(4) : register(r), r.pick([2, 3, 5, 10, 0, 9, 11, 13, 12, 6, 4, 20, 21]));
     default: return cop(0, r.below(2), register(r), r.below(32));
   }
 }
 
 function plainOp(r: Rng, o: Options): number {
+  if (o.repeat && r.below(12) === 0) return itype(0x2b, 23, 24 + r.below(4), 0); // sw to MI_MODE
   const roll = r.below(100);
   if (roll < o.float) return floatOp(r);
   if (roll < o.float + o.system) return systemOp(r);
@@ -127,11 +130,19 @@ function branchOp(r: Rng, at: number): number {
   }
 }
 
+/** FCR31. Usually as games have it: arithmetic is compiled only then. */
+function fpuControl(r: Rng): number {
+  const common = 0x01000004 | (r.below(2) ? 0x800 : 0); // tiny → 0, was inexact, trap on "invalid"
+  if (r.below(4)) return common;
+  return r.below(2) ? common ^ (1 << r.below(25)) & ~0x3f000 : r.next() & 0x01800fff;
+}
+
 /** Floats as bits, including all the special ones. */
 function floatBits(r: Rng): number {
   if (r.below(3) === 0) {
     return r.pick([0, 0x80000000, 0x3f800000, 0xbf800000, 0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc00000,
-      0x00000001, 0x4f000000, 0xcf000000, 0x4effffff, 0x7f7fffff, 0x3f000000, 0x3fc00000, 0x40200000]);
+      0x00000001, 0x4f000000, 0xcf000000, 0x4effffff, 0x7f7fffff, 0x3f000000, 0x3fc00000, 0x40200000,
+      0x00800000, 0x00800001, 0x01000000, 0x007fffff, 0x80800000, 0x3f7fffff, 0x20000000, 0x1f800000, 0x5f800000]);
   }
   const small = new Uint32Array(new Float32Array([(r.next() - 0x800000) / 1024]).buffer);
   return r.below(3) ? small[0] : r.word();
@@ -184,18 +195,25 @@ export function randomRegisters(m: N64, r: Rng, o: Options, pc = ENTRY): void {
     cpu.gpr[2 * i + 1] = -1;
   }
   // 24-27: values that make sense in COP0.
-  const system = [0x34000001, 0x30008001, 0x14000000, 0x00400000, 0x00004006 | (DATA >>> 6), 0x00004007 | (DATA >>> 6), 0x1fff];
+  const system = [0x34000001, 0x30008001, 0x34008081, 0x14000000, 0x00400000, 0x00004006 | (DATA >>> 6), 0x00004007 | (DATA >>> 6), 0x1fff];
   for (let i = 24; i < 28; i++) {
     cpu.gpr[2 * i] = r.pick(system);
     cpu.gpr[2 * i + 1] = 0;
   }
+  if (o.repeat) {
+    cpu.gpr[2 * 23] = 0xa4300000;
+    // On with a length, three times out of four; else off, or both at once.
+    for (let i = 24; i < 28; i++) cpu.gpr[2 * i] = (i < 27 ? 0x100 : r.pick([0x80, 0x180])) | r.below(0x80);
+  }
+  cpu.gpr[2 * 28] = fpuControl(r); // and one for the FPU
   cpu.gpr[2 * 31] = ENTRY + 4 * r.below(CODE_WORDS);
   cpu.gpr[2 * 31 + 1] = -1;
   for (let i = 0; i < 64; i++) u32[(CPU_FPR >> 2) + i] = floatBits(r);
   cpu.cop0[12] = (r.below(2) ? 0x34000000 : 0x30000000) | (r.below(2) ? 0x8001 : 0); // CU1, FR, interrupts
   cpu.cop1.fr = (cpu.cop0[12] & 0x04000000) !== 0;
-  cpu.cop1.fcr31 = r.below(3) ? 0 : r.below(4);
+  cpu.cop1.fcr31 = fpuControl(r);
   cpu.llBit = false;
+  cpu.updateMode();
   cpu.updateIrq();
 }
 

@@ -1,37 +1,58 @@
 /**
- * COP1 — the VR4300's IEEE-754 FPU.
+ * COP1, the VR4300's floating-point unit: 32 registers of its own, and
+ * arithmetic on singles (32 bits) and doubles (64). The CPU hands it all
+ * instructions with opcode 0x11. How results are rounded, and what makes one
+ * "inexact" or "invalid", is in float.ts.
  *
- * JS numbers ARE doubles, so .D arithmetic is native; .S goes through
- * Math.fround at every step (compute in double, round to single —
- * exactly what fround exists for). Register storage is raw bytes
- * (ArrayBuffer + views) so W/L (integer) and S/D (float) interpretations
- * of the same register are bit-exact, like hardware.
+ * == The control register, FCR31 ==
  *
- * FR=0 (Status.FR clear): 16 double registers on even indices; odd
- * MTC1/MFC1 access the high word of the even pair — the reason the
- * layout below is word-addressed.
+ *   24     FS: tiny results become zero
+ *   23     C: the last comparison was true. Branches test this.
+ *   17-12  cause: what the last operation had to report
+ *   11-7   enables: which of those should be exceptions
+ *   6-2    flags: what any operation had to report since they were cleared
+ *   1-0    rounding mode
  *
- * Rounding: FCR31.RM is honored for float→int conversions (CVT.W/L and
- * the explicit ROUND/TRUNC/CEIL/FLOOR forms). For float arithmetic we
- * always round to nearest-even (the JS/hardware default); directed-
- * rounding arithmetic is a documented approximation — games leave RM=0.
- * NaN: every operation that produces one produces the VR4300's own
- * (MIPS of that age has "quiet" the other way round from everyone else).
- * It must not be left to the host, where the bits differ between
+ * Cause has one bit more, "unimplemented": the FPU gives up, always with an
+ * exception. In the other fields the order is the same: invalid, division by
+ * zero, overflow, underflow, inexact.
+ *
+ * Games run with FS on and exceptions for "invalid" only, as libultra sets it
+ * up. What they never see is that nearly every calculation is inexact.
+ *
+ * == Two layouts for the registers ==
+ *
+ * Status.FR says if there are 32 registers of 64 bits, or 16 of them, which
+ * is what older MIPS processors had. Then doubles have even numbers, and odd
+ * ones mean the upper half of the register before. That goes for loads,
+ * stores and moves. Arithmetic is less consistent: it ignores the lowest bit
+ * of the first operand's number, but not of the others'.
+ *
+ * == NaN ==
+ *
+ * Every operation that produces one produces the VR4300's own, which is
+ * signaling: MIPS of that age has "quiet" the other way round from everyone
+ * else. It must not be left to the host, where the bits differ between
  * processors, or a movie could replay differently on another machine.
- *
- * FP exceptions (FCR31 enables) are not raised in v1 — libultra runs
- * with them masked; the unimplemented-operation quirk is deferred and
- * noted in docs/N64-PLAN.md.
  */
 
-import { CODE_TABLE_SIZE, CPU_FCR31, CPU_FPR } from "../memory";
-import { EXC_CPU, type VR4300 } from "./cpu";
+import { CODE_TABLE_SIZE, CPU_FCR31, CPU_FPR, CPU_FPU_DOUBLES, CPU_FPU_LAST, CPU_FPU_SINGLES } from "../memory";
+import { EXC_CPU, EXC_FPE, type VR4300 } from "./cpu";
+import { FloatMath, INVALID, MIN_NORMAL_D, MIN_NORMAL_S, Round, UNIMPLEMENTED } from "./float";
 
 /** The VR4300's NaN: single, and the two halves of the double. */
 export const NAN_S = 0x7fbfffff;
 export const NAN_D_HI = 0x7ff7ffff;
 export const NAN_D_LO = 0xffffffff;
+
+/** Bits of FCR31. */
+export const FCR_FS = 1 << 24;
+export const FCR_CONDITION = 1 << 23;
+const CAUSE = 0x3f000;
+const WRITABLE = 0x0183ffff;
+
+/** In CPU_FPU_LAST: an instruction that had nothing to report. */
+export const NOTHING = 1;
 
 export class Cop1 {
   private readonly f64: Float64Array; // 32 doubles
@@ -48,13 +69,19 @@ export class Cop1 {
   set fr(on: boolean) {
     this.control[1] = on ? CODE_TABLE_SIZE / 2 : 0;
   }
-  /** FCR31 (control/status): RM, flags/enables/cause, C (bit 23). */
+  /** The whole of FCR31. In here, control[0] will do if it isn't about the
+   *  cause: that may be out of date after compiled code. */
   get fcr31(): number {
+    if (this.last[0] !== 0) this.catchUp();
     return this.control[0];
   }
   set fcr31(v: number) {
     this.control[0] = v;
+    this.last[0] = 0;
   }
+  private readonly last: Uint32Array;
+
+  private readonly math = new FloatMath();
 
   constructor(private readonly cpu: VR4300, private readonly buf: ArrayBuffer) {
     this.f64 = new Float64Array(buf, CPU_FPR, 32);
@@ -62,9 +89,32 @@ export class Cop1 {
     this.u32 = new Uint32Array(buf, CPU_FPR, 64);
     this.i32 = new Int32Array(buf, CPU_FPR, 64);
     this.control = new Uint32Array(buf, CPU_FCR31, 2);
+    this.last = new Uint32Array(buf, CPU_FPU_LAST, 1);
   }
 
-  // ---- register addressing ---------------------------------------------------
+  /**
+   * Compiled code only does ordinary calculations, where all there may be to
+   * report is that the result is inexact. Finding that out takes longer than
+   * the calculation, and hardly anybody asks. So it just notes what it did
+   * last; if somebody does ask, we do that again.
+   */
+  private catchUp(): void {
+    const op = this.last[0];
+    let cause = 0;
+    if (op !== NOTHING) {
+      const format = (op >>> 21) & 31;
+      const [a, b] =
+        format === 0x10 ? new Float32Array(this.buf, CPU_FPU_SINGLES, 2)
+        : format === 0x11 ? new Float64Array(this.buf, CPU_FPU_DOUBLES, 2)
+        : new Int32Array(this.buf, CPU_FPU_SINGLES, 2);
+      this.math.mode = Round.Nearest;
+      this.calculate(op & 0x3f, a, b, format === 0x10);
+      cause = this.math.cause;
+    }
+    this.fcr31 = (this.control[0] & ~CAUSE) | (cause << 12);
+  }
+
+  // ---- registers for loads, stores and moves ------------------------------------
 
   /** u32-view index of FPR i's 32-bit word (MTC1/MFC1/LWC1/SWC1). */
   private wordIndex(i: number): number {
@@ -77,48 +127,7 @@ export class Cop1 {
     return this.fr ? i : i & ~1;
   }
 
-  /** f32-view index for FPR i as a single (the register's LOW word). */
-  private sIdx(i: number): number {
-    return this.fr ? 2 * i : 2 * (i & ~1);
-  }
-
-  /**
-   * Reading and writing by format. The register file is one block of memory
-   * with typed arrays of four kinds on it, so reinterpreting bits is just
-   * using another view.
-   */
-  getD(i: number): number {
-    return this.f64[this.dblIndex(i)];
-  }
-
-  setD(i: number, v: number): void {
-    if (v === v) this.f64[this.dblIndex(i)] = v;
-    else this.setL(i, NAN_D_LO, NAN_D_HI);
-  }
-
-  /** `v` need not be rounded yet: storing it does that. */
-  private setS(i: number, v: number): void {
-    if (v === v) this.f32[this.sIdx(i)] = v;
-    else this.u32[this.sIdx(i)] = NAN_S;
-  }
-
-  /** MOV, ABS and NEG only copy bits, apart from the sign. */
-  private copyBits(from: number, to: number, single: boolean, keep: number, flip: number): void {
-    const { i32 } = this;
-    if (single) {
-      i32[this.sIdx(to)] = (i32[this.sIdx(from)] & keep) ^ flip;
-    } else {
-      const a = 2 * this.dblIndex(from);
-      const b = 2 * this.dblIndex(to);
-      i32[b] = i32[a];
-      i32[b + 1] = (i32[a + 1] & keep) ^ flip;
-    }
-  }
-
-  /**
-   * A 32-bit integer in an FPU register. Conversions leave their results
-   * there, and MFC1 brings them to the CPU.
-   */
+  /** 32 bits of a register: a single or an integer. */
   getW(i: number): number {
     return this.i32[this.wordIndex(i)];
   }
@@ -127,7 +136,7 @@ export class Cop1 {
     this.i32[this.wordIndex(i)] = v;
   }
 
-  /** 64-bit integer view as [lo, hi] halves. */
+  /** All 64 bits, as [lo, hi] halves. */
   private getL(i: number): [number, number] {
     const d = this.dblIndex(i);
     return [this.u32[2 * d] | 0, this.u32[2 * d + 1] | 0];
@@ -165,16 +174,14 @@ export class Cop1 {
 
   ldc1(ft: number, vaddr: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
-    const hi = this.cpu.readV32(vaddr, faultPc);
-    const lo = this.cpu.readV32((vaddr + 4) >>> 0, faultPc);
+    const [hi, lo] = this.cpu.readV64(vaddr, faultPc);
     this.setL(ft, lo, hi);
   }
 
   sdc1(ft: number, vaddr: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
     const [lo, hi] = this.getL(ft);
-    this.cpu.writeV32(vaddr, hi >>> 0, faultPc);
-    this.cpu.writeV32((vaddr + 4) >>> 0, lo >>> 0, faultPc);
+    this.cpu.writeV64(vaddr, hi, lo, faultPc);
   }
 
   // ---- COP1 major opcode ------------------------------------------------------
@@ -208,7 +215,7 @@ export class Cop1 {
       // Control registers: 31 has the rounding mode, exception flags and the
       // result of the last comparison; 0 identifies the chip.
       case 0x02: { // CFC1
-        const v = fs === 31 ? this.fcr31 : fs === 0 ? 0x00000b00 : 0;
+        const v = fs === 31 ? this.fcr31 : fs === 0 ? 0x00000a00 : 0;
         this.cpu.gpr[2 * ft] = v | 0;
         this.cpu.gpr[2 * ft + 1] = this.cpu.gpr[2 * ft] >> 31;
         this.cpu.gpr[0] = 0; this.cpu.gpr[1] = 0;
@@ -216,25 +223,32 @@ export class Cop1 {
       }
       case 0x04: this.setW(fs, this.cpu.gpr[2 * ft]); return; // MTC1
       case 0x05: this.setL(fs, this.cpu.gpr[2 * ft], this.cpu.gpr[2 * ft + 1]); return; // DMTC1
-      case 0x06: if (fs === 31) this.fcr31 = this.cpu.gpr[2 * ft] >>> 0; return; // CTC1
+      case 0x06: // CTC1
+        if (fs !== 31) return;
+        this.fcr31 = this.cpu.gpr[2 * ft] & WRITABLE;
+        // Software can raise these exceptions, too.
+        if (this.traps(this.fcr31 >>> 12)) this.cpu.exception(EXC_FPE, faultPc);
+        return;
       // Branches test a flag that an earlier C.cond has set: comparing and
       // branching are separate instructions.
       case 0x08: { // BC1
-        const c = !!(this.fcr31 & (1 << 23));
+        if (ft & 0x1c) break;
+        const c = (this.control[0] & FCR_CONDITION) !== 0;
         const imm = (op << 16) >> 16;
-        const target = faultPc + 4 + (imm << 2);
+        const target = this.cpu.pc + (imm << 2);
         const nd = (op >>> 17) & 1; // likely
         const tf = (op >>> 16) & 1; // branch on true
         this.cpuBranch(tf ? c : !c, target, !!nd);
         return;
       }
-      case 0x10: this.arith(op, fs, ft, fd, faultPc, true); return; // fmt=S
-      case 0x11: this.arith(op, fs, ft, fd, faultPc, false); return; // fmt=D
-      case 0x14: this.fromW(op, fs, fd, true, faultPc); return; // fmt=W
-      case 0x15: this.fromW(op, fs, fd, false, faultPc); return; // fmt=L
-      default:
-        this.cpu.exception(10 /* RI */, faultPc);
+      case 0x10: case 0x11: case 0x14: case 0x15: { // S, D, W and L
+        const first = this.fr ? fs : fs & ~1;
+        if (fmt >= 0x14) this.fromInteger(op & 0x3f, first, fd, fmt === 0x14, faultPc);
+        else this.arith(op & 0x3f, first, ft, fd, fmt === 0x10, faultPc);
+        return;
+      }
     }
+    this.settle(UNIMPLEMENTED, faultPc); // no such instruction
   }
 
   private cpuBranch(taken: boolean, target: number, likely: boolean): void {
@@ -242,125 +256,148 @@ export class Cop1 {
     this.cpu.applyBranch(taken, target, likely);
   }
 
-  // ---- arithmetic (fmt = S or D) -----------------------------------------------
+  // ---- arithmetic -----------------------------------------------------------------
+  // From here on, register numbers are those of the 64-bit registers.
 
   /**
-   * Arithmetic. JavaScript only has doubles, but for these five operations
-   * computing in double precision and then rounding to single (Math.fround)
-   * gives exactly the result of computing in single precision. That is a
-   * theorem, not luck: a double has more than twice as many digits.
+   * Could an operation use this operand? If not, returns what it has to
+   * report. The FPU can't deal with denormals, nor with signaling NaNs.
    */
-  private arith(op: number, fs: number, ft: number, fd: number, faultPc: number, single: boolean): void {
-    const fn = op & 0x3f;
-    const a = single ? this.f32[this.sIdx(fs)] : this.getD(fs);
-    const b = single ? this.f32[this.sIdx(ft)] : this.getD(ft);
-    const out = (v: number) => {
-      if (single) this.setS(fd, v);
-      else this.setD(fd, v);
-    };
-    switch (fn) {
-      case 0x00: out(single ? Math.fround(a + b) : a + b); return; // ADD
-      case 0x01: out(single ? Math.fround(a - b) : a - b); return; // SUB
-      case 0x02: out(single ? Math.fround(a * b) : a * b); return; // MUL
-      case 0x03: out(single ? Math.fround(a / b) : a / b); return; // DIV
-      case 0x04: out(single ? Math.fround(Math.sqrt(a)) : Math.sqrt(a)); return; // SQRT
-      case 0x05: this.copyBits(fs, fd, single, 0x7fffffff, 0); return; // ABS
-      case 0x06: this.copyBits(fs, fd, single, -1, 0); return; // MOV
-      case 0x07: this.copyBits(fs, fd, single, -1, 0x80000000); return; // NEG
-      case 0x08: this.toL(fd, this.roundDir(a, 0)); return; // ROUND.L
-      case 0x09: this.toL(fd, Math.trunc(a)); return; // TRUNC.L
-      case 0x0a: this.toL(fd, Math.ceil(a)); return; // CEIL.L
-      case 0x0b: this.toL(fd, Math.floor(a)); return; // FLOOR.L
-      case 0x0c: this.setW(fd, this.clampW(this.roundDir(a, 0))); return; // ROUND.W
-      case 0x0d: this.setW(fd, this.clampW(Math.trunc(a))); return; // TRUNC.W
-      case 0x0e: this.setW(fd, this.clampW(Math.ceil(a))); return; // CEIL.W
-      case 0x0f: this.setW(fd, this.clampW(Math.floor(a))); return; // FLOOR.W
-      case 0x20: // CVT.S
-        if (single) { this.cpu.exception(10, faultPc); return; }
-        this.setS(fd, a);
-        return;
-      case 0x21: // CVT.D
-        if (!single) { this.cpu.exception(10, faultPc); return; }
-        this.setD(fd, a);
-        return;
-      case 0x24: this.setW(fd, this.clampW(this.roundRM(a))); return; // CVT.W
-      case 0x25: this.toL(fd, this.roundRM(a)); return; // CVT.L
-      default:
-        // Sixteen comparisons from three questions: less, equal, or
-        // "unordered", which is what any comparison with NaN is. (The upper
-        // eight should also raise an exception for NaN; not modeled.)
-        if (fn >= 0x30) { // C.cond
-          const less = a < b;
-          const equal = a === b;
-          const unordered = Number.isNaN(a) || Number.isNaN(b);
-          const cond = fn & 0x0f;
-          const c =
-            (!!(cond & 4) && less) ||
-            (!!(cond & 2) && equal) ||
-            (!!(cond & 1) && unordered);
-          this.fcr31 = c ? this.fcr31 | (1 << 23) : this.fcr31 & ~(1 << 23);
-          return;
-        }
-        this.cpu.exception(10, faultPc);
+  private refuses(i: number, v: number, single: boolean): number {
+    if (v !== v) {
+      const quiet = single ? this.u32[2 * i] & 0x400000 : this.u32[2 * i + 1] & 0x80000;
+      return quiet ? INVALID : UNIMPLEMENTED;
     }
+    return v !== 0 && Math.abs(v) < (single ? MIN_NORMAL_S : MIN_NORMAL_D) ? UNIMPLEMENTED : 0;
   }
 
-  /** CVT/MOV from integer formats (fmt = W or L). */
-  private fromW(op: number, fs: number, fd: number, word: boolean, faultPc: number): void {
-    const fn = op & 0x3f;
-    let v: number;
-    if (word) v = this.getW(fs);
+  private traps(cause: number): boolean {
+    return (cause & ((this.control[0] >>> 7) | UNIMPLEMENTED) & 0x3f) !== 0;
+  }
+
+  /** An operation is done, or has failed: report. Returns false if there was
+   *  an exception; then nothing else may change. */
+  private settle(cause: number, faultPc: number): boolean {
+    this.fcr31 = (this.control[0] & ~CAUSE) | (cause << 12);
+    if (this.traps(cause)) {
+      this.cpu.exception(EXC_FPE, faultPc);
+      return false;
+    }
+    this.control[0] |= cause << 2;
+    return true;
+  }
+
+  /** Results of 32 bits clear the other half of the register. */
+  private putS(i: number, v: number): void {
+    if (v === v) this.f32[2 * i] = v;
+    else this.u32[2 * i] = NAN_S;
+    this.u32[2 * i + 1] = 0;
+  }
+
+  private putD(i: number, v: number): void {
+    if (v === v) this.f64[i] = v;
     else {
-      const [lo, hi] = this.getL(fs);
-      v = hi * 0x100000000 + (lo >>> 0);
+      this.u32[2 * i] = NAN_D_LO;
+      this.u32[2 * i + 1] = NAN_D_HI;
     }
+  }
+
+  private arith(fn: number, fs: number, ft: number, fd: number, single: boolean, faultPc: number): void {
+    const { math, u32 } = this;
+    if (fn === 0x06) { // MOV: just that. It doesn't report anything, either.
+      const high = u32[2 * fs + 1];
+      u32[2 * fd] = u32[2 * fs];
+      u32[2 * fd + 1] = high;
+      return;
+    }
+    const a = single ? this.f32[2 * fs] : this.f64[fs];
+    if (fn >= 0x30) {
+      this.compare(fn, a, single ? this.f32[2 * ft] : this.f64[ft], fs, ft, single, faultPc);
+      return;
+    }
+    // Not instructions: the gaps, and converting to the same format.
+    if (fn >= 0x10 && (fn < 0x20 || fn > 0x25 || (fn & 6) === 2 || fn === (single ? 0x20 : 0x21))) {
+      this.settle(UNIMPLEMENTED, faultPc);
+      return;
+    }
+
+    const fcr31 = this.control[0];
+    math.mode = fcr31 & 3;
+    // If someone wants to hear about underflow, it is up to them.
+    math.flush = (fcr31 & (FCR_FS | 0x180)) === FCR_FS;
+    let b = 0;
+    let cause = this.refuses(fs, a, single);
+    if (fn < 4) {
+      b = single ? this.f32[2 * ft] : this.f64[ft];
+      cause |= this.refuses(ft, b, single);
+    }
+    if (cause & UNIMPLEMENTED) cause = UNIMPLEMENTED;
+    const toInteger = fn >= 0x08 && fn !== 0x20 && fn !== 0x21;
+    let v = NaN;
+    if (cause === 0) {
+      v = this.calculate(fn, a, b, single);
+      cause = math.cause;
+    } else if (toInteger) cause = UNIMPLEMENTED; // there is no integer for NaN
+    if (!this.settle(cause, faultPc)) return;
+    if (toInteger) {
+      u32[2 * fd] = v; // typed arrays keep the lower 32 bits
+      u32[2 * fd + 1] = isLong(fn) ? Math.floor(v / 2 ** 32) : 0;
+    } else if (fn < 0x20 ? single : fn === 0x20) this.putS(fd, v);
+    else this.putD(fd, v);
+  }
+
+  /** Just the arithmetic. What there is to report is in math.cause. */
+  private calculate(fn: number, a: number, b: number, single: boolean): number {
+    const { math } = this;
     switch (fn) {
-      case 0x20: this.f32[this.sIdx(fd)] = Math.fround(v); return; // CVT.S
-      case 0x21: this.setD(fd, v); return; // CVT.D
-      default: this.cpu.exception(10, faultPc);
+      case 0x00: return math.add(a, b, single); // ADD
+      case 0x01: return math.add(a, -b, single); // SUB
+      case 0x02: return math.multiply(a, b, single); // MUL
+      case 0x03: return math.divide(a, b, single); // DIV
+      case 0x04: return math.root(a, single); // SQRT
+      case 0x05: math.cause = 0; return Math.abs(a); // ABS
+      case 0x07: math.cause = 0; return -a; // NEG
+      case 0x20: case 0x21: return math.convert(a, fn === 0x20); // CVT.S, CVT.D
     }
+    // To integers. The mode is in the instruction (ROUND.L, TRUNC.L, CEIL.L,
+    // FLOOR.L, then the same for W) or in FCR31 (CVT.W, CVT.L).
+    return math.toInteger(a, fn < 0x20 ? fn & 3 : math.mode, isLong(fn));
   }
 
-  // ---- rounding helpers --------------------------------------------------------
-
-  /** Round per FCR31.RM (0 nearest-even, 1 trunc, 2 ceil, 3 floor). */
-  private roundRM(x: number): number {
-    switch (this.fcr31 & 3) {
-      case 1: return Math.trunc(x);
-      case 2: return Math.ceil(x);
-      case 3: return Math.floor(x);
-      default: return this.roundDir(x, 0);
+  /**
+   * Sixteen comparisons from three questions: less, equal, or "unordered",
+   * which is what any comparison with NaN is. The upper eight don't like
+   * that and report it as invalid; the lower ones only if it is a quiet NaN.
+   */
+  private compare(fn: number, a: number, b: number, fs: number, ft: number, single: boolean, faultPc: number): void {
+    const unordered = a !== a || b !== b;
+    let cause = 0;
+    if (unordered) {
+      if (fn & 8 || (a !== a && this.refuses(fs, a, single) === INVALID) || (b !== b && this.refuses(ft, b, single) === INVALID)) {
+        cause = INVALID;
+      }
     }
+    if (!this.settle(cause, faultPc)) return;
+    const c = (fn & 4 && a < b) || (fn & 2 && a === b) || (fn & 1 && unordered);
+    if (c) this.control[0] |= FCR_CONDITION;
+    else this.control[0] &= ~FCR_CONDITION;
   }
 
-  /** Round to nearest, ties to even (Math.round sends them up). */
-  private roundDir(x: number, _mode: number): number {
-    const f = Math.floor(x);
-    const diff = x - f;
-    if (diff < 0.5) return f;
-    if (diff > 0.5) return f + 1;
-    return f % 2 === 0 ? f : f + 1;
-  }
-
-  private clampW(v: number): number {
-    // Out-of-range float→int is the "unimplemented" case on hardware;
-    // v1 saturates like most emulators' fast paths.
-    if (!Number.isFinite(v)) return 0x7fffffff;
-    if (v > 0x7fffffff) return 0x7fffffff;
-    if (v < -0x80000000) return -0x80000000;
-    return v | 0;
-  }
-
-  /** Store a float as a 64-bit integer. */
-  private toL(i: number, v: number): void {
-    // Saturate like clampW; exactness past 2^53 is lost either way
-    // (hardware calls that range "unimplemented" — documented approx).
-    if (!Number.isFinite(v)) v = 0x7fffffffffffffff;
-    v = Math.max(-0x8000000000000000, Math.min(v, 0x7fffffffffffffff));
-    // floor-division decomposes negatives into valid two's complement.
-    const hi = Math.floor(v / 0x100000000);
-    const lo = v - hi * 0x100000000;
-    this.setL(i, lo | 0, hi | 0);
+  /** From integers there are only the two conversions. */
+  private fromInteger(fn: number, fs: number, fd: number, word: boolean, faultPc: number): void {
+    const { math, i32 } = this;
+    const single = fn === 0x20;
+    if (!single && fn !== 0x21) {
+      this.settle(UNIMPLEMENTED, faultPc);
+      return;
+    }
+    math.mode = this.control[0] & 3;
+    const v = word
+      ? math.convert(i32[2 * fs], single)
+      : math.fromLong(i32[2 * fs], i32[2 * fs + 1], single);
+    if (!this.settle(math.cause, faultPc)) return;
+    if (single) this.putS(fd, v);
+    else this.putD(fd, v);
   }
 
   // ---- savestate -----------------------------------------------------------------
@@ -369,3 +406,6 @@ export class Cop1 {
     return new Uint8Array(this.buf, CPU_FPR, 32 * 8);
   }
 }
+
+/** To a 64-bit integer, not a 32-bit one? */
+const isLong = (fn: number): boolean => fn < 0x20 ? fn < 0x0c : fn === 0x25;

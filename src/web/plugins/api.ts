@@ -31,7 +31,7 @@
 
 import type { Cheat } from "../../cores/shared/cheats";
 import type { MovieMode, MovieSession } from "../../cores/shared/movie";
-import type { MachineHandle } from "../../cores/machine";
+import type { MachineHandle, Player } from "../../cores/machine";
 
 /** What a plugin module's default export must look like. */
 export interface TsnesPlugin {
@@ -73,21 +73,21 @@ export interface PluginHostBridge {
 export class InputOverrides {
   // Pad words differ in width per system (the N64's fill all 32 bits),
   // so "no override" can't be a number.
-  private next: [number | null, number | null] = [null, null];
+  private readonly next: (number | null)[] = [null, null, null, null];
 
-  setNext(player: 0 | 1, buttons: number): void {
+  setNext(player: Player, buttons: number): void {
     this.next[player] = buttons >>> 0;
   }
 
   /** Host side: merge an override (if any) over the live input. */
-  consume(player: 0 | 1, live: number): number {
+  consume(player: Player, live: number): number {
     const v = this.next[player];
     this.next[player] = null;
     return v ?? live;
   }
 
   clear(): void {
-    this.next[0] = this.next[1] = null;
+    this.next.fill(null);
   }
 }
 
@@ -137,11 +137,12 @@ export interface PluginApi {
   };
 
   input: {
-    /** Live (keyboard|gamepad merged) state of a pad, post-override. */
-    get(player: 0 | 1): number;
+    /** Live (keyboard|gamepad merged) state of a pad, post-override.
+     *  Players count from 0; only the N64 has more than two. */
+    get(player: Player): number;
     /** Override the NEXT frame's input for a pad (one-shot; re-assert
      *  every onFrame to hold). Recorded into movies when recording. */
-    setNext(player: 0 | 1, buttons: number): void;
+    setNext(player: Player, buttons: number): void;
     /** This system's button-name → bit table (NES: A..Right; SNES adds
      *  X, Y, L, R). Empty before a ROM loads. */
     readonly BUTTON: Readonly<Record<string, number>>;

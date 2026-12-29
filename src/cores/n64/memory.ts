@@ -68,6 +68,12 @@ export const CPU_FCR31 = CPU_GPR + 0x30c;
 export const CPU_FR_HALF = CPU_GPR + 0x310;
 /** 64-bit value on its way between compiled code and the bus. */
 export const CPU_VALUE = CPU_GPR + 0x318;
+/** The last calculation compiled code did, and its operands (jit/cpu-code.ts,
+ *  "FPU"): the instruction, or 0 if FCR31 is up to date; then two singles,
+ *  then two doubles. */
+export const CPU_FPU_LAST = CPU_GPR + 0x320;
+export const CPU_FPU_SINGLES = CPU_GPR + 0x328;
+export const CPU_FPU_DOUBLES = CPU_GPR + 0x330;
 
 // ---- RDP -------------------------------------------------------------------
 

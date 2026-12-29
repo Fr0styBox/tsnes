@@ -1,5 +1,5 @@
 /**
- * AccuracyCoin — 100thCoin's single-ROM NES accuracy suite (141 tests).
+ * AccuracyCoin — 100thCoin's single-ROM NES accuracy suite (147 tests).
  * https://github.com/100thCoin/AccuracyCoin
  *
  * The ROM was written for an RP2A03G CPU + RP2C02G PPU NTSC front-loader,
@@ -9,7 +9,9 @@
  *   - At boot the menu cursor sits on the page header (menuCursorYPos=$FF);
  *     pressing Start there runs every test in the ROM back-to-back
  *     (AutomaticallyRunEveryTestInROM).
- *   - $35 (RunningAllTests) is 1 while the batch runs, 0 when finished.
+ *   - $35 (RunningAllTests) is 1 while the batch runs, 0 when finished. But
+ *     "Implied Dummy Reads" borrows all of zero page and blanks it for about
+ *     36 frames, so the batch is only over once this has stayed 0 for longer.
  *   - Each test owns one result byte in $400-$4FF: bits 0-1 are the verdict
  *     (0=not run, 1=PASS, 2=FAIL, 3=running), bits 2-7 the failure code
  *     that the on-screen "FAIL x" would print. The README on GitHub
@@ -55,12 +57,16 @@ function runAllTests(): void {
   // full run is several minutes of emulated time (the DMA sweeps are
   // slow); cap at 20 to catch hangs.
   let sawRunning = false;
+  let idleFrames = 0;
   const maxFrames = 20 * 60 * 60;
   for (let f = 0; f < maxFrames; f++) {
     nes.runFrame();
-    const running = nes.bus.peek(RUNNING_ALL_TESTS) !== 0;
-    sawRunning ||= running;
-    if (sawRunning && !running) break;
+    if (nes.bus.peek(RUNNING_ALL_TESTS) !== 0) {
+      sawRunning = true;
+      idleFrames = 0;
+    } else if (sawRunning && ++idleFrames >= 120) {
+      break;
+    }
   }
 
   if (!sawRunning) {

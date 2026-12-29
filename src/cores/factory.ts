@@ -4,6 +4,7 @@
  */
 
 import type { Machine, SystemId } from "./machine";
+import type { HardwareChoice } from "./n64/library";
 import { N64 } from "./n64/n64";
 import { sniffN64 } from "./n64/rom";
 import { parseInes } from "./nes/cart/ines";
@@ -35,14 +36,16 @@ export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null 
   return null;
 }
 
-export function createMachine(bytes: Uint8Array, fileName: string): Machine {
+/** `hardware` is for the N64, if the game should get something else than what
+ *  it was sold with. */
+export function createMachine(bytes: Uint8Array, fileName: string, hardware?: HardwareChoice): Machine {
   switch (romSystem(bytes, fileName)) {
     case "nes":
       return new Nes(parseInes(bytes));
     case "snes":
       return new Snes(bytes);
     case "n64":
-      return new N64(bytes);
+      return new N64(bytes, false, hardware);
     default:
       throw new Error("unrecognized ROM format (expected .nes, .sfc/.smc, or .z64/.n64/.v64)");
   }

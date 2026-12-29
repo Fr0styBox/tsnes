@@ -15,11 +15,12 @@
  *
  * Every read()/write() is one CPU cycle. NTSC master clock runs the PPU
  * exactly 3x the CPU, and hardware-wise the CPU's data transfer happens
- * late in its cycle — so we step the PPU twice, perform the access, then
- * step it once more. That 2/1 split decides which PPU dot a $2002 read
- * "lands on", which the vbl/nmi timing test ROMs measure to the dot. The
- * APU (and its IRQ) ticks once per cycle, and the CPU samples its
- * interrupt lines at the end of every cycle — DMA stalls included.
+ * late in its cycle: the last 1.9 dots of it. So we step the PPU twice,
+ * start the access, step once more and finish it. That split decides which
+ * PPU dot a register access "lands on", which the vbl/nmi timing test ROMs
+ * measure to the dot. The APU (and its IRQ) ticks once per cycle, and the
+ * CPU samples its interrupt lines at the end of every cycle — DMA stalls
+ * included.
  *
  * == Open bus ==
  *
@@ -119,9 +120,9 @@ export class Bus implements Serializable {
     this.apu.step();
   }
 
-  /** Final PPU dot, then let the CPU sample its interrupt lines. */
+  /** The cycle ends (after its third PPU dot, which happens during the
+   *  access): the CPU samples its interrupt lines. */
   private tickPost(): void {
-    this.ppu.step();
     // Controllers sample the strobe line at each get→put transition —
     // the end of every get (even) cycle. A one-cycle strobe pulse that
     // exists only during a put cycle strobes nothing ("Controller
@@ -141,20 +142,13 @@ export class Bus implements Serializable {
     // DMA units may only halt the CPU on a read cycle. If one wants the
     // bus now, the CPU spends stall cycles re-executing this very read
     // until the DMA lets go — then performs it once more "for real".
-    // A standalone DMC *load* additionally insists its halt cycle be a
-    // get: a read on a put cycle just runs, and the halt retries next
-    // cycle (AccuracyCoin's abort sweeps expose the 3-vs-4-stall shape).
     this.lastReadStalled = false;
-    const dmc = this.apu.dmc;
-    const dmcWants =
-      dmc.dmaEngages() &&
-      (!dmc.dmaIsLoad || ((this.clock.cpuCycles + 1) & 1) === 0);
-    if (this.pendingOamDma >= 0 || dmcWants) {
+    if (this.pendingOamDma >= 0 || this.apu.dmc.dmaEngages()) {
       this.dmaStalls(addr);
       this.lastReadStalled = true;
     }
     this.tickPre();
-    const v = this.rawRead(addr);
+    const v = this.transferRead(addr);
     this.driveOpenBusFromRead(addr, v);
     this.internalBus = v;
     this.tickPost();
@@ -167,7 +161,7 @@ export class Bus implements Serializable {
     // write cycle blocked its halt attempt — the "1-cycle DMA" no-show.
     this.apu.dmc.dmaBlockedByWrite();
     this.tickPre();
-    this.rawWrite(addr, value);
+    this.transferWrite(addr, value);
     this.openBus = value; // writes always drive the bus — even $4015
     this.internalBus = value;
     this.tickPost();
@@ -181,7 +175,7 @@ export class Bus implements Serializable {
    *  cycle: a full CPU-driven cycle, internal bus included. */
   private dmaRead(addr: number): number {
     this.tickPre();
-    const v = this.rawRead(addr);
+    const v = this.transferRead(addr);
     this.driveOpenBusFromRead(addr, v);
     this.internalBus = v;
     this.tickPost();
@@ -190,7 +184,7 @@ export class Bus implements Serializable {
 
   private dmaWrite(addr: number, value: number): void {
     this.tickPre();
-    this.rawWrite(addr, value);
+    this.transferWrite(addr, value);
     this.openBus = value;
     this.tickPost();
   }
@@ -290,7 +284,7 @@ export class Bus implements Serializable {
   private dmaFetchRead(dmaAddr: number, coreAddr: number): number {
     this.tickPre();
     let v: number;
-    let drives = true;
+    let external = -1; // set when the external bus carries another value
     if ((coreAddr & 0xffe0) === 0x4000) {
       const reg = 0x4000 | (dmaAddr & 0x1f);
       // Whatever the DMA address itself decodes to supplies the bits
@@ -310,11 +304,11 @@ export class Bus implements Serializable {
         v = dmaAddr < 0x2000 ? bg : (bg & 0xe0) | (pad & 0x1f);
       } else if (reg === 0x4015) {
         // The status byte reaches the DMA over the 2A03-internal data
-        // path — OAM gets the real value, bit 5 from the external byte
-        // — but the external bus keeps its old value (the expected OAM
-        // tables in AccuracyCoin pin all of this).
+        // path — OAM gets the real value, bit 5 from the external byte.
+        // The external bus never sees it: that carries what the DMA
+        // address itself decodes to ("DMC DMA Bus Conflicts" test 2).
         v = (this.apu.readStatus() & ~0x20) | (bg & 0x20);
-        drives = false;
+        external = bg;
       } else {
         v = bg; // write-only registers don't drive reads
       }
@@ -323,9 +317,12 @@ export class Bus implements Serializable {
       // decode needs the CORE's A15-A5 in range. Nothing drives the bus.
       v = this.openBus;
     } else {
-      v = this.rawRead(dmaAddr);
+      this.openBus = v = this.transferRead(dmaAddr);
+      this.tickPost();
+      return v;
     }
-    if (drives) this.openBus = v;
+    this.ppu.step();
+    this.openBus = external < 0 ? v : external;
     this.tickPost();
     return v;
   }
@@ -358,9 +355,35 @@ export class Bus implements Serializable {
     return this.lastPadBit[port];
   }
 
+  /**
+   * The access itself plus the cycle's last PPU dot. PPU registers are on the
+   * bus for that dot, and the CPU takes the value at its end — except for the
+   * VBL flag, which $2002 samples at the start.
+   */
+  private transferRead(addr: number): number {
+    if (addr >= 0x2000 && addr < 0x4000) {
+      const reg = addr & 7;
+      if (reg === 2) this.ppu.beginStatusRead();
+      this.ppu.step();
+      return this.ppu.readRegister(reg);
+    }
+    const v = this.rawRead(addr);
+    this.ppu.step();
+    return v;
+  }
+
+  private transferWrite(addr: number, value: number): void {
+    if (addr >= 0x2000 && addr < 0x4000) {
+      this.ppu.step();
+      this.ppu.writeRegister(addr & 7, value);
+    } else {
+      this.rawWrite(addr, value);
+      this.ppu.step();
+    }
+  }
+
   private rawRead(addr: number): number {
     if (addr < 0x2000) return this.ram[addr & 0x7ff];
-    if (addr < 0x4000) return this.ppu.readRegister(addr & 7);
     if (addr === 0x4016 || addr === 0x4017) {
       // Bits 4-0 come from the port (a lone pad drives only D0);
       // bits 7-5 stay open bus.
@@ -386,8 +409,6 @@ export class Bus implements Serializable {
   private rawWrite(addr: number, value: number): void {
     if (addr < 0x2000) {
       this.ram[addr & 0x7ff] = value;
-    } else if (addr < 0x4000) {
-      this.ppu.writeRegister(addr & 7, value);
     } else if (addr === 0x4014) {
       this.pendingOamDma = value;
     } else if (addr === 0x4016) {

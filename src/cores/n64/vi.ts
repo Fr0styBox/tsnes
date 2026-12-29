@@ -17,11 +17,13 @@
  *
  * The real chip then stretches the result over the 640 dots of a TV line,
  * interpolating. This leaves that to the browser, which has to scale the
- * picture anyway: `pixels` has the resolution the game rendered at. Two
- * other liberties: no noise is added to hide gamma's rounding, and parts
- * that no TV would show are visible: the 8 dots at either end that the
- * chip keeps black, and the last 3 lines, for which the standard modes
- * close the window early.
+ * picture anyway: `pixels` has the resolution the game rendered at. Another
+ * liberty: no noise is added to hide gamma's rounding.
+ *
+ * Around the picture is a black edge, as on the real console, where a TV's
+ * frame covered it: a few dots at either end of each line, and with the
+ * standard modes the last 3 lines. It has to be there. Games know that nobody
+ * sees that part, and leave garbage in it (both Zeldas do).
  *
  * This is the readable version. jit/vi.ts filters whole rows at once and
  * must match it exactly.
@@ -36,6 +38,7 @@ export const VI_WIDTH = 2;
 export const VI_INTR = 3;
 export const VI_CURRENT = 4;
 export const VI_V_SYNC = 6;
+export const VI_H_SYNC = 7;
 export const VI_H_START = 9;
 export const VI_V_START = 10;
 export const VI_X_SCALE = 12;
@@ -103,7 +106,7 @@ export class VideoOutput {
     const right = (vi[VI_H_START] & 0x3ff) - (pal ? 128 : 108);
     const vStart = (vi[VI_V_START] >>> 16) & 0x3ff; // in half lines
     const vEnd = vi[VI_V_START] & 0x3ff;
-    let rows = (vEnd - vStart) >> 1;
+    const rows = (vEnd - vStart) >> 1;
     let top = (vStart - (pal ? 44 : 34)) >> 1;
     if (!pal) top -= interlaced ? field : 1; // where libultra's modes start
     // Types 0 and 1 are "no picture"; games also blank by closing the window.
@@ -113,11 +116,13 @@ export class VideoOutput {
       return;
     }
 
-    if (rows >= 230 && vEnd >= (pal ? 567 : 509)) rows = lines;
     // Everything from here on in image pixels.
     const scale = (v: number, add: number): number => Math.round((v * add) / 1024);
     const x0 = scale(left, xAdd);
-    const x1 = Math.min(scale(right, xAdd), this.width);
+    // The first 8 and last 7 dots stay black, except at an end where the game
+    // opened the window further than the screen goes.
+    const visible = left < 0 ? 0 : scale(left + 8, xAdd);
+    const x1 = Math.min(scale(right > 640 ? 640 : right - 7, xAdd), this.width);
     const y0 = scale(top, yAdd);
     const fieldRows = this.height >> (interlaced ? 1 : 0);
     const y1 = Math.min(y0 + scale(rows, yAdd), fieldRows);
@@ -136,7 +141,7 @@ export class VideoOutput {
     const origin = (vi[VI_ORIGIN] & 0xffffff) >> (wide ? 2 : 1);
 
     this.jit?.begin(modes, stride);
-    const fromX = Math.max(x0, 0);
+    const fromX = Math.min(visible, this.width);
     const { pixels } = this;
     const show = (y: number, parity: number): void => {
       const to = (interlaced ? 2 * y + parity : y) * this.width;

@@ -28,3 +28,4 @@ tests/smb1_*
 tests/zelda_*
 tests/alttp-rom.spec.ts
 tests/n64_sm64*
+tests/n64_zelda*

@@ -68,7 +68,10 @@ api.input.get(0)                          // current pad byte
 api.input.setNext(0, B.Right | B.A)       // one-shot: applies to the NEXT frame
 const B = api.input.BUTTON                // A,B,Select,Start,Up,Down,Left,Right bits
 ```
-`setNext` is consumed once; re-assert it every `onFrame` to hold.
+`setNext` is consumed once; re-assert it every `onFrame` to hold. The first
+argument is the player, counted from 0: two of them, or four on the N64. Its
+pad words have the analog stick in the upper half, as signed bytes (x in bits
+16-23, y in 24-31, up is positive, about 84 is full tilt).
 Overrides are applied **before movie recording**, so a bot driving the
 game while you record produces a legitimate .fm2.
 
@@ -103,6 +106,7 @@ measure RAM, load, repeat — the movie stays consistent throughout.
 ### Cheats
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie or "AAAA:VV" / "AAAA?CC:VV"
+api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark, one code or several
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

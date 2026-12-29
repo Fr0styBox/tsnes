@@ -12,6 +12,7 @@
 
 import type { GfxView, MachineHandle } from "../cores/machine";
 import { parseN64Cheat } from "../cores/n64/cheats";
+import { chooseHardware, type Hardware, type HardwareChoice, hardwareFor } from "../cores/n64/library";
 import { RDRAM_SIZE, SPMEM_BASE } from "../cores/n64/memory";
 import { N64Button } from "../cores/n64/n64";
 import { type N64Rom, parseN64Rom } from "../cores/n64/rom";
@@ -55,9 +56,16 @@ export class RemoteN64 implements MachineHandle {
   /** A frame or the whole worker failed. */
   onCrash: (message: string) => void = () => {};
 
+  /** What is on the cartridge and in the controllers. */
+  hardware: Hardware;
+  readonly soldWith: Hardware;
+  /** Which controllers are shaking, a bit each. */
+  rumble = 0;
+
   private readonly rom: N64Rom;
   private readonly pads = [0, 0, 0, 0];
   private count = 0;
+  private fps = 60;
   private battery: Uint8Array | null = null;
   /** RDRAM, then SP memory, in host-order words (cores/n64/memory.ts). */
   private ram = new Uint8Array(0);
@@ -77,6 +85,7 @@ export class RemoteN64 implements MachineHandle {
 
   private constructor(private readonly worker: WorkerLike, rom: Uint8Array, private readonly shared: boolean) {
     this.rom = parseN64Rom(rom);
+    this.hardware = this.soldWith = hardwareFor(this.rom);
     this.cheats = new RemoteCheats((cheats) => this.post({ type: "cheats", cheats }));
     worker.onmessage = (e) => this.receive(e.data);
     worker.onerror = (e) => this.fail(e.message || "the N64's worker failed");
@@ -92,10 +101,11 @@ export class RemoteN64 implements MachineHandle {
     rom: Uint8Array,
     battery: Uint8Array | null,
     shared: boolean,
+    hardware: HardwareChoice = {},
   ): Promise<RemoteN64> {
     try {
       const n64 = new RemoteN64(worker, rom, shared);
-      await n64.powerOn(battery, rom);
+      await n64.powerOn(battery, rom, hardware);
       return n64;
     } catch (e) {
       worker.terminate();
@@ -104,8 +114,13 @@ export class RemoteN64 implements MachineHandle {
   }
 
   /** Off and on again: for movies, which start from power-on. */
-  async powerOn(battery: Uint8Array | null = null, rom: Uint8Array | null = null): Promise<void> {
-    this.adopt(await this.ask<Condition>({ type: "start", id: 0, rom, battery, shared: this.shared }));
+  async powerOn(
+    battery: Uint8Array | null = null,
+    rom: Uint8Array | null = null,
+    hardware: HardwareChoice = {},
+  ): Promise<void> {
+    this.hardware = chooseHardware(this.soldWith, hardware);
+    this.adopt(await this.ask<Condition>({ type: "start", id: 0, rom, battery, shared: this.shared, hardware }));
   }
 
   stop(): void {
@@ -212,6 +227,8 @@ export class RemoteN64 implements MachineHandle {
       const busy = now - Math.max(this.ordered.shift() ?? now, this.lastDone);
       this.lastDone = now;
       this.count = reply.count;
+      this.fps = reply.fps;
+      this.rumble = reply.rumble;
       if (reply.picture) this.pictures.push(reply.picture);
       if (reply.battery) this.battery = reply.battery;
       if (reply.ram) {
@@ -241,6 +258,8 @@ export class RemoteN64 implements MachineHandle {
 
   private adopt(c: Condition): void {
     this.count = c.count;
+    this.fps = c.fps;
+    this.rumble = 0;
     this.ram = c.ram as Uint8Array<ArrayBuffer>;
     this.battery = c.battery;
     this.cheats.cheats = c.cheats; // not refresh(): this came from there
@@ -263,7 +282,7 @@ export class RemoteN64 implements MachineHandle {
   }
 
   nominalFps(): number {
-    return 60;
+    return this.fps;
   }
 
   frameCount(): number {

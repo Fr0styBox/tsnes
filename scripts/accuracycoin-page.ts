@@ -81,7 +81,9 @@ for (const pat of wanted) {
     const running = single
       ? (nes.bus.peek(single.addr) & 3) !== 1 &&
         (nes.bus.peek(single.addr) & 3) !== 2
-      : nes.bus.peek(AUTOMATE_SUITE) !== 0;
+      : nes.bus.peek(AUTOMATE_SUITE) !== 0 ||
+        // "Implied Dummy Reads" borrows zero page, this flag included.
+        suiteTests.some((t) => (nes.bus.peek(t.addr) & 3) === 3);
     sawRunning ||= running;
     if (sawRunning && !running) {
       hung = false;

@@ -36,6 +36,7 @@
  * page's half.
  */
 
+import type { HardwareChoice } from "../cores/n64/library";
 import { N64 } from "../cores/n64/n64";
 import { SPMEM_BASE } from "../cores/n64/memory";
 import type { Cheat } from "../cores/shared/cheats";
@@ -45,8 +46,12 @@ import { describeSpeed, measureSpeed } from "./benchmark";
 /** What the worker is told. Those with an `id` are answered by Done or
  *  Failed with the same id. */
 export type Request =
-  /** Switch on. Without a ROM: again, with the same one. */
-  | { type: "start"; id: number; rom: Uint8Array | null; battery: Uint8Array | null; shared: boolean }
+  /** Switch on. Without a ROM: again, with the same one. `hardware`:
+   *  what should be different from the console the game expects. */
+  | {
+      type: "start"; id: number; rom: Uint8Array | null; battery: Uint8Array | null; shared: boolean;
+      hardware: HardwareChoice;
+    }
   | RunRequest
   | { type: "reset" }
   | { type: "poke"; addr: number; value: number }
@@ -86,8 +91,13 @@ export interface FrameReply {
   ms: number;
   /** Null if not asked for, or if fast mode left it out. */
   picture: Picture | null;
+  /** Left and right in turn. */
   sound: Float32Array<ArrayBuffer> | null;
   ram: Uint8Array<ArrayBuffer> | null;
+  /** Frames per second as they should be. The game decides. */
+  fps: number;
+  /** Which controllers are shaking, a bit each. */
+  rumble: number;
   /** The cartridge's save memory, if the game has written to it. */
   battery: Uint8Array | null;
 }
@@ -95,6 +105,7 @@ export interface FrameReply {
 /** The console as it is after being switched on or loading a state. */
 export interface Condition {
   count: number;
+  fps: number;
   /** RDRAM and SP memory: shared, or a copy. */
   ram: Uint8Array;
   battery: Uint8Array | null;
@@ -133,10 +144,9 @@ export class N64Server {
   private async obey(r: Request): Promise<void> {
     if (r.type === "start") {
       if (r.rom) this.rom = r.rom;
-      const machine = new N64(this.rom!, r.shared);
+      const machine = new N64(this.rom!, r.shared, r.hardware);
       machine.setSampleRate(this.sampleRate);
-      const battery = machine.batteryRam();
-      if (battery && r.battery?.length === battery.length) battery.set(r.battery);
+      if (r.battery) machine.loadBattery(r.battery);
       this.machine = machine;
       return this.answerWithCondition(r.id);
     }
@@ -166,7 +176,7 @@ export class N64Server {
         machine.loadState(r.state);
         return this.answerWithCondition(r.id);
       case "measure": {
-        const copy = new N64(this.rom!, machine.mem.shared);
+        const copy = new N64(this.rom!, machine.mem.shared, machine.hardware);
         copy.loadState(machine.saveState());
         copy.setSampleRate(this.sampleRate);
         copy.skipPictures(r.skip);
@@ -186,12 +196,10 @@ export class N64Server {
     // Sound first: it is what must not be late.
     const n = machine.drainSamples(this.samples);
     let sound: FrameReply["sound"] = null;
-    if (r.sound && this.ring) this.ring.push(this.samples, n);
+    if (r.sound && this.ring) this.ring.push(this.samples, n >> 1);
     else if (r.sound) sound = this.samples.slice(0, n);
 
-    const { bus } = machine;
-    const battery = bus.eepromDirty ? machine.batteryRam()!.slice() : null;
-    bus.eepromDirty = false;
+    const battery = machine.hasSaved() ? (machine.batteryRam()?.slice() ?? null) : null;
     const picture = r.picture && !machine.pictureSkipped ? this.picture(machine) : null;
     const ram = r.ram ? this.ramCopy(machine) : null;
 
@@ -200,7 +208,9 @@ export class N64Server {
     if (sound) transfer.push(sound.buffer);
     if (ram) transfer.push(ram.buffer);
     const ms = performance.now() - start;
-    this.send({ type: "frame", count: machine.frameCount(), ms, picture, sound, ram, battery }, transfer);
+    const { rumble } = machine;
+    const fps = machine.nominalFps();
+    this.send({ type: "frame", count: machine.frameCount(), ms, picture, sound, ram, battery, fps, rumble }, transfer);
   }
 
   private answerWithCondition(id: number): void {
@@ -210,6 +220,7 @@ export class N64Server {
     const ram = mem.shared ? mem.u8.subarray(0, VISIBLE_BYTES) : this.ramCopy(machine);
     const value: Condition = {
       count: machine.frameCount(),
+      fps: machine.nominalFps(),
       ram,
       battery: machine.batteryRam()?.slice() ?? null,
       cheats: machine.cheats.cheats,

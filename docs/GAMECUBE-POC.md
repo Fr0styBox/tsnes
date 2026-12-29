@@ -6,7 +6,7 @@ measuring. Nothing of it is in the app yet.
 
 | Stage | Question | Limit | State |
 |---|---|---|---|
-| 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **waiting for a phone** |
+| 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | |
 | 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | |
 
@@ -30,19 +30,36 @@ Nanoseconds per PowerPC instruction on an Apple M4. The versions took turns
 in one process (node 24, with branch hints switched on), so that other work
 on the machine disturbed all of them alike.
 
-| Program | first version | side exits | now | flagship phone |
-|---|---|---|---|---|
-| wide: 4000 functions, 1.1 MB of code | 2.25 | 1.50 | **1.02** | |
-| medium: 600 functions, 154 KB | 0.84 | 0.73 | **0.54** | |
-| matrix, copy, branches | 0.56, 0.27, 0.52 | | 0.39, 0.13, 0.52 | |
-| small: calls to functions of 2 to 9 instructions | | | 0.19 | |
+| Program | first version | side exits | now |
+|---|---|---|---|
+| wide: 4000 functions, 1.1 MB of code | 2.25 | 1.50 | **1.02** |
+| medium: 600 functions, 154 KB | 0.84 | 0.73 | **0.54** |
+| matrix, copy, branches | 0.56, 0.27, 0.52 | | 0.39, 0.13, 0.52 |
+| small: calls to functions of 2 to 9 instructions | | | 0.19 |
 
-The page's quick test in Chromium 158 agrees: "wide" is at 0.72 after 40 to 50
-seconds, where the first version had 1.52, and the longest pause for
-compiling is 3.2 ms.
+The page itself, which is what decides:
 
-The phone's column is for the page's full test, after 5 minutes. That is
-the one that decides.
+| | Pixel 7a, Chrome 159, full test | M4, Chromium 158, quick test |
+|---|---|---|
+| matrix, copy, branches, small | 0.65, 0.23, 0.36, 0.25 | 0.39, 0.12, 0.53, 0.18 |
+| medium | 0.98 | 0.54 |
+| wide, first 10 s, average | 4.99 | 1.79 |
+| wide, 40-50 s | 1.79 | 0.75 |
+| wide, after 5 minutes | **1.78** | |
+| compiling, in total and longest pause | 1495 ms, 13.4 ms | 731 ms, 4.7 ms |
+
+The Pixel 7a (2023) isn't the recent flagship that was to decide, but slower
+than one, and it stays below the limit. It didn't slow down in 5 minutes
+either. With the 4 million instructions per frame assumed above, 1.78 ns
+make 7 ms per frame, of the 12 there are.
+
+Safari's engine (JavaScriptCore of macOS 27.2, from the command line) runs all
+of it too: about as fast as Chrome's in the small programs and "medium", and
+about 1.4 times slower in "wide". No iPhone has been measured yet.
+
+**Chrome's setting for JavaScript optimization must be on.** With it off, the
+same phone needs 21.75 ns for "wide" and 67 seconds to compile. A game can't be
+played like that, so the app would have to notice and say so.
 
 What made the difference, all explained where it is implemented:
 

@@ -115,13 +115,25 @@ export const PAGES = (CODE_TABLES + CODE_TABLE_SIZE * CODE_TABLE_COUNT) >>> 16;
 
 export class N64Memory {
   readonly memory: WebAssembly.Memory;
+  readonly pages = PAGES;
   readonly u8: Uint8Array;
   readonly u16: Uint16Array;
   readonly u32: Uint32Array;
   readonly i32: Int32Array;
 
-  constructor() {
-    this.memory = new WebAssembly.Memory({ initial: PAGES, maximum: PAGES });
+  /**
+   * `shared`: make it a memory that two threads can have at the same time.
+   * `buffer` is then a SharedArrayBuffer: posting it to another thread gives
+   * that thread the same bytes, not a copy. That is how plugins on the page
+   * read the RAM of a console that runs in a worker (src/web/remote-n64.ts).
+   *
+   * Browsers only pass such memory on if the page is "cross-origin isolated"
+   * (src/web/isolation.ts). They got careful with it after Spectre in 2018:
+   * a thread that does nothing but count up in shared memory is a clock
+   * precise enough to spy on other sites through CPU caches.
+   */
+  constructor(readonly shared = false) {
+    this.memory = new WebAssembly.Memory({ initial: PAGES, maximum: PAGES, shared });
     const b = this.memory.buffer;
     this.u8 = new Uint8Array(b);
     this.u16 = new Uint16Array(b);

@@ -10,6 +10,8 @@
  * postMessage and estimate the buffer level from AudioContext.currentTime.
  */
 
+import { AudioRing } from "./audio-ring";
+
 const RING_SAMPLES = 16384; // ~340 ms @ 48 kHz
 
 export class AudioPlayer {
@@ -17,17 +19,14 @@ export class AudioPlayer {
   private gain: GainNode | null = null;
   private node: AudioWorkletNode | null = null;
 
-  // SAB mode
-  // The ring has one writer (this page) and one reader (the audio thread).
-  // indices[0] is where the reader is, indices[1] where the writer is, and
-  // each side changes only its own. That is what makes it safe without locks,
-  // which an audio thread must never wait for.
-  private indices: Int32Array | null = null;
-  private ring: Float32Array | null = null;
+  /** Null where memory can't be shared with the audio thread. A console in a
+   *  worker writes to it directly (n64-server.ts). */
+  ring: AudioRing | null = null;
 
   // postMessage mode bookkeeping
   private pushedTotal = 0;
   private playStartTime = 0;
+  private reportedGaps = 0;
 
   volume = 0.5;
   muted = false;
@@ -66,17 +65,15 @@ export class AudioPlayer {
       `${import.meta.env.BASE_URL}audio-worklet.js`,
     );
 
-    let sab: SharedArrayBuffer | undefined;
     if (typeof SharedArrayBuffer !== "undefined" && crossOriginIsolated) {
-      sab = new SharedArrayBuffer(8 + RING_SAMPLES * 4);
-      this.indices = new Int32Array(sab, 0, 2);
-      this.ring = new Float32Array(sab, 8);
+      this.ring = AudioRing.withRoomFor(RING_SAMPLES);
     }
 
     this.node = new AudioWorkletNode(this.ctx, "tsnes-audio", {
       outputChannelCount: [1],
-      processorOptions: { sab },
+      processorOptions: { sab: this.ring?.buffer },
     });
+    this.node.port.onmessage = () => this.reportedGaps++;
     this.gain = this.ctx.createGain();
     this.gain.gain.value = this.muted ? 0 : this.volume;
     this.node.connect(this.gain).connect(this.ctx.destination);
@@ -99,46 +96,38 @@ export class AudioPlayer {
   // Queue n samples for playing. What doesn't fit is dropped.
   push(samples: Float32Array, n: number): void {
     if (!this.node || n === 0) return;
-    if (this.ring && this.indices) {
-      const ring = this.ring;
-      const len = ring.length;
-      let w = Atomics.load(this.indices, 1);
-      const r = Atomics.load(this.indices, 0);
-      // Leave one slot free so write==read always means "empty".
-      const free = (r - w - 1 + len) % len;
-      const count = Math.min(n, free);
-      for (let i = 0; i < count; i++) {
-        ring[w] = samples[i];
-        w = (w + 1) % len;
-      }
-      // Publish the new position only after the samples are in place. Atomics
-      // guarantees that the other thread sees them in that order.
-      Atomics.store(this.indices, 1, w);
+    if (this.ring) {
+      this.ring.push(samples, n);
     } else {
       const chunk = samples.slice(0, n);
       this.node.port.postMessage(chunk, [chunk.buffer]);
-      this.pushedTotal += n;
+      // After a gap, count from here: silence didn't use up any samples.
+      this.pushedTotal = Math.max(this.pushedTotal, this.consumed()) + n;
     }
+  }
+
+  /** Times the sound broke off because the next frame wasn't ready. */
+  get gaps(): number {
+    return this.ring ? this.ring.gaps : this.reportedGaps;
+  }
+
+  /** What time says has been played since playStartTime, in samples. */
+  private consumed(): number {
+    return (this.ctx!.currentTime - this.playStartTime) * this.ctx!.sampleRate;
   }
 
   /** Seconds of audio queued ahead of the playhead. */
   bufferedSeconds(): number {
     if (!this.ctx) return 0;
-    if (this.ring && this.indices) {
-      const r = Atomics.load(this.indices, 0);
-      const w = Atomics.load(this.indices, 1);
-      const buffered = (w - r + this.ring.length) % this.ring.length;
-      return buffered / this.ctx.sampleRate;
-    }
-    // Estimate: what we pushed minus what time says has been consumed.
-    const consumed = (this.ctx.currentTime - this.playStartTime) * this.ctx.sampleRate;
-    return Math.max(0, (this.pushedTotal - consumed) / this.ctx.sampleRate);
+    if (this.ring) return this.ring.waiting / this.ctx.sampleRate;
+    // Estimate: what we pushed minus what has been consumed.
+    return Math.max(0, (this.pushedTotal - this.consumed()) / this.ctx.sampleRate);
   }
 
   /** Drop queued audio (pause, fast-forward transitions). */
   flush(): void {
-    if (this.ring && this.indices) {
-      Atomics.store(this.indices, 0, Atomics.load(this.indices, 1));
+    if (this.ring) {
+      this.ring.flush();
     } else if (this.node && this.ctx) {
       this.node.port.postMessage("reset");
       this.pushedTotal = 0;

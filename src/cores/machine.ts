@@ -32,7 +32,12 @@ export interface GfxView {
   readonly cgram: Uint16Array;
 }
 
-export interface Machine {
+/**
+ * What the page and plugins can do with a console, whichever thread it runs
+ * on. Consoles on the page are Machines (below); the N64 usually runs in a
+ * worker, and src/web/remote-n64.ts stands in for it with just this much.
+ */
+export interface MachineHandle {
   readonly system: SystemId;
 
   /** Output dimensions. Constant for NES/SNES, but systems whose video
@@ -57,8 +62,6 @@ export interface Machine {
 
   /** Frames since power-on. */
   frameCount(): number;
-  /** Run exactly one video frame (the TAS/determinism atom). */
-  runFrame(): void;
   /** Soft reset (console button). */
   reset(): void;
 
@@ -78,11 +81,10 @@ export interface Machine {
    *  doesn't expose it (NES). The arrays are live — read, never write. */
   gfxView(): GfxView | null;
 
-  saveState(): Uint8Array;
-  loadState(data: Uint8Array): void;
-
-  setSampleRate(hz: number): void;
-  drainSamples(out: Float32Array): number;
+  /** From another thread the state takes a moment to arrive. Give it back to
+   *  loadState as it is: no need to wait for it first. */
+  saveState(): Uint8Array | Promise<Uint8Array>;
+  loadState(data: Uint8Array | Promise<Uint8Array>): void | Promise<void>;
 
   /** Persistent cartridge RAM (null when the cart has none). */
   batteryRam(): Uint8Array | null;
@@ -90,4 +92,20 @@ export interface Machine {
   parseCheatInput(input: string, label?: string): Cheat;
   /** Short status-bar text ("mapper 4", "LoROM + SRAM"...). */
   statusText(): string;
+}
+
+/** The console itself. */
+export interface Machine extends MachineHandle {
+  /** Run exactly one video frame (the TAS/determinism atom). */
+  runFrame(): void;
+
+  saveState(): Uint8Array;
+  loadState(data: Uint8Array): void;
+
+  setSampleRate(hz: number): void;
+  drainSamples(out: Float32Array): number;
+
+  /** Fast mode, for consoles that have one: how many pictures in a row may
+   *  be left out to save time. 0, the default, is exact. */
+  skipPictures?(max: number): void;
 }

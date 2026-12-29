@@ -15,7 +15,7 @@
  * unpacked.
  */
 
-import { HIDDEN_BASE, type N64Memory, PAGES, RDRAM_SIZE, VI_ROWS } from "../memory";
+import { HIDDEN_BASE, type N64Memory, RDRAM_SIZE, VI_ROWS } from "../memory";
 import type { RowModes } from "../vi";
 import {
   add, Code, ge, type Int, loadVec, lt, shl, sub, vand, vany, vbinary, vec, type Vec, vor, vpick, vshift, vshuffle16,
@@ -80,7 +80,7 @@ export class ViJit {
     const key = +modes.wide | (+modes.antialias << 1) | (+modes.ditherFilter << 2) | (+modes.divot << 3) | (+modes.gamma << 4);
     let code = this.compiled.get(key);
     if (!code) {
-      const module = buildModule([], { unpack: unpack(modes.wide), filter: filter(modes) }, PAGES);
+      const module = buildModule([], { unpack: unpack(modes.wide), filter: filter(modes) }, this.mem);
       const instance = new WebAssembly.Instance(new WebAssembly.Module(module), { env: { memory: this.mem.memory } });
       this.compiled.set(key, (code = instance.exports as unknown as { unpack: Unpack; filter: Filter }));
     }

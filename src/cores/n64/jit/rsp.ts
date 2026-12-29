@@ -36,7 +36,6 @@
 
 import {
   IMEM_BASE,
-  PAGES,
   RSP_ACC_HI,
   RSP_ACC_LO,
   RSP_ACC_MD,
@@ -168,7 +167,7 @@ export function simdSupported(): boolean {
   try {
     const f = new Func([], []);
     f.v128([0, 0, 0, 0, 0, 0, 0, 0]).op(Op.drop);
-    return WebAssembly.validate(buildModule([], { f }, 1));
+    return WebAssembly.validate(buildModule([], { f }, { pages: 1, shared: false }));
   } catch {
     return false;
   }
@@ -187,7 +186,7 @@ export class RspJit {
   /** For tests and tuning. */
   readonly stats = { compiled: 0, interpreted: 0, executed: 0 };
 
-  constructor(private readonly rsp: Rsp, mem: N64Memory) {
+  constructor(private readonly rsp: Rsp, private readonly mem: N64Memory) {
     const b = mem.memory.buffer;
     this.fl = new Int32Array(b, RSP_FLAGS, 16);
     this.imem = new Uint32Array(b, IMEM_BASE, 1024);
@@ -272,7 +271,7 @@ export class RspJit {
    * if there was one, is garbage collected.
    */
   private compile(p: Program): void {
-    const instance = new WebAssembly.Instance(new WebAssembly.Module(compileRsp(p)), this.imports);
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(compileRsp(p, this.mem)), this.imports);
     p.run = instance.exports.run as Run;
     p.heat = 0;
     p.stale = false;
@@ -322,8 +321,8 @@ const same = (v: number): number[] => new Array<number>(8).fill(v);
  * A module of two functions. rcp() isn't exported in any special way:
  * everything is, and nobody calls it from outside.
  */
-function compileRsp(p: Program): Uint8Array<ArrayBuffer> {
-  return buildModule(IMPORTS, { rcp: emitReciprocal(), run: new Compiler(p).build() }, PAGES);
+function compileRsp(p: Program, mem: N64Memory): Uint8Array<ArrayBuffer> {
+  return buildModule(IMPORTS, { rcp: emitReciprocal(), run: new Compiler(p).build() }, mem);
 }
 
 /** rcp(input, isSqrt) → the 32-bit VRCP/VRSQ result; mirrors Rsp.vrcp. */

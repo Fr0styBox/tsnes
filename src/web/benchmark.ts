@@ -15,7 +15,8 @@ export interface SpeedReport {
   slowest: number;
   /** N64 only: milliseconds per frame by processor. */
   parts: { cpu: number; rsp: number; rdp: number; video: number } | null;
-  /** N64 only: compiling microcode and drawing modes, warm-up included. Total and longest. */
+  /** N64 only: times WebAssembly was compiled, for any of the three
+   *  processors and warm-up included. Total and longest, in ms. */
   compile: { count: number; total: number; longest: number } | null;
 }
 
@@ -52,6 +53,16 @@ export async function measureSpeed(
     time((machine as unknown as { video: { scan: () => void } }).video, "scan", (ms) => (video += ms));
     for (const { jit } of [machine.bus.rsp, machine.bus.rdp]) {
       if (jit) time(jit as unknown as { compile: () => void }, "compile", (ms) => compiles.push(ms));
+    }
+    // The CPU's compiler takes several pieces of code at once, and sometimes
+    // finds that there is nothing to do after all.
+    const { jit } = machine.cpu;
+    if (jit) {
+      let modules = jit.stats.modules;
+      time(jit as unknown as { compileQueue: () => void }, "compileQueue", (ms) => {
+        if (jit.stats.modules > modules) compiles.push(ms);
+        modules = jit.stats.modules;
+      });
     }
   }
 

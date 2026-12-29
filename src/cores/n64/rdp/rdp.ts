@@ -18,6 +18,7 @@ import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { RdpJit } from "../jit/rdp";
 import { Renderer } from "./render";
 import * as S from "./setup";
+import { VI_ORIGIN, VI_STATUS, VI_WIDTH } from "../vi";
 import { writeTables } from "./tables";
 import { loadBlock, loadTile, loadTlut, setTileSize } from "./tmem";
 
@@ -88,6 +89,21 @@ export class Rdp {
   /** Compiled drawing (jit/rdp.ts); null leaves everything to the
    *  reference renderer, which it has to match bit for bit. */
   jit: RdpJit | null = null;
+
+  /**
+   * Fast mode: how many pictures in a row may be left undrawn. 0 draws
+   * everything, which is the only exact setting: the picture is part of RAM,
+   * and a game could look at it. See beginPicture().
+   */
+  maySkip = 0;
+  private skipping = false;
+  private skipped = 0;
+  /** The next thing drawn starts a new list of commands. */
+  private listStart = true;
+  private lists = 0;
+  private shownOrigin = -1;
+  /** Color images that are missing what should have been drawn there. */
+  private readonly undrawn = new Set<number>();
 
   constructor(private readonly bus: N64Bus) {
     this.i32 = bus.mem.i32;
@@ -173,6 +189,7 @@ export class Rdp {
       // The last command of a frame: tells the CPU, by interrupt, that the
       // RDP is done with the image and it can be shown.
       case 0x29: // full sync
+        this.listStart = true;
         this.bus.raise(MI_DP);
         return;
       case 0x2a: // chroma key, green and blue
@@ -337,7 +354,49 @@ export class Rdp {
   }
 
   private draw(): void {
+    if (this.listStart) this.beginPicture();
+    if (this.skipping) {
+      this.undrawn.add(this.colorAddr);
+      return;
+    }
+    if (this.undrawn.size) this.undrawn.delete(this.colorAddr);
     if (!this.jit?.draw()) this.renderer.draw();
+  }
+
+  /**
+   * Fast mode decides here whether to draw what comes next. Only the pixels
+   * are left out: textures still get loaded and the interrupt still comes,
+   * so the game carries on as if the picture had been drawn.
+   *
+   * It must be all of a picture or nothing, but a game may send one in
+   * several lists. Games draw into one image while the VI shows another, so
+   * as long as the VI hasn't moved on, this is still the same picture. (Some
+   * draw into the image being shown. For those, start over now and then.)
+   */
+  private beginPicture(): void {
+    this.listStart = false;
+    if (this.maySkip === 0) {
+      this.skipping = false;
+      this.skipped = 0;
+      return;
+    }
+    const origin = this.bus.vi[VI_ORIGIN];
+    if (origin === this.shownOrigin && ++this.lists < 8) return;
+    this.shownOrigin = origin;
+    this.lists = 0;
+    this.skipping = this.skipped < this.maySkip;
+    this.skipped = this.skipping ? this.skipped + 1 : 0;
+  }
+
+  /** True if the image the VI is showing was left undrawn. */
+  shownIsUndrawn(): boolean {
+    if (this.undrawn.size === 0) return false;
+    const { vi } = this.bus;
+    const origin = vi[VI_ORIGIN] & 0xffffff;
+    // The VI usually starts a line or two into the image.
+    const lines = 4 * (vi[VI_WIDTH] & 0xfff) * ((vi[VI_STATUS] & 3) === 3 ? 4 : 2);
+    for (const image of this.undrawn) if (origin >= image && origin < image + lines) return true;
+    return false;
   }
 
   /**
@@ -493,6 +552,9 @@ export class Rdp {
 
   loadState(r: StateReader): void {
     const { mem } = this.bus;
+    this.undrawn.clear();
+    this.skipping = false;
+    this.listStart = true;
     this.start = r.u32();
     this.current = r.u32();
     this.end = r.u32();

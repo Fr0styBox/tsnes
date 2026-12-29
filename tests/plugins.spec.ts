@@ -12,6 +12,7 @@ import {
   createPluginApi,
   InputOverrides,
   type PluginHostBridge,
+  type StateHandle,
 } from "../src/web/plugins/api";
 import { haveRom, loadNes } from "./helpers";
 
@@ -117,7 +118,8 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
     // And the machine state actually rewound: re-running produces the
     // same snapshot bytes.
     const again = api.state.save();
-    expect(Buffer.from(again.data).equals(Buffer.from(handle.data))).toBe(true);
+    const bytes = (h: StateHandle): Buffer => Buffer.from(h.data as Uint8Array);
+    expect(bytes(again).equals(bytes(handle))).toBe(true);
   });
 
   it("storage degrades gracefully without localStorage", () => {

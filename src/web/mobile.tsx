@@ -363,6 +363,24 @@ export function MobileUI(props: {
               ))}
             </div>
 
+            {host.input.system === "n64" && (
+              <div class="phone-row">
+                <span class="phone-label">When too slow</span>
+                <button
+                  class={`phone-btn ${host.fastMode ? "" : "btn-active"}`}
+                  onClick={() => host.setFastMode(false)}
+                >
+                  Draw everything
+                </button>
+                <button
+                  class={`phone-btn ${host.fastMode ? "btn-active" : ""}`}
+                  onClick={() => host.setFastMode(true)}
+                >
+                  Skip pictures
+                </button>
+              </div>
+            )}
+
             <div class="phone-row">
               <label class="flex items-center gap-2">
                 <span class="phone-label">Volume</span>
@@ -394,7 +412,7 @@ export function MobileUI(props: {
               </button>
               <span class="text-ink-dim self-center">
                 {controller ? "Controller connected" : "No controller"} · {host.fps} fps
-                · {host.frameMs.toFixed(1)} ms/frame
+                · {host.frameMs.toFixed(1)} ms/frame · {host.soundGaps} sound gaps
               </span>
             </div>
             <div class="phone-row">

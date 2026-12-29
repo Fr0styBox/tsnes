@@ -474,7 +474,7 @@ export interface ImportedFunc {
 export function buildModule(
   imports: readonly ImportedFunc[],
   funcs: Readonly<Record<string, Func>>,
-  pages: number,
+  memory: { readonly pages: number; readonly shared: boolean },
   table = false,
 ): Uint8Array<ArrayBuffer> {
   const out: Uint8Array[] = [];
@@ -505,7 +505,10 @@ export function buildModule(
     f.u(imports.length + (table ? 2 : 1));
     name(f, "env");
     name(f, "memory");
-    f.op(0x02, 0x01).u(pages).u(pages); // memory, with a maximum
+    // 0x02: a memory. Then flags: 1 = has a maximum size, 2 = shared between
+    // threads. They have to agree with the memory that is passed in later.
+    // The loads and stores are the same for both kinds.
+    f.op(0x02, memory.shared ? 0x03 : 0x01).u(memory.pages).u(memory.pages);
     if (table) {
       name(f, "env");
       name(f, "table");

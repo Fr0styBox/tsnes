@@ -91,6 +91,7 @@ export function App() {
     plugins.onChange = () => setTick((t) => t + 1);
     host.onPluginFrame = () => plugins.dispatchFrame();
     host.onPluginRomLoad = () => plugins.dispatchRomLoad();
+    host.pluginsActive = () => plugins.anyActive;
     pluginsRef.current = plugins;
     void plugins.restore().then(() => {
       if (plugins.plugins.length > 0) setShowPlugins(true);
@@ -216,7 +217,7 @@ export function App() {
         <button
           class="btn"
           disabled={!host?.machine}
-          onClick={() => host?.exportState()}
+          onClick={() => void host?.exportState()}
           title="Download the current state as a file"
         >
           Export
@@ -330,7 +331,7 @@ export function App() {
             e.currentTarget.value = "";
             if (f) {
               try {
-                hostRef.current?.importState(
+                await hostRef.current?.importState(
                   new Uint8Array(await f.arrayBuffer()),
                 );
                 setError("");
@@ -422,6 +423,19 @@ export function App() {
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
+            {host.input.system === "n64" && (
+              <label
+                class="flex items-center gap-2"
+                title="When the N64 can't keep up, and in fast-forward, leave out pictures. Movies are always exact."
+              >
+                <input
+                  type="checkbox"
+                  checked={host.fastMode}
+                  onChange={(e) => host.setFastMode(e.currentTarget.checked)}
+                />
+                fast mode
+              </label>
+            )}
             <button
               class="btn text-sm"
               disabled={!host.machine}

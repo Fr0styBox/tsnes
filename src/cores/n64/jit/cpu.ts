@@ -50,7 +50,6 @@ import {
   CPU_STORE_MAP,
   CPU_VALUE,
   type N64Memory,
-  PAGES,
   RDRAM_SIZE,
 } from "../memory";
 import { BAIL_SLOT, compileRegion, IDLE, IMPORTS, type Region } from "./cpu-code";
@@ -229,7 +228,7 @@ export class CpuJit {
     // header, for connecting its imports and for memory pages with permission
     // to execute.
     const funcs = Object.fromEntries(batch.map((r, i) => [`f${i}`, r.func]));
-    const module = new WebAssembly.Module(buildModule(IMPORTS, funcs, PAGES));
+    const module = new WebAssembly.Module(buildModule(IMPORTS, funcs, this.mem));
     const { exports } = new WebAssembly.Instance(module, { env: this.imports });
     this.stats.modules++;
     batch.forEach((r, i) => this.install(r, exports[`f${i}`] as () => number, roots[i]));
@@ -366,7 +365,7 @@ export class CpuJit {
     f.get(found).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(0).set(PC);
     f.i32(0).mem(Mem.i32_load, CPU_LEFT).i32(0).op(Op.i32_gt_s).brIf(next);
     f.end().end().get(PC);
-    const module = new WebAssembly.Module(buildModule([], { run: f }, PAGES, true));
+    const module = new WebAssembly.Module(buildModule([], { run: f }, this.mem, true));
     const { exports } = new WebAssembly.Instance(module, { env: this.imports });
     return exports.run as (pc: number) => number;
   }

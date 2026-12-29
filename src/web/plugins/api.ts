@@ -31,7 +31,7 @@
 
 import type { Cheat } from "../../cores/shared/cheats";
 import type { MovieMode, MovieSession } from "../../cores/shared/movie";
-import type { Machine } from "../../cores/machine";
+import type { MachineHandle } from "../../cores/machine";
 
 /** What a plugin module's default export must look like. */
 export interface TsnesPlugin {
@@ -48,7 +48,7 @@ export interface TsnesPlugin {
  * fake it around a bare Nes.
  */
 export interface PluginHostBridge {
-  getMachine(): Machine | null;
+  getMachine(): MachineHandle | null;
   romName(): string;
   romHash(): string;
   isPaused(): boolean;
@@ -94,7 +94,8 @@ export class InputOverrides {
 /** Opaque savestate handle — carries the movie position so loads stay
  *  movie-consistent (loading during recording = re-record). */
 export interface StateHandle {
-  data: Uint8Array;
+  /** On the N64, which runs on another thread, a promise for it. */
+  data: Uint8Array | Promise<Uint8Array>;
   movieFrame: number;
 }
 
@@ -312,7 +313,9 @@ export function createPluginApi(
       load(handle) {
         const m = machine();
         if (!m) throw new Error("no ROM loaded");
-        m.loadState(handle.data);
+        // The N64 does this before its next frame, not right now.
+        const done = m.loadState(handle.data);
+        done?.catch((e) => console.error(`plugin "${pluginName}": state.load:`, e));
         const session = bridge.movieSession();
         if (session.mode !== "idle") session.rewindTo(handle.movieFrame);
       },

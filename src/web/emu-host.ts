@@ -16,10 +16,20 @@
  * Before audio is unlocked (autoplay policy: it needs a user gesture)
  * — or during fast-forward, where we deliberately outrun the speaker —
  * a plain time accumulator paces us instead.
+ *
+ * == Two kinds of console ==
+ *
+ * The NES and SNES run right here, inside the display tick. The N64 runs in
+ * a worker (n64-server.ts says why and how), so for it the loop only ORDERS
+ * frames, and they come back when they are done. The pacing is the same;
+ * frames on order count as audio that is already there. Two may be on order
+ * at a time, so that the worker can go straight on to the next one after a
+ * slow frame. With plugins it is one: they expect the console to stand still
+ * while they look at it, and their input to be in the very next frame.
  */
 
-import { createMachine } from "../cores/factory";
-import type { Machine } from "../cores/machine";
+import { createMachine, romSystem } from "../cores/factory";
+import type { Machine, MachineHandle } from "../cores/machine";
 import {
   exportFm2,
   exportTsm,
@@ -33,7 +43,9 @@ import {
 import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
 import { DEFAULT_BINDINGS, Input, type AllBindings } from "./input";
+import type { FrameReply } from "./n64-server";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
+import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 import { type FilterId, isFilterId } from "./filters";
@@ -66,7 +78,10 @@ const MAX_FRAMES_PER_TICK = 5;
 export type HostState = "empty" | "running" | "paused";
 
 export class EmuHost {
-  machine: Machine | null = null;
+  /** The console, if it runs on this thread... */
+  private local: Machine | null = null;
+  /** ...or if it doesn't. At most one of the two is there. */
+  private remote: RemoteN64 | null = null;
   romName = "";
   romHash = "";
   state: HostState = "empty";
@@ -85,12 +100,17 @@ export class EmuHost {
   readonly pluginOverrides = new InputOverrides();
   onPluginFrame: () => void = () => {};
   onPluginRomLoad: () => void = () => {};
+  pluginsActive: () => boolean = () => false;
+
+  /** Leave out pictures when the N64 can't keep up, or in fast-forward. Not
+   *  exact, so it is off unless chosen, and never applies to movies. */
+  fastMode = false;
 
   private romBytes: Uint8Array | null = null;
   private pendingMovieCmd = MovieCommand.None;
   /** Savestate bookmarks taken during a TAS session (in-memory: they
    *  carry a movie frame index and die with the session). */
-  private tasSlots = new Map<number, { state: Uint8Array; frame: number }>();
+  private tasSlots = new Map<number, { state: Uint8Array | Promise<Uint8Array>; frame: number }>();
 
   readonly audio = new AudioPlayer();
   readonly video: Video;
@@ -98,6 +118,8 @@ export class EmuHost {
   // Without audio to pace us: milliseconds of emulation still owed.
   private timeDebt = 0;
   private lastTime = 0;
+  /** When the display last ticked. */
+  private lastTick = 0;
   private frameCounter = 0;
   private fpsWindowStart = 0;
   fps = 0;
@@ -108,6 +130,15 @@ export class EmuHost {
   private workMs = 0;
   /** Seconds the slowest recent frame took (see AUDIO_LOW). */
   private frameAllowance = 0;
+  /** Frames that are due but not ordered from the worker yet. */
+  private due = 0;
+  /** Frames ordered since the last one whose picture will be shown. */
+  private unshown = 0;
+  /** Frames still on order when the game was paused: not to be heard. */
+  private stragglers = 0;
+  /** Times the sound broke off since the game was last resumed. */
+  soundGaps = 0;
+  private gapsBefore = -1;
   /** Result of the last measureSpeed(), or its progress. */
   speedReport = "";
   private measuring = false;
@@ -144,6 +175,7 @@ export class EmuHost {
       muted?: boolean;
       overscan?: boolean;
       filter?: string;
+      fastMode?: boolean;
     }>("prefs");
     if (!s) return;
     if (s.bindings) {
@@ -166,6 +198,7 @@ export class EmuHost {
     if (s.muted !== undefined) this.audio.setMuted(s.muted);
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
     if (isFilterId(s.filter)) this.applyFilter(s.filter);
+    this.fastMode = s.fastMode ?? false;
     this.onChange();
   }
 
@@ -177,7 +210,14 @@ export class EmuHost {
       muted: this.audio.muted,
       overscan: this.video.overscan,
       filter: this.video.filter,
+      fastMode: this.fastMode,
     });
+  }
+
+  setFastMode(on: boolean): void {
+    this.fastMode = on;
+    this.persistSettings();
+    this.onChange();
   }
 
   setFilter(filter: FilterId): void {
@@ -195,31 +235,77 @@ export class EmuHost {
     }
   }
 
+  get machine(): MachineHandle | null {
+    return this.remote ?? this.local;
+  }
+
+  /** Build a console around a ROM, on another thread if it is an N64.
+   *  Throws if the ROM is no good. */
+  private async build(
+    bytes: Uint8Array,
+    name: string,
+    battery: Uint8Array | null,
+  ): Promise<Machine | RemoteN64> {
+    // "?threads=off" is for comparing the two, and for finding bugs.
+    const threads = new URLSearchParams(location.search).get("threads") !== "off";
+    if (threads && romSystem(bytes, name) === "n64") {
+      try {
+        // Vite recognizes this exact form and bundles the worker's code.
+        const worker = new Worker(new URL("./n64-worker.ts", import.meta.url), { type: "module" });
+        return await RemoteN64.start(worker, bytes, battery, crossOriginIsolated);
+      } catch (e) {
+        if (!(e instanceof WorkerFailure)) throw e;
+        console.warn("the N64 has to run on the page:", e.message);
+      }
+    }
+    const machine = createMachine(bytes, name);
+    // Battery-backed games expect their save RAM present from boot.
+    const ram = machine.batteryRam();
+    if (ram && battery?.length === ram.length) ram.set(battery);
+    return machine;
+  }
+
+  /** Make `machine` the one that is running. */
+  private install(machine: Machine | RemoteN64): void {
+    this.remote?.stop();
+    this.remote = this.local = null;
+    if (machine instanceof RemoteN64) {
+      this.remote = machine;
+      machine.onFrame = (frame) => this.frameDone(frame);
+      machine.onCrash = (message) => this.crashed(message);
+    } else {
+      this.local = machine;
+    }
+    this.connectAudio();
+  }
+
+  private connectAudio(): void {
+    if (!this.audio.ready) return;
+    this.remote?.setAudio(this.audio.ring, this.audio.sampleRate);
+    this.local?.setSampleRate(this.audio.sampleRate);
+  }
+
   /**
    * Start a game: build a console around the ROM, restore its battery save,
    * and connect picture, sound and input to it.
    */
   async loadRom(bytes: Uint8Array, name: string): Promise<void> {
-    const machine = createMachine(bytes, name);
+    // ROM loading is always a user gesture → safe moment to unlock audio.
+    // First of all, because browsers soon forget that there was a gesture.
+    void this.audio.init().then(() => this.connectAudio());
     // Saves are keyed by content hash, so renamed files keep their data.
     const hash = await sha256Hex(bytes);
-
+    const machine = await this.build(bytes, name, (await Storage.loadBattery(hash)) ?? null);
     const battery = machine.batteryRam();
-    if (battery) {
-      // Battery-backed games expect their save RAM present from boot.
-      const saved = await Storage.loadBattery(hash);
-      if (saved && saved.length === battery.length) battery.set(saved);
-    }
 
-    this.machine = machine;
+    this.install(machine);
     this.input.setSystem(machine.system);
     this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
     this.romBytes = bytes;
     this.romName = name;
     this.romHash = hash;
     this.state = "running";
-    this.timeDebt = 0;
-    this.lastTime = 0;
+    this.restartPacing();
     this.frameAllowance = 0;
     this.notice = "";
     this.movieSession.stop();
@@ -237,11 +323,6 @@ export class EmuHost {
         }, 5000)
       : null;
 
-    // ROM loading is always a user gesture → safe moment to unlock audio.
-    void this.audio.init().then(() => {
-      this.machine?.setSampleRate(this.audio.sampleRate);
-    });
-    if (this.audio.ready) machine.setSampleRate(this.audio.sampleRate);
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
     if (this.rememberSession) void Storage.saveSetting("lastRom", { name, bytes });
     this.onPluginRomLoad();
@@ -288,7 +369,8 @@ export class EmuHost {
 
   private async snapshotSession(): Promise<void> {
     if (!this.rememberSession || !this.machine || this.movieSession.mode !== "idle") return;
-    await Storage.saveState(this.romHash, 0, this.machine.saveState());
+    const { romHash } = this;
+    await Storage.saveState(romHash, 0, await this.machine.saveState());
   }
 
   /** Name of the ROM that continueSession() would load. */
@@ -303,7 +385,7 @@ export class EmuHost {
     await this.loadRom(rom.bytes, rom.name);
     if (!state) return;
     try {
-      this.machine!.loadState(state);
+      await this.machine!.loadState(state);
     } catch {
       // Saved by an older version of the emulator: start from power-on.
       await this.loadRom(rom.bytes, rom.name);
@@ -323,7 +405,8 @@ export class EmuHost {
       this.setNotice(`bookmark ${slot} @ frame ${this.movieSession.frameIndex}`);
       return;
     }
-    await Storage.saveState(this.romHash, slot, this.machine.saveState());
+    const { romHash } = this;
+    await Storage.saveState(romHash, slot, await this.machine.saveState());
     this.setNotice(`state ${slot} saved`);
   }
 
@@ -335,10 +418,13 @@ export class EmuHost {
         this.setNotice(`bookmark ${slot} is empty`);
         return;
       }
-      this.machine.loadState(entry.state);
+      // Anything ordered from now on comes after the load, so the movie can
+      // go back right away.
+      const loaded = this.machine.loadState(entry.state);
       // Recording: this truncates the future = a re-record.
       this.movieSession.rewindTo(entry.frame);
-      this.audio.flush();
+      this.restartPacing();
+      await loaded;
       this.present();
       this.setNotice(
         this.movieSession.mode === "recording"
@@ -352,16 +438,20 @@ export class EmuHost {
       this.setNotice(`state ${slot} is empty`);
       return;
     }
-    this.machine.loadState(data);
-    this.audio.flush();
-    this.present();
+    await this.enterState(data);
     this.setNotice(`state ${slot} loaded`);
   }
 
+  private async enterState(data: Uint8Array): Promise<void> {
+    await this.machine!.loadState(data);
+    this.restartPacing();
+    this.present();
+  }
+
   /** Download the current state as a file (cross-browser archival). */
-  exportState(): void {
+  async exportState(): Promise<void> {
     if (!this.machine) return;
-    const blob = new Blob([this.machine.saveState() as BlobPart], {
+    const blob = new Blob([(await this.machine.saveState()) as BlobPart], {
       type: "application/octet-stream",
     });
     const a = document.createElement("a");
@@ -371,11 +461,9 @@ export class EmuHost {
     URL.revokeObjectURL(a.href);
   }
 
-  importState(bytes: Uint8Array): void {
+  async importState(bytes: Uint8Array): Promise<void> {
     if (!this.machine) return;
-    this.machine.loadState(bytes);
-    this.audio.flush();
-    this.present();
+    await this.enterState(bytes);
     this.setNotice("state imported");
   }
 
@@ -393,16 +481,29 @@ export class EmuHost {
   togglePause(): void {
     if (!this.machine) return;
     this.state = this.state === "paused" ? "running" : "paused";
-    this.timeDebt = 0;
-    this.lastTime = 0;
-    this.audio.flush();
+    this.restartPacing();
+    if (this.state === "running") {
+      this.gapsBefore = -1;
+      this.soundGaps = 0;
+    }
     this.onChange();
   }
 
   setSpeed(s: number): void {
     this.speed = s;
-    this.audio.flush();
+    this.restartPacing();
     this.onChange();
+  }
+
+  /** The game stops, starts or jumps: forget what was due and what was
+   *  going to be heard. */
+  private restartPacing(): void {
+    this.timeDebt = 0;
+    this.lastTime = 0;
+    this.due = 0;
+    this.unshown = 0;
+    this.stragglers = this.state === "paused" ? (this.remote?.inFlight ?? 0) : 0;
+    this.audio.flush();
   }
 
   reset(): void {
@@ -424,11 +525,20 @@ export class EmuHost {
     this.speedReport = "measuring…";
     this.onChange();
     try {
-      const copy = createMachine(this.romBytes, this.romName);
-      copy.loadState(this.machine.saveState());
-      if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
-      const report = await measureSpeed(copy, 300, () => new Promise((done) => setTimeout(done)));
-      this.speedReport = describeSpeed(report, copy.nominalFps());
+      // Fast mode only leaves out pictures when it has to. To show what that
+      // is worth, measure as if it had to all the time.
+      const skip = this.fastMode ? 1 : 0;
+      if (this.remote) {
+        this.speedReport = await this.remote.measureSpeed(skip);
+      } else {
+        const copy = createMachine(this.romBytes, this.romName);
+        copy.loadState(this.local!.saveState());
+        if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
+        copy.skipPictures?.(skip);
+        const report = await measureSpeed(copy, 300, () => new Promise((done) => setTimeout(done)));
+        this.speedReport = describeSpeed(report, copy.nominalFps());
+      }
+      if (skip && this.machine.system === "n64") this.speedReport += " · fast mode, every other picture left out";
     } catch (e) {
       this.speedReport = `could not measure: ${e instanceof Error ? e.message : String(e)}`;
     }
@@ -441,19 +551,23 @@ export class EmuHost {
   frameAdvance(): void {
     if (!this.machine) return;
     this.state = "paused";
-    this.runOneFrame(true);
-    this.present();
+    this.due = 0;
+    if (this.remote) {
+      this.orderFrame(true); // frameDone() shows it
+    } else {
+      this.runOneFrame(true);
+      this.present();
+    }
     this.onChange();
   }
 
   /**
-   * One emulated frame: collect the input, record or replay it, run the
-   * console, pass its sound on, let plugins look. Everything that affects the
-   * game happens in this fixed order, so a movie replays exactly.
+   * Everything that decides what the next frame will do: collect the input,
+   * record or replay it, press the buttons. Runs exactly once per frame and
+   * just before it, so a movie replays exactly.
    */
-  private runOneFrame(pushAudio: boolean): void {
+  private prepareFrame(): void {
     const machine = this.machine!;
-    const start = performance.now();
     // Plugin overrides land BEFORE recording: a bot's inputs are real
     // movie inputs (and during playback the movie still wins below).
     let p1 = this.pluginOverrides.consume(0, this.input.poll(0));
@@ -478,15 +592,93 @@ export class EmuHost {
 
     machine.setButtons(0, p1);
     machine.setButtons(1, p2);
+  }
+
+  /**
+   * One emulated frame on this thread: input, run the console, pass its sound
+   * on, let plugins look.
+   */
+  private runOneFrame(pushAudio: boolean): void {
+    const machine = this.local!;
+    const start = performance.now();
+    this.prepareFrame();
+    machine.skipPictures?.(this.picturesToSkip());
     machine.runFrame();
     this.frameCounter++;
     const n = machine.drainSamples(this.drainBuf);
     if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n);
     this.onPluginFrame();
+    this.allowFor(performance.now() - start);
+  }
+
+  /** Keep enough audio waiting to survive another frame as slow as this. */
+  private allowFor(ms: number): void {
     this.frameAllowance = Math.min(
-      Math.max((performance.now() - start) / 1000, this.frameAllowance * ALLOWANCE_DECAY),
+      Math.max(ms / 1000, this.frameAllowance * ALLOWANCE_DECAY),
       MAX_FRAME_ALLOWANCE,
     );
+  }
+
+  /** How many pictures in a row the N64 may leave out right now. */
+  private picturesToSkip(): number {
+    if (!this.fastMode || this.movieSession.mode !== "idle") return 0;
+    // At 3x, two of three pictures would never be seen anyway.
+    if (this.speed > 1) return Math.ceil(this.speed) - 1;
+    const behind = this.audio.running ? this.audio.bufferedSeconds() < AUDIO_LOW : this.due > 1;
+    return behind ? 2 : 0;
+  }
+
+  // ---- a console in a worker -------------------------------------------------------
+
+  /** Order frames that are due, as many as the worker may have at a time. */
+  private orderDueFrames(): void {
+    const limit = this.pluginsActive() ? 1 : 1 + Math.ceil(this.speed);
+    while (this.due > 0 && this.remote!.inFlight < limit) {
+      this.due--;
+      // In fast-forward, look at and listen to one frame in so many.
+      const show = ++this.unshown >= this.speed;
+      if (show) this.unshown = 0;
+      this.orderFrame(show);
+    }
+  }
+
+  private orderFrame(show: boolean): void {
+    this.prepareFrame();
+    this.remote!.order({
+      sound: show && this.audio.running,
+      picture: show,
+      skip: this.picturesToSkip(),
+      watched: this.pluginsActive(),
+    });
+  }
+
+  /** The worker has finished a frame. Until something new is ordered, the
+   *  console stands still. */
+  private frameDone(frame: FrameReply & { busy: number }): void {
+    this.frameCounter++;
+    this.workMs += frame.ms;
+    this.allowFor(frame.busy);
+    if (frame.sound) this.audio.push(frame.sound, frame.sound.length);
+    if (this.stragglers > 0) {
+      this.stragglers--;
+      this.audio.flush();
+    }
+    this.onPluginFrame();
+    if (this.state !== "running") {
+      this.present();
+      return;
+    }
+    // Don't wait for the next display tick if the sound can't. (Unless there
+    // are no ticks: the browser stops them while the page is hidden.)
+    const ticking = performance.now() - this.lastTick < 100;
+    if (ticking && this.due === 0 && this.audioPaced && this.audioLevel() < AUDIO_LOW + this.frameAllowance) this.due = 1;
+    this.orderDueFrames();
+  }
+
+  private crashed(message: string): void {
+    console.error("the N64 stopped:", message);
+    if (this.state === "running") this.togglePause();
+    this.setNotice(`the N64 stopped: ${message}`);
   }
 
   // ---- TAS ---------------------------------------------------------------------
@@ -495,8 +687,7 @@ export class EmuHost {
    *  no battery restore — replays must not depend on prior saves). */
   startRecording(): void {
     if (!this.romBytes) return;
-    this.machine = createMachine(this.romBytes, this.romName);
-    if (this.audio.ready) this.machine.setSampleRate(this.audio.sampleRate);
+    this.powerCycle();
     this.tasSlots.clear();
     this.movieSession.startRecording({
       romFilename: this.romName,
@@ -506,14 +697,24 @@ export class EmuHost {
     this.setNotice("recording from power-on");
   }
 
+  /** A fresh console with the same game, and empty save memory. */
+  private powerCycle(): void {
+    this.restartPacing();
+    if (this.remote) {
+      void this.remote.powerOn().catch((e) => this.crashed(String(e)));
+    } else {
+      this.local = createMachine(this.romBytes!, this.romName);
+      this.connectAudio();
+    }
+  }
+
   /**
    * Replay from power-on: a fresh console, given the same input frame by
    * frame, does the same thing again.
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
-    this.machine = createMachine(this.romBytes, this.romName);
-    if (this.audio.ready) this.machine.setSampleRate(this.audio.sampleRate);
+    this.powerCycle();
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";
@@ -546,8 +747,13 @@ export class EmuHost {
     else this.playMovie(importFm2(text));
   }
 
-  /** Show the finished picture. */
+  /** Show the newest picture there is, now. */
   private present(): void {
+    this.remote?.latestPicture();
+    this.show();
+  }
+
+  private show(): void {
     if (!this.machine) return;
     // Some machines change output size at runtime (N64 VI mode switch);
     // configure() is a no-op when the dimensions already match.
@@ -555,12 +761,45 @@ export class EmuHost {
     this.video.present(this.machine.framebuffer);
   }
 
+  /** Is sound setting the pace? */
+  private get audioPaced(): boolean {
+    return this.audio.running && this.speed === 1;
+  }
+
+  /** Seconds of sound that are waiting or on their way. */
+  private audioLevel(): number {
+    const coming = this.remote ? this.remote.inFlight + this.due : 0;
+    return this.audio.bufferedSeconds() + coming / this.machine!.nominalFps();
+  }
+
+  /** How many frames to emulate in this display tick. */
+  private framesForTick(timeMs: number): number {
+    if (this.audioPaced) {
+      // Audio-paced with hysteresis: 1 frame per tick inside the band,
+      // 2 when the buffer runs low (incl. initial fill), 0 when over-
+      // full (e.g. a 120 Hz display ticking twice per NES frame).
+      const level = this.audioLevel();
+      const low = AUDIO_LOW + this.frameAllowance;
+      return level < low ? 2 : level > low + AUDIO_BAND ? 0 : 1;
+    }
+    // Time-paced fallback (no audio yet, or fast-forward).
+    if (this.lastTime === 0) this.lastTime = timeMs;
+    this.timeDebt += (timeMs - this.lastTime) * this.speed;
+    this.lastTime = timeMs;
+    const msPerFrame = 1000 / this.machine!.nominalFps();
+    this.timeDebt = Math.min(this.timeDebt, msPerFrame * MAX_FRAMES_PER_TICK * this.speed);
+    const frames = Math.floor(this.timeDebt / msPerFrame);
+    this.timeDebt -= frames * msPerFrame;
+    return frames;
+  }
+
   /**
    * Called by the browser before each screen refresh. Decides how many frames
-   * to emulate, runs them, and shows the last one.
+   * to emulate, runs or orders them, and shows the last one there is.
    */
   private loop(timeMs: number): void {
     this.rafId = requestAnimationFrame(this.loop);
+    this.lastTick = performance.now();
     // Gamepads are polled, not evented — refresh once per display tick.
     this.input.pollGamepads();
     if (!this.machine || this.state !== "running") {
@@ -571,37 +810,20 @@ export class EmuHost {
       return;
     }
 
-    const workStart = performance.now();
-    let ran = 0;
-    if (this.audio.running && this.speed === 1) {
-      // Audio-paced with hysteresis: 1 frame per tick inside the band,
-      // 2 when the buffer runs low (incl. initial fill), 0 when over-
-      // full (e.g. a 120 Hz display ticking twice per NES frame).
-      const buffered = this.audio.bufferedSeconds();
-      const low = AUDIO_LOW + this.frameAllowance;
-      const frames = buffered < low ? 2 : buffered > low + AUDIO_BAND ? 0 : 1;
-      for (let i = 0; i < frames; i++) {
-        this.runOneFrame(true);
-        ran++;
-      }
-    } else {
-      // Time-paced fallback (no audio yet, or fast-forward).
-      if (this.lastTime === 0) this.lastTime = timeMs;
-      this.timeDebt += (timeMs - this.lastTime) * this.speed;
-      this.lastTime = timeMs;
-      const msPerFrame = 1000 / this.machine.nominalFps();
-      const cap = msPerFrame * MAX_FRAMES_PER_TICK * this.speed;
-      if (this.timeDebt > cap) this.timeDebt = cap;
-      while (this.timeDebt >= msPerFrame) {
-        this.timeDebt -= msPerFrame;
+    const frames = this.framesForTick(timeMs);
+    if (this.remote) {
+      if (this.remote.nextPicture()) this.show();
+      this.due = Math.min(this.due + frames, MAX_FRAMES_PER_TICK * Math.ceil(this.speed));
+      this.orderDueFrames();
+    } else if (frames > 0) {
+      for (let i = 1; i <= frames; i++) {
         // In fast-forward only the final frame's audio gets pushed —
         // pitch stays right, the surplus is simply skipped.
-        this.runOneFrame(this.timeDebt < msPerFrame);
-        ran++;
+        this.runOneFrame(this.speed === 1 || i === frames);
       }
+      this.workMs += performance.now() - this.lastTick;
+      this.show();
     }
-    this.workMs += performance.now() - workStart;
-    if (ran > 0) this.present();
 
     // FPS meter (emulated frames per wall second).
     if (timeMs - this.fpsWindowStart >= 1000) {
@@ -612,6 +834,11 @@ export class EmuHost {
       this.frameCounter = 0;
       this.workMs = 0;
       this.fpsWindowStart = timeMs;
+      // Filling the buffer at the start may stutter, and fast-forward does
+      // anyway: count from after that.
+      if (!this.audioPaced) this.gapsBefore = -1;
+      else if (this.gapsBefore < 0) this.gapsBefore = this.audio.gaps;
+      else this.soundGaps = this.audio.gaps - this.gapsBefore;
       this.onChange();
     }
   }

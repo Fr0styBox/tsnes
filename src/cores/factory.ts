@@ -3,14 +3,15 @@
  * it loaded beyond the Machine interface.
  */
 
-import type { Machine } from "./machine";
+import type { Machine, SystemId } from "./machine";
 import { N64 } from "./n64/n64";
 import { sniffN64 } from "./n64/rom";
 import { parseInes } from "./nes/cart/ines";
 import { Nes } from "./nes/nes";
 import { Snes } from "./snes/snes";
 
-export function createMachine(bytes: Uint8Array, fileName: string): Machine {
+/** Which console a ROM is for, or null if it doesn't look like one. */
+export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null {
   // iNES magic: "NES<EOF>".
   if (
     bytes.length >= 16 &&
@@ -19,20 +20,30 @@ export function createMachine(bytes: Uint8Array, fileName: string): Machine {
     bytes[2] === 0x53 &&
     bytes[3] === 0x1a
   ) {
-    return new Nes(parseInes(bytes));
+    return "nes";
   }
 
   // N64 dumps carry a real magic (the PI config word) in any of three
   // byte orders — sniff bytes first, extension only as a tiebreaker.
   if (sniffN64(bytes) !== null || /\.(z64|n64|v64)$/i.test(fileName)) {
-    return new N64(bytes);
+    return "n64";
   }
 
   if (/\.(sfc|smc)$/i.test(fileName)) {
-    return new Snes(bytes);
+    return "snes";
   }
+  return null;
+}
 
-  throw new Error(
-    "unrecognized ROM format (expected .nes, .sfc/.smc, or .z64/.n64/.v64)",
-  );
+export function createMachine(bytes: Uint8Array, fileName: string): Machine {
+  switch (romSystem(bytes, fileName)) {
+    case "nes":
+      return new Nes(parseInes(bytes));
+    case "snes":
+      return new Snes(bytes);
+    case "n64":
+      return new N64(bytes);
+    default:
+      throw new Error("unrecognized ROM format (expected .nes, .sfc/.smc, or .z64/.n64/.v64)");
+  }
 }

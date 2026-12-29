@@ -9,7 +9,7 @@
  * to compile than to draw.
  */
 
-import { HIDDEN_BASE, type N64Memory, PAGES, RDRAM_MASK } from "../memory";
+import { HIDDEN_BASE, type N64Memory, RDRAM_MASK } from "../memory";
 import * as S from "../rdp/setup";
 import { Span } from "../rdp/span";
 import * as C from "./rdp-code";
@@ -223,7 +223,7 @@ export class RdpJit {
     // call anything. On the phone we measured, 16 of them took 31 ms to
     // compile.
     const draw: Func = modes.cycleType === S.COPY ? C.compileCopy(modes, tiles) : C.compilePixels(modes, tiles);
-    const instance = new WebAssembly.Instance(new WebAssembly.Module(buildModule([], { draw }, PAGES)), this.imports);
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(buildModule([], { draw }, this.mem)), this.imports);
     v.draw = instance.exports.draw as () => void;
     this.stats.compiled++;
   }

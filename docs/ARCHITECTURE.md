@@ -120,6 +120,11 @@ flip), MMC3 (fine banking + the A12 scanline counter).
 - [audio.ts](../src/web/audio.ts) + `public/audio-worklet.js`: a
   lock-free SharedArrayBuffer ring into the audio thread (postMessage
   fallback when the page isn't cross-origin isolated).
+- [n64-server.ts](../src/web/n64-server.ts) and
+  [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
+  and its stand-in on the page. The page orders frames and the worker
+  delivers them; each order carries its input, so movies stay exact. NES and
+  SNES need so little time that they run on the page.
 - [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
   already ImageData's memory layout — presenting is one copy.
 - [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,

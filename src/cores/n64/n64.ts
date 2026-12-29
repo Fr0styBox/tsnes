@@ -1,9 +1,20 @@
 /**
- * The N64 console: VR4300 + (eventually) the RCP. Milestone N1: the
- * CPU runs real code against RDRAM with the PIF boot HLE'd, and the VI
- * scans whatever framebuffer the game points it at — enough to run
- * krom's CPU/CP0/CP1 test ROMs end-to-end. RCP interrupts, DMA and the
- * RSP/RDP arrive in N2-N4 (docs/N64-PLAN.md).
+ * The N64 console. Two chips do nearly everything:
+ *
+ *   VR4300   the CPU, a 64-bit MIPS at 93.75 MHz (cpu/, jit/cpu.ts). Runs
+ *            the game's logic.
+ *   RCP      everything else, at 62.5 MHz. In it are the RSP, a vector
+ *            processor that turns 3D models into triangles and mixes sound
+ *            (rsp.ts), the RDP, which draws the triangles (rdp/), and the
+ *            interfaces to the outside: VI for the screen, AI for sound, PI
+ *            for the cartridge, SI for the controllers (bus.ts, vi.ts).
+ *
+ * All of them share one RDRAM: a frame is the CPU writing a list of things to
+ * draw, the RSP turning it into RDP commands, the RDP filling in pixels, and
+ * the VI showing them, each reading what the one before left in memory.
+ *
+ * This file puts them together, does what the boot code would (hleBoot), and
+ * runs them frame by frame.
  *
  * Same contracts as the other cores: deterministic, fully serializable,
  * peek never perturbs. The frame atom is one VI frame (fixed PCLK
@@ -86,7 +97,7 @@ export class N64 implements Machine {
 
   readonly rom: N64Rom;
   /** RDRAM and all processor state, shared with compiled code. */
-  readonly mem = new N64Memory();
+  readonly mem: N64Memory;
   readonly bus: N64Bus;
   readonly cpu: VR4300;
   /** Four controller ports (the host drives 0/1 today). */
@@ -98,8 +109,14 @@ export class N64 implements Machine {
   private sampleRate = 48000;
   private resamplePos = 0;
 
-  constructor(romBytes: Uint8Array) {
+  /** The last frame showed an image that fast mode hadn't drawn, so
+   *  `framebuffer` still has the picture from before. */
+  pictureSkipped = false;
+
+  /** `shared`: let other threads see the memory (memory.ts). */
+  constructor(romBytes: Uint8Array, shared = false) {
     this.rom = parseN64Rom(romBytes);
+    this.mem = new N64Memory(shared);
     this.bus = new N64Bus(this.mem, this.rom.data);
     this.cpu = new VR4300(this.bus, this.mem);
     // RCP interrupts funnel through MI onto the CPU's IP2 line; the
@@ -183,6 +200,15 @@ export class N64 implements Machine {
     c.jit?.revalidate();
   }
 
+  /**
+   * Fast mode: allow leaving out up to this many pictures in a row, 0 for
+   * none. The game runs at the same speed and sounds the same, but moves
+   * less smoothly. Not exact, so never use it for a movie.
+   */
+  skipPictures(max: number): void {
+    this.bus.rdp.maySkip = max;
+  }
+
   frameCount(): number {
     return this.frame;
   }
@@ -217,7 +243,8 @@ export class N64 implements Machine {
   /** Present the frame that just ended. Doing it in one go ignores
    *  registers changed while the beam moves, which games rarely do. */
   private scanout(): void {
-    this.video.scan(this.bus.vi, (this.frame - 1) & 1);
+    this.pictureSkipped = this.bus.rdp.shownIsUndrawn();
+    if (!this.pictureSkipped) this.video.scan(this.bus.vi, (this.frame - 1) & 1);
   }
 
   /** Soft reset: on hardware the NMI restarts IPL; HLE reboots. RDRAM

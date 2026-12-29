@@ -140,6 +140,43 @@ at a different time. For that there is `WebAssembly.Table`: an array of
 functions, which code can call by number. New ones are put in as they are
 made, and removed when the game overwrites the code they came from.
 
+## Memory that two threads share
+
+The N64 runs in a Web Worker, a thread of its own, so that a slow frame
+doesn't freeze the page and a busy page doesn't make the sound stutter
+([n64-server.ts](../src/web/n64-server.ts) tells the whole story). Threads in
+a browser normally share nothing: they send each other copies. Plugins on the
+page want to read the game's RAM after every frame, though, and that is 8 MB.
+
+Wasm memory can be made shareable, with one flag:
+
+```ts
+new WebAssembly.Memory({ initial: pages, maximum: pages, shared: true });
+```
+
+Its `buffer` is then a `SharedArrayBuffer`. Posted to another thread, it
+arrives as the same bytes, not a copy. Modules have to declare that they
+expect such a memory (a flag byte of 3 instead of 1 in the import), but their
+loads and stores are the same instructions, and run just as fast.
+
+What sharing doesn't give is order. If one thread writes two values, another
+may see the second one first, unless both use atomic operations. There are
+two ways to live with that, and both are used here:
+
+- **Take turns.** The page only reads RAM while the worker has nothing to do:
+  between the message "frame done" and the next order. Messages count as
+  synchronization, so everything written before one was sent is visible to
+  whoever receives it.
+- **Atomics.** The sound buffer is written and read at the same time, by two
+  threads that never wait for each other. [audio-ring.ts](../src/web/audio-ring.ts)
+  shows how little that takes: each side owns one position and publishes it
+  with `Atomics.store` after the samples are in place.
+
+Browsers only allow shared memory on pages that are "cross-origin isolated",
+which takes two HTTP headers. GitHub Pages can't send them, so a service
+worker adds them ([isolation.ts](../src/web/isolation.ts)). Where that fails,
+everything is sent as messages instead.
+
 ## What it costs
 
 Compiling takes time, during which nothing else happens. Browsers have more

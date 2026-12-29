@@ -71,6 +71,10 @@ export class PluginManager {
     return this.plugins.filter((p) => p.enabled).length;
   }
 
+  get anyActive(): boolean {
+    return this.plugins.some((p) => p.enabled);
+  }
+
   /** Restore persisted plugins (called once at startup). */
   async restore(): Promise<void> {
     for (const rec of await Storage.loadPlugins()) {

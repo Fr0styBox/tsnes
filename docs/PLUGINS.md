@@ -56,6 +56,12 @@ Writes are confined to work RAM and cartridge save RAM (NES: $0000-
 $1FFF and $6000-$7FFF; SNES: WRAM and SRAM; N64: RDRAM) — registers and
 ROM are deliberately untouchable from here; use cheats for patches.
 
+**On the N64**, which runs on a thread of its own, the console stands still
+while your `onFrame` runs, and reads are as immediate as anywhere. Changes
+(`mem.write`, `cheats`, `emu.reset`, `state.load`) are made just before the
+next frame. So after `state.load(h)`, look at RAM in the next `onFrame`, not
+right away. Hardware registers read as 0.
+
 ### Input — drive the game
 ```js
 api.input.get(0)                          // current pad byte

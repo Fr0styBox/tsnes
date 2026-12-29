@@ -110,6 +110,10 @@ function toggleFullscreen(): void {
   else void goFullscreen();
 }
 
+/**
+ * The whole phone screen. App creates the long-lived objects and passes them
+ * in; the state in here only concerns what is visible.
+ */
 export function MobileUI(props: {
   canvasRef: RefObject<HTMLCanvasElement>;
   columnRef: RefObject<HTMLDivElement>;
@@ -121,6 +125,9 @@ export function MobileUI(props: {
   onPlugin: (name: string) => Promise<void>;
 }) {
   const { host, plugins } = props;
+  // Is the menu open, should closing it resume the game, has Reset been
+  // tapped once, which save slot, is the side panel on, and the last game
+  // played.
   const [menu, setMenu] = useState(false);
   const [resumeOnClose, setResumeOnClose] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
@@ -167,6 +174,7 @@ export function MobileUI(props: {
     localStorage.setItem(PANEL_KEY, on ? "on" : "off");
     setPanel(on);
   };
+  // There is only room for one plugin at a time.
   const choosePlugin = async (name: string | null) => {
     if (!plugins) return;
     if (name) {
@@ -178,6 +186,8 @@ export function MobileUI(props: {
     setPanelOn(name !== null);
   };
 
+  // The menu pauses the game, and closing it resumes, unless it was already
+  // paused before.
   const openMenu = () => {
     const running = host?.state === "running";
     if (running) host!.togglePause();
@@ -225,6 +235,7 @@ export function MobileUI(props: {
           <div class="phone-notice">{host.notice || `${host.speed}x speed`}</div>
         )}
 
+        {/* ---- start screen: continue, or open a game ---- */}
         {!playing && (
           <div class="phone-sheet phone-start">
             <div class="text-accent text-2xl font-bold">tsnes</div>
@@ -258,6 +269,7 @@ export function MobileUI(props: {
           </div>
         )}
 
+        {/* ---- the menu, one row per topic ---- */}
         {playing && menu && (
           <div class="phone-sheet">
             <div class="phone-row">

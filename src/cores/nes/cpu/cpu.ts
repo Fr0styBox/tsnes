@@ -56,6 +56,9 @@ const IRQ_VECTOR = 0xfffe;
 
 export class Cpu implements Serializable {
   // ---- architectural registers ----
+  // Accumulator and two index registers, 8 bits each: all the CPU has. Page
+  // zero (addresses $00-$FF) has short, fast instructions and serves as extra
+  // registers.
   a = 0;
   x = 0;
   y = 0;
@@ -212,6 +215,7 @@ export class Cpu implements Serializable {
   // Flag plumbing
   // ==========================================================================
 
+  /** Set Z and N from a result; nearly every instruction does this. */
   private setZN(v: number): number {
     this.fZ = v === 0 ? 1 : 0;
     this.fN = (v >> 7) & 1;
@@ -254,6 +258,7 @@ export class Cpu implements Serializable {
     return addr;
   }
 
+  // Zero page: a one-byte address.
   private zp(): number {
     return this.fetch();
   }
@@ -266,6 +271,7 @@ export class Cpu implements Serializable {
     return (base + reg) & 0xff;
   }
 
+  // Absolute: a two-byte address, low byte first.
   private abs(): number {
     const lo = this.fetch();
     return (this.fetch() << 8) | lo;
@@ -339,11 +345,15 @@ export class Cpu implements Serializable {
     this.adc(v ^ 0xff); // A - M - !C  ==  A + ~M + C
   }
 
+  // A subtraction that only sets flags. Carry set means reg >= v.
   private compare(reg: number, v: number): void {
     this.fC = reg >= v ? 1 : 0;
     this.setZN((reg - v) & 0xff);
   }
 
+  // Z: do A and memory have a bit in common? V and N are simply bits 6 and 7
+  // of memory, so status registers like $2002 can be tested without
+  // disturbing A.
   private bit(v: number): void {
     this.fZ = (this.a & v) === 0 ? 1 : 0;
     this.fV = (v >> 6) & 1;
@@ -468,6 +478,10 @@ export class Cpu implements Serializable {
     this.compare(this.a, this.read(addr));
   }
 
+  /**
+   * Read-modify-write: read, write the old value back, write the new one.
+   * Hardware registers see both writes.
+   */
   private aslM(addr: number): void {
     const v = this.read(addr);
     this.write(addr, v);
@@ -500,6 +514,10 @@ export class Cpu implements Serializable {
   }
 
   // Unofficial RMW+ALU combos (write-class addressing).
+  // The 6502 decodes opcodes with a grid of logic gates. Opcodes that nobody
+  // assigned still activate some gates, often those of two instructions at
+  // once: SLO is ASL followed by ORA. A few games and many test ROMs rely on
+  // them.
   private sloM(addr: number): void {
     const v = this.read(addr);
     this.write(addr, v);

@@ -22,6 +22,9 @@ import { W65816 } from "./cpu/cpu65816";
 
 /** SNES pad bit layout (matches the $4218 auto-read word). */
 export const SnesButton = {
+  // The order is the hardware's: a pad is a shift register that sends B first
+  // and R last, followed by four zero bits that identify it as a standard
+  // controller. Read as one word, the first bit is the top one.
   B: 0x8000,
   Y: 0x4000,
   Select: 0x2000,
@@ -52,8 +55,11 @@ export class Snes implements Machine {
   private sampleRate = 48000;
   /** 32 kHz → host-rate linear resampler position. */
   private resamplePos = 0;
+  // Master clock up to which the APU has been run.
   private apuLastMaster = 0;
 
+  // Build the console by wiring its chips together. They know each other only
+  // through these callbacks, so each can be tested alone.
   constructor(romBytes: Uint8Array) {
     this.cart = parseSnesRom(romBytes);
     this.bus = new SBus(this.cart);
@@ -80,9 +86,14 @@ export class Snes implements Machine {
     this.framebuffer.fill(0xff000000);
 
     this.ppu = new SPpu(this.framebuffer);
+    // The PPU can report where the beam is ($2137). Four master clocks make
+    // one dot.
     this.ppu.getCounters = () => ({ h: this.bus.hPos >> 2, v: this.bus.vLine });
     this.bus.ppuRead = (addr) => this.ppu.read(addr);
     this.bus.ppuWrite = (addr, v) => this.ppu.write(addr, v);
+    // The PPU draws a whole line at a time, at the line's start. Lines 1-224
+    // are visible; line 0 is drawn blank on hardware, and from VBLANK_LINE on
+    // the beam returns to the top.
     this.bus.onScanline = (line) => {
       sync();
       if (line === 0) this.ppu.frameStart();
@@ -102,6 +113,11 @@ export class Snes implements Machine {
     return 60.0988;
   }
 
+  /**
+   * Run until the V counter wraps. Interrupts are checked between
+   * instructions, as on the real chip. A frame may overshoot by the last
+   * instruction; the surplus simply counts towards the next.
+   */
   runFrame(): void {
     const frame = this.bus.frame;
     while (this.bus.frame === frame) {
@@ -115,6 +131,10 @@ export class Snes implements Machine {
     this.cpu.reset();
   }
 
+  /**
+   * Buttons take effect when the game next reads the pads, normally once a
+   * frame during v-blank.
+   */
   setButtons(player: number, buttons: number): void {
     this.bus.pads[player & 1] = buttons & 0xffff;
   }
@@ -139,6 +159,10 @@ export class Snes implements Machine {
     return { vram: this.ppu.vram, cgram: this.ppu.cgram };
   }
 
+  /**
+   * Write for cheats and plugins: straight into memory, without costing any
+   * emulated time.
+   */
   pokeRam(addr: number, value: number): void {
     addr &= 0xffffff;
     const bank = addr >> 16;
@@ -163,17 +187,22 @@ export class Snes implements Machine {
     const src = this.apu.dsp.out;
     const frames = this.apu.dsp.outWrite >> 1;
     if (frames === 0) return 0;
+    // How far to move through the 32 kHz input for each output sample: 0.667
+    // at 48 kHz.
     const step = 32000 / this.sampleRate;
     let n = 0;
     let pos = this.resamplePos;
     while (pos < frames - 1 && n < out.length) {
       const i = Math.floor(pos);
       const f = pos - i;
+      // Linear interpolation: a weighted average of the two nearest inputs.
       const mono0 = (src[i * 2] + src[i * 2 + 1]) * 0.5;
       const mono1 = (src[i * 2 + 2] + src[i * 2 + 3]) * 0.5;
       out[n++] = mono0 + (mono1 - mono0) * f;
       pos += step;
     }
+    // What we overshot by carries over, so the pitch stays exact however the
+    // samples are divided into calls.
     this.resamplePos = pos - (frames - 1);
     // Keep the last frame for interpolation continuity.
     src[0] = src[(frames - 1) * 2];
@@ -182,6 +211,10 @@ export class Snes implements Machine {
     return n;
   }
 
+  /**
+   * Save RAM that a battery on the cartridge keeps alive; the frontend stores
+   * it between sessions.
+   */
   batteryRam(): Uint8Array | null {
     return this.cart.hasBattery ? this.cart.sram : null;
   }
@@ -194,6 +227,10 @@ export class Snes implements Machine {
     return `${this.cart.mapping}${this.cart.sramSize ? " + sram" : ""}${this.cart.fastRom ? " fast" : ""}`;
   }
 
+  /**
+   * The complete machine, chip by chip. loadState() must read the same fields
+   * in the same order.
+   */
   saveState(): Uint8Array {
     const w = new StateWriter();
     writeEnvelope(w);
@@ -216,6 +253,7 @@ export class Snes implements Machine {
     this.apuLastMaster = r.f64();
     this.cheats.loadState(r);
     r.expectEnd();
+    // Audio waiting to be played belongs to the timeline we just left.
     this.resamplePos = 0;
     this.apu.dsp.outWrite = 0;
   }

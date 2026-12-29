@@ -57,6 +57,9 @@ export class Mmc3 extends Mapper {
     this.apply();
   }
 
+  // Eight registers in four pairs. The chip only looks at address bits 14, 13
+  // and 0, so every even or odd address within an 8 KiB range reaches the
+  // same one.
   protected writeRegister(addr: number, value: number): void {
     const odd = (addr & 1) !== 0;
     switch (addr & 0xe000) {
@@ -102,6 +105,9 @@ export class Mmc3 extends Mapper {
     super.cpuWrite(addr, value);
   }
 
+  // Turn the bank registers into the actual memory map. Negative numbers
+  // count from the end of the ROM: the last bank always stays in place
+  // because it holds the reset and interrupt vectors.
   private apply(): void {
     const chrInvert = (this.bankSelect & 0x80) !== 0 ? 4 : 0;
     // R0/R1 are 2 KiB banks (low bit ignored); R2-R5 are 1 KiB.
@@ -142,6 +148,7 @@ export class Mmc3 extends Mapper {
     if (fire && this.irqEnabled) this.irqLine = true;
   }
 
+  // The IRQ line stays active until the game writes to $E000.
   override irqAsserted(): boolean {
     return this.irqLine;
   }

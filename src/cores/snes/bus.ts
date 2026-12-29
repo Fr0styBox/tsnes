@@ -22,12 +22,14 @@
  * trigger and NMI compare against — so "the raster" and "CPU time" are
  * the same clock here, exactly like the real board.
  *
- * == This milestone ==
+ * == What lives here ==
  *
- * PPU ($2100-$213F) and APU ($2140-$217F) are stubbed to open bus until
- * S3/S4; everything around them — DMA/HDMA engines, H/V IRQ timers,
- * NMI + $4210 semantics, auto-joypad, multiplier/divider, WRAM ports,
- * LoROM/HiROM mapping, MDR open bus — is real and unit-tested.
+ * The 5A22 is a 65816 plus a good deal of support circuitry, and that
+ * circuitry is this file: the DMA/HDMA engines, H/V IRQ timers, NMI and
+ * $4210, automatic joypad reading, the multiplier/divider, the WRAM port,
+ * LoROM/HiROM mapping and open bus. The PPU ($2100-$213F) and the APU's
+ * mailboxes ($2140-$217F) are separate modules; the Snes class connects
+ * them through the callbacks below.
  */
 
 import type { SnesCart } from "./cart";
@@ -71,12 +73,14 @@ export class SBus implements Bus65816 {
   private fastRom = false;
 
   // Multiplier / divider ($4202-$4206 → $4214-$4217).
+  // A small arithmetic unit, because the CPU can't multiply or divide.
   private mulA = 0xff;
   private dividend = 0xffff;
   private rdMpy = 0;
   private rdDiv = 0;
 
   // WRAM port address ($2181-83).
+  // 17 bits: an address within the 128 KiB.
   private wramAddr = 0;
 
   // Manual joypad serial ($4016/$4017) + auto-joypad results.
@@ -90,6 +94,10 @@ export class SBus implements Bus65816 {
   private dmaRegs = new Uint8Array(0x80);
   private hdmaEnable = 0;
   // HDMA per-channel runtime state.
+  // Where each channel is in its table, how many lines the current entry
+  // still covers (bit 7: transfer on all of them), whether this line
+  // transfers, whether the table has ended, and the data pointer in indirect
+  // mode.
   private hdmaTableAddr = new Int32Array(8);
   private hdmaLineCounter = new Uint8Array(8);
   private hdmaDoTransfer = new Uint8Array(8);
@@ -97,6 +105,7 @@ export class SBus implements Bus65816 {
   private hdmaIndirectAddr = new Int32Array(8);
 
   // Per-line one-shot latches.
+  // Which of this line's events have happened already.
   private refreshDone = false;
   private hdmaDone = false;
   private irqHDone = false;
@@ -104,12 +113,12 @@ export class SBus implements Bus65816 {
   /** Game Genie / patch intercept (wired by Snes; null = zero cost). */
   cheats: import("../shared/cheats").CheatEngine | null = null;
 
-  /** PPU/APU register windows — wired in S3/S4; stubs read open bus. */
+  /** PPU/APU register windows, connected by Snes; -1 means open bus. */
   ppuRead: (addr: number) => number = () => -1;
   ppuWrite: (addr: number, v: number) => void = () => {};
   apuRead: (addr: number) => number = () => -1;
   apuWrite: (addr: number, v: number) => void = () => {};
-  /** Called at the start of every scanline / vblank (PPU hooks, S4). */
+  /** Called at the start of every scanline (the PPU draws, the APU syncs). */
   onScanline: (line: number) => void = () => {};
 
   /** hPos before which tick() has nothing to do but count. 0 means
@@ -142,6 +151,7 @@ export class SBus implements Bus65816 {
     if (this.hPos >= this.nextEvent) this.runEvents();
   }
 
+  /** Handle whatever has become due, then work out when to look again. */
   private runEvents(): void {
     // Per-line positional events (order matters: refresh < hdma < eol).
     if (!this.refreshDone && this.hPos >= REFRESH_AT) {
@@ -459,6 +469,7 @@ export class SBus implements Bus65816 {
   // CPU registers ($4200-$437F)
   // ==========================================================================
 
+  /** Registers of the 5A22 itself. */
   private cpuRegRead(off: number): number {
     switch (off) {
       case 0x4210: {
@@ -565,6 +576,12 @@ export class SBus implements Bus65816 {
     return this.dmaRegs[(ch << 4) | reg];
   }
 
+  /**
+   * DMA copies between two address buses. The A-bus is the CPU's normal
+   * 24-bit one; the B-bus is a second 8-bit one that only reaches
+   * $2100-$21FF, where the PPU and APU ports are. A byte travels directly
+   * from one to the other, never through the CPU.
+   */
   private bRead(b: number): number {
     const off = 0x2100 | b;
     if (off >= 0x2140 && off < 0x2180) return this.apuRead(0x2140 | (off & 3)) & 0xff;
@@ -596,6 +613,8 @@ export class SBus implements Bus65816 {
   /** $420B: run the enabled channels to completion, lowest first. The
    *  CPU is frozen throughout (we just burn master clocks). */
   private runGpDma(mask: number): void {
+    // 8 master clocks a byte, about 2.7 MB per second. A CPU loop takes
+    // several times longer.
     this.tick(8); // engine startup overhead
     for (let ch = 0; ch < 8; ch++) {
       if ((mask & (1 << ch)) === 0) continue;
@@ -610,6 +629,10 @@ export class SBus implements Bus65816 {
       let count = this.dmaParam(ch, 5) | (this.dmaParam(ch, 6) << 8);
       if (count === 0) count = 0x10000;
 
+      // Control byte: bit 7 direction, bits 4-3 how the A address moves (up,
+      // fixed, down), bits 2-0 the pattern. Pattern [0, 1] writes alternately
+      // to two registers, as VRAM's 16-bit port needs. A fixed source fills
+      // memory with one value.
       const pattern = SBus.DMA_PATTERNS[param & 7];
       const toA = (param & 0x80) !== 0;
       const step = (param & 0x08) !== 0 ? 0 : (param & 0x10) !== 0 ? -1 : 1;
@@ -650,7 +673,20 @@ export class SBus implements Bus65816 {
     }
   }
 
-  /** One scanline's HDMA work (during h-blank of visible lines). */
+  /**
+   * One scanline's HDMA work (during h-blank of visible lines).
+   *
+   * HDMA changes registers between lines without the CPU: another scroll,
+   * color or matrix for each line, for gradients, waves and Mode 7
+   * perspective. A table in memory drives each channel. Every entry begins
+   * with a count byte:
+   *
+   *   $00        the end, until the next frame
+   *   $01-$80    write the data once, then wait that many lines
+   *   $81-$FF    write new data on each of the next (count - $80) lines
+   *
+   * Indirect mode stores a pointer to the data instead of the data itself.
+   */
   private runHdmaLine(): void {
     for (let ch = 0; ch < 8; ch++) {
       if ((this.hdmaEnable & (1 << ch)) === 0 || this.hdmaTerminated[ch]) {
@@ -707,6 +743,7 @@ export class SBus implements Bus65816 {
         }
       }
 
+      // Bit 7 survives the count, so it still says whether to transfer again.
       this.hdmaLineCounter[ch]--;
       this.hdmaDoTransfer[ch] = (this.hdmaLineCounter[ch] & 0x80) !== 0 ? 1 : 0;
       if ((this.hdmaLineCounter[ch] & 0x7f) === 0) {

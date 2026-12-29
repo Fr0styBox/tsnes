@@ -44,6 +44,10 @@ const LABELS: Record<string, string> = {
   "C-Up": "C▲", "C-Down": "C▼", "C-Left": "C◀", "C-Right": "C▶",
 };
 
+/**
+ * Preact draws the buttons once; after that the pointer events below work on
+ * the DOM directly, without rendering again for every movement.
+ */
 export function TouchControls({ input, system }: { input: Input; system: SystemId }) {
   const root = useRef<HTMLDivElement>(null);
   const layout = LAYOUT[system];
@@ -58,6 +62,8 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
      *  steering until lifted, wherever it wanders. */
     const fingers = new Map<number, { x: number; y: number; steering: boolean }>();
 
+    // Work out from scratch what all fingers together are pressing. Simpler
+    // than tracking changes, and nothing can get stuck.
     const update = () => {
       let held = 0, dx = 0, dy = 0;
       for (const f of fingers.values()) {
@@ -65,6 +71,7 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
         const r = stick.getBoundingClientRect();
         dx = (f.x - r.left - r.width / 2) / (r.width / 2);
         dy = (f.y - r.top - r.height / 2) / (r.height / 2);
+        // Offset from the centre, -1..1; past the rim it counts as full tilt.
         const far = Math.max(1, Math.hypot(dx, dy));
         dx /= far;
         dy /= far;

@@ -18,6 +18,10 @@ export class AudioPlayer {
   private node: AudioWorkletNode | null = null;
 
   // SAB mode
+  // The ring has one writer (this page) and one reader (the audio thread).
+  // indices[0] is where the reader is, indices[1] where the writer is, and
+  // each side changes only its own. That is what makes it safe without locks,
+  // which an audio thread must never wait for.
   private indices: Int32Array | null = null;
   private ring: Float32Array | null = null;
 
@@ -54,6 +58,9 @@ export class AudioPlayer {
       await this.ctx.resume();
       return;
     }
+    // An AudioWorklet is a small program that the browser runs on its audio
+    // thread. It must deliver 128 samples about every 2.7 ms, and keeps doing
+    // so while this page is busy emulating.
     this.ctx = new AudioContext({ latencyHint: "interactive" });
     await this.ctx.audioWorklet.addModule(
       `${import.meta.env.BASE_URL}audio-worklet.js`,
@@ -77,6 +84,8 @@ export class AudioPlayer {
     await this.ctx.resume();
   }
 
+  // Volume and mute act on a separate gain node behind the worklet, so they
+  // apply at once, even to queued audio.
   setVolume(v: number): void {
     this.volume = v;
     if (this.gain) this.gain.gain.value = this.muted ? 0 : v;
@@ -87,6 +96,7 @@ export class AudioPlayer {
     if (this.gain) this.gain.gain.value = m ? 0 : this.volume;
   }
 
+  // Queue n samples for playing. What doesn't fit is dropped.
   push(samples: Float32Array, n: number): void {
     if (!this.node || n === 0) return;
     if (this.ring && this.indices) {
@@ -101,6 +111,8 @@ export class AudioPlayer {
         ring[w] = samples[i];
         w = (w + 1) % len;
       }
+      // Publish the new position only after the samples are in place. Atomics
+      // guarantees that the other thread sees them in that order.
       Atomics.store(this.indices, 1, w);
     } else {
       const chunk = samples.slice(0, n);

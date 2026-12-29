@@ -88,6 +88,12 @@ export class Renderer {
     this.texture = new TextureUnit(mem, modes);
   }
 
+  /**
+   * All of a primitive, line by line and pixel by pixel. Four "cycle types"
+   * trade features for speed. The real chip draws two-cycle pixels at half
+   * the rate of one-cycle ones, and copies or fills 64 bits per clock: 4
+   * pixels of 16 bits.
+   */
   draw(): void {
     const { i32 } = this.mem;
     const { span, modes } = this;
@@ -197,6 +203,11 @@ export class Renderer {
 
   // ---- 1-cycle and 2-cycle modes ----------------------------------------------------
 
+  /**
+   * The whole pipeline for one pixel, up to twenty steps deep on the chip,
+   * which starts a new pixel on every clock. Here it is one after the other.
+   * Any stage can reject the pixel.
+   */
   private drawPixel(x: number, y: number): void {
     const { i32 } = this.mem;
     const { modes, span } = this;
@@ -262,6 +273,11 @@ export class Renderer {
     this.texture.divide(at(0), at(1), at(2));
   }
 
+  /**
+   * Texture coordinates and mipmap level for this pixel, then the lookups. In
+   * 2-cycle mode there is a lookup in each cycle, so two textures; in 1-cycle
+   * mode just one.
+   */
   private sampleTextures(x: number): void {
     const { i32 } = this.mem;
     const { modes, span, below, texture } = this;
@@ -378,6 +394,17 @@ export class Renderer {
     return true;
   }
 
+  /**
+   * One pass through the combiner. The factor C is signed and has 9 bits,
+   * with 256 for 1. A, B and D use the same 9 bits for -128 to 383, so that a
+   * result a bit out of range survives until the second cycle.
+   *
+   * Some usual settings, as (A - B) * C + D:
+   *
+   *   texture, lit        (TEXEL0 - 0) * SHADE + 0
+   *   fade in a color     (ENV - TEXEL0) * ENV_ALPHA + TEXEL0
+   *   blend mipmaps       (TEXEL1 - TEXEL0) * LOD_FRACTION + TEXEL0
+   */
   private combineCycle(c: S.CombinerCycle, texel0: Int32Array, texel1: Int32Array, cycle: number): void {
     const { combined, blended: result } = this;
     for (let i = 0; i < 3; i++) {
@@ -410,6 +437,10 @@ export class Renderer {
     }
   }
 
+  /**
+   * Slots A, B and C each have a few inputs of their own beside the common
+   * ones: noise, the chroma key, YUV factors, alphas.
+   */
   private inputA(select: number, i: number, texel0: Int32Array, texel1: Int32Array, cycle: number): number {
     if (select < 6) return this.common(select, i, texel0, texel1);
     if (select === 6) return 0x100;
@@ -446,6 +477,10 @@ export class Renderer {
     return select === 6 ? 0x100 : 0;
   }
 
+  /**
+   * The factor for alpha: like C, but with fewer choices, and LOD_FRACTION in
+   * place of COMBINED.
+   */
   private alphaC(select: number, texel0: Int32Array, texel1: Int32Array): number {
     if (select === 0) return this.texture.lodFraction;
     if (select === 6) return this.mem.i32[S.PRIM_LOD_FRAC];
@@ -531,6 +566,11 @@ export class Renderer {
     }
   }
 
+  /**
+   * The finished pixel to memory. Three bits of coverage go along: with 32
+   * bits per pixel in the unused alpha channel, with 16 in the alpha bit and
+   * the two hidden ones. The VI needs them to smooth edges (see ../vi.ts).
+   */
   private writeColor(at: number): void {
     const { blended, modes } = this;
     const cover = this.mergeCoverage();
@@ -644,6 +684,12 @@ export class Renderer {
 
   // ---- blender -----------------------------------------------------------------------
 
+  /**
+   * Mix with what is in memory. A cycle works on (P, A) and (M, B), chosen
+   * from the pixel, memory, and the blend and fog colors. Fog is a first
+   * cycle that mixes the pixel with the fog color by shade alpha, which the
+   * RSP has set from the distance.
+   */
   private blend(): void {
     const { modes, pixel, blended, combined } = this;
     pixel.set(combined);

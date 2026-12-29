@@ -15,7 +15,7 @@ timing model:
 > access the rest of the machine advances: 3 PPU dots (two before the
 > data transfer, one after) and 1 APU cycle.
 
-That single rule, in [bus.ts](../src/core/bus.ts), is why there is no
+That single rule, in [bus.ts](../src/cores/nes/bus.ts), is why there is no
 scheduler, no event queue, and no "catch-up" logic anywhere: if the CPU
 performs the hardware's exact sequence of reads and writes, every
 timing-sensitive behavior — mid-instruction NMIs, sprite-0 hits read
@@ -23,7 +23,7 @@ through $2002, MMC3 IRQs landing on the right pixel, DMC DMA corrupting
 a controller read — falls out by construction. The accuracy test ROMs
 in `npm test` exist to prove that sentence.
 
-## The console (src/core/nes.ts)
+## The console (src/cores/nes/nes.ts)
 
 `Nes` wires the parts together and exposes `runFrame()`. Two contracts
 matter:
@@ -32,10 +32,10 @@ matter:
   per-frame inputs ⇒ bit-identical execution forever. TAS replay
   (movie.ts) is nothing more than this contract plus a list of inputs.
 - **Serializability**: every mutable field of every component is
-  written by `saveState()` ([serialize.ts](../src/core/serialize.ts)).
+  written by `saveState()` ([serialize.ts](../src/cores/shared/serialize.ts)).
   The determinism specs catch any field someone forgets.
 
-## CPU — the 2A03's 6502 core (src/core/cpu/cpu.ts)
+## CPU — the 2A03's 6502 core (src/cores/nes/cpu/cpu.ts)
 
 The dispatch is one `switch` over all 256 opcodes; each case spells out
 its bus traffic. The interesting machinery:
@@ -56,11 +56,11 @@ its bus traffic. The interesting machinery:
   reads — which is why SP lands at $FD and the first instruction
   executes at cycle 7 (nestest's `CYC:7`).
 
-The tracer ([trace.ts](../src/core/cpu/trace.ts)) prints Nintendulator-
+The tracer ([trace.ts](../src/cores/nes/cpu/trace.ts)) prints Nintendulator-
 format lines so the whole CPU can be diffed against the canonical
 nestest golden log — our strictest single test.
 
-## PPU — a television chase (src/core/ppu/ppu.ts)
+## PPU — a television chase (src/cores/nes/ppu/ppu.ts)
 
 The PPU renders 341 dots × 262 scanlines, three dots per CPU cycle.
 `step()` is one dot of work; the file's sections mirror the hardware:
@@ -85,13 +85,13 @@ The PPU renders 341 dots × 262 scanlines, three dots per CPU cycle.
   where blargg's scanline-timing test says the MMC3 hears them.
 
 Color is a 512-entry lookup (64 colors × 8 emphasis states) built in
-[palette.ts](../src/core/ppu/palette.ts).
+[palette.ts](../src/cores/nes/ppu/palette.ts).
 
-## APU — clockwork sound (src/core/apu/)
+## APU — clockwork sound (src/cores/nes/apu/)
 
-[channels.ts](../src/core/apu/channels.ts) implements the five voices
+[channels.ts](../src/cores/nes/apu/channels.ts) implements the five voices
 as the counters they are (timer → sequencer → envelope/length gates);
-[apu.ts](../src/core/apu/apu.ts) holds the frame counter — quarter/half
+[apu.ts](../src/cores/nes/apu/apu.ts) holds the frame counter — quarter/half
 clocks and the frame IRQ at cycle positions calibrated against blargg's
 jitter tests — and the nonlinear mixer (lookup tables of the measured
 DAC curves). Output is decimated from 1.79 MHz to the audio device rate
@@ -102,7 +102,7 @@ The DMC channel's DMA fetches stall the CPU via the bus — including the
 halt-cycle re-read that double-clocks $4016, the bug that makes real
 games drop inputs during sample playback.
 
-## Cartridges (src/core/cart/)
+## Cartridges (src/cores/nes/cart/)
 
 `Mapper` precomputes banking into offset tables (four 8 KiB PRG slots,
 eight 1 KiB CHR slots) so a banked access costs a shift and an add.
@@ -127,9 +127,9 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   default; chosen in Settings or the phone menu.
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
   feed the same per-frame controller word as keyboard and gamepads.
-- [movie.ts](../src/core/movie.ts): TAS recording = one byte per
+- [movie.ts](../src/cores/shared/movie.ts): TAS recording = one byte per
   controller per frame; FM2 import/export for FCEUX interop.
-- [cheats.ts](../src/core/cheats.ts): the Game Genie's bit-transposed
+- [cheats.ts](../src/cores/nes/cheats.ts): the Game Genie's bit-transposed
   letter cipher and its read-intercept model, plus RAM freezes.
 
 ## Knowing it's right
@@ -167,4 +167,6 @@ them:
   timing — each approximation documented where it lives). The RSP runs
   real microcode and the RDP rasterizes in software, so the whole
   pipeline is testable headlessly; krom's on-console ROM suites are
-  the certification battery.
+  the certification battery. Its processors are compiled to WebAssembly
+  while the game runs: [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and
+  WebAssembly itself.

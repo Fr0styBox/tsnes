@@ -10,9 +10,16 @@
 const DB_NAME = "tsnes";
 const DB_VERSION = 2; // v2: plugins store
 
+/**
+ * IndexedDB is the browser's built-in database: named stores holding key ->
+ * value pairs. Its API answers through events; these small wrappers turn that
+ * into promises.
+ */
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const req = indexedDB.open(DB_NAME, DB_VERSION);
+    // Runs on the first visit and whenever DB_VERSION goes up: the only
+    // moment when stores can be created.
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains("states")) db.createObjectStore("states");
@@ -63,6 +70,10 @@ async function idbGetAll<T>(store: string): Promise<T[]> {
   });
 }
 
+/**
+ * Fingerprint of a ROM. The same bytes always give the same name, whatever
+ * the file is called.
+ */
 export async function sha256Hex(data: Uint8Array): Promise<string> {
   const digest = await crypto.subtle.digest(
     "SHA-256",
@@ -82,6 +93,10 @@ export interface PluginRecord {
   bundled?: string;
 }
 
+/**
+ * What the rest of the app uses. Slots are keyed "<rom hash>:<slot>"; slot 0
+ * is the automatic snapshot for continuing on a phone.
+ */
 export const Storage = {
   async saveState(romHash: string, slot: number, data: Uint8Array): Promise<void> {
     await idbPut("states", `${romHash}:${slot}`, data);
@@ -90,6 +105,7 @@ export const Storage = {
     return idbGet<Uint8Array>("states", `${romHash}:${slot}`);
   },
   async saveBattery(romHash: string, prgRam: Uint8Array): Promise<void> {
+    // A copy, because the game keeps writing to the original.
     await idbPut("battery", romHash, prgRam.slice());
   },
   async loadBattery(romHash: string): Promise<Uint8Array | undefined> {

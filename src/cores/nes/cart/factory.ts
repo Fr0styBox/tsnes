@@ -23,6 +23,16 @@ export function createMapper(
   opts: MapperOptions = {},
 ): Mapper {
   let mapper: Mapper;
+  // The NES can only address 32 KiB of program and 8 KiB of graphics at a
+  // time. Boards with more memory than that swap banks in and out, each in
+  // its own way:
+  //
+  //   0  NROM   no banking at all (Super Mario Bros., Donkey Kong)
+  //   1  MMC1   Nintendo's first mapper chip (Zelda, Metroid)
+  //   2  UxROM  switches program banks (Mega Man, Castlevania)
+  //   3  CNROM  switches graphics banks (Gradius)
+  //   4  MMC3   fine-grained banks and a scanline counter (SMB3)
+  //   7  AxROM  32 KiB program banks, one-screen mirroring (Battletoads)
   switch (rom.mapperId) {
     case 0:
       mapper = new Nrom(rom, clock);

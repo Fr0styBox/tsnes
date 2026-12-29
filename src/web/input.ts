@@ -119,11 +119,19 @@ export class Input {
   /** When set, the next keydown is delivered here instead (remap UI). */
   captureNext: ((code: string) => void) | null = null;
 
+  /**
+   * Keyboard events set and clear bits; the emulator reads the result once
+   * per frame.
+   */
   attach(target: HTMLElement | Window): void {
     target.addEventListener("keydown", this.onKey as EventListener);
     target.addEventListener("keyup", this.onKey as EventListener);
   }
 
+  /**
+   * Switching consoles changes what the bits mean, so nothing may stay
+   * pressed.
+   */
   setSystem(system: SystemId): void {
     if (this.system !== system) {
       this.system = system;
@@ -132,6 +140,7 @@ export class Input {
   }
 
   private onKey = (e: KeyboardEvent): void => {
+    // Holding a key makes the browser send it again and again.
     if (e.repeat) return;
     const down = e.type === "keydown";
     if (this.captureNext && down) {
@@ -141,6 +150,8 @@ export class Input {
       cb(e.code);
       return;
     }
+    // Hotkeys come first, then game buttons. preventDefault stops the page
+    // from scrolling on arrow keys, for example.
     if (this.onHotkey(e.code, down)) {
       e.preventDefault();
       return;
@@ -288,6 +299,7 @@ export class Input {
     return (this.held[player] | this.padState[player] | touch) >>> 0;
   }
 
+  /** Forget held keys, whose "up" event may never arrive. */
   releaseAll(): void {
     this.held[0] = this.held[1] = 0;
     this.touch = 0;

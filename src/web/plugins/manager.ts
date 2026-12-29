@@ -23,6 +23,7 @@ import {
 } from "./api";
 import { Storage } from "../storage";
 
+/** A plugin with its state and the DOM elements of its card. */
 interface LoadedPlugin {
   name: string;
   source: string;
@@ -108,6 +109,8 @@ export class PluginManager {
     persist = true,
     bundled?: string,
   ): Promise<LoadedPlugin> {
+    // A Blob URL gives the text an address that import() can load. It is only
+    // needed until the import is done.
     const url = URL.createObjectURL(
       new Blob([source], { type: "text/javascript" }),
     );
@@ -163,6 +166,8 @@ export class PluginManager {
     return plugin;
   }
 
+  // Switch a plugin on or off: run its lifecycle hooks and remember the
+  // choice.
   async setEnabled(plugin: LoadedPlugin, on: boolean): Promise<void> {
     if (plugin.enabled === on) return;
     if (on) {
@@ -247,6 +252,7 @@ export class PluginManager {
     this.onChange();
   }
 
+  // Undo what the plugin registered through its API (timers, listeners).
   private runCleanups(p: LoadedPlugin): void {
     for (const fn of p.cleanups.splice(0)) {
       try {
@@ -296,6 +302,8 @@ export class PluginManager {
     return { card, body, errorEl, toggleEl };
   }
 
+  // The `ui` object a plugin receives: its panel, and small helpers to fill
+  // it.
   private buildUi(body: HTMLElement): PluginUi {
     let logEl: HTMLElement | null = null;
     return {

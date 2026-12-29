@@ -42,6 +42,10 @@ export interface Bus65816 {
 
 // P register bits. In native mode bits 4/5 are the X and M width flags;
 // in emulation mode bit 5 reads 1 and bit 4 is BRK's B on pushes.
+/**
+ * Carry, zero, interrupt disable, decimal, index width, accumulator width,
+ * overflow, negative.
+ */
 export const enum P {
   C = 0x01,
   Z = 0x02,
@@ -85,7 +89,13 @@ export class W65816 {
   // Width & flag plumbing
   // ==========================================================================
 
-  /** Accumulator/memory ops are 8-bit? */
+  /**
+   * Accumulator/memory ops are 8-bit?
+   *
+   * Accumulator/memory width, consulted at run time: the same opcode bytes
+   * mean different things depending on these flags. (That is also why a 65816
+   * disassembler has to follow REP and SEP.)
+   */
   private m8(): boolean {
     return this.e || (this.p & P.M) !== 0;
   }
@@ -95,6 +105,7 @@ export class W65816 {
     return this.e || (this.p & P.X) !== 0;
   }
 
+  /** Set N from the sign bit and Z for zero, as nearly every instruction does. */
   private setNZ8(v: number): number {
     this.p = (this.p & ~(P.N | P.Z)) | (v & 0x80) | (v === 0 ? P.Z : 0);
     return v;
@@ -112,6 +123,8 @@ export class W65816 {
       this.p |= P.M | P.X;
       this.s = 0x0100 | (this.s & 0xff);
     }
+    // Narrow index registers really lose their high bytes. The accumulator
+    // keeps its own; it is just hidden.
     if ((this.p & P.X) !== 0) {
       this.x &= 0xff;
       this.y &= 0xff;
@@ -122,6 +135,7 @@ export class W65816 {
   // Bus access helpers — every call is one CPU cycle
   // ==========================================================================
 
+  /** Next instruction byte. The program counter wraps within its bank. */
   private fetch(): number {
     const v = this.bus.read((this.pbr << 16) | this.pc);
     this.pc = (this.pc + 1) & 0xffff;
@@ -372,6 +386,7 @@ export class W65816 {
   // ALU in both widths
   // ==========================================================================
 
+  /** Store into A in the current width. */
   private setA_M(v: number): void {
     if (this.m8()) this.a = (this.a & 0xff00) | (v & 0xff);
     else this.a = v & 0xffff;
@@ -403,6 +418,8 @@ export class W65816 {
         r = a + data + c;
       } else {
         r = (a & 0x0f) + (data & 0x0f) + c;
+        // BCD: each half byte holds a digit 0-9, so a digit past 9 needs 6
+        // more to skip the codes A-F and carry into the next.
         if (r > 0x09) r += 0x06;
         const ch = r > 0x0f ? 1 : 0;
         r = (a & 0xf0) + (data & 0xf0) + (ch << 4) + (r & 0x0f);
@@ -481,6 +498,7 @@ export class W65816 {
     }
   }
 
+  /** A subtraction that only sets flags. Carry set means reg >= data. */
   private compare(reg: number, data: number, eight: boolean): void {
     const mask = eight ? 0xff : 0xffff;
     const r = (reg & mask) - (data & mask);
@@ -532,6 +550,10 @@ export class W65816 {
     }
   }
 
+  /**
+   * BIT: Z says whether A and memory share any set bit; N and V copy the top
+   * two bits of memory, so a flag there can be tested without loading it.
+   */
   private bitOp(v: number): void {
     const a = this.getA_M();
     if (this.m8()) {
@@ -547,6 +569,7 @@ export class W65816 {
     }
   }
 
+  /** Conditional jumps within -128..127 bytes. */
   private branch(taken: boolean): void {
     const off = this.fetch();
     if (!taken) return;
@@ -567,6 +590,8 @@ export class W65816 {
       this.bus.read((this.pbr << 16) | this.pc); // dummy opcode fetch
       this.bus.idle();
     }
+    // Native mode has a whole address to come back to, so it saves the bank
+    // as well.
     if (!this.e) this.push8(this.pbr);
     this.push16(this.pc);
     let flags = this.p;
@@ -584,6 +609,9 @@ export class W65816 {
   serviceInterrupts(): boolean {
     if (this.stopped) return false;
     if (this.nmiPending) {
+      // NMI is an edge: each v-blank triggers it once, and it can't be
+      // disabled in the CPU. IRQ is a level: it stays active until the game
+      // acknowledges the timer.
       this.nmiPending = false;
       this.waiting = false;
       this.interrupt(this.e ? 0xfffa : 0xffea, false, false);
@@ -638,6 +666,11 @@ export class W65816 {
     this.execute(op);
   }
 
+  /**
+   * All 256 opcodes. A line reads from the inside out: compute the address,
+   * read there, operate. The last argument says what follows the last
+   * address: `L` runs on into the next bank, `B0` wraps around within bank 0.
+   */
   private execute(op: number): void {
     const L = W65816.linear;
     const B0 = W65816.bank0;
@@ -876,6 +909,9 @@ export class W65816 {
       case 0xd8: this.bus.idle(); this.p &= ~P.D; break; // CLD
       case 0xf8: this.bus.idle(); this.p |= P.D; break; // SED
 
+      // REP and SEP clear and set any flags, but are mostly used to change M
+      // and X: REP #$30 makes everything 16 bits wide, SEP #$20 only the
+      // accumulator 8.
       case 0xc2: { // REP
         const m = this.fetch();
         this.bus.idle();
@@ -890,6 +926,8 @@ export class W65816 {
         this.applyWidthConstraints();
         break;
       }
+      // The E flag has no instruction of its own. Games start with CLC, XCE:
+      // the chip wakes up as a 6502 and this switches it to native mode.
       case 0xfb: { // XCE — swap carry and emulation
         this.bus.idle();
         const c = (this.p & P.C) !== 0;
@@ -1192,6 +1230,10 @@ export class W65816 {
     this.setA_M(this.nzM(v));
   }
 
+  /**
+   * Test and set / test and reset bits: change the bits in A's pattern and
+   * report through Z whether any were set before.
+   */
   private tsb(v: number): number {
     const a = this.getA_M();
     this.p = (this.p & ~P.Z) | ((a & v) === 0 ? P.Z : 0);

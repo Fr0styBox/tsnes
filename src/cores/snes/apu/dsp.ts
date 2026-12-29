@@ -21,11 +21,17 @@
 import type { StateReader, StateWriter } from "../../shared/serialize";
 import { COUNTER_OFFSETS, COUNTER_RATES, GAUSS } from "./dsp-tables";
 
+/**
+ * Register numbers. Those of a voice repeat every 16 ($0x voice 0, $1x voice
+ * 1, ...); the global ones fill the unused columns $xC, $xD and $xF.
+ */
 const enum R {
   VOLL = 0x00, VOLR = 0x01, PITCHL = 0x02, PITCHH = 0x03,
   SRCN = 0x04, ADSR1 = 0x05, ADSR2 = 0x06, GAIN = 0x07,
   ENVX = 0x08, OUTX = 0x09,
   MVOLL = 0x0c, MVOLR = 0x1c, EVOLL = 0x2c, EVOLR = 0x3c,
+  // One bit per voice in KON (start), KOF (release), ENDX (reached its end),
+  // PMON (pitch modulation), NON (noise) and EON (feeds the echo).
   KON = 0x4c, KOF = 0x5c, FLG = 0x6c, ENDX = 0x7c,
   EFB = 0x0d, PMON = 0x2d, NON = 0x3d, EON = 0x4d,
   DIR = 0x5d, ESA = 0x6d, EDL = 0x7d,
@@ -33,6 +39,10 @@ const enum R {
 
 const enum EnvMode { Release, Attack, Decay, Sustain }
 
+/**
+ * One of the eight players. Its registers are in SDsp.regs; this is what the
+ * chip remembers besides.
+ */
 class Voice {
   // BRR streaming state.
   brrAddr = 0;
@@ -52,6 +62,8 @@ class Voice {
 export class SDsp {
   readonly regs = new Uint8Array(128);
   private voices = [...Array(8)].map(() => new Voice());
+  // Counts samples for all envelopes and the noise. It wraps at 30720, a
+  // multiple of every period in COUNTER_RATES.
   private counter = 0;
   private noise = 0x4000;
   private echoPos = 0;
@@ -105,6 +117,7 @@ export class SDsp {
    * transposes everything sharp (8 samples = a full octave up).
    */
   private decodeBrrGroup(v: Voice, vIdx: number): void {
+    // Header byte: shift (4 bits), filter (2), loop, end.
     const header = this.ram[v.brrAddr];
     const shift = header >> 4;
     const filter = (header >> 2) & 3;
@@ -113,12 +126,20 @@ export class SDsp {
       const byte = this.ram[(v.brrAddr + v.brrOffset) & 0xffff];
       for (let half = 4; half >= 0; half -= 4) { // high nibble first
         const nib = (byte >> half) & 0x0f;
+        // BRR stores each 16-bit sample in 4 bits. The nibble is scaled up by
+        // the block's shift, and the filter adds a prediction from the two
+        // samples before it (p1 the newest). Smooth sounds are predictable,
+        // so what is left to store is small. Shifts above 12 are invalid and
+        // keep little but the sign.
         let s = nib < 8 ? nib : nib - 16;
         s = shift <= 12 ? (s << shift) >> 1 : (s >> 3) << 12;
 
         const p1 = v.buf[(v.bufPos + 11) % 12];
         const p2 = v.buf[(v.bufPos + 10) % 12];
         switch (filter) {
+          // The predictors are 15/16 p1; 61/32 p1 - 15/16 p2; and 115/64 p1 -
+          // 13/16 p2, written with the additions and shifts that the chip
+          // uses, because the rounding must match too.
           case 1: s += p1 + (-p1 >> 4); break;
           case 2: s += p1 * 2 + (-p1 * 3 >> 5) - p2 + (p2 >> 4); break;
           case 3: s += p1 * 2 + (-p1 * 13 >> 6) - p2 + (p2 * 3 >> 4); break;
@@ -150,6 +171,11 @@ export class SDsp {
     }
   }
 
+  /**
+   * Look a sample up in the directory, a table in APU RAM at DIR * 256. Every
+   * entry is two addresses: where the sample starts, and where it continues
+   * when it loops.
+   */
   private sampleEntry(srcn: number, loop: boolean): number {
     const dir = (this.regs[R.DIR] << 8) + (srcn << 2);
     const off = loop ? 2 : 0;
@@ -158,6 +184,12 @@ export class SDsp {
 
   // ---- envelopes ------------------------------------------------------------------
 
+  /**
+   * The envelope is the voice's volume over time, 0-2047. ADSR shapes it like
+   * an instrument: quick rise (attack), fall to a level (decay), slow fading
+   * while held (sustain), and silence after the key is released. GAIN lets
+   * the driver set or slide the volume itself.
+   */
   private stepEnvelope(v: Voice, idx: number): void {
     const adsr1 = this.regs[(idx << 4) | R.ADSR1];
     if (v.envMode === EnvMode.Release) {
@@ -170,6 +202,7 @@ export class SDsp {
       const adsr2 = this.regs[(idx << 4) | R.ADSR2];
       switch (v.envMode) {
         case EnvMode.Attack: {
+          // Attack climbs in a straight line, in steps of 32.
           const rate = ((adsr1 & 0x0f) << 1) | 1;
           if (rate === 0x1f) v.env += 1024; // fastest attack: +1024
           else if (this.rateTick(rate)) v.env += 32;
@@ -177,6 +210,9 @@ export class SDsp {
           break;
         }
         case EnvMode.Decay: {
+          // Decay subtracts about 1/256 of the current level each step, so it
+          // falls fast at first and then ever slower, as a plucked string
+          // does. It ends at the sustain level, one of eight.
           const rate = (((adsr1 >> 4) & 7) << 1) | 0x10;
           if (this.rateTick(rate)) v.env -= ((v.env - 1) >> 8) + 1;
           if (v.env <= ((adsr2 >> 5) + 1) * 0x100) v.envMode = EnvMode.Sustain;
@@ -231,6 +267,8 @@ export class SDsp {
       const base = i << 4;
 
       // Key on/off. KON has a short hardware delay; 1 sample here.
+      // Starting a voice restarts everything: sample address, position,
+      // envelope.
       if (kof & (1 << i)) {
         if (v.envMode !== EnvMode.Release) v.envMode = EnvMode.Release;
       } else if (kon & (1 << i) && v.konDelay === 0) {
@@ -254,6 +292,9 @@ export class SDsp {
       }
 
       // Interpolate (or substitute noise).
+      // Position within the sample: `interp` counts in 1/4096ths. Its integer
+      // part picks the four neighbours and the next 8 bits the weights (see
+      // GAUSS).
       let smp: number;
       if (this.regs[R.NON] & (1 << i)) {
         smp = ((this.noise << 17) >> 17) * 2;
@@ -276,6 +317,8 @@ export class SDsp {
       this.regs[base | R.ENVX] = v.env >> 4;
       this.regs[base | R.OUTX] = (out >> 8) & 0xff;
 
+      // Volumes are signed. A negative one inverts the wave, which some games
+      // use for a fake surround effect.
       const volL = (this.regs[base | R.VOLL] << 24) >> 24;
       const volR = (this.regs[base | R.VOLR] << 24) >> 24;
       mainL += (out * volL) >> 7;
@@ -295,6 +338,11 @@ export class SDsp {
     }
 
     // ---- echo unit ----
+    // The delay line is a ring in ordinary APU RAM at ESA * 256: EDL * 2 KiB,
+    // or 16 ms for each step, up to 240 ms. Every sample reads what was
+    // written one turn ago, filters it, and writes back the new sound plus
+    // some of the old (EFB), so each repeat is quieter and duller than the
+    // last.
     const esa = this.regs[R.ESA] << 8;
     const edl = this.regs[R.EDL] & 0x0f;
     const echoBytes = edl === 0 ? 4 : edl * 2048;
@@ -344,6 +392,7 @@ export class SDsp {
 
     const mvolL = (this.regs[R.MVOLL] << 24) >> 24;
     const mvolR = (this.regs[R.MVOLR] << 24) >> 24;
+    // Final mix: dry signal and echo, each with its own master volume.
     let l = ((mainL * mvolL) >> 7) + ((firL * evolL) >> 7);
     let r = ((mainR * mvolR) >> 7) + ((firR * evolR) >> 7);
     if (flg & 0x40) l = r = 0; // mute

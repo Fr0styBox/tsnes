@@ -104,6 +104,12 @@ const enum End {
   Stop,
 }
 
+/**
+ * Decode only as far as control flow is concerned. MIPS instructions are all
+ * 32 bits, with the major opcode in the top six; 0 (SPECIAL) and 1 (REGIMM)
+ * have their real opcode elsewhere, and 0x10 and 0x11 are the coprocessors,
+ * system control and FPU.
+ */
 function endOf(op: number): End {
   const rs = (op >>> 21) & 31;
   const fn = op & 0x3f;
@@ -126,6 +132,10 @@ function endOf(op: number): End {
   return End.None;
 }
 
+/**
+ * "Branch likely": the delay slot is skipped if the branch isn't taken.
+ * Compilers used them to move a loop's first instruction to its end.
+ */
 const isLikely = (op: number): boolean => {
   const major = op >>> 26;
   if (major === 0x01) return (op & 0x20000) !== 0;
@@ -138,6 +148,10 @@ const set = (...ranges: [number, number][]): Set<number> => {
   for (const [a, b] of ranges) for (let i = a; i <= b; i++) s.add(i);
   return s;
 };
+/**
+ * Opcodes we compile, as ranges: SPECIAL's functions, major opcodes, and the
+ * FPU's functions.
+ */
 const NATIVE_SPECIAL = set([0, 0], [2, 4], [6, 9], [0x0f, 0x14], [0x16, 0x1b], [0x20, 0x27], [0x2a, 0x2b],
   [0x2d, 0x2d], [0x2f, 0x2f], [0x38, 0x38], [0x3a, 0x3c], [0x3e, 0x3f]);
 const NATIVE_MAJOR = set([2, 0x0f], [0x14, 0x17], [0x19, 0x19], [0x20, 0x2b], [0x2e, 0x2f], [0x31, 0x31],
@@ -174,6 +188,11 @@ function simpleTarget(op: number): number {
   return -1;
 }
 
+/**
+ * A stretch of code that is entered only at the top and left only at the end:
+ * what compiler books call a basic block. (Our "block" is something else: the
+ * unit in which the interpreter checks for events.)
+ */
 interface Segment {
   readonly pc: number;
   /** Up to and including a delay slot. */
@@ -223,6 +242,10 @@ export function compileRegion(
   const code = new Map<number, number>();
   const labels = new Set<number>();
   const outside = new Set<number>(roots); // entered from outside
+  // Find all the code, by following it: every place that can be jumped to
+  // goes on the list, and is read up to the next branch. This has to be done
+  // before anything is written, because Wasm wants to know at a loop's start
+  // that it is one.
   const work = [...roots];
   while (work.length) {
     const start = work.pop()!;
@@ -266,6 +289,7 @@ export function compileRegion(
   }
   if (labels.size === 0) return null;
 
+  // Now that all labels are known, cut the code at them.
   const segments = [...labels].sort((a, b) => a - b).map((start): Segment => {
     const ops: number[] = [];
     for (let pc = start; ; pc += 4) {
@@ -300,6 +324,49 @@ const compilableSlot = (op: number): boolean => op >= 0 && endOf(op) === End.Non
 
 type Emit = () => void;
 
+/**
+ * Writes one region. As an example, this loop adds up a list of numbers that
+ * ends with a zero (`bne` branches if not equal, and the instruction behind
+ * it is its delay slot):
+ *
+ *   loop:  lw    t0, 0(a0)
+ *          addiu a0, a0, 4
+ *          bne   t0, zero, loop
+ *          addu  v0, v0, t0
+ *
+ * It becomes, with the MIPS names standing for the locals that hold those
+ * registers:
+ *
+ *   loop $top
+ *     ;; lw t0, 0(a0): the page's map entry, 0 if it isn't plain memory
+ *     (local.set $addr (i32.wrap_i64 (local.get $a0)))
+ *     (if (result i64)
+ *       (i32.and
+ *         (i32.ne (local.tee $map (i32.load offset=LOAD_MAP
+ *           (i32.shl (i32.shr_u (local.get $addr) (i32.const 12)) (i32.const 2)))) (i32.const 0))
+ *         (i32.eqz (i32.and (local.get $addr) (i32.const 3))))
+ *       (then (i64.load32_s (i32.add (local.get $addr) (local.get $map))))
+ *       (else ...call read(), or bail...))
+ *     local.set $t0
+ *     ;; addiu a0, a0, 4: 32-bit arithmetic, sign-extended to 64
+ *     (local.set $a0 (i64.extend_i32_s (i32.add (i32.wrap_i64 (local.get $a0)) (i32.const 4))))
+ *     ;; the delay slot, first, as it doesn't change what bne tests
+ *     (local.set $v0 (i64.extend_i32_s (i32.add (i32.wrap_i64 (local.get $v0)) ...)))
+ *     ;; the block took 4 cycles
+ *     (local.set $left (i32.sub (local.get $left) (i32.const 4)))
+ *     (if (i32.eqz (i64.eqz (local.get $t0)))
+ *       (then
+ *         (if (i32.le_s (local.get $left) (i32.const 0))
+ *           (then ...pc = loop, leave...))
+ *         (br $top)))
+ *     ...
+ *   end
+ *
+ * The registers stay in locals all the while, which the browser's compiler
+ * can keep in the processor's own registers. The interpreter fetches and
+ * decodes each instruction every time, and goes through memory for every
+ * operand.
+ */
 class RegionCompiler {
   private readonly f = new Func([I32], [I32]);
   // Locals. `entry` is the parameter: see "Control flow" above.
@@ -361,6 +428,9 @@ class RegionCompiler {
 
   compile(): Func {
     const { f, segments } = this;
+    // Which registers a region uses is known before any code is written, so
+    // only those are loaded, and only those it changes are stored. Constant
+    // address 0 plus an offset is how to get at a fixed address in Wasm.
     const root = this.arrange();
     for (const s of segments) for (const op of s.ops) this.noteRegisters(op);
     for (const [r, local] of this.regs) f.i32(0).mem(Mem.i64_load, CPU_GPR + 8 * r).set(local);
@@ -371,6 +441,7 @@ class RegionCompiler {
     f.op(Op.unreachable).end();
     for (const r of this.changed) f.i32(0).get(this.regs.get(r)!).mem(Mem.i64_store, CPU_GPR + 8 * r);
     f.i32(0).get(this.left).mem(Mem.i32_store, CPU_LEFT);
+    // `info` is zero unless something is left to do for the interpreter.
     f.get(this.info).if_(I32);
     f.i32(0).get(this.pc).mem(Mem.i32_store, CPU_PC);
     f.i32(0).get(this.next).mem(Mem.i32_store, CPU_NEXT_PC);
@@ -431,6 +502,8 @@ class RegionCompiler {
     const number = (i: number): void => {
       if (!this.numbers.has(i)) this.numbers.set(i, this.numbers.size + 1);
     };
+    // Which segments need a number? The ones reached from outside the region,
+    // and those in a loop that something outside the loop jumps to.
     for (let i = 0; i < n; i++) {
       if (this.outside.has(this.segments[i].pc)) number(i);
       for (const j of this.successors(i)) {
@@ -440,6 +513,12 @@ class RegionCompiler {
     return group(0, n - 1, false);
   }
 
+  /**
+   * The code of a group: a `block` for each part, opened in reverse so that
+   * each ends right before its part begins. It is the same trick as the jump
+   * table in jit/rsp.ts, where there is a drawing of it. Loops are parts too,
+   * with blocks of their own inside.
+   */
   private writeGroup(g: Group): void {
     const { f, entry } = this;
     this.groups.push(g);
@@ -497,6 +576,7 @@ class RegionCompiler {
     this.depthOk = was;
   }
 
+  /** Return from the function, with the address to go on at. */
   private leave(pc: number): void {
     this.f.i32(pc).set(this.pc).br(this.exit);
   }
@@ -514,6 +594,10 @@ class RegionCompiler {
     this.goto(i, j);
   }
 
+  /**
+   * Time passes. All of the machine's timing hangs on this one counter: when
+   * it reaches zero, something is due (see N64Bus.runUntil).
+   */
   private charge(n: number): void {
     this.f.get(this.left).i32(n).op(Op.i32_sub).set(this.left);
   }
@@ -539,6 +623,11 @@ class RegionCompiler {
     f.br(this.exit);
   }
 
+  /**
+   * Translate one segment, instruction by instruction. What is known about
+   * registers and FPU values starts from nothing here, because code can
+   * arrive from several places that know different things.
+   */
   private writeSegment(i: number): void {
     const { f } = this;
     const s = this.segments[i];
@@ -755,6 +844,12 @@ class RegionCompiler {
     this.pop(r);
   }
 
+  /**
+   * A register whose value is known while compiling. Addresses are built from
+   * two instructions, LUI for the upper half and ADDIU or the load itself for
+   * the lower, so this finds out where many loads go, and an access to a
+   * known place in RDRAM needs no map and no checks.
+   */
   private setConstant(r: number, v: number): void {
     this.f.i64(v | 0);
     this.pop(r);
@@ -931,6 +1026,13 @@ class RegionCompiler {
 
   // ---- instructions --------------------------------------------------------------
 
+  /**
+   * One instruction. Registers have 64 bits, but nearly all code is 32-bit
+   * code: those instructions take the low half and leave a result that is
+   * sign-extended to 64, which is why wrap and extend are everywhere. They
+   * are cheap: on ARM and x86 the low half of a register can be used
+   * directly, and extending is one simple instruction at most.
+   */
   private instruction(op: number): void {
     const { f } = this;
     const rs = (op >>> 21) & 31;
@@ -1044,6 +1146,7 @@ class RegionCompiler {
     this.pop32(rd);
   }
 
+  /** Major opcode 0: register to register. */
   private special(op: number): void {
     const { f, a, b } = this;
     const rs = (op >>> 21) & 31;
@@ -1086,6 +1189,8 @@ class RegionCompiler {
         f.op(fn === 0x14 ? Op.i64_shl : fn === 0x16 ? Op.i64_shr_u : Op.i64_shr_s);
         this.pop(rd);
         return;
+      // The product has 64 bits and doesn't fit in a register that 32-bit
+      // code can read, so MIPS has HI and LO for its halves.
       case 0x18: case 0x19: { // MULT, MULTU
         const extend = fn === 0x18 ? Op.i64_extend_i32_s : Op.i64_extend_i32_u;
         this.low(rs);
@@ -1243,6 +1348,10 @@ class RegionCompiler {
     const { f } = this;
     const type = double ? F64 : F32;
     const local = this.cellLocal(cell, type);
+    // A NaN is the only value that isn't equal to itself. Which NaN an
+    // operation gives is one of the few things WebAssembly leaves open,
+    // because processors differ. The VR4300 always gives the same one, and
+    // the test costs little, as it is never true.
     f.tee(local).get(local).op(double ? Op.f64_ne : Op.f32_ne).if_();
     if (double) f.i64((BigInt(NAN_D_HI) << 32n) | BigInt(NAN_D_LO)).op(Op.f64_reinterpret_i64);
     else f.i32(NAN_S).op(Op.f32_reinterpret_i32);
@@ -1250,6 +1359,13 @@ class RegionCompiler {
     this.writeCell(cell, type);
   }
 
+  /**
+   * The FPU. Wasm's float arithmetic is IEEE 754 like the VR4300's, down to
+   * the last bit, in the rounding mode everybody uses (to nearest). There is
+   * no way to select another one, so instructions with one of their own are
+   * built from f32.floor and the like, and for arithmetic we don't have the
+   * others.
+   */
   private cop1(op: number): void {
     const { f } = this;
     const fmt = (op >>> 21) & 31;

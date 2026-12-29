@@ -15,7 +15,14 @@ const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-
 
 const PHONE = isPhone();
 
+/**
+ * The page. It renders again whenever something visible changed, but the
+ * emulator doesn't depend on that: EmuHost has its own loop and draws
+ * straight to the canvas.
+ */
 export function App() {
+  // Refs keep things that must survive re-rendering without causing one: DOM
+  // elements, the emulator, the plugin manager.
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<EmuHost | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
@@ -23,6 +30,7 @@ export function App() {
   const movieFileRef = useRef<HTMLInputElement>(null);
   // Bumped by EmuHost whenever display state changes.
   const [, setTick] = useState(0);
+  // State, on the other hand, is what the page shows: changing it renders.
   const [error, setError] = useState("");
   const [slot, setSlot] = useState(1);
   const [showCheats, setShowCheats] = useState(false);
@@ -37,6 +45,8 @@ export function App() {
   const slotRef = useRef(1);
   slotRef.current = slot;
 
+  // Runs once, after the first render, when the canvas exists: create the
+  // input handler, the emulator and the plugins and connect them.
   useEffect(() => {
     const input = new Input();
     input.attach(window);
@@ -94,6 +104,8 @@ export function App() {
     }
   }, [showPlugins]);
 
+  // Loading can fail (a broken plugin, an unsupported ROM). The three
+  // functions below show the reason in the status bar.
   const loadPluginSource = async (source: string, name: string) => {
     try {
       await pluginsRef.current!.loadFromSource(source, name);
@@ -122,9 +134,11 @@ export function App() {
     }
   };
 
+  // Null during the very first render, hence all the `host?.` below.
   const host = hostRef.current;
   const session = host?.movieSession;
 
+  // Same emulator, different surroundings.
   if (PHONE) {
     return (
       <MobileUI
@@ -150,6 +164,7 @@ export function App() {
         if (f) void loadFile(f);
       }}
     >
+      {/* ---- toolbar: ROM, run control, save slots, panels, movies ---- */}
       <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-3 py-2">
         <span class="text-accent font-bold select-none">tsnes</span>
         <button class="btn" onClick={() => fileRef.current?.click()}>
@@ -290,6 +305,8 @@ export function App() {
           </>
         )}
 
+        {/* Hidden file pickers: browsers only open one from a real
+            <input>, so the buttons above click these. */}
         <input
           ref={movieFileRef}
           type="file"
@@ -325,6 +342,7 @@ export function App() {
         />
       </div>
 
+      {/* ---- settings: sound, picture, keys, speed test ---- */}
       {showSettings && host && (
         <div class="bg-panel-2 flex flex-col gap-3 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-4">
@@ -379,6 +397,7 @@ export function App() {
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-ink-dim mr-1">P1 keys ({host.input.system}):</span>
+            {/* Click a button, then press the key it should have. */}
             {BUTTON_ORDER[host.input.system].map(({ name, button }) => {
               const id = `0:${button}`;
               return (
@@ -416,6 +435,7 @@ export function App() {
         </div>
       )}
 
+      {/* ---- cheats: add a code, switch codes on and off ---- */}
       {showCheats && host?.machine && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-2">
@@ -485,6 +505,7 @@ export function App() {
         </div>
       )}
 
+      {/* ---- the screen, with the plugin column beside it ---- */}
       <div class="flex min-h-0 flex-1">
         <div class="relative flex flex-1 items-center justify-center p-4">
           <canvas
@@ -543,6 +564,7 @@ export function App() {
         }}
       />
 
+      {/* ---- status bar: game, speed, notices, errors ---- */}
       <div class="bg-panel text-ink-dim flex min-h-7 items-center gap-4 border-t border-black px-3 py-1 text-sm">
         {host?.machine ? (
           <>

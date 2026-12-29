@@ -66,6 +66,13 @@ const enum Exit {
   Bail = 3,
 }
 
+/**
+ * What the generated code calls for things it doesn't do itself. Leaving Wasm
+ * for JavaScript costs more than an ordinary call, and registers that the
+ * other side needs have to be written back to memory first, so this is for
+ * what is rare (misaligned addresses, odd element numbers) or has effects on
+ * the rest of the machine (the COP0 registers, which start DMA and the RDP).
+ */
 const IMPORTS: readonly ImportedFunc[] = [
   { name: "mfc0", params: [I32], results: [I32] },
   { name: "mtc0", params: [I32, I32], results: [I32] },
@@ -78,6 +85,7 @@ const IMPORTS: readonly ImportedFunc[] = [
   { name: "swc2", params: [I32, I32], results: [] },
   { name: "vop", params: [I32], results: [] },
 ];
+/** Wasm calls functions by number, imports first. */
 const fn = (name: string): number => {
   const i = IMPORTS.findIndex((f) => f.name === name);
   if (i < 0) throw new Error(name);
@@ -85,6 +93,10 @@ const fn = (name: string): number => {
 };
 const FN_RCP = IMPORTS.length; // first function defined in the module
 
+/**
+ * What an exported function looks like from JavaScript: ordinary, with i32
+ * parameters as numbers.
+ */
 type Run = (pc: number, n: number, budget: number) => number;
 
 /** Flags per IMEM word. */
@@ -252,6 +264,13 @@ export class RspJit {
     return (this.current = p);
   }
 
+  /**
+   * Bytes to running code. `Module` compiles, `Instance` connects the
+   * imports. Both have asynchronous versions, which web pages are supposed to
+   * use: on a page's main thread Chrome refused to do this for more than 4KB
+   * at a time until version 115, when the limit became 8MB. The old function,
+   * if there was one, is garbage collected.
+   */
   private compile(p: Program): void {
     const instance = new WebAssembly.Instance(new WebAssembly.Module(compileRsp(p)), this.imports);
     p.run = instance.exports.run as Run;
@@ -299,12 +318,22 @@ const EVEN = [0, 2, 4, 6, 8, 10, 12, 14]; // low halves of two i32x4
 const ODD = [1, 3, 5, 7, 9, 11, 13, 15]; //  high halves
 const same = (v: number): number[] => new Array<number>(8).fill(v);
 
+/**
+ * A module of two functions. rcp() isn't exported in any special way:
+ * everything is, and nobody calls it from outside.
+ */
 function compileRsp(p: Program): Uint8Array<ArrayBuffer> {
   return buildModule(IMPORTS, { rcp: emitReciprocal(), run: new Compiler(p).build() }, PAGES);
 }
 
 /** rcp(input, isSqrt) → the 32-bit VRCP/VRSQ result; mirrors Rsp.vrcp. */
 function emitReciprocal(): Func {
+  // The chip looks up 512 values of 1/x (or 1/sqrt x) and gets the rest of
+  // the range by shifting: normalize the input so that its top bit is set,
+  // use the next nine bits as an index, and shift the table's 17-bit result
+  // back by what the normalizing moved. For a square root the shift is
+  // halved, and whether it was odd or even picks one of two interleaved
+  // tables.
   const f = new Func([I32, I32], [I32]);
   const [input, sqrt] = [0, 1];
   const mask = f.local(I32);
@@ -336,6 +365,16 @@ function emitReciprocal(): Func {
   return f;
 }
 
+/**
+ * Writes run(). One instance per compilation; its fields are the function's
+ * local variables and what is known at the current place.
+ *
+ * A word on locals. There are 32 scalar and 32 vector registers here, some
+ * more for flags and scratch: over 80, far more than any processor has
+ * registers. That is fine. The browser's compiler works out which are in use
+ * at the same time ("liveness") and keeps the busy ones in registers, the
+ * others on the stack.
+ */
 class Compiler {
   private readonly f = new Func([I32, I32, I32], [I32]);
   // Parameters.
@@ -388,6 +427,27 @@ class Compiler {
     return (this.flags[i & 0x3ff] & ENTRY) !== 0;
   }
 
+  /**
+   * The jump table. A `br_table` can only jump out of blocks, to their ends.
+   * So one block is opened per entry point, all at the start and all nested,
+   * and each entry's code is placed right after the end of its block:
+   *
+   *   loop $top
+   *     block $c
+   *       block $b
+   *         block $a
+   *           br_table $a $b $c (pc / 4)
+   *         end     ; $a ends here, so jumping to $a arrives here
+   *         ...code of a...
+   *       end
+   *       ...code of b...      <- also reached by falling out of a
+   *     end
+   *     ...code of c...
+   *   end
+   *
+   * Forward jumps go directly to the end of a block that is still open. Once
+   * a block is closed its code can only be reached again through $top.
+   */
   build(): Func {
     const { f, labels, words } = this;
     const entries: number[] = [];
@@ -442,6 +502,11 @@ class Compiler {
 
   // ---- entry and exit ------------------------------------------------------
 
+  /**
+   * All registers are loaded at the start and stored at the end, used or not:
+   * a few nanoseconds against runs of thousands of instructions. (The CPU's
+   * compiler, whose functions are far shorter, is choosier.)
+   */
   private loadState(): void {
     const { f } = this;
     for (let i = 1; i < 32; i++) f.i32(0).mem(Mem.i32_load, RSP_GPR + i * 4).set(this.gpr[i]);
@@ -487,6 +552,7 @@ class Compiler {
     });
   }
 
+  /** The other way: `bitmask` collects the top bit of every lane. */
   private storeVectorState(): void {
     const { f } = this;
     f.i32(0).get(this.aL).get(this.aH).shuffle16(ODD).vmem(S.v128_store, 4, RSP_ACC_HI);
@@ -499,6 +565,8 @@ class Compiler {
 
   /** i32 with a bit per lane → lane masks. */
   private expandBits(): void {
+    // Copy the bits to all lanes, let each lane keep only its own, and
+    // compare: equal means set, and gives all ones.
     const bits = [1, 2, 4, 8, 16, 32, 64, 128];
     this.f.simd(S.i16x8_splat).v128(bits).simd(S.v128_and).v128(bits).simd(S.i16x8_eq);
   }
@@ -522,6 +590,7 @@ class Compiler {
     f.br(this.top);
   }
 
+  /** `why` has to be set before the test: a br_if leaves at once. */
   private checkBudget(): void {
     const { f } = this;
     f.i32(Exit.Done).set(this.why);
@@ -546,6 +615,9 @@ class Compiler {
     const link = ((i * 4 + 8) | 0);
 
     // Condition or target first: the slot may change the registers.
+    // MIPS branches take effect one instruction late. The one behind a
+    // branch, in its "delay slot", is already in the pipeline when the branch
+    // is decided, and is executed either way.
     if (kind === 3) {
       this.r(rs);
       f.i32(0xffc).op(Op.i32_and).set(this.taken);
@@ -721,11 +793,13 @@ class Compiler {
         }
         return;
       case 0x12: this.cop2(op); return;
+      // LB, LBU, LH, LHU, LW (and LWU, the same on a 32-bit processor).
       case 0x20: this.setR(rt, () => { this.byteAddress(rs, imm); f.mem(Mem.i32_load8_s, SPMEM_BASE); }); return;
       case 0x24: this.setR(rt, () => { this.byteAddress(rs, imm); f.mem(Mem.i32_load8_u, SPMEM_BASE); }); return;
       case 0x21: this.setR(rt, () => { this.loadHalf(rs, imm); f.i32(16).op(Op.i32_shl).i32(16).op(Op.i32_shr_s); }); return;
       case 0x25: this.setR(rt, () => this.loadHalf(rs, imm)); return;
       case 0x23: case 0x27: this.setR(rt, () => this.loadWord(rs, imm)); return;
+      // SB, SH, SW.
       case 0x28:
         this.byteAddress(rs, imm);
         this.r(rt);
@@ -733,6 +807,7 @@ class Compiler {
         return;
       case 0x29: this.storeAligned(rs, imm, 1, 2, "sh", Mem.i32_store16, () => this.r(rt)); return;
       case 0x2b: this.storeAligned(rs, imm, 3, 0, "sw", Mem.i32_store, () => this.r(rt)); return;
+      // LWC2 and SWC2: the vector unit is coprocessor 2.
       case 0x32: this.vectorLoad(op); return;
       case 0x3a: this.vectorStore(op); return;
     }
@@ -748,6 +823,10 @@ class Compiler {
     this.f.i32(offset).op(Op.i32_add).i32(0xfff).op(Op.i32_and).i32(3).op(Op.i32_xor);
   }
 
+  /**
+   * The address goes in a local when it is needed twice: once to check, once
+   * to use. DMEM is 4KB and addresses wrap, hence the masks.
+   */
   private setAddress(rs: number, offset: number): void {
     this.r(rs);
     this.f.i32(offset).op(Op.i32_add).set(this.a);
@@ -774,6 +853,10 @@ class Compiler {
     f.end();
   }
 
+  /**
+   * A store of 2 or 4 bytes. `misaligned` are the address bits that must be
+   * clear for one plain Wasm store to do.
+   */
   private storeAligned(
     rs: number,
     offset: number,
@@ -799,6 +882,17 @@ class Compiler {
 
   // ---- vector loads and stores -----------------------------------------------
 
+  /**
+   * The vector unit's many loads. `e` is the element (byte number) in the
+   * register to start at, and offsets count in units of the access size.
+   *
+   * Wasm's lanes are numbered from the lowest address up. We keep the RSP's
+   * lane 0 in lane 0; within each 16-bit lane, bytes are in host order. So
+   * byte e of a register, counting as the RSP does with the high byte first,
+   * is Wasm's byte lane e ^ 1. In memory it is byte address ^ 3, because DMEM
+   * consists of host-order 32-bit words. All the shuffles below convert
+   * between those two.
+   */
   private vectorLoad(op: number): void {
     const { f } = this;
     const rs = (op >>> 21) & 31;
@@ -883,6 +977,7 @@ class Compiler {
     for (let i = first; i <= last; i++) this.loadVpr(i);
   }
 
+  /** The same for a store: registers only have to go one way. */
   private callStore(op: number, first: number, last: number): void {
     const { f } = this;
     for (let i = first; i <= last; i++) this.storeVpr(i);
@@ -891,6 +986,7 @@ class Compiler {
     f.call(fn("swc2"));
   }
 
+  /** The mirror image of vectorLoad(). */
   private vectorStore(op: number): void {
     const { f } = this;
     const rs = (op >>> 21) & 31;
@@ -956,6 +1052,11 @@ class Compiler {
 
   // ---- vector moves ----------------------------------------------------------
 
+  /**
+   * Moves between the scalar and the vector unit, or a computation if bit 25
+   * is set. MFC2 and MTC2 address a register by byte, so at an odd `e` they
+   * straddle two lanes.
+   */
   private cop2(op: number): void {
     const { f } = this;
     if (op & 0x02000000) {
@@ -1046,6 +1147,10 @@ class Compiler {
     f.get(t).simd(tSigned ? S.i32x4_extend_high_s : S.i32x4_extend_high_u).simd(S.i32x4_mul).set(this.y);
   }
 
+  /**
+   * Push the low (EVEN) or high (ODD) halves of all eight products. This is a
+   * "deinterleave", UZP1/UZP2 on ARM, and one instruction.
+   */
   private halves(which: readonly number[]): Func {
     return this.f.get(this.x).get(this.y).shuffle16(which);
   }
@@ -1053,6 +1158,9 @@ class Compiler {
   /** Add the i16x8 on the stack to the low slice, carrying upwards. */
   private addLow(): void {
     const { f, z } = this;
+    // SIMD has no carry flag. But an unsigned sum that wrapped around is
+    // smaller than either of its operands, so a comparison finds the lanes
+    // that carried.
     f.tee(z).get(this.aLo).simd(S.i16x8_add).tee(this.aLo);
     f.get(z).simd(S.i16x8_lt_u).set(z); // wrapped → all ones → minus one
     f.get(this.aL).get(z).simd(S.i32x4_extend_low_s).simd(S.i32x4_sub).set(this.aL);
@@ -1098,6 +1206,23 @@ class Compiler {
     f.simd(S.i16x8_narrow_i32x4_s).simd(S.v128_or);
   }
 
+  /**
+   * All of the RSP's vector arithmetic: eight lanes in, eight out.
+   *
+   * Microcode works with 16.16 fixed-point numbers in pairs of registers, one
+   * with the integer parts and one with the fractions. A product of two takes
+   * four multiplications of halves, added up in the accumulator, and that is
+   * why there are four kinds of them:
+   *
+   *   VMUDL   fraction * fraction     keeps only what's above bit 16
+   *   VMUDM   integer  * fraction     signed * unsigned
+   *   VMUDN   fraction * integer      unsigned * signed
+   *   VMUDH   integer  * integer      lands 16 bits further up
+   *
+   * VMUDx start a sum, VMADx add to it. VMULF and VMACF are for pure
+   * fractions between -1 and 1 (audio samples, unit vectors), where the
+   * product of two needs doubling to be in the same format.
+   */
   private compute(op: number): void {
     const { f, s, t, x, y, z } = this;
     const fnc = op & 0x3f;
@@ -1233,6 +1358,10 @@ class Compiler {
         f.set(vd);
         return;
 
+      // Comparisons set VCC, a bit per lane, and pick the smaller or larger
+      // of the two operands on the way. A pair of registers is compared high
+      // halves last: VSUBC of the low halves leaves its borrow in VCO, which
+      // breaks ties here.
       case 0x20: case 0x23: // VLT, VGE
         operands();
         // On equality, "carry and not-equal" (from a preceding VSUBC of
@@ -1253,6 +1382,11 @@ class Compiler {
         f.get(s).get(t).simd(S.i16x8_ne).get(this.coH).simd(S.v128_or).set(this.ccL);
         this.select(this.ccL, result);
         return;
+      // The three clip tests answer "is s between -t and t?", for both ends
+      // at once, and are how triangles get tested against the edges of the
+      // screen. VCH is for high halves, followed by VCL for the low ones.
+      // Lane masks and bitselect take the place of the hardware's per-lane
+      // decisions: compute both outcomes everywhere, then choose.
       case 0x24: // VCL
         operands();
         // x = -t where VCO carry is set, else t.
@@ -1313,6 +1447,9 @@ class Compiler {
         result();
         return;
 
+      // Reciprocals are scalar: one lane in, one lane out. For 32-bit
+      // precision, VRCPH hands in the high half and hands out the previous
+      // result's, VRCPL does the low half and the work.
       case 0x30: case 0x31: case 0x34: case 0x35: { // VRCP(L), VRSQ(L)
         const v = this.vpr[vt];
         if (fnc & 1) {
@@ -1345,6 +1482,9 @@ class Compiler {
         return;
       case 0x37: case 0x3f: return; // VNOP, VNULL
 
+      // VRNDP, VRNDN, VMULQ, VMACQ. A call out is no shame: everything
+      // involved goes back to memory, the interpreter does its thing there,
+      // and what it changed is loaded again.
       case 0x02: case 0x0a: case 0x03: case 0x0b: { // MPEG rounding: rare
         const regs = new Set([vsField, vt, (op >>> 6) & 31]);
         for (const i of regs) this.storeVpr(i);

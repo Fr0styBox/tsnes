@@ -48,7 +48,13 @@ export const MI_DP = 32;
 const HALFLINES = 525;
 
 export class N64Bus {
+  /**
+   * The PIF is a small microcontroller that boots the console and talks to
+   * the controllers. This is its mailbox: the game writes a list of commands,
+   * and finds the answers in the same place.
+   */
   readonly pifRam = new Uint8Array(64);
+  /** The Video Interface's registers as written; vi.ts makes the picture. */
   readonly vi = new Uint32Array(16);
   /** 4Kbit EEPROM behind the PIF (save-type detection lands in N5;
    *  the joybus protocol is implemented here). */
@@ -57,6 +63,10 @@ export class N64Bus {
 
   // MI (MIPS interface — the interrupt concentrator).
   miMode = 0;
+  /**
+   * MI_INTR: a bit for each source that wants attention. MI_MASK has the ones
+   * the game cares about, and the CPU has a single line for all of it.
+   */
   miIntr = 0;
   miMask = 0;
   /** Wired to the CPU's IP2 line by the machine. */
@@ -65,10 +75,14 @@ export class N64Bus {
   readPad: (ch: number) => number = () => 0;
 
   // PI (cart DMA).
+  // Peripheral Interface. A cartridge is slow, so nothing is read from it
+  // directly if it can be helped: the game asks for a block to be copied to
+  // RDRAM and gets an interrupt when it's there.
   piDramAddr = 0;
   piCartAddr = 0;
 
   // SI (PIF DMA).
+  // Serial Interface: moves PIF RAM's 64 bytes to and from RDRAM.
   siDramAddr = 0;
 
   // AI (audio DMA): a two-slot FIFO of buffer lengths plus an output
@@ -235,11 +249,16 @@ export class N64Bus {
 
   // ---- interrupts --------------------------------------------------------------
 
+  /**
+   * An RCP device wants attention. The CPU is interrupted if the game has
+   * enabled that source.
+   */
   raise(bit: number): void {
     this.miIntr |= bit;
     this.onIrqChange((this.miIntr & this.miMask) !== 0);
   }
 
+  /** Acknowledged: each device has its own register for that. */
   lower(bit: number): void {
     this.miIntr &= ~bit;
     this.onIrqChange((this.miIntr & this.miMask) !== 0);
@@ -247,6 +266,10 @@ export class N64Bus {
 
   // ---- event scheduling ----------------------------------------------------------
 
+  /**
+   * Where the beam is, in half lines from the top of the frame. Nothing moves
+   * it: it follows from the time.
+   */
   private halfline(): number {
     const cpf = this.cyclesPerFrame;
     return Math.floor(((this.cycles % cpf) * HALFLINES) / cpf);
@@ -264,6 +287,11 @@ export class N64Bus {
     this.scheduleEvents();
   }
 
+  /**
+   * When is the next thing due? Rather than asking every device after every
+   * instruction, the CPU runs freely until the earliest event. Whatever
+   * changes a device's schedule calls this.
+   */
   private scheduleEvents(): void {
     this.nextEvent = Math.min(
       this.nextViCycle,
@@ -280,6 +308,7 @@ export class N64Bus {
     }
   }
 
+  /** Handle everything that has come due. */
   private runEvents(): void {
     const now = this.cycles;
     if (now >= this.timerCycle) this.onTimer();
@@ -299,6 +328,10 @@ export class N64Bus {
     this.scheduleEvents();
   }
 
+  /**
+   * The RSP's turn. It runs ahead by one slice, then waits until the CPU has
+   * caught up with the time that took.
+   */
   private runRsp(): void {
     const { rsp } = this;
     if (rsp.breakPending) rsp.finishBreak();
@@ -312,6 +345,10 @@ export class N64Bus {
     this.rspCycle += Math.ceil(n * 1.5);
   }
 
+  /**
+   * The sample rate the game has chosen. It can't be exact, as it is a
+   * whole-number division of the video clock.
+   */
   private aiFreq(): number {
     // DAC rate divides the 48.681812 MHz video clock.
     return 48681812 / ((this.aiDacRate & 0x3fff) + 1);
@@ -322,6 +359,7 @@ export class N64Bus {
     return this.aiFreq();
   }
 
+  /** How long a buffer plays, in CPU cycles. */
   private aiBufCycles(lenBytes: number): number {
     const samples = lenBytes >>> 2; // 16-bit stereo frames
     return Math.max(1, Math.round((samples * 93750000) / this.aiFreq()));
@@ -430,6 +468,11 @@ export class N64Bus {
 
   // ---- 32-bit access (the CPU's native width) --------------------------------
 
+  /**
+   * Where an address leads. RDRAM comes first because it is what nearly
+   * everything asks for. Registers are decoded by their top bits, as the chip
+   * does; unmapped addresses read 0 here.
+   */
   read32(paddr: number): number {
     const a = paddr >>> 0;
     if (a < RDRAM_SIZE) return this.mem.u32[a >> 2];
@@ -495,6 +538,10 @@ export class N64Bus {
     return 0;
   }
 
+  /**
+   * The same for stores. Many registers do something when written rather than
+   * keep the value: start a DMA, acknowledge an interrupt.
+   */
   write32(paddr: number, value: number): void {
     const a = paddr >>> 0;
     const v = value >>> 0;
@@ -545,6 +592,9 @@ export class N64Bus {
       case 0x04500000: // AI
         switch (a & 0x1f) {
           case 0x00: this.aiDramAddr = v & 0xfffff8; return;
+          // The AI plays one buffer while the next one waits, so that there
+          // is no gap if the game is prompt. It gets an interrupt when one
+          // ends and has until the end of the other to supply more.
           case 0x04: { // AI_LEN: queue a DMA buffer
             const len = v & 0x3fff8;
             if (len === 0) return;
@@ -568,6 +618,8 @@ export class N64Bus {
             this.raise(MI_PI);
             return;
           }
+          // "Write" as the RDRAM sees it. The length register starts the
+          // transfer.
           case 0x0c: { // PI_WR_LEN: cart → RDRAM
             this.piCartToRdram((v & 0xffffff) + 1);
             this.raise(MI_PI);
@@ -696,6 +748,8 @@ export class N64Bus {
   }
 
   // ---- narrow access ----------------------------------------------------------
+  // Bytes and halfwords. Registers only know whole words, so parts are cut
+  // out of a word, or put into one that is read first.
 
   read8(paddr: number): number {
     const a = paddr >>> 0;

@@ -146,6 +146,10 @@ export class TextureUnit {
     return shift < 11 ? v >> shift : (v << (32 - shift)) >> 16;
   }
 
+  /**
+   * Texture coordinate to position in the tile: apply the shift, subtract the
+   * tile's corner, clamp to its bounds. `lo` and `hi` are in quarter texels.
+   */
   private position(v: number, shift: number, clamp: number, lo: number, hi: number): number {
     v = this.shifted(v, shift);
     if (!clamp) return v - (lo << 3);
@@ -163,6 +167,7 @@ export class TextureUnit {
 
   // ---- texels ---------------------------------------------------------------------
 
+  /** 5-5-5-1. Repeating the top bits at the bottom turns 31 into 255. */
   private rgba16(out: Int32Array, v: number): void {
     const r = v >> 11;
     const g = (v >> 6) & 31;
@@ -185,6 +190,10 @@ export class TextureUnit {
     const format = i32[tile + S.T_FORMAT];
     const size = format & 3;
     const row = i32[tile + S.T_ADDR] + i32[tile + S.T_STRIDE] * t;
+    // Filtering needs texels from two rows at once. TMEM consists of banks
+    // that each deliver one value per clock, and exchanging the word halves
+    // on odd rows puts neighbouring texels in different banks. LoadBlock and
+    // LoadTile store them that way (see tmem.ts).
     const swap = (t & 1) << 2; // odd rows have their word halves exchanged
     const byte = (o: number, mask: number): number => u8[TMEM_BASE + (((o & mask) ^ swap) ^ 3)];
     const half = (o: number, mask: number): number =>
@@ -193,6 +202,10 @@ export class TextureUnit {
 
     if (modes.tlut) {
       // The upper half of TMEM holds the palette, so texels have the lower.
+      // With a palette ("TLUT"), what is in the texture is a number to look
+      // up. Palettes hold 256 colors, each stored four times so that all
+      // corners of a filtered lookup can read one at the same time. 4-bit
+      // textures use one of 16 palettes of 16 colors.
       const index = size === 0
         ? i32[tile + S.T_PALETTE] | nibble(0x7ff)
         : size === 1 ? byte(row + s, 0x7ff) : half(row + s * 2, 0x7ff) >> 8;
@@ -382,6 +395,11 @@ export class TextureUnit {
     }
   }
 
+  /**
+   * MID_TEXEL: at the exact middle of four texels, take all of them. That is
+   * where every pixel lands when a texture is drawn at half its size, which
+   * would show the triangles of the usual filter.
+   */
   private average(out: Int32Array, from: number, to: number): void {
     for (let i = from; i < to; i++) {
       out[i] = (this.t00[i] + this.t10[i] + this.t01[i] + this.t11[i] + 2) >> 2;

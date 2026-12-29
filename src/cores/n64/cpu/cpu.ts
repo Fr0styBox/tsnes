@@ -26,8 +26,8 @@
  *
  * 32-bit mode only (KX/SX/UX ignored): every commercial game runs with
  * 32-bit addressing. KSEG0/KSEG1 map directly; KUSEG/KSSEG/KSEG3 go
- * through the 32-entry TLB (SM64 runs its code TLB-mapped, so this is
- * not optional).
+ * through the 32-entry TLB. Many games never use that (Super Mario 64
+ * doesn't in any scene we test), but some run their code through it.
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
@@ -144,7 +144,15 @@ export class VR4300 {
 
   readonly cop0: Uint32Array;
   readonly cop1: Cop1;
+  // The TLB maps pairs of pages (4KB to 16MB each) anywhere in physical
+  // memory. Unlike on a PC there are no page tables that the hardware knows
+  // about: on a miss it raises an exception, and the operating system writes
+  // the entry that was missing.
   private readonly tlb: TlbEntry[] = [];
+  /**
+   * Set by LL, cleared by anything that interrupts; SC only stores if it is
+   * still set. That is how to build a lock without turning interrupts off.
+   */
   llBit = false;
 
   /** Count = (bus cycles / 2 + countBase) mod 2^32. Writing Count moves
@@ -176,7 +184,7 @@ export class VR4300 {
     this.md.fill(0);
     this.cop0.fill(0);
     // Post-reset architectural state (VR4300 manual §6.4.4/9.2):
-    this.cop0[C0_STATUS] = (SR_BEV | SR_ERL | SR_CU1 | 0x04000000) >>> 0; // CU1 usable, FPU 32 regs off (FR=0)
+    this.cop0[C0_STATUS] = (SR_BEV | SR_ERL | SR_CU1 | 0x04000000) >>> 0; // FPU usable (CU1), with all 32 registers (bit 26, FR)
     this.cop0[C0_PRID] = 0x00000b22; // VR4300 rev 2.2
     this.cop0[C0_CONFIG] = 0x0006e463;
     this.cop0[C0_RANDOM] = 31;
@@ -199,6 +207,7 @@ export class VR4300 {
     this.gpr[1] = 0;
   }
 
+  /** Write all 64 bits. */
   private set64(r: number, loV: number, hiV: number): void {
     this.gpr[2 * r] = loV;
     this.gpr[2 * r + 1] = hiV;
@@ -329,6 +338,10 @@ export class VR4300 {
     return -1;
   }
 
+  /**
+   * TLBP: is there an entry for the address in EntryHi? Software has to check
+   * before adding one, as two matching entries are not allowed.
+   */
   private tlbProbe(): number {
     const hi = this.cop0[C0_ENTRYHI];
     for (let i = 0; i < 32; i++) {
@@ -341,6 +354,11 @@ export class VR4300 {
     return -1;
   }
 
+  /**
+   * TLBWI and TLBWR: COP0 registers to a TLB entry. TLBWR picks an entry with
+   * Random, the cheapest replacement policy there is; Wired protects the
+   * first few from it.
+   */
   private tlbWrite(index: number): void {
     const e = this.tlb[index & 31];
     e.pageMask = this.cop0[C0_PAGEMASK] & 0x01ffe000;
@@ -354,6 +372,10 @@ export class VR4300 {
 
   // ---- memory access (virtual, alignment-checked) ---------------------------
 
+  /**
+   * A 32-bit load by virtual address. Misaligned words are an exception on
+   * MIPS; compilers use LWL and LWR where that can happen.
+   */
   readV32(vaddr: number, faultPc: number): number {
     if (vaddr & 3) {
       this.cop0[C0_BADVADDR] = vaddr >>> 0;
@@ -374,6 +396,10 @@ export class VR4300 {
 
   // ---- COP0 register access --------------------------------------------------
 
+  /**
+   * MFC0. Two registers change by themselves, and are computed from the time
+   * when somebody asks.
+   */
   readCop0(reg: number): number {
     switch (reg) {
       case C0_COUNT:
@@ -389,6 +415,11 @@ export class VR4300 {
     }
   }
 
+  /**
+   * MTC0. Several have effects beyond their value, and most of those can make
+   * an interrupt due or change what addresses mean, which is why a block ends
+   * after it.
+   */
   private mtc0(reg: number, v: number): void {
     switch (reg) {
       case C0_COUNT:
@@ -419,6 +450,10 @@ export class VR4300 {
     }
   }
 
+  /**
+   * The CPU's clock, at half its frequency. libultra's timers and osGetTime()
+   * are built on it.
+   */
   private count(): number {
     return (Math.floor(this.bus.cycles / 2) + this.countBase) >>> 0;
   }
@@ -591,6 +626,22 @@ export class VR4300 {
     this.applyBranch(taken, target, likely);
   }
 
+  /**
+   * Decode and do one instruction. All are 32 bits, in one of three shapes:
+   *
+   *   R   opcode 6 | rs 5 | rt 5 | rd 5 | sa 5 | function 6
+   *   I   opcode 6 | rs 5 | rt 5 | immediate 16
+   *   J   opcode 6 | target 26
+   *
+   * rs and rt are sources and rd the destination in R; in I, rt is the
+   * destination. The jumps are written out so that each line can be read by
+   * itself.
+   *
+   * Two rules explain most of the code. A 32-bit result is sign-extended to
+   * the register's 64 bits, whether the instruction is "unsigned" or not. And
+   * the U in ADDU, ADDIU and SUBU doesn't mean unsigned: it means that
+   * overflow is no exception.
+   */
   private execute(op: number, faultPc: number): void {
     const rs = (op >>> 21) & 31;
     const rt = (op >>> 16) & 31;
@@ -804,6 +855,7 @@ export class VR4300 {
 
   // ---- comparison helpers (64-bit via halves) --------------------------------
 
+  /** The sign is in the upper half. */
   private isNeg(r: number): boolean {
     return this.gpr[2 * r + 1] < 0;
   }
@@ -812,6 +864,10 @@ export class VR4300 {
     return this.gpr[2 * r + 1] < 0 || (this.gpr[2 * r + 1] === 0 && this.gpr[2 * r] === 0);
   }
 
+  /**
+   * Signed: the upper halves decide, and only if they're equal the lower
+   * ones, which are always unsigned.
+   */
   private lt64(a: number, b: number): boolean {
     return this.lt64s(this.gpr[2 * a], this.gpr[2 * a + 1], this.gpr[2 * b], this.gpr[2 * b + 1]);
   }
@@ -837,6 +893,7 @@ export class VR4300 {
 
   // ---- multiply/divide -------------------------------------------------------
 
+  /** MULT and MULTU. A double is only exact up to 2^53, and this has 64 bits. */
   private mult32(a: number, b: number, signed: boolean): void {
     // 32x32→64 exactly, without BigInt: split into 16-bit limbs.
     const au = a >>> 0, bu = b >>> 0;
@@ -863,6 +920,11 @@ export class VR4300 {
     this.md[1] = this.md[0] >> 31;
   }
 
+  /**
+   * DIV and DIVU: quotient to LO, remainder to HI. This does fit in a double:
+   * both operands are exact, and a quotient of 32-bit numbers can't round up
+   * to the next integer.
+   */
   private div32(a: number, b: number, signed: boolean): void {
     if (b === 0) {
       // Divide-by-zero (no exception): LO = a<0 ? 1 : -1 signed, -1
@@ -902,6 +964,7 @@ export class VR4300 {
     this.md[1] = Number(hiB >> 32n) | 0;
   }
 
+  /** DDIV and DDIVU. */
   private ddiv(rs: number, rt: number, signed: boolean): void {
     const a = this.big64(rs, signed);
     const b = this.big64(rt, signed);
@@ -952,6 +1015,12 @@ export class VR4300 {
 
   // ---- unaligned load/store (LWL/LWR family) ---------------------------------
 
+  /**
+   * LWL and LWR load a word from any address, together: each reads the
+   * aligned word one end of it is in, and replaces only its own part of the
+   * register. On a big-endian machine, LWL takes the address of the first
+   * byte and LWR that of the last.
+   */
   private lwSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
     const a = (this.gpr[2 * rs] + imm) >>> 0;
     const word = this.bus.read32(this.translate((a & ~3) >>> 0, false, faultPc));
@@ -971,6 +1040,7 @@ export class VR4300 {
     this.set32(rt, v);
   }
 
+  /** SWL and SWR, the same for stores: read, merge, write back. */
   private swSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
     const a = (this.gpr[2 * rs] + imm) >>> 0;
     const paddr = this.translate(a & ~3, true, faultPc);
@@ -1013,6 +1083,7 @@ export class VR4300 {
     this.set64(rt, l, h);
   }
 
+  /** SDL and SDR, byte by byte. */
   private sdSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
     const a = (this.gpr[2 * rs] + imm) >>> 0;
     const base = a & ~7;
@@ -1031,6 +1102,10 @@ export class VR4300 {
 
   // ---- COP0 dispatch -----------------------------------------------------------
 
+  /**
+   * System control. Everything except reading a register may change what
+   * comes next, so the block ends.
+   */
   private cop0Op(op: number, rs: number, rt: number, rd: number, faultPc: number): void {
     switch (rs) {
       case 0x00: this.set32(rt, this.readCop0(rd) | 0); return; // MFC0
@@ -1070,6 +1145,7 @@ export class VR4300 {
     }
   }
 
+  /** TLBR: the other way, into the COP0 registers. */
   private tlbRead(): void {
     const e = this.tlb[this.cop0[C0_INDEX] & 31];
     this.cop0[C0_PAGEMASK] = e.pageMask >>> 0;

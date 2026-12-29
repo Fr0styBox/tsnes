@@ -122,6 +122,11 @@ type View = (offset: number) => Vec;
 
 /** Edge walking, and access to the setup slots. */
 
+/**
+ * The names follow span.ts: H is the major edge (the one that spans the
+ * triangle's full height), M and L the two minor ones, above and below the
+ * middle corner. Which side the major edge is on is FLIP.
+ */
 class Lines {
   readonly c = new Code();
   private readonly slots = new Map<number, Int | Vec>();
@@ -184,6 +189,9 @@ class Lines {
       const x1 = c.once(splat(shl(slot(S.CLIP_X1), 1)));
       const flip = c.once(splat(sub(0, slot(S.FLIP))));
       const quarter = c.let(vadd(splat(shl(y, 2)), vec(0, 1, 2, 3)));
+      // Coverage is sampled on four lines per pixel, a quarter apart, and so
+      // an edge has four x positions per line. They fit in a vector; stepping
+      // to the next line adds four quarter steps to each.
       const edge = (x: number, slope: number, from: Int): { at: VecVar; step: Vec } => ({
         at: c.let(vadd(splat(slot(x)), vmul(splat(slot(slope)), vsub(quarter, splat(from))))),
         step: c.once(splat(shl(slot(slope), 2))),
@@ -193,6 +201,10 @@ class Lines {
       const lower = edge(S.XL, S.DXLDY, ym);
 
       // Attributes along the major edge.
+      // Color, texture coordinates and depth are planes over the screen. The
+      // setup gives their value at the major edge's top, how they change
+      // along that edge per line (DE), per pixel to the right (DX) and
+      // straight down (DY).
       const lines = c.let(sub(y, shr(slot(S.YH), 2)));
       const tail = c.once(slot(S.LAST_QUARTER));
       const edgeX = c.let(add(slot(S.XH), mul(slot(S.DXHDY), add(shl(lines, 2), mul(tail, 3)))));
@@ -228,6 +240,9 @@ class Lines {
           c.leave(skip, vallTrue(out));
           this.left = c.let(vpick(out, vec(0xffff), vmin(vmax(l, x0), x1)));
           this.right = c.let(vpick(out, vec(0), vmin(vmax(r, x0), x1)));
+          // Smallest or largest of four lanes: halve twice. SIMD is good at
+          // working down a column of vectors and bad at working across one,
+          // which takes a shuffle per step.
           const across = (v: Vec, op: (a: Vec, b: Vec) => Vec): Int => {
             const half = c.let(op(v, vshuffle(v, v, [2, 3, 2, 3])));
             return lane(op(half, vshuffle(half, half, [1, 1, 1, 1])), 0);
@@ -258,6 +273,18 @@ class Lines {
   }
 }
 
+/**
+ * Writes the loop over pixels.
+ *
+ * Its methods come in two kinds, which are easy to mix up. Those called
+ * usesX() run now and answer questions about the settings. The others also
+ * run now, but what they do is write code that will run later, once per
+ * pixel. An `if (modes.x)` in them costs nothing per pixel; a `c.if(...)`
+ * does.
+ *
+ * The fields hold variables of the GENERATED function: `coverage` isn't a
+ * number but the place where the generated code keeps one.
+ */
 class PixelCompiler {
   private readonly lines: Lines;
   private readonly c: Code;
@@ -308,6 +335,11 @@ class PixelCompiler {
 
   // ---- which parts of the pipeline are in use --------------------------------------
 
+  /**
+   * Does anything look at the shade color? The numbers are the combiner's
+   * input codes: 4 is SHADE, and 11, for the factor of the color half only,
+   * SHADE_ALPHA.
+   */
   private usesShade(): boolean {
     const { modes, two } = this;
     const used = (c: S.CombinerCycle): boolean =>
@@ -333,6 +365,8 @@ class PixelCompiler {
     const shaded = this.usesShade();
     const textured = modes.texel0 || modes.texel1;
     const usesDepth = modes.depthTest || modes.depthWrite;
+    // Color and texture coordinates each cost a vector to compute at the edge
+    // and to step along the line, so leave out what isn't used.
     const groups = [...(shaded ? [S.RGBA] : []), ...(textured || usesDepth || modes.lod ? [S.STWZ] : [])];
 
     const width = this.slot(S.COLOR_WIDTH);
@@ -401,6 +435,8 @@ class PixelCompiler {
             const v = c.let(modes.tlut
               ? this.paletteEntry(lane(address, n), lane(nibble, n), palette, tiles.traits0, (n ^ 1) * 2)
               : load16(lane(address, n), TMEM_BASE));
+            // "Alpha compare" in copy mode looks at the one alpha bit of a
+            // 16-bit texel: this is how 2D games draw sprites with holes.
             const put = (): void => {
               c.set(to, and(add(row, to), HALF_MASK));
               c.store16(xor(shl(to, 1), 2), 0, v);
@@ -418,6 +454,10 @@ class PixelCompiler {
     return c.finish();
   }
 
+  /**
+   * The RDP's pipeline, in order. `skip` is the end of this pixel's block:
+   * any stage can drop the pixel by jumping there.
+   */
   private pixel(rgba: VecVar, stwz: VecVar, colorRow: IntVar, depthRow: IntVar, patterns: Int[]): void {
     const { modes, c, x } = this;
     this.cover();
@@ -430,6 +470,8 @@ class PixelCompiler {
 
     // Alpha can only change the depth test's outcome through coverage,
     // and coverage only through these two.
+    // Hidden pixels are common, and texturing is the most expensive stage, so
+    // it pays to test depth first. (GPUs do the same and call it "early Z".)
     const early = modes.depthTest && !modes.coverageTimesAlpha && modes.depthMode !== 1;
     if (early) this.testDepth();
     if (this.usesShade()) this.interpolateShade(rgba);
@@ -448,6 +490,11 @@ class PixelCompiler {
     const at = c.let(shl(this.x, 3));
     c.set(this.coverage, 8);
     c.set(this.partial, 0);
+    // Each pixel has eight sample points: two on each of the four quarter
+    // lines, half a pixel apart, and shifted by a quarter pixel on every
+    // other line. `lines` are in eighths of a pixel, hence offsets of 0 to 6.
+    // Most pixels are nowhere near an edge, and the two comparisons here
+    // settle those.
     const inside = and(ge(at, lines.innerLeft), lt(add(at, 6), lines.innerRight));
     c.if(not(inside), () => {
       const points = c.let(vadd(splat(at), this.k(0, 2, 0, 2)));
@@ -467,6 +514,11 @@ class PixelCompiler {
     });
   }
 
+  /**
+   * The chip's noise is different every time. Ours must be reproducible, or
+   * replays would diverge, so it is a hash of the pixel's position and a seed
+   * that changes with each primitive.
+   */
   private makeNoise(): void {
     const { c } = this;
     const h = c.let(xor(
@@ -478,6 +530,11 @@ class PixelCompiler {
     c.set(this.noise, shrU(h, 16));
   }
 
+  /**
+   * Attributes are computed for the pixel's corner. If that corner is outside
+   * the triangle the color there may be too (brighter than white, say), so
+   * partly covered pixels use the first sample point that is inside.
+   */
   private interpolateShade(rgba: VecVar): void {
     const { c, modes, lines } = this;
     this.shade = c.let(vshr(rgba, 16));
@@ -503,6 +560,8 @@ class PixelCompiler {
         c.set(this.depth, shr(add(shl(shr(at, 10), 2), add(mul(this.right, dx), mul(this.down, dy))), 5));
       });
     }
+    // Depth has 18 bits, and one more here to notice overflow: 19 bits, read
+    // as -0x20000 to 0x5ffff, and then clamped.
     const v = c.let(add(shr(shl(sub(this.depth, 0x20000), 13), 13), 0x20000));
     c.set(this.depth, max(v, 0));
     c.set(this.depth, min(this.depth, DEPTH_MAX));
@@ -510,6 +569,7 @@ class PixelCompiler {
 
   // ---- texturing -------------------------------------------------------------------------------
 
+  /** Find S and T for this pixel, choose the tiles, and look the texels up. */
   private sampleTextures(stwz: VecVar): void {
     const { modes, c, tiles } = this;
     const none: Color = { name: "none", v: vec(0), a: vec(0), lo: 0, hi: 0 };
@@ -545,12 +605,20 @@ class PixelCompiler {
     if (modes.texel1) this.texel1 = this.sample("texel1", at, views[1], tiles.traits1, modes.bilerp1);
   }
 
+  /**
+   * A tile that is the same for the whole primitive: what is read from its
+   * view is read once, before the loop.
+   */
   private fixedView(tile: Int): View {
     const { c } = this;
     const base = c.once(add(shl(tile, VIEW_LOG), VIEWS));
     return (offset) => c.once(loadVec(base, offset));
   }
 
+  /**
+   * Is the level-of-detail fraction an input of the combiner? That is what
+   * blends two mipmap levels, and is needed even if there is only one level.
+   */
   private usesLodFraction(): boolean {
     const uses = (c: S.CombinerCycle): boolean => c.c === 13 || c.alphaC === 0;
     return uses(this.modes.combiner[1]) || (this.two && uses(this.modes.combiner[0]));
@@ -569,6 +637,8 @@ class PixelCompiler {
     c.set(shift, min(shift, 14));
     const normalized = c.let(and(shl(magnitude, shift), 0x3fff));
     const entry = c.let(shl(shrU(normalized, 8), 3));
+    // 1/W from a table of 64 entries, with linear interpolation in between:
+    // base and slope lie next to each other.
     const reciprocal = add(
       shr(mul(load32(entry, PERSPECTIVE + 4), and(normalized, 0xff)), 10),
       load32(entry, PERSPECTIVE),
@@ -598,6 +668,14 @@ class PixelCompiler {
     return select(gt(w, 0), vpick(fits, scaled, cut), this.k(0x7fff));
   }
 
+  /**
+   * Mipmapping. When a texture is drawn smaller than it is, neighbouring
+   * pixels are several texels apart, and picking one at random shimmers. So
+   * games supply versions at half the size, a quarter and so on, in
+   * consecutive tiles, and the RDP picks one by how far apart the texels are:
+   * `step`, in 1/32 texel. Its log2 is the level, and what is left over the
+   * fraction to blend the next level with.
+   */
   private selectLevel(at: VecVar, beside: VecVar, below: VecVar, overflow: IntVar): [Int, Int] {
     const { c, modes } = this;
     const maxLevel = this.slot(S.MAX_LEVEL);
@@ -671,6 +749,8 @@ class PixelCompiler {
     const filtering = modes.quad || modes.tlut;
 
     // Position within the tile.
+    // Coordinates are in 1/32 texel: 5 bits of fraction, which become the
+    // weights for filtering.
     const v = c.let(this.scaled(st, view, traits));
     const at = c.let(sub16(v, view(V_LOW)));
     if (traits & TILE_CLAMPS) {
@@ -689,6 +769,10 @@ class PixelCompiler {
     // Lane 0 is this texel or the diagonal one, 1 right, 2 down.
     let texels: Vec = shr16(at, 5);
     if (modes.quad) {
+      // The RDP doesn't do ordinary bilinear filtering, with four texels, but
+      // uses the three on whose triangle the point lies. That is cheaper, and
+      // the cause of the N64's typical look: a slight crease along the
+      // diagonal of each texel.
       const diagonal = vand(upper, this.k(pair(1, 1), 0, 0, 0));
       texels = add16(texels, vor(diagonal, this.k(0, pair(1, 0), pair(0, 1), pair(1, 1))));
     }
@@ -729,6 +813,9 @@ class PixelCompiler {
   private locate(st: Vec, view: View, traits: number): { address: VecVar; nibble: Vec; palette: Int } {
     const { c, modes } = this;
     const size = traits & 3;
+    // Address = base + row * stride + column * size: a dot product, for four
+    // texels at once. (`vdot` multiplies eight 16-bit lanes and adds
+    // neighbours.)
     const pairs = c.let(st);
     let offset = vadd(vdot(pairs, view(V_STEP)), view(V_ADDR));
     if (size === 0) offset = vshr(offset, 1); // was in half bytes
@@ -771,6 +858,10 @@ class PixelCompiler {
     const format = (traits >> 2) & 7;
     const expand = (v: Vec, color: [number, number], alpha: [number, number], shift: number): Vec =>
       vshrU(vmul(vand(v, this.k(color[0], color[0], color[0], alpha[0])), this.k(color[1], color[1], color[1], alpha[1])), shift);
+    // 5 bits to 8 by repeating the top three at the bottom, so that 31
+    // becomes 255: x * 33 >> 2. Each channel starts at a different bit, and
+    // the factor moves all of them to the same place, as a single shift has
+    // to do for all.
     const rgba16 = (v: Vec): Vec =>
       vshrU(vmul(vand(v, this.k(0xf800, 0x7c0, 0x3e, 1)), this.k(33, 33 << 5, 33 << 10, 0xff << 13)), 13);
     const ia16 = (v: Vec): Vec => vswizzle(v, this.k(bytes(1, Z, Z, Z), bytes(1, Z, Z, Z), bytes(1, Z, Z, Z), bytes(0, Z, Z, Z)));
@@ -778,6 +869,8 @@ class PixelCompiler {
       const color = loadSplat16(this.paletteAddress(address, nibbleShift, palette, traits, copy), TMEM_BASE + 0x800);
       return modes.tlutIA ? ia16(color) : rgba16(color);
     }
+    // 32-bit texels are split: red and green in the lower half of TMEM, blue
+    // and alpha at the same address in the upper.
     if (size === 3 && format === S.RGBA_FORMAT) {
       const at = c.let(address);
       const both = splat(or(load16(at, TMEM_BASE), shl(load16(at, TMEM_BASE + 0x800), 16)));
@@ -799,6 +892,10 @@ class PixelCompiler {
     return expand(splat(nibble), [14, 73], [1, 0xff << 2], 2); // three bits of intensity, one of alpha
   }
 
+  /**
+   * YUV to RGB, for video: brightness plus two color differences, each times
+   * a factor from SetConvert.
+   */
   private convert(name: string, yuv: VecVar): Color {
     const { c } = this;
     const factors = this.lines.slots4(S.CONVERT);
@@ -813,6 +910,12 @@ class PixelCompiler {
 
   // ---- color combiner ------------------------------------------------------------------------------
 
+  /**
+   * The color combiner: the N64's version of a pixel shader. It computes (A -
+   * B) * C + D once or twice per pixel, separately for color and alpha, with
+   * each input chosen from a list. "Texture times shade" is A = TEXEL0, B =
+   * 0, C = SHADE, D = 0.
+   */
   private combine(): void {
     const { c, modes, two, coverage } = this;
     const zero: Color = { name: "zero", v: vec(0), a: vec(0), lo: 0, hi: 0 };
@@ -894,6 +997,9 @@ class PixelCompiler {
       return n === 7 ? zero : common(n);
     };
 
+    // The range each result can have follows from the ranges of the inputs.
+    // If it is certain to stay within 0-255, the clamp behind it isn't
+    // generated.
     const equation = ([a, b, f, d]: Color[], channel: "v" | "a"): Part => {
       if (f.name === "zero" || a.name === b.name) return this.fit(d, channel, false);
       const x = this.fit(a, channel, false);
@@ -947,6 +1053,11 @@ class PixelCompiler {
     return hi > 0xff ? vmin(v, this.k(0xff)) : v;
   }
 
+  /**
+   * Alpha after the combiner: optionally multiplied with coverage or replaced
+   * by it, which is how the edges of leaves and fences get antialiased; then
+   * dithered.
+   */
   private finishAlpha(alpha: IntVar, final: boolean): Int {
     const { modes, c, coverage } = this;
     if (!modes.alphaCoverage && !modes.coverageTimesAlpha && modes.alphaDither === 3) return alpha;
@@ -993,6 +1104,12 @@ class PixelCompiler {
 
   // ---- memory -------------------------------------------------------------------------------------
 
+  /**
+   * What is in the image at this pixel: the color, for blending, and the
+   * coverage stored with it. Coverage has three bits, and a 16-bit pixel only
+   * one to spare. The other two are in RDRAM's ninth bits, which only the RDP
+   * and VI can see: our `hidden` memory.
+   */
   private readColor(): void {
     const { modes, c } = this;
     const usesColor = this.blenderUses((b) => b.p === 1 || b.m === 1);
@@ -1029,6 +1146,7 @@ class PixelCompiler {
     }
   }
 
+  /** Store the pixel: dithered, in the image's format, with its coverage. */
   private write(color: Vec): void {
     const { modes, c, colorAt: at } = this;
     const cover = c.let(this.mergeCoverage());
@@ -1071,6 +1189,10 @@ class PixelCompiler {
     if (modes.depthWrite) this.writeDepth();
   }
 
+  /**
+   * The coverage to store, by CVG_DEST: clamp, wrap, full, or leave as it
+   * was.
+   */
   private mergeCoverage(): Int {
     const { modes, coverage, memoryCoverage: old, c } = this;
     switch (modes.coverageMode) {
@@ -1084,6 +1206,13 @@ class PixelCompiler {
     }
   }
 
+  /**
+   * 18 bits of depth in 14, as a small floating-point number: 3 bits of
+   * exponent, which count the leading ones, and 11 of mantissa. That gives
+   * far away surfaces the most precision, where perspective needs it. The
+   * remaining 4 bits (two of them hidden ones) hold the slope, as a power of
+   * two.
+   */
   private writeDepth(): void {
     const { c, depth: z, depthAt: at } = this;
     const slope = this.slot(S.DZ_LOG);
@@ -1100,6 +1229,15 @@ class PixelCompiler {
 
   // ---- depth ----------------------------------------------------------------------------------------
 
+  /**
+   * Is this pixel in front of what's there? And if not clearly, does it
+   * belong to the same surface?
+   *
+   * The second question is for antialiasing. Two triangles that share an edge
+   * each cover part of the pixels along it, and those parts have to add up,
+   * not hide each other. So depth is compared with a margin that comes from
+   * the slopes of both surfaces, new and old.
+   */
   private testDepth(): void {
     const { modes, c, coverage } = this;
     const dzLog = this.slot(S.DZ_LOG);
@@ -1151,6 +1289,9 @@ class PixelCompiler {
     this.blending = modes.forceBlend ? int(1) : modes.antialias ? c.let(and(not(this.wraps), farther)) : int(0);
     const reject = (pass: Int): void => c.leave(this.skip, not(pass));
     const opaque = or(empty, select(this.wraps, front, nearer));
+    // Opaque, interpenetrating, transparent, decal. Where two opaque surfaces
+    // intersect, "interpenetrating" softens the line between them; decals are
+    // drawn onto a surface, so only where depth is about equal.
     switch (modes.depthMode) {
       case 0: reject(opaque); return;
       case 1:
@@ -1167,6 +1308,10 @@ class PixelCompiler {
 
   // ---- blender ----------------------------------------------------------------------------------------
 
+  /**
+   * The blender: (P * A + M * B) / (A + B), once or twice, where M is usually
+   * what is in memory. It does transparency, fog and antialiasing.
+   */
   private blend(): Vec {
     const { modes, two } = this;
     if (!two) return this.blendCycle(modes.blender[0], this.combined, true);
@@ -1194,6 +1339,9 @@ class PixelCompiler {
       }
       const sum = vadd(vmul(p, splat(a)), vmul(m, splat(add(b, 1))));
       if (!final || modes.forceBlend) return vand(vshrU(sum, 5), this.k(0xff));
+      // The chip divides with a table lookup, not exactly, so we need its
+      // table: the divisor and the sum's upper bits make up the index. Wasm
+      // SIMD can't look up lanes in memory ("gather"), so it's one at a time.
       const divisor = c.let(shl(add(add(shrU(a, 2), shrU(b, 2)), 1), 11));
       const at = c.let(vor(vand(vshrU(sum, 2), this.k(0x7ff)), splat(divisor)));
       const quotient = (n: number): Int => load8(lane(at, n), DIVIDER);

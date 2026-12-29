@@ -29,7 +29,15 @@ import type { StateReader, StateWriter } from "../../shared/serialize";
 const W = 256;
 const H = 224;
 
-/** Per-mode BG bit depths (0 = layer absent). */
+/**
+ * Per-mode BG bit depths (0 = layer absent).
+ *
+ * Bits per pixel decide how many colors a tile can use: 2 bpp gives 4, 4 bpp
+ * 16, 8 bpp 256 (color 0 is always transparent). The video memory bandwidth
+ * is fixed, so a mode offers either many simple layers or few colorful ones.
+ * "opt" is offset-per-tile, where BG3's map gives every column its own
+ * scroll; composeBgLayer() doesn't implement that yet.
+ */
 const MODE_BPP: readonly (readonly number[])[] = [
   [2, 2, 2, 2], // mode 0
   [4, 4, 2, 0], // mode 1
@@ -41,7 +49,13 @@ const MODE_BPP: readonly (readonly number[])[] = [
   [8, 0, 0, 0], // mode 7 (affine)
 ];
 
-/** Sprite size pairs per OBSEL bits 5-7: [small, large] in pixels. */
+/**
+ * Sprite size pairs per OBSEL bits 5-7: [small, large] in pixels.
+ *
+ * All sprites on screen choose between two sizes. The last two entries are
+ * undocumented rectangles on hardware (16x32 with 32x64, and 16x32 with
+ * 32x32), approximated here by squares.
+ */
 const OBJ_SIZES: readonly (readonly [number, number])[] = [
   [8, 16], [8, 32], [8, 64], [16, 32],
   [16, 64], [32, 64], [16, 32], [16, 32],
@@ -54,9 +68,18 @@ for (let b = 0; b < 16; b++) {
   for (let c = 0; c < 32; c++) LEVELS[b * 32 + c] = Math.round(c * 8.225 * (b / 15));
 }
 
+/**
+ * Three memories describe the picture: VRAM holds tiles and tile maps, OAM
+ * the 128 sprites, CGRAM the 256 colors. The CPU can only reach them through
+ * the registers below.
+ */
 export class SPpu {
   readonly vram = new Uint16Array(0x8000); // 32K words
+  // 4 bytes per sprite (x, y, tile, attributes), then a small second table
+  // with 2 more bits for each: bit 8 of x, and the size.
   readonly oam = new Uint8Array(544);
+  // 15-bit colors: 5 bits each of blue, green and red, red lowest.
+  // Backgrounds use the lower half in most modes, sprites the upper half.
   readonly cgram = new Uint16Array(256);
 
   readonly framebuffer: Uint32Array;
@@ -80,6 +103,8 @@ export class SPpu {
   private vofs = new Int32Array(4);
   private scrollPrev = 0;
   private scrollPrev2 = 0;
+  // VRAM port: how the address advances, the address, and the word read ahead
+  // for the next read.
   private vmain = 0;
   private vmaddr = 0;
   private vramPrefetch = 0;
@@ -91,12 +116,16 @@ export class SPpu {
   private cgAdd = 0;
   private cgLatch = 0;
   private cgLow = 0;
+  // Windows: which layers use window 1 and 2 and whether inverted, the four
+  // edges, and how to combine the two.
   private w12sel = 0;
   private w34sel = 0;
   private wobjsel = 0;
   private wh = new Uint8Array(4);
   private wbglog = 0;
   private wobjlog = 0;
+  // Which layers appear on the main screen and the sub screen (bit 4 =
+  // sprites), and on which of them the windows mask.
   private tm = 0;
   private ts = 0;
   private tmw = 0;
@@ -119,6 +148,8 @@ export class SPpu {
   private ppu1Mdr = 0;
 
   // Scanline work buffers (no per-frame allocation).
+  // For every pixel of the line, on each screen: the color so far, the
+  // priority of the layer that drew it, and which layer that was.
   private mainColor = new Uint16Array(W);
   private mainPrio = new Uint8Array(W);
   private mainLayer = new Uint8Array(W);
@@ -160,6 +191,8 @@ export class SPpu {
         this.ppu1Mdr = (r >> ((addr - 0x2134) * 8)) & 0xff;
         return this.ppu1Mdr;
       }
+      // The beam moves on between two reads, so both counters are copied at
+      // once and the copies are read afterwards.
       case 0x2137: { // SLHV — latch the counters
         const { h, v } = this.getCounters();
         this.latchedH = h;
@@ -209,6 +242,7 @@ export class SPpu {
       }
       case 0x213e: // STAT77
         return (this.timeOver ? 0x80 : 0) | (this.rangeOver ? 0x40 : 0) | 0x01;
+      // Reading this also makes the next counter read start at the low byte.
       case 0x213f: { // STAT78
         const v = (this.hvLatched ? 0x40 : 0) | 0x03;
         this.hvLatched = false;
@@ -223,6 +257,8 @@ export class SPpu {
 
   write(addr: number, v: number): void {
     switch (addr) {
+      // Forced blank turns the picture off. VRAM can only be written then or
+      // during v-blank, so games use it to load a level.
       case 0x2100:
         this.forceBlank = (v & 0x80) !== 0;
         this.brightness = v & 0x0f;
@@ -319,6 +355,8 @@ export class SPpu {
         this.m7y = (((v & 0x1f) << 8) | this.m7Prev) << 19 >> 19;
         this.m7Prev = v;
         break;
+      // Palette entries are 15 bits and the bus is 8 wide, so each takes two
+      // writes; the pair is stored on the second.
       case 0x2121:
         this.cgAdd = v;
         this.cgLatch = 0;
@@ -368,6 +406,11 @@ export class SPpu {
     this.m7Prev = v;
   }
 
+  /**
+   * Move to the next VRAM word: by 1, or by 32 to write a column of a tile
+   * map, or by 128. It happens after the low or the high byte, as VMAIN bit 7
+   * says.
+   */
   private vramStep(prefetch: boolean): void {
     const steps = [1, 32, 128, 128];
     this.vmaddr = (this.vmaddr + steps[this.vmain & 3]) & 0xffff;
@@ -419,6 +462,9 @@ export class SPpu {
     this.subLayer.fill(5);
 
     // Layer compositing, lowest priority first so later wins.
+    // Every layer compares its priority with what is already there, pixel by
+    // pixel. The hardware has all layers' pixels at hand and picks the winner
+    // in one step; the result is the same.
     this.composeBackgrounds(y);
     this.composeSprites(y);
 
@@ -444,6 +490,8 @@ export class SPpu {
       sel = layer === 4 ? this.wobjsel : this.wobjsel >> 4; // OBJ / color
       logShift = layer === 4 ? 0 : 2;
     }
+    // Two bits per window: enabled, and inverted (mask outside instead of
+    // inside).
     const w1On = (sel & 0x02) !== 0;
     const w1Inv = (sel & 0x01) !== 0;
     const w2On = (sel & 0x08) !== 0;
@@ -462,6 +510,8 @@ export class SPpu {
       if (a < 0) r = b < 0 ? 0 : b;
       else if (b < 0) r = a;
       else {
+        // A pixel is in both, one or neither window; these four operators
+        // decide what counts as masked: OR, AND, XOR, XNOR.
         switch (log) {
           case 0: r = a | b; break;
           case 1: r = a & b; break;
@@ -521,11 +571,16 @@ export class SPpu {
     const maskSub = (this.tsw & (1 << bg)) !== 0;
 
     const mosaicOn = (this.mosaic & (1 << bg)) !== 0;
+    // Mosaic repeats one line for a block of lines, which makes the picture
+    // coarse. Only the vertical half is done here.
     const mosaicSize = (this.mosaic >> 4) + 1;
     const effY = mosaicOn ? y - (y % mosaicSize) : y;
 
     const tile16 = (this.bigTiles & (1 << bg)) !== 0;
     const tileSize = tile16 ? 16 : 8;
+    // The tile map (which tile goes where) and the tiles' pixels can be
+    // anywhere in VRAM. A map is 32x32 tiles; one, two or four of them make a
+    // background.
     const scBase = (this.bgSc[bg] & 0xfc) << 8; // word address
     const scSize = this.bgSc[bg] & 3;
     const chrBase = this.bgNba[bg] << 12;
@@ -559,6 +614,8 @@ export class SPpu {
     for (let x = -(hoff & 7); x < W; x += 8) {
       const hpix = x + hoff;
       const tx = hpix >> tileShift;
+      // A map entry: v and h flip (bits 15, 14), priority (13), palette
+      // (12-10), tile number (9-0).
       const entry =
         vram[(rowBase + ((tx >> 5) & 1 ? rightScreen : 0) + (tx & 31)) & 0x7fff];
       const hflip = (entry & 0x4000) !== 0;
@@ -572,6 +629,10 @@ export class SPpu {
 
       // Bitplanes come in pairs, one pair per word.
       const at = chrBase + charNum * wordsPerTile + py;
+      // A tile's pixels are stored as bitplanes: one byte has bit 0 of eight
+      // neighbouring pixels, the next byte bit 1, and so on. A pixel's color
+      // number is put together from one bit of each. The NES stores its tiles
+      // in the same way, with two planes.
       const row0 = vram[at & 0x7fff];
       const row1 = bpp >= 4 ? vram[(at + 8) & 0x7fff] : 0;
       const row2 = bpp === 8 ? vram[(at + 16) & 0x7fff] : 0;
@@ -585,6 +646,8 @@ export class SPpu {
       const from = x < 0 ? -x : 0;
       const to = x > W - 8 ? W - x : 8;
       for (let i = from; i < to; i++) {
+        // The leftmost pixel is the top bit. The right-hand shifts move each
+        // plane's bit straight to its place in the color number.
         const shift = hflip ? i : 7 - i;
         const pair0 = row0 >> shift;
         let colorIdx = (pair0 & 1) | ((pair0 >> 7) & 2);
@@ -618,6 +681,18 @@ export class SPpu {
 
   // ---- mode 7 ----------------------------------------------------------------------
 
+  /**
+   * Mode 7: for each pixel of the screen, a 2x2 matrix computes which point
+   * of a 1024x1024 picture to show, so that picture can be turned and scaled:
+   *
+   *   [mx]   [A B]   [x + hofs - cx]   [cx]
+   *   [my] = [C D] * [y + vofs - cy] + [cy]
+   *
+   * A-D have 8 fraction bits, and (cx, cy) is the point it turns around.
+   * Within one line that is a straight walk through the picture. The famous
+   * perspective floors come from changing the matrix on every line with HDMA:
+   * smaller steps near the bottom, larger ones towards the horizon.
+   */
   private composeMode7(y: number): void {
     const onMain = (this.tm & 1) !== 0;
     const onSub = (this.ts & 1) !== 0;
@@ -651,6 +726,8 @@ export class SPpu {
       const tx = mx >> 3;
       const ty = my >> 3;
       if (wrap || (mx >= 0 && mx < 1024 && my >= 0 && my < 1024)) {
+        // The low bytes of VRAM hold the map and the high bytes the pixels,
+        // so the chip can fetch both at once from its two 8-bit memories.
         const tile = this.vram[(((ty & 127) << 7) | (tx & 127)) & 0x7fff] & 0xff;
         colorIdx = this.vram[((tile << 6) | ((my & 7) << 3) | (mx & 7)) & 0x7fff] >> 8;
       } else if (!fillZero) {
@@ -689,6 +766,9 @@ export class SPpu {
     const nameBase = (this.objSel & 7) << 13;
     const nameSelect = ((this.objSel >> 3) & 3) + 1;
 
+    // Go through all 128 sprites. The chip can only handle 32 on a line; the
+    // rest disappear, which is why crowded scenes flicker. (A second limit,
+    // 34 tiles a line, isn't modeled.)
     let found = 0;
     for (let i = 0; i < 128; i++) {
       const o = i << 2;
@@ -731,6 +811,8 @@ export class SPpu {
         for (let i = 0; i < 8; i++) {
           const x = left + i;
           if (x < 0 || x >= W) continue;
+          // Between sprites only the order in OAM matters. The priority bits
+          // place the winner among the backgrounds.
           if (this.objPrio[x] >= 0) continue; // first sprite wins per pixel
           const shift = hflip ? i : 7 - i;
           const color =
@@ -798,6 +880,7 @@ export class SPpu {
     // also our layer number for it).
     const layers = this.cgadsub & 0x3f;
     const subtract = (this.cgadsub & 0x80) !== 0;
+    // Halving turns addition into an average, the usual 50% transparency.
     const half = (this.cgadsub & 0x40) !== 0;
     // "Add subscreen" vs fixed color:
     const useSub = (this.cgwsel & 0x02) !== 0;
@@ -835,6 +918,8 @@ export class SPpu {
           r = (r + or) >> shift;
           g = (g + og) >> shift;
           b = (b + ob) >> shift;
+          // Each channel stops at full brightness instead of overflowing into
+          // the next.
           if (r > 31) r = 31;
           if (g > 31) g = 31;
           if (b > 31) b = 31;

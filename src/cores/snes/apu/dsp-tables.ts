@@ -1,7 +1,19 @@
 // Tables transcribed from blargg's snes_spc (via snes9x apu/bapu),
 // the measured-from-silicon reference everyone uses.
 
-/** Gaussian interpolation kernel (4-tap, 512 phases). */
+/**
+ * Gaussian interpolation kernel (4-tap, 512 phases).
+ *
+ * Playing a sample at another pitch means asking for its value *between* two
+ * stored points. The DSP answers with a weighted average of the four nearest
+ * samples, and these are the weights: half of a bell curve, since the other
+ * half is its mirror image. The top 8 bits of the fraction f select the four
+ * weights G[255-f], G[511-f], G[256+f] and G[f], which add up to about 2048,
+ * or 1.0 in this format.
+ *
+ * The bell also dulls high frequencies, which is a large part of why the SNES
+ * sounds softer than other machines playing the same recordings.
+ */
 // prettier-ignore
 export const GAUSS = new Int16Array([
   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -38,14 +50,26 @@ export const GAUSS = new Int16Array([
   1299, 1300, 1300, 1301, 1302, 1302, 1303, 1303, 1303, 1304, 1304, 1304, 1304, 1304, 1305, 1305,
 ]);
 
-/** Envelope/timer rate divider periods. */
+/**
+ * Envelope/timer rate divider periods.
+ *
+ * Envelopes and noise select a speed from 0 to 31. Each entry is the number
+ * of 32 kHz samples between steps: 2048 (64 ms) for rate 1, every sample for
+ * rate 31. Rate 0 never steps, so its entry is unused. The periods are 2048,
+ * 1536 and 1280 divided by powers of two.
+ */
 // prettier-ignore
 export const COUNTER_RATES = new Int32Array([
   1, 2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80,
   64, 48, 40, 32, 24, 20, 16, 12, 10, 8, 6, 5, 4, 3, 2, 1,
 ]);
 
-/** Phase offsets so the three rate families interleave like hardware. */
+/**
+ * Phase offsets so the three rate families interleave like hardware.
+ *
+ * One counter serves all rates. Without offsets, voices using related rates
+ * would step on the same sample.
+ */
 // prettier-ignore
 export const COUNTER_OFFSETS = new Int32Array([
   1, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 536,

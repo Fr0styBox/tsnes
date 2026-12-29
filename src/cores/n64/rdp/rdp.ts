@@ -21,6 +21,10 @@ import * as S from "./setup";
 import { writeTables } from "./tables";
 import { loadBlock, loadTile, loadTlut, setTileSize } from "./tmem";
 
+// A triangle arrives as numbers ready for drawing, not as three corners: the
+// RSP's microcode has already worked out edges and slopes. With shade,
+// texture and depth that is 176 bytes, and explains why "setup" takes so much
+// of the RSP's time.
 /** Command length in 32-bit words, by opcode. */
 function commandWords(op: number): number {
   if (op >= 0x08 && op <= 0x0f) {
@@ -70,6 +74,10 @@ export class Rdp {
   private colorFormat = 0;
   private colorSize = 0;
   private depthAddr = 0;
+  /**
+   * Where the next texture is loaded from. TMEM holds 4KB, so games reload it
+   * all the time, often for each few triangles.
+   */
   private readonly textureImage = { addr: 0, width: 0, size: 0 };
   /** SET_PRIM_DEPTH: Z and its slope. */
   private primZ = 0;
@@ -92,6 +100,10 @@ export class Rdp {
 
   // ---- DPC register interface ---------------------------------------------------
 
+  /**
+   * DPC_*: a ring of commands. The CPU or the RSP writes them to memory and
+   * then moves DPC_END forward; the RDP follows with DPC_CURRENT.
+   */
   regRead(idx: number): number {
     switch (idx & 7) {
       case 0: return this.start >>> 0;
@@ -143,6 +155,11 @@ export class Rdp {
 
   // ---- commands --------------------------------------------------------------------
 
+  /**
+   * One command, its words in `w`. Most of them only set state; five kinds
+   * draw something. Names and field layouts are on the n64brew wiki ("Reality
+   * Display Processor/Commands").
+   */
   private execute(op: number, w: Int32Array): void {
     const { i32 } = this;
     switch (op) {
@@ -153,6 +170,8 @@ export class Rdp {
       case 0x24: case 0x25:
         this.textureRectangle(w, op === 0x25);
         return;
+      // The last command of a frame: tells the CPU, by interrupt, that the
+      // RDP is done with the image and it can be shown.
       case 0x29: // full sync
         this.bus.raise(MI_DP);
         return;
@@ -190,11 +209,16 @@ export class Rdp {
         this.primZ = (w[1] >>> 16) & 0x7fff;
         this.primDz = w[1] & 0xffff;
         return;
+      // SetOtherModes: one bit or a few for nearly every choice in the
+      // pipeline. See setup.ts for what each one means.
       case 0x2f:
         this.otherHi = w[0];
         this.otherLo = w[1];
         this.modesStale = true;
         return;
+      // Textures go through TMEM: SetTile describes a place in it, Load*
+      // fills it from RDRAM. SetTileSize only changes the bounds, which games
+      // use to scroll water and the like.
       case 0x30:
         loadTlut(this.bus.mem, this.textureImage, this.tileSlot(w[1]), w[0], w[1]);
         this.jit?.tilesChanged();
@@ -230,6 +254,7 @@ export class Rdp {
         i32[S.PRIM_LOD_FRAC] = w[0] & 0xff;
         return;
       case 0x3b: this.setColor(S.ENV_COLOR, w[1]); return;
+      // SetCombine: where the color combiner takes its inputs from.
       case 0x3c:
         this.combineHi = w[0];
         this.combineLo = w[1];
@@ -240,6 +265,9 @@ export class Rdp {
         this.textureImage.width = (w[0] & 0x3ff) + 1;
         this.textureImage.addr = w[1] & 0xffffff;
         return;
+      // Color and depth image can be anywhere in RDRAM. Games switch them to
+      // draw shadows or a TV screen into a texture, and clear the depth image
+      // by drawing a rectangle to it as if it were a color image.
       case 0x3e:
         this.depthAddr = w[1] & 0xffffff;
         i32[S.DEPTH_BASE] = this.depthAddr >> 1;
@@ -264,6 +292,12 @@ export class Rdp {
     return S.TILES + ((w1 >>> 24) & 7) * S.TILE_SLOTS;
   }
 
+  /**
+   * A tile descriptor: format, position in TMEM, and per axis what happens
+   * beyond the edge. "Mask" is the log2 of the size at which it repeats,
+   * "shift" scales coordinates, for mipmaps and for two textures of different
+   * size on one triangle.
+   */
   private setTile(w: Int32Array): void {
     const { i32 } = this;
     const t = this.tileSlot(w[1]);
@@ -306,6 +340,21 @@ export class Rdp {
     if (!this.jit?.draw()) this.renderer.draw();
   }
 
+  /**
+   * Unpack a triangle. It is given as one "major" edge from top (YH) to
+   * bottom (YL) and two minor ones that meet at YM:
+   *
+   *         YH  *
+   *            / \
+   *       H   /   \  M
+   *          /     \
+   *         /       * YM
+   *        /     .
+   *       /   .   L
+   *   YL * .
+   *
+   * FLIP says that the major edge is on the left, as here.
+   */
   private triangle(op: number, w: Int32Array): void {
     const { i32 } = this;
     this.prepare();
@@ -359,6 +408,10 @@ export class Rdp {
     }
   }
 
+  /**
+   * Depth and its slope: from the triangle, or the same for all of the
+   * primitive (SetPrimDepth), as for rectangles and decals.
+   */
   private setDepth(slope: number): void {
     const { i32 } = this;
     if (this.modes.primDepth) {
@@ -387,6 +440,10 @@ export class Rdp {
     this.setDepth(1);
   }
 
+  /**
+   * A rectangle with a texture: menus, text, 2D games. S and T are given for
+   * the top left corner, with a step per pixel and per line.
+   */
   private textureRectangle(w: Int32Array, flip: boolean): void {
     const { i32 } = this;
     this.rectangle(w);

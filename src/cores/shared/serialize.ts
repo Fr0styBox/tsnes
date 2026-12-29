@@ -20,11 +20,14 @@ export const STATE_VERSION = 3; // 3: S-PPU m7bLatest (2: S-DSP FIR history)
 
 const MAGIC = 0x54534e53; // "TSNS"
 
+/** Appends numbers to a growing buffer, little-endian. */
 export class StateWriter {
   private buf = new Uint8Array(64 * 1024);
   private view = new DataView(this.buf.buffer);
   private pos = 0;
 
+  // Make room for n more bytes. Doubling keeps the number of copies small
+  // however long the state gets.
   private ensure(n: number): void {
     if (this.pos + n <= this.buf.length) return;
     let cap = this.buf.length * 2;
@@ -85,11 +88,13 @@ export class StateWriter {
   }
 }
 
+/** The mirror image of StateWriter. The two must be called in the same order. */
 export class StateReader {
   private view: DataView;
   private pos = 0;
 
   constructor(private data: Uint8Array) {
+    // A Uint8Array may start in the middle of its buffer, hence the offset.
     this.view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   }
 
@@ -147,6 +152,7 @@ export class StateReader {
   }
 }
 
+/** What a chip implements to take part in savestates. */
 export interface Serializable {
   saveState(w: StateWriter): void;
   loadState(r: StateReader): void;

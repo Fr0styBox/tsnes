@@ -87,6 +87,7 @@ export class RdpJit {
     return this.done();
   }
 
+  /** Counting, for tests and tuning. ("Leave" as in: to the reference.) */
   private done(): true {
     this.stats.drawn++;
     return true;
@@ -97,6 +98,11 @@ export class RdpJit {
     return false;
   }
 
+  /**
+   * Does rdp-code.ts do everything these modes need? What is missing here is
+   * either never seen (4-bit images, chroma keying) or reaches beyond the
+   * current line.
+   */
   private supported(): boolean {
     const { modes } = this;
     if (modes.cycleType === S.FILL) return modes.colorSize >= 2;
@@ -117,6 +123,11 @@ export class RdpJit {
     const copy = modes.cycleType === S.COPY;
     if (!modes.texel0 && !modes.texel1 && !copy) return 0;
     const tile = i32[S.TILE];
+    // The code depends on how texels are stored and on whether coordinates
+    // need shifting, clamping or mirroring. All of that goes in `kind`;
+    // everything else about a tile is data, read when drawing. Drawing the
+    // line there is a trade: more in `kind` makes for faster code, but more
+    // of it.
     const maxLevel = i32[S.MAX_LEVEL];
     let kind: number;
     if (modes.lodEnable && (maxLevel > 0 || modes.detail)) {
@@ -150,6 +161,9 @@ export class RdpJit {
     for (let n = 0; n < 8; n++) {
       const t = S.TILES + n * S.TILE_SLOTS;
       const view = (C.VIEWS + (n << C.VIEW_LOG)) >> 2;
+      // S and T for each of the four texels that a filtered lookup needs, so
+      // everything is repeated to fill a vector: once as 32-bit lanes, S T S
+      // T, or as pairs of 16-bit lanes.
       const put = (at: number, s: number, t: number): void => {
         i32[view + (at >> 2)] = i32[view + (at >> 2) + 2] = s;
         i32[view + (at >> 2) + 1] = i32[view + (at >> 2) + 3] = t;
@@ -205,6 +219,9 @@ export class RdpJit {
       levels: (kind & LEVELS) !== 0,
       same: (kind & SAME) !== 0,
     };
+    // A module per variant, with no imports but memory: these functions never
+    // call anything. On the phone we measured, 16 of them took 31 ms to
+    // compile.
     const draw: Func = modes.cycleType === S.COPY ? C.compileCopy(modes, tiles) : C.compilePixels(modes, tiles);
     const instance = new WebAssembly.Instance(new WebAssembly.Module(buildModule([], { draw }, PAGES)), this.imports);
     v.draw = instance.exports.draw as () => void;
@@ -219,6 +236,8 @@ export class RdpJit {
     const { i32, u8, u16, u32 } = this.mem;
     const { span, modes } = this;
     if (i32[S.FIELD] >= 0 || !i32[S.FLIP] || i32[S.DXHDY] | i32[S.DXMDY] | i32[S.DXLDY] || i32[S.XM] !== i32[S.XL]) return false;
+    // Edges are in quarter lines. There is no reason to generate code for
+    // this: TypedArray.fill() is a memset, as fast as memory allows.
     const first = Math.max(i32[S.YH], i32[S.CLIP_Y0]) >> 2;
     const last = Math.min(i32[S.YL] - 1, i32[S.CLIP_Y1] - 1) >> 2;
     if (first > last) return true;

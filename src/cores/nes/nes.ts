@@ -4,7 +4,7 @@
  *
  * Determinism contract: given the same ROM, the same reset, and the same
  * per-frame controller bytes, a Nes instance produces bit-identical
- * framebuffers and state forever. Nothing in src/core reads wall-clock
+ * framebuffers and state forever. Nothing in src/cores reads wall-clock
  * time or randomness; all timing derives from clock.cpuCycles. TAS
  * replay and the savestate tests are built on this guarantee.
  */
@@ -44,6 +44,8 @@ export class Nes implements Machine {
     readonly rom: RomImage,
     opts: MapperOptions = {},
   ) {
+    // Build the console from its chips. The mapper comes first because the
+    // PPU and the bus both read the cartridge through it.
     this.mapper = createMapper(rom, this.clock, opts);
     this.ppu = new Ppu(this.mapper);
     this.apu = new Apu();
@@ -99,6 +101,7 @@ export class Nes implements Machine {
     }
   }
 
+  /** Buttons held from now on; the game sees them when it next strobes $4016. */
   setButtons(player: number, buttons: number): void {
     this.controllers[player & 1].buttons = buttons & 0xff;
   }
@@ -154,6 +157,7 @@ export class Nes implements Machine {
     return this.apu.drainSamples(out);
   }
 
+  /** Save RAM on the cartridge, if a battery keeps it alive. */
   batteryRam(): Uint8Array | null {
     return this.rom.battery ? this.mapper.prgRam : null;
   }
@@ -171,6 +175,8 @@ export class Nes implements Machine {
   saveState(): Uint8Array {
     const w = new StateWriter();
     writeEnvelope(w);
+    // Every chip writes its own fields. loadState() must go through them in
+    // the same order.
     w.f64(this.clock.cpuCycles);
     this.cpu.saveState(w);
     this.ppu.saveState(w);

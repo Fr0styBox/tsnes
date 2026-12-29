@@ -44,6 +44,9 @@ export async function measureSpeed(
   };
   const n64 = machine instanceof N64;
   if (n64) {
+    // The processors run nested: the CPU's loop calls the RSP, and the RSP
+    // usually starts the RDP. The outer times therefore include the inner
+    // ones, which are subtracted at the end.
     time(machine.bus.rsp, "run", (ms) => (rsp += ms));
     time(machine.bus.rdp, "regWrite", (ms) => (rdp += ms)); // mostly called by the RSP
     time((machine as unknown as { video: { scan: () => void } }).video, "scan", (ms) => (video += ms));
@@ -52,6 +55,8 @@ export async function measureSpeed(
     }
   }
 
+  // The first frames are slower: the browser hasn't optimized our JavaScript
+  // yet, and the recompilers meet the game's code for the first time.
   const warmUp = 60;
   for (let f = -warmUp; f < frames; f++) {
     if (f === 0) rsp = rdp = video = 0;
@@ -64,6 +69,8 @@ export async function measureSpeed(
 
   const mean = (a: number[]): number => a.reduce((x, y) => x + y, 0) / a.length;
   const average = mean(times);
+  // The average hides stutter. Sixty fast frames and three slow ones still
+  // make three visible hitches.
   const slowest = mean([...times].sort((a, b) => b - a).slice(0, Math.ceil(frames / 20)));
   return {
     frames,

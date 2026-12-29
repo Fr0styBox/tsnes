@@ -82,6 +82,11 @@ export class Cop1 {
     return this.fr ? 2 * i : 2 * (i & ~1);
   }
 
+  /**
+   * Reading and writing by format. The register file is one block of memory
+   * with typed arrays of four kinds on it, so reinterpreting bits is just
+   * using another view.
+   */
   getD(i: number): number {
     return this.f64[this.dblIndex(i)];
   }
@@ -110,6 +115,10 @@ export class Cop1 {
     }
   }
 
+  /**
+   * A 32-bit integer in an FPU register. Conversions leave their results
+   * there, and MFC1 brings them to the CPU.
+   */
   getW(i: number): number {
     return this.i32[this.wordIndex(i)];
   }
@@ -140,6 +149,10 @@ export class Cop1 {
     return false;
   }
 
+  /**
+   * Loads and stores go directly between memory and the FPU's registers,
+   * without converting anything.
+   */
   lwc1(ft: number, vaddr: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
     this.setW(ft, this.cpu.readV32(vaddr, faultPc) | 0);
@@ -166,6 +179,10 @@ export class Cop1 {
 
   // ---- COP1 major opcode ------------------------------------------------------
 
+  /**
+   * Decode by format: moves to and from the CPU, branches, then arithmetic on
+   * singles, doubles, and 32- or 64-bit integers.
+   */
   execute(op: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
     const fmt = (op >>> 21) & 31;
@@ -188,6 +205,8 @@ export class Cop1 {
         this.cpu.gpr[0] = 0; this.cpu.gpr[1] = 0;
         return;
       }
+      // Control registers: 31 has the rounding mode, exception flags and the
+      // result of the last comparison; 0 identifies the chip.
       case 0x02: { // CFC1
         const v = fs === 31 ? this.fcr31 : fs === 0 ? 0x00000b00 : 0;
         this.cpu.gpr[2 * ft] = v | 0;
@@ -198,6 +217,8 @@ export class Cop1 {
       case 0x04: this.setW(fs, this.cpu.gpr[2 * ft]); return; // MTC1
       case 0x05: this.setL(fs, this.cpu.gpr[2 * ft], this.cpu.gpr[2 * ft + 1]); return; // DMTC1
       case 0x06: if (fs === 31) this.fcr31 = this.cpu.gpr[2 * ft] >>> 0; return; // CTC1
+      // Branches test a flag that an earlier C.cond has set: comparing and
+      // branching are separate instructions.
       case 0x08: { // BC1
         const c = !!(this.fcr31 & (1 << 23));
         const imm = (op << 16) >> 16;
@@ -223,6 +244,12 @@ export class Cop1 {
 
   // ---- arithmetic (fmt = S or D) -----------------------------------------------
 
+  /**
+   * Arithmetic. JavaScript only has doubles, but for these five operations
+   * computing in double precision and then rounding to single (Math.fround)
+   * gives exactly the result of computing in single precision. That is a
+   * theorem, not luck: a double has more than twice as many digits.
+   */
   private arith(op: number, fs: number, ft: number, fd: number, faultPc: number, single: boolean): void {
     const fn = op & 0x3f;
     const a = single ? this.f32[this.sIdx(fs)] : this.getD(fs);
@@ -259,6 +286,9 @@ export class Cop1 {
       case 0x24: this.setW(fd, this.clampW(this.roundRM(a))); return; // CVT.W
       case 0x25: this.toL(fd, this.roundRM(a)); return; // CVT.L
       default:
+        // Sixteen comparisons from three questions: less, equal, or
+        // "unordered", which is what any comparison with NaN is. (The upper
+        // eight should also raise an exception for NaN; not modeled.)
         if (fn >= 0x30) { // C.cond
           const less = a < b;
           const equal = a === b;
@@ -303,7 +333,7 @@ export class Cop1 {
     }
   }
 
-  /** Round to nearest, ties to even (Math.round ties away from zero). */
+  /** Round to nearest, ties to even (Math.round sends them up). */
   private roundDir(x: number, _mode: number): number {
     const f = Math.floor(x);
     const diff = x - f;
@@ -321,6 +351,7 @@ export class Cop1 {
     return v | 0;
   }
 
+  /** Store a float as a 64-bit integer. */
   private toL(i: number, v: number): void {
     // Saturate like clampW; exactness past 2^53 is lost either way
     // (hardware calls that range "unimplemented" — documented approx).

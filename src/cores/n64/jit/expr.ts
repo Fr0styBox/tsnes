@@ -14,6 +14,16 @@
 
 import { Func, I32, type Label, Mem, Op, Simd, V128, type ValType } from "./wasm";
 
+/**
+ * Something that leaves one value on Wasm's stack.
+ *
+ * A stack machine composes in the simplest way there is: the code for a + b
+ * is the code for a, the code for b, and an add. So an expression is an
+ * object that can write itself, by asking its parts to do the same first:
+ *
+ *   add(mul(a, b), 128).emit(f)
+ *     -> a.emit  b.emit  i32.mul  i32.const 128  i32.add
+ */
 interface Value {
   readonly emit: (f: Func) => void;
 }
@@ -36,6 +46,13 @@ type Arg = Int | number;
 export const int = (v: Arg): Int =>
   typeof v === "number" ? { type: "i32", constant: v | 0, emit: (f) => f.i32(v) } : v;
 
+/**
+ * An operation on two integers. `fold` does the same in JavaScript, for when
+ * both are constants; `unit` is the right-hand side that changes nothing, as
+ * in x + 0, x * 1 or x << 0. That is as much optimizing as is needed here:
+ * the browser's compiler does the rest, but it can't know about settings, and
+ * we can.
+ */
 const binary = (op: number, fold: (a: number, b: number) => number, unit?: number) => (a: Arg, b: Arg): Int => {
   const x = int(a);
   const y = int(b);
@@ -96,6 +113,11 @@ export function select(test: Arg, a: Arg | Vec, b: Arg | Vec): Int | Vec {
 export const min = (a: Arg, b: Arg): Int => select(lt(a, b), a, b);
 export const max = (a: Arg, b: Arg): Int => select(gt(a, b), a, b);
 
+/**
+ * Loads take the address from the stack and add `offset`, which is part of
+ * the instruction. That addition is free on all common processors, so fixed
+ * addresses such as tables belong there.
+ */
 const load = (op: readonly [number, number]) => (address: Arg, offset = 0): Int => ({
   type: "i32",
   emit: (f) => { int(address).emit(f); f.mem(op, offset); },
@@ -106,6 +128,10 @@ export const load8 = load(Mem.i32_load8_u);
 
 // ---- vectors -------------------------------------------------------------------
 
+/**
+ * A constant of four 32-bit lanes. Fewer arguments repeat: vec(a) is a a a a,
+ * vec(a, b) is a b a b.
+ */
 export const vec = (a: number, b = a, c = a, d = b): Vec => ({
   type: "v128",
   emit: (f) => f.v128([a, b, c, d].flatMap((v) => [v & 0xffff, v >>> 16])),
@@ -181,6 +207,10 @@ export const vallTrue = (v: Vec): Int =>
   ({ type: "i32", emit: (f) => { v.emit(f); f.simd(Simd.i32x4_all_true); } });
 export const vany = (v: Vec): Int =>
   ({ type: "i32", emit: (f) => { v.emit(f); f.simd(Simd.v128_any_true); } });
+/**
+ * Loading and repeating in one instruction, which is also one on ARM (LD1R)
+ * and x86 (VBROADCAST).
+ */
 const loadSplat = (op: number, align: number) => (address: Arg, offset = 0): Vec =>
   ({ type: "v128", emit: (f) => { int(address).emit(f); f.vmem(op, align, offset); } });
 /** Load a number into every 8-, 16- or 32-bit lane. */
@@ -272,6 +302,11 @@ export class Code {
     this.func.vmem(Simd.v128_store, 4, offset);
   }
 
+  /**
+   * If the condition is known already, there is no `if`: one side gets
+   * written and the other never exists. Most of the settings that code is
+   * specialized for disappear this way.
+   */
   if(test: Arg, then: () => void, otherwise?: () => void): void {
     const t = int(test);
     if (t.constant !== undefined) {
@@ -313,6 +348,7 @@ export class Code {
     this.func.brIf(label);
   }
 
+  /** The complete function: what once() collected, and then the rest. */
   finish(): Func {
     return this.func.prepend(this.head);
   }

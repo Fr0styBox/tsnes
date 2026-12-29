@@ -16,12 +16,22 @@
  * only knows the bus.
  */
 
+/**
+ * What the CPU core needs from the outside. The tests supply a plain array
+ * with a log of accesses; the APU supplies the real memory map.
+ */
 export interface BusSpc700 {
   read(addr: number): number;
   write(addr: number, value: number): void;
   idle(): void;
 }
 
+/**
+ * Program status word. C carry, Z zero, V overflow and N negative are as on
+ * the 6502. H is the carry out of bit 3, needed for decimal adjust. P chooses
+ * the direct page. I exists but nothing in the SNES interrupts this CPU:
+ * drivers poll the timers instead.
+ */
 export const enum PSW {
   C = 0x01,
   Z = 0x02,
@@ -34,6 +44,8 @@ export const enum PSW {
 }
 
 export class Spc700 {
+  // Accumulator, two index registers, stack pointer (always within page 1),
+  // program counter.
   a = 0;
   x = 0;
   y = 0;
@@ -44,6 +56,10 @@ export class Spc700 {
 
   constructor(private bus: BusSpc700) {}
 
+  /**
+   * Y and A joined into a 16-bit accumulator, for the word instructions, MUL
+   * and DIV.
+   */
   get ya(): number {
     return (this.y << 8) | this.a;
   }
@@ -107,15 +123,27 @@ export class Spc700 {
     const r = a + b + c;
     this.psw &= ~(PSW.C | PSW.V | PSW.H);
     if (r > 0xff) this.psw |= PSW.C;
+    // Signed overflow: both inputs have the same sign and the result has the
+    // other one.
     if (~(a ^ b) & (a ^ r) & 0x80) this.psw |= PSW.V;
+    // Adding without carries is XOR, so where a ^ b differs from the real sum
+    // a carry came in. At bit 4 that is the half carry.
     if (((a ^ b ^ r) & 0x10) !== 0) this.psw |= PSW.H;
     return this.setNZ(r & 0xff);
   }
 
+  /**
+   * In two's complement -b is ~b + 1, so a - b is a + ~b + 1. The carry
+   * supplies the 1: set means "no borrow", as on the 6502.
+   */
   private sbc(a: number, b: number): number {
     return this.adc(a, b ^ 0xff);
   }
 
+  /**
+   * A subtraction that only keeps the flags. It returns `a` unchanged so that
+   * it fits the same helpers as the other operations.
+   */
   private cmp(a: number, b: number): number {
     const r = a - b;
     this.psw = (this.psw & ~PSW.C) | (r >= 0 ? PSW.C : 0);
@@ -230,11 +258,19 @@ export class Spc700 {
     else this.bus.write(dst, r);
   }
 
+  /**
+   * Read, modify, write back: shifts, INC/DEC and the bit operations on
+   * memory.
+   */
   private rmw(addr: number, fn: (v: number) => number): void {
     const v = this.bus.read(addr);
     this.bus.write(addr, fn.call(this, v));
   }
 
+  /**
+   * Two cycles more when taken. The offset is signed; shifting left and back
+   * right by 24 extends its sign.
+   */
   private branch(taken: boolean): void {
     const off = this.fetch();
     if (!taken) return;
@@ -253,6 +289,10 @@ export class Spc700 {
   // Dispatch
   // ==========================================================================
 
+  /**
+   * One instruction. Its cost isn't counted here: the bus methods advance
+   * time as they are called.
+   */
   step(): void {
     if (this.stopped) {
       this.dummyFetch();
@@ -277,6 +317,7 @@ export class Spc700 {
       case 0xc0: this.dummyFetch(); this.bus.idle(); this.psw &= ~PSW.I; break; // DI
 
       // ---- branches ----
+      // Conditional jumps, one pair for each of N, V, C and Z.
       case 0x10: this.branch((this.psw & PSW.N) === 0); break; // BPL
       case 0x30: this.branch((this.psw & PSW.N) !== 0); break; // BMI
       case 0x50: this.branch((this.psw & PSW.V) === 0); break; // BVC
@@ -288,6 +329,8 @@ export class Spc700 {
       case 0x2f: this.branch(true); break; // BRA
 
       // CBNE / DBNZ
+      // Compare-and-branch and decrement-and-branch: a whole loop tail in one
+      // instruction.
       case 0x2e: { // CBNE dp,rel
         const addr = this.amDp();
         const v = this.bus.read(addr);
@@ -318,6 +361,8 @@ export class Spc700 {
       }
 
       // BBS/BBC dp.bit,rel
+      // Branch if a bit is set / clear. The bit number is part of the opcode
+      // (bits 5-7), so each takes eight opcodes.
       case 0x03: case 0x23: case 0x43: case 0x63:
       case 0x83: case 0xa3: case 0xc3: case 0xe3: {
         const bit = op >> 5;
@@ -350,6 +395,11 @@ export class Spc700 {
       }
 
       // ---- OR ----
+      // The ALU operations share one layout: the upper three bits of the
+      // opcode select the operation and the lower five the addressing mode,
+      // so the blocks below repeat the same twelve lines. Where two operands
+      // are in memory (the last forms of each block) the result goes to
+      // memory too, without passing through A.
       case 0x04: this.aluA(this.or, this.amDp()); break;
       case 0x05: this.aluA(this.or, this.amAbs()); break;
       case 0x06: this.aluA(this.or, this.amX()); break;
@@ -470,6 +520,7 @@ export class Spc700 {
       case 0xfc: this.dummyFetch(); this.y = this.setNZ(this.y + 1); break; // INC Y
 
       // ---- MOV: register loads ----
+      // Loads set N and Z; stores and MOV SP,X do not.
       case 0xe8: this.a = this.setNZ(this.fetch()); break; // MOV A,#
       case 0xe4: this.a = this.setNZ(this.bus.read(this.amDp())); break;
       case 0xf4: this.a = this.setNZ(this.bus.read(this.amDpIndexed(this.x))); break;
@@ -543,6 +594,8 @@ export class Spc700 {
       }
 
       // ---- 16-bit word ops on dp pairs ----
+      // Low byte first, at two neighbouring addresses that wrap within the
+      // direct page.
       case 0xba: { // MOVW YA,dp
         const addr = this.amDp();
         const lo = this.bus.read(addr);
@@ -612,6 +665,7 @@ export class Spc700 {
         this.ya = this.setNZ16(r & 0xffff);
         break;
       }
+      // A comparison doesn't take the extra internal cycle of ADDW and SUBW.
       case 0x5a: { // CMPW YA,dp
         const addr = this.amDp();
         const lo = this.bus.read(addr);
@@ -632,6 +686,9 @@ export class Spc700 {
         break;
       }
       case 0x9e: this.div(); break;
+      // Decimal adjust. In BCD each half byte is a digit 0-9. After a binary
+      // addition, a digit that went past 9 (or carried) needs another 6 to
+      // skip the codes A-F.
       case 0xdf: { // DAA
         this.dummyFetch();
         this.bus.idle();
@@ -666,6 +723,8 @@ export class Spc700 {
       }
 
       // ---- single-bit ops ----
+      // Boolean algebra on single bits anywhere in the first 8 KiB, with the
+      // carry as accumulator. "/m.b" uses the inverted bit.
       case 0x0e: { // TSET1 abs: mem |= A, flags from A - mem
         const addr = this.amAbs();
         const v = this.bus.read(addr);
@@ -768,6 +827,7 @@ export class Spc700 {
         this.pc = target;
         break;
       }
+      // A two-byte call into the last page of memory.
       case 0x4f: { // PCALL $FF00+u
         const u = this.fetch();
         this.bus.idle();
@@ -777,6 +837,9 @@ export class Spc700 {
         this.pc = 0xff00 | u;
         break;
       }
+      // TCALL: sixteen one-byte calls through a table of addresses, for a
+      // driver's most used routines. Number 0 uses the last entry ($FFDE),
+      // and higher numbers go down from there.
       case 0x01: case 0x11: case 0x21: case 0x31:
       case 0x41: case 0x51: case 0x61: case 0x71:
       case 0x81: case 0x91: case 0xa1: case 0xb1:
@@ -809,6 +872,7 @@ export class Spc700 {
         this.pc = (hi << 8) | lo;
         break;
       }
+      // Software interrupt, through the vector it shares with TCALL 0.
       case 0x0f: { // BRK
         this.dummyFetch();
         this.push(this.pc >> 8);

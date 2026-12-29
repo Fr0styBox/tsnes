@@ -5,6 +5,7 @@
  * for identifying a game ROM in a movie header is perfectly fine.
  */
 
+/** How far to rotate in each of the 64 steps. */
 const S = [
   7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
   5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
@@ -12,6 +13,10 @@ const S = [
   6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
+/**
+ * Constants taken from the sine function, to show that nothing is hidden in
+ * them. ("Nothing up my sleeve" numbers.)
+ */
 const K = new Uint32Array(64).map((_, i) =>
   Math.floor(Math.abs(Math.sin(i + 1)) * 2 ** 32),
 );
@@ -29,14 +34,20 @@ export function md5(data: Uint8Array): Uint8Array {
     true,
   );
 
+  // The running state, four 32-bit words. After the last block they are the
+  // hash.
   let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
   const view = new DataView(padded.buffer);
   const m = new Uint32Array(16);
 
+  // Each block of 64 bytes stirs the state 64 times, using one of its 16
+  // words per step.
   for (let chunk = 0; chunk < padded.length; chunk += 64) {
     for (let i = 0; i < 16; i++) m[i] = view.getUint32(chunk + i * 4, true);
     let a = a0, b = b0, c = c0, d = d0;
     for (let i = 0; i < 64; i++) {
+      // f mixes three state words, differently in each group of 16 steps; g
+      // is the message word to add.
       let f: number, g: number;
       if (i < 16) {
         f = (b & c) | (~b & d);
@@ -54,6 +65,9 @@ export function md5(data: Uint8Array): Uint8Array {
       const tmp = d;
       d = c;
       c = b;
+      // Add everything up and rotate left. ">>> 0" keeps the result an
+      // unsigned 32-bit number, since JavaScript's bit operations work on
+      // signed ones.
       const sum = (a + f + K[i] + m[g]) >>> 0;
       b = (b + ((sum << S[i]) | (sum >>> (32 - S[i])))) >>> 0;
       a = tmp;

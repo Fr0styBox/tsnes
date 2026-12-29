@@ -37,7 +37,7 @@ const TRIANGLE_SEQ = [
   0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 ];
 
-/** Noise timer periods (NTSC), CPU cycles per LFSR clock x2 table. */
+/** Noise periods (NTSC): CPU cycles between two steps of the shift register. */
 // prettier-ignore
 const NOISE_PERIODS = [
   4, 8, 16, 32, 64, 96, 128, 160, 202, 254, 380, 508, 762, 1016, 2034, 4068,
@@ -62,6 +62,8 @@ class Envelope {
   private decay = 0;
 
   clockQuarter(): void {
+    // One decay step takes (param + 1) quarter frames, so a full fade lasts
+    // from 1/15 s to about 1 s.
     if (this.start) {
       this.start = false;
       this.decay = 15;
@@ -77,6 +79,10 @@ class Envelope {
     else if (this.loop) this.decay = 15;
   }
 
+  /**
+   * 4 bits: every channel has only 16 levels, which is part of the NES's
+   * sound.
+   */
   volume(): number {
     return this.constant ? this.param : this.decay;
   }
@@ -100,6 +106,11 @@ class Envelope {
   }
 }
 
+/**
+ * The two square-wave channels, usually melody and harmony. The wave is a
+ * fixed pattern of 8 steps; how fast it is stepped through sets the pitch:
+ * CPU clock / (16 * (timer + 1)).
+ */
 export class Pulse {
   /** Pulse 1 and 2 differ in one gate: sweep negate is one's-complement
    *  on pulse 1 (-change-1) and two's-complement on pulse 2 (-change). */
@@ -110,6 +121,7 @@ export class Pulse {
   private lengthHalt = false;
   private envelope = new Envelope();
 
+  // Which of the four waveforms, and where in its 8 steps we are.
   private duty = 0;
   private seqStep = 0;
   private timer = 0; // 11-bit period
@@ -122,6 +134,8 @@ export class Pulse {
   private sweepDivider = 0;
   private sweepReload = false;
 
+  // The channel's four registers: $4000-$4003 for pulse 1, $4004-$4007 for
+  // pulse 2. Most are write-only, so games keep their own copies.
   write(reg: number, v: number): void {
     switch (reg) {
       case 0:
@@ -131,6 +145,7 @@ export class Pulse {
         this.envelope.constant = (v & 0x10) !== 0;
         this.envelope.param = v & 0x0f;
         break;
+      // Sweep: enable, period, direction, and how strongly the pitch bends.
       case 1:
         this.sweepEnabled = (v & 0x80) !== 0;
         this.sweepPeriod = (v >> 4) & 7;
@@ -151,6 +166,8 @@ export class Pulse {
     }
   }
 
+  // $4015: switching a channel off also clears its length counter, so it
+  // stays silent when switched on again.
   setEnabled(on: boolean): void {
     this.enabled = on;
     if (!on) this.lengthCounter = 0;
@@ -192,6 +209,8 @@ export class Pulse {
     if (!this.lengthHalt && this.lengthCounter > 0) this.lengthCounter--;
   }
 
+  // The change is a fraction of the current period (period / 2^shift), so the
+  // pitch bends by the same musical interval at each step.
   private sweepTarget(): number {
     const change = this.timer >> this.sweepShift;
     if (!this.sweepNegate) return this.timer + change;
@@ -203,6 +222,7 @@ export class Pulse {
     return this.timer < 8 || target > 0x7ff;
   }
 
+  // The current level, 0-15. The mixer in apu.ts combines the channels.
   output(): number {
     if (this.lengthCounter === 0) return 0;
     if (this.sweepMuted(this.sweepTarget())) return 0;
@@ -244,6 +264,11 @@ export class Pulse {
   }
 }
 
+/**
+ * The bass channel: a stepped triangle wave with no volume control, only on
+ * or off. Its extra linear counter times notes more finely than the length
+ * counter can.
+ */
 export class Triangle {
   enabled = false;
   lengthCounter = 0;
@@ -334,6 +359,10 @@ export class Triangle {
   }
 }
 
+/**
+ * Percussion: a shift register that produces a sequence of bits that sounds
+ * random.
+ */
 export class Noise {
   enabled = false;
   lengthCounter = 0;
@@ -372,6 +401,10 @@ export class Noise {
   clockTimer(): void {
     if (this.timerCount === 0) {
       this.timerCount = this.timer;
+      // XOR of two bits is fed back in at the top. With taps 0 and 1 the
+      // sequence repeats after 32767 steps and sounds like hiss; with taps 0
+      // and 6 it repeats after 93 (or 31), short enough to be heard as a
+      // metallic tone.
       const tap = this.mode ? (this.lfsr >> 6) & 1 : (this.lfsr >> 1) & 1;
       const feedback = (this.lfsr & 1) ^ tap;
       this.lfsr = (this.lfsr >> 1) | (feedback << 14);
@@ -615,6 +648,8 @@ export class Dmc {
     this.timerCount = this.rate - 1;
 
     // Output unit: shift one delta bit, nudging the DAC +-2.
+    // Each bit says only "up" or "down" by 2, so a sample takes an eighth of
+    // the space of 8-bit audio but can't follow fast changes.
     if (!this.silence) {
       if ((this.shiftReg & 1) !== 0) {
         if (this.outputLevel <= 125) this.outputLevel += 2;

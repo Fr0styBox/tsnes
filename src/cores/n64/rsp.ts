@@ -40,6 +40,18 @@ import type { StateReader, StateWriter } from "../shared/serialize";
 
 /** Broadcast patterns for the vector-op element field. */
 const ELEM: number[][] = [];
+// Any vector instruction can use its second operand with some lanes repeated,
+// by this 4-bit field:
+//
+//   e     lanes 0-7 read      assembly
+//   0, 1  0 1 2 3 4 5 6 7     v2
+//   2     0 0 2 2 4 4 6 6     v2[0q]   (quarters)
+//   3     1 1 3 3 5 5 7 7     v2[1q]
+//   4-7   0 0 0 0 4 4 4 4...  v2[0h]   (halves)
+//   8-15  0 0 0 0 0 0 0 0...  v2[0]    (one lane for all)
+//
+// Multiplying a vector by one number, or a matrix by a vertex, needs no
+// separate instructions this way.
 for (let e = 0; e < 16; e++) {
   const row: number[] = [];
   for (let n = 0; n < 8; n++) {
@@ -68,6 +80,9 @@ for (let i = 0; i < 512; i++) {
   RSQ_ROM[i] = (b >> 1) & 0xffff;
 }
 
+// Saturation: a result too large for 16 bits becomes the largest there is,
+// rather than wrapping around to a negative one. For sound that is the
+// difference between slight distortion and a loud crack.
 const clamp16 = (v: number): number => (v < -32768 ? -32768 : v > 32767 ? 32767 : v) & 0xffff;
 
 export class Rsp {
@@ -94,6 +109,11 @@ export class Rsp {
 
   // Vector unit state.
   readonly vpr: Uint16Array;
+  /**
+   * The accumulator: 48 bits per lane, in three slices. Sums of many products
+   * are built up here at full precision, and only what is copied to a
+   * register gets rounded and clamped. VSAR reads the slices.
+   */
   readonly accHi: Uint16Array;
   readonly accMd: Uint16Array;
   readonly accLo: Uint16Array;
@@ -145,6 +165,11 @@ export class Rsp {
 
   // ---- CPU-facing registers (0x0404xxxx / 0x04080000) -----------------------
 
+  /**
+   * SP_STATUS. Bits 7-14 are "signals", which mean whatever the CPU and the
+   * microcode agree on: libultra uses them to ask a task to yield, and to say
+   * that it has.
+   */
   statusRead(): number {
     let s = 0;
     if (this.halted) s |= 1;
@@ -155,6 +180,12 @@ export class Rsp {
     return s >>> 0;
   }
 
+  /**
+   * Writing doesn't set the register but gives commands: each flag has one
+   * bit that clears it and another that sets it. So either side can change
+   * one flag without reading the others first, which two processors could not
+   * do safely at the same time.
+   */
   statusWrite(v: number): void {
     if (v & 1 && !(v & 2)) {
       this.halted = false;
@@ -174,6 +205,10 @@ export class Rsp {
     }
   }
 
+  /**
+   * The registers as the CPU sees them, in its address space. The RSP reaches
+   * the same ones as its COP0 (mfc0/mtc0 below).
+   */
   cpuRead(addr: number): number {
     switch (addr & 0xfffff) {
       case 0x40000: return this.memAddr >>> 0;
@@ -183,6 +218,9 @@ export class Rsp {
       case 0x40010: return this.statusRead();
       case 0x40014: return 0; // DMA_FULL
       case 0x40018: return 0; // DMA_BUSY
+      // Reading returns the old value and sets it to 1, in one step. Whoever
+      // reads 0 has the lock; writing anything releases it. Without that,
+      // both processors could read 0 and both think it's theirs.
       case 0x4001c: { // semaphore: read acquires
         const v = this.semaphore;
         this.semaphore = 1;
@@ -279,10 +317,20 @@ export class Rsp {
     if (this.intrOnBreak) this.bus.raise(MI_SP);
   }
 
+  /**
+   * Instructions come from IMEM only, and all of it is visible at once: 1024
+   * of them. There is no cache and nothing to wait for. Larger programs load
+   * their parts ("overlays") by DMA as they go.
+   */
   private fetch(addr: number): number {
     return this.u32[(IMEM_BASE | (addr & 0xffc)) >> 2];
   }
 
+  /**
+   * DMEM is the only data memory the RSP can address, 4KB of it. Everything
+   * else has to be copied in and out by DMA, usually while it computes on
+   * something else. Addresses wrap, and may be misaligned.
+   */
   private dread8(addr: number): number {
     return this.u8[(SPMEM_BASE | (addr & 0xfff)) ^ 3];
   }
@@ -327,6 +375,10 @@ export class Rsp {
     this.branchNext = true;
   }
 
+  /**
+   * One instruction. `pc` and `nextPc` are the two instructions that are
+   * already decided: a branch only changes what comes after its delay slot.
+   */
   step(): void {
     const op = this.fetch(this.pc);
     const thisPc = this.pc;
@@ -337,6 +389,11 @@ export class Rsp {
     this.r[0] = 0;
   }
 
+  /**
+   * The scalar unit is an ordinary MIPS processor and runs the loops,
+   * computes addresses and starts DMA. It has no multiply, no 64-bit
+   * registers and no exceptions: ADD and ADDU are the same.
+   */
   private execute(op: number, thisPc: number): void {
     const r = this.r;
     const rs = (op >>> 21) & 31;
@@ -419,6 +476,11 @@ export class Rsp {
     } else if (rs === 4) this.mtc0(rd & 15, this.r[rt] >>> 0);
   }
 
+  /**
+   * COP0 on the RSP has nothing to do with the CPU's: registers 0-7 are the
+   * RSP's own, 8-15 the RDP's. Graphics microcode writes the latter to hand
+   * over its finished drawing commands.
+   */
   mfc0(reg: number): number {
     switch (reg) {
       case 0: return this.memAddr;
@@ -456,6 +518,7 @@ export class Rsp {
 
   // ---- vector unit ---------------------------------------------------------------
 
+  /** A lane is 16 bits, signed or unsigned depending on who's asking. */
   private lane(reg: number, n: number): number {
     return this.vpr[reg * 8 + n];
   }
@@ -468,6 +531,7 @@ export class Rsp {
     this.vpr[reg * 8 + n] = v & 0xffff;
   }
 
+  /** Loads, stores and moves address registers by byte, high byte first. */
   private byteGet(reg: number, k: number): number {
     const lane = this.vpr[reg * 8 + ((k >> 1) & 7)];
     return (k & 1 ? lane : lane >>> 8) & 0xff;
@@ -479,6 +543,11 @@ export class Rsp {
     else this.vpr[i] = (this.vpr[i] & 0x00ff) | ((v & 0xff) << 8);
   }
 
+  /**
+   * A double holds integers up to 2^53 exactly, so the 48-bit accumulator
+   * fits in a JavaScript number. Bit operations don't work on it, however:
+   * those cut everything to 32 bits. Hence the arithmetic with powers of two.
+   */
   private accGetS(n: number): number {
     const u = this.accHi[n] * 0x100000000 + this.accMd[n] * 0x10000 + this.accLo[n];
     return this.accHi[n] & 0x8000 ? u - 0x1000000000000 : u;
@@ -571,6 +640,11 @@ export class Rsp {
     for (let n = 0; n < 8; n++) tu[n] = this.vpr[vt * 8 + sel[n]];
 
     switch (fn) {
+      // Multiply fractions. Lanes are read as numbers from -1 to 1 with 15
+      // bits behind the point. A product then has 30, so it is doubled to
+      // line up with the accumulator's middle slice, and 0x8000 is half of
+      // what gets cut off: rounding to nearest. VMULU clamps negative results
+      // to 0, for colors.
       case 0x00: case 0x01: { // VMULF / VMULU
         for (let n = 0; n < 8; n++) {
           this.accSet(n, this.laneS(vs, n) * ts[n] * 2 + 0x8000);
@@ -609,6 +683,18 @@ export class Rsp {
         }
         return;
       }
+      // The four partial products of a 32 x 32 bit multiplication, as on
+      // paper. With numbers split in an integer (i) and a fraction (f) part,
+      // s * t is
+      //
+      //   VMUDL  s.f * t.f >> 16
+      //   VMADM  s.i * t.f
+      //   VMADN  s.f * t.i
+      //   VMADH  s.i * t.i << 16
+      //
+      // all added up in the accumulator: the last two results are the
+      // product's fraction and integer part. (The first of a sequence is
+      // VMUD, which clears the accumulator, the others VMAD, which add.)
       case 0x04: { // VMUDL
         for (let n = 0; n < 8; n++) {
           this.accSet(n, Math.floor((this.lane(vs, n) * tu[n]) / 0x10000));
@@ -688,6 +774,8 @@ export class Rsp {
         }
         return;
       }
+      // Add, with the carry of a preceding VADDC, and clamp. A 32-bit
+      // addition is VADDC on the low halves, then VADD on the high ones.
       case 0x10: { // VADD
         for (let n = 0; n < 8; n++) {
           const result = this.laneS(vs, n) + ts[n] + ((this.vcoLo >> n) & 1);
@@ -758,6 +846,10 @@ export class Rsp {
         for (let n = 0; n < 8; n++) this.setLane(vd, n, src ? src[n] : 0);
         return;
       }
+      // Lane-wise minimum, with a note in VCC of which side won. The flags of
+      // a preceding VSUBC on the low halves break ties, for 32-bit
+      // comparisons: if the high halves are equal, s < t if the low halves
+      // borrowed.
       case 0x20: { // VLT
         this.vccLo = 0;
         for (let n = 0; n < 8; n++) {
@@ -821,6 +913,9 @@ export class Rsp {
       case 0x24: this.vcl(vd, vs); return;
       case 0x25: this.vch(vd, vs); return;
       case 0x26: this.vcr(vd, vs); return;
+      // Merge: take each lane from one of two registers, by VCC. There are no
+      // branches per lane, so this is the RSP's `if`: compute both results,
+      // then choose.
       case 0x27: { // VMRG
         for (let n = 0; n < 8; n++) {
           accLo[n] = (this.vccLo >> n) & 1 ? this.lane(vs, n) : tu[n];
@@ -872,6 +967,16 @@ export class Rsp {
     }
   }
 
+  /**
+   * Clip test, high halves: clamp s to -t..t. In a 3D transformation t is W
+   * and s is X, Y or Z, so this answers whether a vertex is on the screen,
+   * for the left and right edge at once: VCC low says "s <= -t", VCC high "s
+   * >= t".
+   *
+   * If the signs differ, only -t can be exceeded, and s + t decides,
+   * otherwise only t and s - t does. VCO and VCE remember where the high
+   * halves alone couldn't tell, for VCL.
+   */
   private vch(vd: number, vs: number): void {
     const { vtS: ts } = this;
     this.vcoLo = 0;
@@ -901,6 +1006,10 @@ export class Rsp {
     }
   }
 
+  /**
+   * Clip test, low halves, unsigned. Where VCH found the high halves decisive
+   * (VCO not-equal) its answer in VCC stands.
+   */
   private vcl(vd: number, vs: number): void {
     const { vtU } = this;
     for (let n = 0; n < 8; n++) {
@@ -937,6 +1046,10 @@ export class Rsp {
     this.vce = 0;
   }
 
+  /**
+   * Clip test in one go, for 16-bit numbers. The lower bound is ~t, not -t:
+   * one off, but quicker to make in hardware.
+   */
   private vcr(vd: number, vs: number): void {
     const { vtS: ts } = this;
     this.vccLo = 0;
@@ -969,6 +1082,8 @@ export class Rsp {
       ? ((this.divIn << 16) | this.lane(vt, e & 7)) | 0
       : this.laneS(vt, e & 7);
     let result: number;
+    // Work with the absolute value and flip the sign back at the end. (`x ^
+    // mask` is x or ~x; subtracting the mask adds the missing 1.)
     const mask = input >> 31;
     let data = input ^ mask;
     if (input > -32768) data -= mask;
@@ -995,6 +1110,11 @@ export class Rsp {
     this.setLane(vd, de, result & 0xffff);
   }
 
+  /**
+   * VRCPH and VRSQH: hand in the upper half of a 32-bit input for the next
+   * VRCPL or VRSQL, and collect the upper half of the last result. Chained,
+   * each instruction does both.
+   */
   private vrcpH(vd: number, vsField: number, vt: number, e: number): void {
     const de = vsField & 7;
     const sel = ELEM[e];
@@ -1006,6 +1126,13 @@ export class Rsp {
 
   // ---- vector loads/stores --------------------------------------------------------
 
+  /**
+   * Vector loads. LBV to LDV fill 1 to 8 bytes from byte `e` on. LQV reads up
+   * to the next 16-byte boundary and LRV what comes after it, so that the two
+   * together load from a misaligned address. The "packed" ones spread bytes
+   * over lanes: LPV puts each in the upper byte, LUV one bit lower, so that a
+   * color of 0-255 becomes a positive fraction.
+   */
   lwc2(op: number, r: number): void {
     const vt = (op >>> 16) & 31;
     const type = (op >>> 11) & 31;
@@ -1103,6 +1230,11 @@ export class Rsp {
     }
   }
 
+  /**
+   * Vector stores, the counterparts. STV and LTV, storing and loading a
+   * register group along its diagonals, transpose an 8x8 matrix: the DCT in
+   * JPEG and MPEG decoders needs that between its two passes.
+   */
   swc2(op: number, r: number): void {
     const vt = (op >>> 16) & 31;
     const type = (op >>> 11) & 31;

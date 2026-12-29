@@ -68,6 +68,7 @@ const FRAME_BUDGET = 6000;
 const LOOK_BACK = 1024;
 const JR_RA = 0x03e00008;
 
+/** A compiled region, with what it takes to remove it again. */
 interface Compiled {
   readonly slot: number; // in the table
   /** Code table words that lead here, and what they hold. */
@@ -83,6 +84,13 @@ export class CpuJit {
   hot = 60;
   readonly stats = { regions: 0, instructions: 0, dropped: 0, modules: 0 };
 
+  /**
+   * A Table is an array of functions that Wasm code can call by number, with
+   * call_indirect. It is how a module calls functions that didn't exist when
+   * it was compiled: regions go in here as they are made, and the dispatcher
+   * finds them. It can grow, and entries can be replaced at any time. This is
+   * also what C++ function pointers become in Wasm.
+   */
   private readonly table = new WebAssembly.Table({ initial: 1024, element: "anyfunc" });
   private readonly free: number[] = [];
   private slots = 1; // 0 stays empty
@@ -109,6 +117,9 @@ export class CpuJit {
     private readonly bus: N64Bus,
     private readonly mem: N64Memory,
   ) {
+    // All modules get the same objects. The functions close over `this`, so
+    // Wasm calls right into this class. i32 values arrive as signed numbers,
+    // hence the >>> 0 on addresses.
     this.imports = {
       memory: mem.memory,
       table: this.table,
@@ -130,6 +141,7 @@ export class CpuJit {
     const { cpu } = this;
     const { i32 } = this.mem;
     const LEFT = CPU_LEFT >> 2;
+    // Compiled code as far as it goes, then one block interpreted, and again.
     for (;;) {
       cpu.pc = this.dispatch(cpu.pc) >>> 0;
       cpu.nextPc = (cpu.pc + 4) >>> 0;
@@ -140,6 +152,7 @@ export class CpuJit {
     }
   }
 
+  /** Compile at the start of a frame what the last one found worth it. */
   beginFrame(): void {
     this.budget = FRAME_BUDGET;
     if (this.queue.length) this.compileQueue();
@@ -212,6 +225,9 @@ export class CpuJit {
       this.budget -= region.code.size;
     }
     if (batch.length === 0) return;
+    // Many regions in one module: a module has overhead of its own, for its
+    // header, for connecting its imports and for memory pages with permission
+    // to execute.
     const funcs = Object.fromEntries(batch.map((r, i) => [`f${i}`, r.func]));
     const module = new WebAssembly.Module(buildModule(IMPORTS, funcs, PAGES));
     const { exports } = new WebAssembly.Instance(module, { env: this.imports });
@@ -249,6 +265,10 @@ export class CpuJit {
     return pc;
   }
 
+  /**
+   * Enter a region in the code tables, and remember which words of memory it
+   * depends on.
+   */
   private install(region: Region, run: () => number, roots: ReadonlySet<number>): void {
     const { u32 } = this.mem;
     const slot = this.free.pop() ?? this.slots++;
@@ -314,6 +334,22 @@ export class CpuJit {
     this.mem.u32.fill(0, CPU_CODE_MAP >> 2, CODE_TABLES >> 2);
   }
 
+  /**
+   * The loop from one compiled function to the next. In TypeScript:
+   *
+   *   for (;;) {
+   *     if (pc & 3) return pc;
+   *     const table = u32[CODE_MAP / 4 + (pc >>> 12)];
+   *     if (!table) return pc;
+   *     const found = u32[(table + FR_HALF + (pc & 0xffc)) / 4];
+   *     if (!found) return pc;
+   *     pc = functions[found >>> 10](found & 1023);
+   *     if (i32[LEFT / 4] <= 0) return pc;
+   *   }
+   *
+   * It could be written that way, too. Being Wasm itself, it goes from one
+   * function to the next without a trip through JavaScript each time.
+   */
   private makeDispatcher(): (pc: number) => number {
     const f = new Func([I32], [I32]);
     const PC = 0;
@@ -462,6 +498,12 @@ export class CpuJit {
     }
   }
 
+  /**
+   * Remove compiled code: from the code tables, so that nobody finds it, and
+   * from the function table, so that the browser can free it. If the code is
+   * still running, because it has just overwritten itself, it leaves right
+   * after (`codeChanged`, see write()).
+   */
   private drop(c: Compiled): void {
     const { u32 } = this.mem;
     this.codeChanged = true;

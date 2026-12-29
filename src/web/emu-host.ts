@@ -1,5 +1,5 @@
 /**
- * The emulation host: owns the Nes instance and the real-time loop.
+ * The emulation host: owns the running console and the real-time loop.
  *
  * == Pacing ==
  *
@@ -7,10 +7,11 @@
  * the display refreshes at 60/120/144 Hz and the audio device consumes
  * at exactly its own crystal's idea of 48 kHz. You can't be locked to
  * both. Audio wins: a skipped video frame is invisible, an audio
- * underrun is a crackle. So the loop runs emulated frames until the
- * audio buffer holds a target lead (~60 ms), every rAF tick. The buffer
- * level IS the clock — drift simply never accumulates ("dynamic rate
- * control" by construction).
+ * underrun is a crackle. So on every display tick (requestAnimationFrame)
+ * the loop looks at how much audio is still waiting to be played, and runs
+ * one frame, or two when the buffer is low, or none when it is full. The
+ * buffer level IS the clock, so drift never accumulates. How full it is
+ * kept depends on how long frames take here; see AUDIO_LOW.
  *
  * Before audio is unlocked (autoplay policy: it needs a user gesture)
  * — or during fast-forward, where we deliberately outrun the speaker —
@@ -73,6 +74,7 @@ export class EmuHost {
   speed = 1;
   /** Transient status line for the UI ("State 2 saved", ...). */
   notice = "";
+  // Writes save RAM to storage every few seconds.
   private batteryTimer: ReturnType<typeof setInterval> | null = null;
 
   /** TAS recording/playback state. */
@@ -93,6 +95,7 @@ export class EmuHost {
   readonly audio = new AudioPlayer();
   readonly video: Video;
   private rafId = 0;
+  // Without audio to pace us: milliseconds of emulation still owed.
   private timeDebt = 0;
   private lastTime = 0;
   private frameCounter = 0;
@@ -166,6 +169,7 @@ export class EmuHost {
     this.onChange();
   }
 
+  /** Remember the preferences for the next visit. */
   persistSettings(): void {
     void Storage.saveSetting("prefs", {
       bindings: this.input.bindings,
@@ -191,6 +195,10 @@ export class EmuHost {
     }
   }
 
+  /**
+   * Start a game: build a console around the ROM, restore its battery save,
+   * and connect picture, sound and input to it.
+   */
   async loadRom(bytes: Uint8Array, name: string): Promise<void> {
     const machine = createMachine(bytes, name);
     // Saves are keyed by content hash, so renamed files keep their data.
@@ -438,6 +446,11 @@ export class EmuHost {
     this.onChange();
   }
 
+  /**
+   * One emulated frame: collect the input, record or replay it, run the
+   * console, pass its sound on, let plugins look. Everything that affects the
+   * game happens in this fixed order, so a movie replays exactly.
+   */
   private runOneFrame(pushAudio: boolean): void {
     const machine = this.machine!;
     const start = performance.now();
@@ -493,6 +506,10 @@ export class EmuHost {
     this.setNotice("recording from power-on");
   }
 
+  /**
+   * Replay from power-on: a fresh console, given the same input frame by
+   * frame, does the same thing again.
+   */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
     this.machine = createMachine(this.romBytes, this.romName);
@@ -523,11 +540,13 @@ export class EmuHost {
     URL.revokeObjectURL(a.href);
   }
 
+  /** Our own format announces itself; everything else is tried as FM2. */
   importMovie(text: string): void {
     if (text.startsWith("tsm ")) this.playMovie(importTsm(text).movie);
     else this.playMovie(importFm2(text));
   }
 
+  /** Show the finished picture. */
   private present(): void {
     if (!this.machine) return;
     // Some machines change output size at runtime (N64 VI mode switch);
@@ -536,6 +555,10 @@ export class EmuHost {
     this.video.present(this.machine.framebuffer);
   }
 
+  /**
+   * Called by the browser before each screen refresh. Decides how many frames
+   * to emulate, runs them, and shows the last one.
+   */
   private loop(timeMs: number): void {
     this.rafId = requestAnimationFrame(this.loop);
     // Gamepads are polled, not evented — refresh once per display tick.

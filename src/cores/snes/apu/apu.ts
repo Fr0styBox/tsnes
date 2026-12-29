@@ -52,7 +52,12 @@ export class SnesApu implements BusSpc700 {
   readonly spc: Spc700;
   readonly dsp: SDsp;
 
-  /** Mailboxes: cpuToApu visible at SPC $F4-7, apuToCpu at $2140-3. */
+  /**
+   * Mailboxes: cpuToApu visible at SPC $F4-7, apuToCpu at $2140-3.
+   *
+   * Each port is two separate bytes, one per direction: a CPU never reads
+   * back what it wrote, only what the other one sent.
+   */
   private cpuToApu = new Uint8Array(4);
   private apuToCpu = new Uint8Array(4);
 
@@ -91,6 +96,9 @@ export class SnesApu implements BusSpc700 {
 
   /** Run the SPC700/DSP up to the given master-clock timestamp. */
   catchUp(masterDelta: number): void {
+    // Converting between clocks without fractions: instead of dividing, count
+    // in units of 1 / (MASTER_HZ * SPC_HZ) seconds, where both periods are
+    // whole numbers. No rounding means no drift, and replays stay exact.
     this.masterDebt += masterDelta * SPC_HZ;
     // One SPC cycle costs MASTER_HZ debt-units.
     while (this.masterDebt >= MASTER_HZ) {
@@ -136,6 +144,8 @@ export class SnesApu implements BusSpc700 {
   read(addr: number): number {
     this.cycle();
     addr &= 0xffff;
+    // The boot ROM covers the last 64 bytes until the driver switches it off
+    // ($F1 bit 7) to use the RAM there.
     if (addr >= 0xffc0 && this.iplEnabled) return IPL_ROM[addr & 0x3f];
     if (addr >= 0x00f0 && addr <= 0x00ff) return this.ioRead(addr);
     return this.ram[addr];

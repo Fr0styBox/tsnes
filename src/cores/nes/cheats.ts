@@ -19,6 +19,7 @@ export function decodeGameGenie(codeRaw: string): DecodedCode {
   if (!/^[APZLGITYEOXUKSVN]{6}$|^[APZLGITYEOXUKSVN]{8}$/.test(code)) {
     throw new Error(`not a Game Genie code: "${codeRaw}"`);
   }
+  // Letter -> number 0-15.
   const n = [...code].map((ch) => LETTERS.indexOf(ch));
 
   // The hardware's bit shuffle, straight from the shift-register wiring.
@@ -32,6 +33,9 @@ export function decodeGameGenie(codeRaw: string): DecodedCode {
     (n[4] & 7) |
     (n[3] & 8);
 
+  // Six letters replace the byte at an address. Eight letters add a compare
+  // value: replace it only where the original byte matches, so the code
+  // leaves other banks at the same address alone.
   if (n.length === 6) {
     const value = ((n[1] & 7) << 4) | ((n[0] & 8) << 4) | (n[0] & 7) | (n[5] & 8);
     return { address, value, compare: null };
@@ -57,6 +61,8 @@ export function parseCheat(input: string, label = ""): Cheat {
       address,
       value: parseInt(rawMatch[3], 16),
       compare: rawMatch[2] !== undefined ? parseInt(rawMatch[2], 16) : null,
+      // Below $8000 is RAM, where a value has to be written again every
+      // frame. Above it is ROM, where the read itself is intercepted.
       isRamFreeze: address < 0x8000,
     };
   }

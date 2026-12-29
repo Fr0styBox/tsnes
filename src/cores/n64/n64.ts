@@ -167,7 +167,7 @@ export class N64 implements Machine {
       c.gpr[2 * r] = lo;
       c.gpr[2 * r + 1] = hi;
     };
-    set(11, -1, 0xa4000040 | 0); // t3: PIF RAM pointer
+    set(11, -1, 0xa4000040 | 0); // t3: where IPL3 runs from, in DMEM
     set(20, 0, 1); //               s4: TV type (1 = NTSC)
     set(21, 0, warm ? 1 : 0); //    s5: reset type
     set(22, 0, 0x3f); //            s6: CIC-6102 seed

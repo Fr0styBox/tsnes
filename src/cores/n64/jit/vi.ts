@@ -54,6 +54,10 @@ const all16 = (v: number): Vec => vec((v & 0xffff) * 0x10001);
 type Unpack = (from: number, end: number, to: number) => void;
 type Filter = (above: number, here: number, below: number, count: number) => void;
 
+/**
+ * Compiles the two functions for each combination of filter settings, of
+ * which a game uses one or two, and feeds them line by line.
+ */
 export class ViJit {
   private readonly compiled = new Map<number, { unpack: Unpack; filter: Filter }>();
   private code!: { unpack: Unpack; filter: Filter };
@@ -115,6 +119,15 @@ export class ViJit {
   }
 }
 
+/**
+ * unpack(from, end, to): pixels from index `from` to `end` into planes at
+ * `to`, 16 at a time.
+ *
+ * Colors are stored one pixel after the other (RGBA RGBA, "array of
+ * structures"), but it is much better for SIMD to have all the R next to each
+ * other ("structure of arrays"), as then a whole vector gets the same
+ * treatment. Most of this function is that conversion.
+ */
 function unpack(wide: boolean) {
   const c = new Code(3);
   const [from, end, to] = [0, 1, 2].map((n) => c.param(n));
@@ -150,6 +163,13 @@ function unpack(wide: boolean) {
   return c.finish();
 }
 
+/**
+ * filter(above, here, below, count): see filterPixel() in ../vi.ts for what
+ * the hardware does; this has the same steps in the same order. There are no
+ * branches per pixel. Where the reference has an `if`, this computes both and
+ * picks by mask, and only skips work that none of the 16 pixels needs
+ * (`vany`).
+ */
 function filter(modes: RowModes) {
   const c = new Code(4);
   const [above, here, below, count] = [0, 1, 2, 3].map((n) => c.param(n));
@@ -164,6 +184,9 @@ function filter(modes: RowModes) {
     const result = plain.map((v, n) => {
       if (!modes.ditherFilter) return c.let(v);
       // One step towards each neighbour. A comparison gives -1 for true.
+      // Dithering added up to 7 to a color before its low three bits were
+      // dropped. So neighbours with a slightly different color are likely to
+      // be the same color really, and each pulls this one a step its way.
       const five = (x: Vec): Vec => (modes.wide ? vand(x, all8(0xf8)) : x);
       const mine = modes.wide ? c.let(five(v)) : v;
       const sum = c.let(v);
@@ -190,6 +213,11 @@ function filter(modes: RowModes) {
           around.forEach(([line, x], k) => {
             const u = c.let(loadVec(sub(line, 2), n * PLANE + x + 2));
             // Neighbours that aren't solid don't count: make them lose.
+            // Second lowest and second highest of up to seven values, without
+            // sorting: keep the two extremes on each side, and pass every
+            // value through them with min and max. This is a "sorting
+            // network", the usual way to sort in SIMD, cut down to the
+            // outputs needed.
             const high = c.let(vor(u, vxor(solid[k], all8(0xff))));
             const low = c.let(vand(u, solid[k]));
             c.set(second, min8(second, max8(high, least)));
@@ -230,6 +258,8 @@ function filter(modes: RowModes) {
     }
     if (modes.gamma) for (const v of channels) c.set(v, gamma(v));
     const [r, g, b] = channels;
+    // And back to one pixel after the other: zip R with G and B with A, then
+    // zip those pairs.
     const pairs = (x: Vec, y: Vec, half: number): Vec =>
       vshuffle8(x, y, Array.from({ length: 16 }, (_, i) => (i >> 1) + 8 * half + (i & 1 ? 16 : 0)));
     for (let half = 0; half < 2; half++) {

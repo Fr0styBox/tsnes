@@ -64,7 +64,7 @@ const CICS = new Map<number, Cic>([
   [0xcffb631223, CIC_6101], // its PAL version, the only game with a 7102
   [0xd057c85244, CIC_6102], // nine out of ten games
   [0xd6497e414b, { name: "6103", seed: 0x78, displacement: 0x100000 }],
-  [0x11a49f60e96, { name: "6105", seed: 0x91, displacement: 0 }], // has a second trick: Pif.challenge()
+  [0x11a49f60e96, { name: "6105", seed: 0x91, displacement: 0 }], // has two more tricks: Pif.challenge(), N64.leftovers6105()
   [0xd6d5be5580, { name: "6106", seed: 0x85, displacement: 0x200000 }],
 ]);
 

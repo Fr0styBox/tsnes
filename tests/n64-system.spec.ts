@@ -278,6 +278,39 @@ describe("n64 boot", () => {
     expect(m.cpu.pc).toBe(0x80000400);
   });
 
+  /** Banjo-Tooie calculates with two of the leftovers. In the real boot code
+   *  they are the instructions 0xad090010 and 0xad170014, at 0x73c and 0x750. */
+  it("a 6105 leaves pieces of its boot code in memory", () => {
+    const rom = makeZ64();
+    const view = new DataView(rom.buffer);
+    // Any boot code whose words add up to the real one's counts as that.
+    let left = 0x11a49f60e96;
+    for (let at = 0x40; at < 0x1000; at += 4) {
+      const word = at === 0xffc ? left : Math.floor(left / ((0x1000 - at) / 4)) - (at % 64);
+      view.setUint32(at, word);
+      left -= word;
+    }
+    const m = new N64(rom);
+    expect(m.rom.cic.name).toBe("6105");
+    const { bus } = m;
+    for (let i = 0; i < 24; i++) {
+      for (const half of [0, 4]) {
+        expect(bus.read32(0x2fb1f0 + i * 0xff0 + half)).toBe(view.getUint32(0x738 + i * 8 + half));
+      }
+    }
+    expect(bus.read32(0x2fb1f4)).toBe(view.getUint32(0x73c));
+    expect(bus.read32(0x2fe1c0)).toBe(view.getUint32(0x750));
+    expect(bus.read32(0x2fb1f8)).toBe(0); // nothing in between
+    expect(bus.read32(0x200)).toBe(view.getUint32(0x750)); // the second half
+    expect(bus.read32(0x300)).toBe(1);
+    expect(bus.read32(0x308)).toBe(0xb0000000);
+    expect(bus.read32(0x310)).toBe(6105);
+    expect(bus.read32(0x318)).toBe(0x800000); // memory, twice
+    expect(bus.read32(0x3f0)).toBe(0x800000);
+    expect(bus.read32(0x04000000)).toBe(0xa4002000); // wiped
+    expect(bus.read32(0x04001ffc)).toBe(0xa4002000);
+  });
+
   it("PAL games find a PAL console", () => {
     const rom = makeZ64();
     rom[0x3e] = "P".charCodeAt(0);

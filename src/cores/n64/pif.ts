@@ -188,9 +188,9 @@ export class Pif {
 
   /**
    * Cartridges with a 6105 chip can be asked a riddle at any time: 30 digits
-   * of 4 bits, which the chip turns into 30 others. Jet Force Gemini and
-   * Banjo-Tooie do so in the middle of the game, and stop if the cartridge
-   * turns out to be a copy with an easier chip.
+   * of 4 bits, which the chip turns into 30 others. Banjo-Tooie does, and uses
+   * the answer as a key: some of its files are encrypted with it, so that a
+   * copy with an easier chip can't even read them.
    *
    * Each digit is scrambled with a key that depends on the digit before, by
    * one of two tables that take turns by odd-looking rules. (Worked out by

@@ -166,9 +166,10 @@ version to the same result, bit for bit.
 - **Everything else the other cores have** — savestates, bit-exact TAS
   movies, GameShark codes (with conditions and repeats), plugins.
 
-Tried with Super Mario 64, Ocarina of Time and Majora's Mask, from
-switching on into the game. In Mario's castle grounds a frame takes about
-5 ms on an Apple M4 and 10 ms on a mid-range Android phone; it has 16.7.
+Tried with Super Mario 64, Ocarina of Time, Majora's Mask and Banjo-Tooie,
+from switching on into the game. In Mario's castle grounds a frame takes
+about 5 ms on an Apple M4 and 10 ms on a mid-range Android phone; it has
+16.7. Banjo-Tooie takes up to twice as long.
 
 Not included: the Transfer Pak, the 64DD, and exact timing. DMA takes as
 long as it should, but the CPU has a fixed cost per kind of instruction

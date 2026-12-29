@@ -9,9 +9,9 @@ fast. What there is now:
 |---|---|
 | CPU | Interpreter and WebAssembly compiler. FPU exact to the last bit including exceptions; TLB, 64-bit addresses, user and supervisor mode. |
 | RSP | Interpreter and compiler, complete. |
-| RDP | Reference renderer and compiler, complete. Compared with angrylion's renderer: identical except for noise. |
+| RDP | Reference renderer and compiler, complete. Compared with angrylion's renderer: identical except for noise and one shift by a pixel (below). |
 | VI | Antialiasing, dither and divot filters, gamma, interlacing, the black edge. |
-| Boot | HLE of the PIF, all kinds of CIC; the 6105's challenge-response. NTSC, PAL, MPAL. |
+| Boot | HLE of the PIF, all kinds of CIC; the 6105's challenge-response, and what its boot code leaves in memory. NTSC, PAL, MPAL. |
 | Saves | 4 and 16 Kbit EEPROM, SRAM (also 96 KB), both kinds of FlashRAM, Controller Paks. By game code, changeable per game. |
 | Controllers | Four, each with a Controller Pak or a Rumble Pak. |
 | Sound | Stereo, at the game's own rate. |
@@ -27,6 +27,10 @@ it stutters:
 | Apple M4, node | 5.0 | 8 | 2.5 / 4 |
 | Mid-range Android phone, before phase 7 | 10.0 | 26.4 | 10 / 15 |
 
+Games differ. On the same M4, Ocarina of Time takes 2.9 (slowest 5%: 8.2),
+Majora's Mask 4.6 (13.6) and Banjo-Tooie 7-10 (9-18), so Banjo-Tooie
+probably needs fast mode on a phone.
+
 The phone keeps up on average. Its slow frames are longer than one frame's
 time, which the sound buffer has to bridge; the targets for the M4 were
 guesses and turned out too strict for what the phone needs. No single
@@ -38,6 +42,9 @@ then the CPU, then the RSP.
 - Time: a fixed cost per kind of instruction, no caches, no waiting for
   memory. DMA takes as long as on the console.
 - The RDP's noise is a hash of the position, or movies would not replay.
+- With two cycles per pixel, the RDP's alpha test looks at the next pixel's
+  alpha. Here it is the same pixel's. In one scene of Banjo-Tooie that
+  changes up to one pixel in 200.
 - The VI's picture is shown at the resolution the game rendered at, not
   stretched to 640 dots, and is built once per field.
 - In 32-bit kernel mode the upper half of an address is ignored, and the
@@ -45,8 +52,9 @@ then the CPU, then the RSP.
 
 **What is not verified**
 
-- The 6105's challenge-response only against its documentation: neither
-  Zelda asked for it in the parts played.
+- The boot code of the 6103 and 6106 chips may leave traces like the 6105's
+  (`leftovers6105()` in `n64.ts`), which was compared with the real thing.
+  No game with one of those was at hand.
 - PAL and MPAL only by their timing and with made-up ROM headers, no real
   game.
 - n64-systemtest itself was never run, because building it needs a Rust

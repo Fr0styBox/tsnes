@@ -194,6 +194,8 @@ export class N64 implements Machine {
     const entryPhys = entry & 0x1fffffff;
     const n = Math.min(0x100000, this.rom.data.length - 0x1000);
     this.mem.copyIn(entryPhys, rom, 0x1000, n);
+    const is6105 = cic.name === "6105";
+    if (is6105) this.leftovers6105(rom);
     // IPL3 leaves its findings in low RDRAM, where libultra keeps them
     // as globals. They are not optional: every osPiStartDma adds
     // osRomBase to the cart address, so a zero there makes each DMA
@@ -203,9 +205,9 @@ export class N64 implements Machine {
     global(0x304, 0); //                osRomType: 0 cart, 1 64DD
     global(0x308, 0xb0000000); //       osRomBase: PI dom1, uncached
     global(0x30c, warm ? 1 : 0); //     osResetType: 0 cold, 1 NMI
-    global(0x310, cic.seed); //         osCicId
+    global(0x310, is6105 ? 6105 : cic.seed); // osCicId
     global(0x314, 0); //                osVersion
-    global(cic.name === "6105" ? 0x3f0 : 0x318, RDRAM_SIZE); // osMemSize
+    global(0x318, RDRAM_SIZE); //       osMemSize
     const c = this.cpu;
     // Post-IPL3 GPRs (the ones games are known to consume):
     const set = (r: number, hi: number, lo: number) => {
@@ -229,6 +231,40 @@ export class N64 implements Machine {
     c.nextPc = (c.pc + 4) >>> 0;
     c.jit?.revalidate();
     this.gameShark.run(this.cheats.cheats, false, true);
+  }
+
+  /**
+   * The 6105's boot code hides a second lock. Copiers got around the first by
+   * putting a 6102 and its boot code on their cartridges, so some games look
+   * for traces that only this boot code leaves.
+   *
+   * While the CPU loads the game, the RSP runs a small program, which the
+   * boot code has unscrambled with what the PIF left in IMEM. When the game
+   * is there, it has its DMA write 24 blocks of 8 bytes to the middle of
+   * RDRAM, 0xff0 bytes apart. They are pieces of the boot code itself.
+   *
+   * Banjo-Tooie reads two of them, at 0x2fb1f4 and 0x2fe1c0, and doesn't
+   * complain if they are wrong. It calculates with them. Their bits, mixed,
+   * become some of the flags that tell the game how far the player has got:
+   * wrong ones, and the camera of the title screen never starts to move. And
+   * 0xe955ccdd minus the first, taken as a float, is what it multiplies the
+   * analog stick with: 0.0125, that is 1/80, or else nonsense.
+   *
+   * (Found by running the boot code of such a cartridge in this emulator and
+   * comparing memory. Everything here comes from the player's own ROM.)
+   */
+  private leftovers6105(rom: DataView): void {
+    const { mem, bus } = this;
+    // Its second half runs from RDRAM, because it wipes SP memory. The game
+    // puts its exception vectors over most of that, but not all.
+    mem.copyIn(0x4, rom, 0x554, 0x888 - 0x554);
+    bus.write32(0x3f0, RDRAM_SIZE); // how the first half tells the second
+    for (let i = 0; i < 24; i++) mem.copyIn(0x2fb1f0 + i * 0xff0, rom, 0x738 + i * 8, 8);
+    // Wiped, with an address that was at hand.
+    mem.u32.fill(0xa4002000, SPMEM_BASE >> 2, (SPMEM_BASE + 0x2000) >> 2);
+    bus.rsp.imemDirty = true;
+    // The RSP took this to know when the game was loaded, and kept it.
+    bus.rsp.semaphore = 1;
   }
 
   /**

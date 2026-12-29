@@ -126,14 +126,6 @@ export class Cpu implements Serializable {
     this.pollNowIrq = irqLine && this.fI === 0;
   }
 
-  /** The $2002-read NMI race needs to retract a just-latched edge —
-   *  including its echo in the poll pipeline, but NOT a pending IRQ's. */
-  cancelNmi(): void {
-    this.nmiPending = false;
-    this.pollNowNmi = false;
-    this.pollPrevNmi = false;
-  }
-
   // ==========================================================================
   // Top-level stepping
   // ==========================================================================
@@ -424,6 +416,11 @@ export class Cpu implements Serializable {
    * When the index crosses a page, the corrupted value also replaces the
    * address high byte. Unstable on silicon; we implement the dominant
    * documented behavior.
+   *
+   * The AND isn't deliberate: both values drive the same internal bus in
+   * the same cycle, and a 0 wins over a 1. If a DMA halts the CPU on the
+   * read right before the store, the high byte has left that bus by the
+   * time the store happens, and the register is stored unmasked.
    */
   private shStore(regs: number, base: number, ea: number): void {
     const hiPlus1 = ((base >> 8) + 1) & 0xff;
@@ -432,7 +429,7 @@ export class Cpu implements Serializable {
     if ((base & 0xff00) !== (ea & 0xff00)) {
       addr = (v << 8) | (ea & 0xff);
     }
-    this.write(addr, v);
+    this.write(addr, this.bus.lastReadStalled ? regs : v);
   }
 
   /** abs,Y address for SH* ops — needs the pre-index base kept around. */

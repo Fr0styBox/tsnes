@@ -18,6 +18,7 @@
  */
 
 import type { Nes } from "../nes";
+import { DOTS_PER_LINE, POWER_ON_DOT } from "../ppu/ppu";
 
 const enum Mode {
   Imp, // implied
@@ -235,6 +236,11 @@ export function traceLine(nes: Nes): string {
 
   const asm = `${info.illegal ? "*" : " "}${info.name}${operand ? " " + operand : ""}`;
 
+  // The log counts dots from power-on, where our PPU is already ahead.
+  const dots = ppu.scanline * DOTS_PER_LINE + ppu.dot - POWER_ON_DOT;
+  const line = Math.floor(dots / DOTS_PER_LINE);
+  const dot = dots - line * DOTS_PER_LINE;
+
   return (
     hex4(pc) +
     "  " +
@@ -243,7 +249,7 @@ export function traceLine(nes: Nes): string {
     asm.padEnd(33) +
     `A:${hex2(cpu.a)} X:${hex2(cpu.x)} Y:${hex2(cpu.y)} ` +
     `P:${hex2(cpu.composeP(0))} SP:${hex2(cpu.sp)} ` +
-    `PPU:${String(ppu.scanline).padStart(3)},${String(ppu.dot).padStart(3)} ` +
+    `PPU:${String(line).padStart(3)},${String(dot).padStart(3)} ` +
     `CYC:${nes.clock.cpuCycles}`
   );
 }

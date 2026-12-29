@@ -468,6 +468,8 @@ export class Dmc {
    *  reproducible. */
   private rate = DMC_RATES[0] >> 1;
   private timerCount = 0;
+  /** The timer reloaded during the CPU cycle in progress. */
+  private reloaded = false;
 
   /** 7-bit DAC level — also directly writable via $4011. */
   private outputLevel = 0;
@@ -497,9 +499,10 @@ export class Dmc {
    *  get cycle >= write+4. A reload falling due inside this window
    *  waits it out (AccuracyCoin DMC codes L/M/N time all three cases). */
   private enableGate = 0;
-  /** Load DMAs ($4015-enable buffer fills) halt the CPU only on get
-   *  cycles — a blocked attempt retries at the next get, never the put
-   *  between. Reload DMAs halt on any read cycle once due. */
+  /** The pending DMA is a load (the first fetch after a $4015 enable), not a
+   *  reload (the shifter ran empty). Both halt the CPU on any read cycle once
+   *  due; they differ in when they fall due and in how they end when the
+   *  sample runs out at the same time. */
   dmaIsLoad = false;
 
   write(reg: number, v: number): void {
@@ -509,6 +512,9 @@ export class Dmc {
         if (!this.irqEnabled) this.irqFlag = false;
         this.loop = (v & 0x40) !== 0;
         this.rate = DMC_RATES[v & 0x0f] >> 1;
+        // The write is on the bus for the whole cycle, so a timer reloading
+        // in that same cycle already takes the new rate.
+        if (this.reloaded) this.timerCount = this.rate - 1;
         break;
       case 1:
         this.outputLevel = v & 0x7f;
@@ -559,6 +565,7 @@ export class Dmc {
 
   /** Bus tickPre: count the scheduled halt attempt down, one per cycle. */
   tickDma(): void {
+    this.reloaded = false;
     if (this.dmaDelay > 0) this.dmaDelay--;
     if (this.enableGate > 0) this.enableGate--;
   }
@@ -648,6 +655,7 @@ export class Dmc {
       return;
     }
     this.timerCount = this.rate - 1;
+    this.reloaded = true;
 
     // Output unit: shift one delta bit, nudging the DAC +-2.
     // Each bit says only "up" or "down" by 2, so a sample takes an eighth of

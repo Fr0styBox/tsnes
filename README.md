@@ -31,7 +31,9 @@ npm run dev                  # then drop a .nes, .sfc or .z64 file onto the page
 - **PPU** — dot-by-dot 2C02: loopy v/t/x/w scrolling, the 8-dot fetch
   cadence, cycle-faithful sprite evaluation *including the sprite
   overflow hardware bug*, sprite-0 hit, $2002/NMI races, odd-frame dot
-  skip, open-bus decay ([ppu.ts](src/cores/nes/ppu/ppu.ts)).
+  skip, open-bus decay ([ppu.ts](src/cores/nes/ppu/ppu.ts)). Together with
+  the CPU and APU it passes all 147 tests of
+  [AccuracyCoin](https://github.com/100thCoin/AccuracyCoin).
 - **APU** — all five channels with the nonlinear mixer, frame counter
   calibrated to the cycle, DMC DMA that stalls the CPU and double-clocks
   $4016 like real silicon. Audio reaches the speaker through an

@@ -39,6 +39,13 @@
  * per dot. The pixel at any dot is just bit (15 - fineX) of the shifters,
  * which is how mid-tile horizontal scrolling costs nothing.
  *
+ * Each fetch takes TWO dots, because the chip has too few pins: the low 8
+ * address lines double as the data bus. On odd dots it puts the address out
+ * and a latch chip on the board keeps the low half (the ALE signal, "address
+ * latch enable"); on even dots those 8 pins carry the data back. The upper 6
+ * lines are never latched, so changing v between the two dots reads from a
+ * mix of the old and the new address.
+ *
  * == Sprites ==
  *
  * Each scanline the PPU evaluates all 64 OAM entries (dots 65-256) into
@@ -51,6 +58,15 @@
  * few games) depend on. Sprite 0's opaque-pixel-over-opaque-background
  * collision sets the $2002 "hit" flag games use as a raster timer.
  *
+ * == Turning rendering off and on mid-frame ==
+ *
+ * Nothing in the machinery above is reset by clearing $2001; it merely stops
+ * where it is, except for the sprites' X counters, which run on. Switching
+ * rendering back on continues from those leftovers: stale shift registers
+ * reach the screen, sprites appear at the wrong place, and OAM rows can get
+ * overwritten. The counters and latches are therefore modelled one by one
+ * here rather than as one "render a sprite" step.
+ *
  * Reference: https://www.nesdev.org/wiki/PPU_rendering and friends.
  */
 
@@ -61,10 +77,23 @@ import { PALETTE_ABGR } from "./palette";
 export const SCREEN_W = 256;
 export const SCREEN_H = 240;
 
-const DOTS_PER_LINE = 341;
+export const DOTS_PER_LINE = 341;
 const LINES_PER_FRAME = 262; // NTSC
 const VBLANK_LINE = 241;
 const PRERENDER_LINE = 261;
+
+/**
+ * How far the PPU is ahead of the CPU at power-on. The real chips start at a
+ * random offset to each other; this one makes the dots on which registers are
+ * read and written come out as documented.
+ */
+export const POWER_ON_DOT = 1;
+
+// Dots from the end of a CPU cycle that touched a register until it has its
+// effect. They vary by a dot with the CPU/PPU offset.
+const MASK_DELAY = 2;
+const V_COPY_DELAY = 2;
+const DATA_DELAY = 4;
 
 /**
  * MMC3's IRQ counter clocks on pattern-address line A12 rising — but
@@ -89,8 +118,8 @@ const REVERSE = (() => {
 
 export class Ppu implements Serializable {
   // ---- timing -------------------------------------------------------------
-  /** Dot within the scanline, 0-340. */
-  dot = 0;
+  /** The dot step() does next, 0-340. */
+  dot = POWER_ON_DOT;
   /** Scanline 0-261. */
   scanline = 0;
   frame = 0;
@@ -128,6 +157,40 @@ export class Ppu implements Serializable {
   /** $2007 read buffer: non-palette reads return the *previous* fetch. */
   private readBuffer = 0;
 
+  // ---- register writes and reads in flight -----------------------------------
+  // The CPU and PPU run on different clocks, so what a register access sets in
+  // motion happens a few dots after it ends. Each counter holds the dots left,
+  // 0 = nothing in flight; `inFlight` says whether to look at all.
+  private inFlight = false;
+  private maskDelay = 0; // $2001 → the rendering switches
+  private maskNext = 0;
+  private vCopyDelay = 0; // second $2006 write → v
+  /** $2007 read → refill of the read buffer. A read in the very next CPU cycle
+   *  starts before this one is through, so, like the chip's chain of latches,
+   *  this is a shift register: bit n = refill in n dots. */
+  private dataReads = 0;
+  private dataWrites = 0; // the same for a $2007 write → memory
+  /** $2002 bits 5-6 found this dot; they pass one more latch on their way to
+   *  the register. */
+  private flagsNext = 0;
+  /** This dot's memory read (also) belongs to a $2007 refill. */
+  private refilling = false;
+
+  /** Rendering switched on AND on a line that renders (0-239, 261). */
+  private rendering = false;
+  /** The previous dot was not rendering. */
+  private wasBlank = true;
+  /** A $2002 read is on the bus right now, holding the VBL flag down. */
+  private statusRead = false;
+  /** The VBL flag as that read found it. */
+  private statusVbl = 0;
+
+  // ---- PPU memory bus --------------------------------------------------------
+  /** The board's latch chip: the low 8 address bits of the current fetch. */
+  private addrLatch = 0;
+  /** The byte last seen on the shared address/data pins. */
+  private adData = 0;
+
   // ---- background pipeline -------------------------------------------------
   private ntByte = 0;
   private atBits = 0; // 2 attribute bits latched for the tile in flight
@@ -147,25 +210,44 @@ export class Ppu implements Serializable {
   /** The 8-sprite staging buffer refilled by evaluation every line. */
   private secondaryOam = new Uint8Array(32);
 
-  // Evaluation state machine (dots 65-256).
-  private evalTmp = 0; // byte latched on odd dots
-  private evalSecIdx = 0; // write cursor into secondary OAM (bytes)
-  private evalCopy = 0; // remaining bytes 1-3 of an in-range sprite
-  private evalDone = false;
-  private evalFull = false; // 8 sprites found → overflow scan mode
-  private evalOverflowCopy = 0; // bogus trailing reads after the flag sets
-  private evalSprite0Next = false; // secondary slot 0 holds OAM sprite #0
+  /** Secondary OAM's own address counter, 0-31. */
+  private oam2Addr = 0;
+  /** Set when that counter wraps, and it won't move again until its reset at
+   *  the end of the line phase. During evaluation this means "8 sprites". */
+  private oam2Full = false;
+  private oam2Reset = false; // that reset is due
+  /** The byte passing between the OAMs: what $2004 shows while rendering. */
+  private oamBuffer = 0;
 
-  // Display units for the CURRENT line (loaded during prev line 257-320).
-  private sprPatLo = new Uint8Array(8);
-  private sprPatHi = new Uint8Array(8);
+  // Evaluation state machine (dots 65-256).
+  private evalCopy = 0; // remaining bytes 1-3 of an in-range sprite
+  private evalDone = false; // all of OAM seen, or overflow found
+  private evalSprite0 = false; // the first sprite examined is in range
+
+  /**
+   * The eight sprite output units. Each has an X counter and two pattern
+   * shifters, and is either COUNTING down to its X position or ACTIVE: its
+   * shifters move and their top bits reach the screen. Dot 339 sets all of
+   * them counting; at 0 they become active, and they stay so (long since
+   * empty) for the rest of the line.
+   *
+   * Rather than decrementing eight counters per dot, `sprWait` counts down to
+   * whichever unit is due next; `sprSpan` is where it started.
+   */
+  private sprLo = new Uint8Array(8);
+  private sprHi = new Uint8Array(8);
   private sprAttr = new Uint8Array(8);
   private sprX = new Int32Array(8);
-  private sprCountLine = 0;
-  private sprite0InLine = false;
-  // ...and the handoff values latched at dot 257.
-  private spriteCountNext = 0;
-  private sprite0Next = false;
+  private sprCounting = 0; // bit per unit
+  private sprLive = 0; // bit per unit: active, with something left to show
+  private sprWait = 0;
+  private sprSpan = 0;
+  private sprStartDelay = 0; // dot 339's signal on its way to the units
+  private sprite0InLine = false; // unit 0 holds "sprite zero"
+
+  // The sprite being fetched (dots 257-320).
+  private fetchY = 0;
+  private fetchTile = 0;
 
   /**
    * Palette RAM: 32 bytes at $3F00-$3F1F. Entries $10/$14/$18/$1C mirror
@@ -224,23 +306,6 @@ export class Ppu implements Serializable {
   /** Output: one ABGR32 pixel per dot 1-256 of visible lines. */
   readonly framebuffer = new Uint32Array(SCREEN_W * SCREEN_H);
 
-  /**
-   * Set when a $2002 read lands one dot before VBL would set — hardware
-   * never raises the flag (or NMI) that frame.
-   */
-  private suppressVbl = false;
-
-  /**
-   * The odd-frame dot skip is decided slightly before the line ends:
-   * $2001 writes take a few dots to affect rendering, so a BG enable
-   * landing in the last dots of the pre-render line misses the skip.
-   * Latched while processing dot 337 (tuned to 10-even_odd_timing).
-   */
-  private skipDotArmed = false;
-
-  /** Wired by Nes: lets the $2002-read race retract a just-latched NMI. */
-  cancelNmi: () => void = () => {};
-
   constructor(private mapper: Mapper) {}
 
   // ==========================================================================
@@ -252,52 +317,59 @@ export class Ppu implements Serializable {
     const dot = this.dot;
     this.dotClock++;
 
-    if (line < 240) {
-      if (this.renderingEnabled()) {
-        this.renderDot(line, dot);
-      } else if (dot >= 1 && dot <= 256) {
-        // Forced blank: the screen shows the backdrop — or, if v happens
-        // to point into palette space, THAT color (the "background
-        // palette hack" games use to draw raw colors).
-        this.framebuffer[line * SCREEN_W + (dot - 1)] = this.blankPixel();
+    if (this.inFlight) this.landRegisterEffects();
+
+    if (this.rendering) {
+      this.renderDot(line, dot);
+      if (this.refilling) {
+        // A $2007 refill during rendering doesn't get a memory access of its
+        // own: it copies whatever the picture was fetching.
+        this.refilling = false;
+        this.readBuffer = this.adData;
+        this.incrementV();
       }
-    } else if (line === VBLANK_LINE && dot === 1) {
-      // Vertical blank begins. The flag + (enabled) NMI edge happen here;
-      // a $2002 read racing us at dot 0 suppresses both (suppressVbl).
-      if (!this.suppressVbl) this.vblankFlag = true;
-      this.suppressVbl = false;
-    } else if (line === PRERENDER_LINE) {
-      if (dot === 1) {
+    } else {
+      this.wasBlank = true;
+      if (dot >= 1 && dot <= 256) {
+        if (line < 240) {
+          // Forced blank: the screen shows the backdrop — or, if v happens
+          // to point into palette space, THAT color (the "background
+          // palette hack" games use to draw raw colors).
+          this.framebuffer[line * SCREEN_W + (dot - 1)] = this.blankPixel();
+        }
+        // The X counters don't care whether rendering is on.
+        if (this.sprCounting !== 0) this.countSprites();
+      }
+    }
+    if (this.sprStartDelay !== 0) this.startSpritesSoon(dot);
+
+    if (dot === 1 && line >= VBLANK_LINE) {
+      if (line === VBLANK_LINE) {
+        // Vertical blank begins — unless a $2002 read is holding the flag
+        // down at this very moment: then it is never set this frame, and
+        // there is no NMI either.
+        if (!this.statusRead) this.vblankFlag = true;
+      } else if (line === PRERENDER_LINE) {
         // Pre-render line clears everything for the new frame.
         this.vblankFlag = false;
         this.sprite0Hit = false;
         this.spriteOverflow = false;
       }
-      if (this.renderingEnabled()) {
-        this.renderDot(line, dot); // fetch pipeline only; no pixels
-        if (dot >= 280 && dot <= 304) {
-          // Copy vertical scroll bits t→v, over and over (idempotent).
-          this.v = (this.v & ~0x7be0) | (this.t & 0x7be0);
-        }
-      }
-    }
-
-    if (line === PRERENDER_LINE && dot === 337) {
-      this.skipDotArmed = this.oddFrame && this.renderingEnabled();
     }
 
     // -- advance the dot clock --
     this.dot++;
-    if (this.dot === 340 && line === PRERENDER_LINE && this.skipDotArmed) {
+    if (dot === 339 && line === PRERENDER_LINE && this.oddFrame) {
       // Odd frames are one dot shorter when rendering: the pre-render
       // line jumps from dot 339 straight to (0,0), keeping the picture
-      // phase-aligned with the NTSC colorburst. Test ROMs check this.
-      this.skipDotArmed = false;
-      this.dot = 0;
-      this.scanline = 0;
-      this.frame++;
-      this.oddFrame = !this.oddFrame;
-      return;
+      // phase-aligned with the NTSC colorburst. This gate sees a $2001 write
+      // at once, without the extra dot it takes to reach the counters
+      // (tuned to blargg's 10-even_odd_timing).
+      const on =
+        this.maskDelay !== 0
+          ? (this.maskNext & 0x18) !== 0
+          : this.showBg || this.showSpr;
+      if (on) this.dot = DOTS_PER_LINE;
     }
     if (this.dot === DOTS_PER_LINE) {
       this.dot = 0;
@@ -307,116 +379,292 @@ export class Ppu implements Serializable {
         this.frame++;
         this.oddFrame = !this.oddFrame;
       }
+    } else if (dot === 0) {
+      this.updateRendering();
     }
+  }
+
+  /**
+   * The blanking signal follows the line counter with a delay: it changes
+   * after dot 0 of lines 240 and 261, so dot 0 still belongs to the line
+   * before. (MMC3 would otherwise see that dot's pattern address and count a
+   * scanline 5 dots early.)
+   */
+  private updateRendering(): void {
+    const line = this.scanline;
+    const blanked =
+      this.dot === 0
+        ? line > 240 && line <= PRERENDER_LINE
+        : line >= 240 && line < PRERENDER_LINE;
+    this.rendering = (this.showBg || this.showSpr) && !blanked;
+  }
+
+  /** Count down the register effects under way and apply what is due. */
+  private landRegisterEffects(): void {
+    if (this.flagsNext !== 0) {
+      if ((this.flagsNext & 0x40) !== 0) this.sprite0Hit = true;
+      if ((this.flagsNext & 0x20) !== 0) this.spriteOverflow = true;
+      this.flagsNext = 0;
+    }
+    if (this.maskDelay !== 0 && --this.maskDelay === 0) {
+      const m = this.maskNext;
+      this.grayscale = (m & 0x01) !== 0;
+      this.showBgLeft = (m & 0x02) !== 0;
+      this.showSprLeft = (m & 0x04) !== 0;
+      this.showBg = (m & 0x08) !== 0;
+      this.showSpr = (m & 0x10) !== 0;
+      this.emphasis = (m >> 5) & 7;
+      this.updateRendering();
+    }
+    if (this.vCopyDelay !== 0 && --this.vCopyDelay === 0) {
+      this.v = this.t;
+      this.watchA12(this.v & 0x3fff); // the new address hits the bus
+    }
+    if (this.dataReads !== 0 && ((this.dataReads >>= 1) & 1) !== 0) {
+      if (this.rendering) {
+        this.refilling = true; // step() completes it after this dot's fetch
+      } else {
+        // Palette RAM sits inside the PPU, so for a palette address the
+        // memory bus still reads the nametable byte "underneath".
+        const addr = this.v & 0x3fff;
+        this.watchA12(addr);
+        this.readBuffer = this.busRead(addr >= 0x3f00 ? addr & 0x2fff : addr);
+        this.incrementV();
+        // After the access the idle PPU address bus follows the NEW v —
+        // the increment itself can be the A12 rise (mmc3 3-A12_clocking
+        // checks "$0FFF +1 → $1000" clocks the counter).
+        this.watchA12(this.v & 0x3fff);
+      }
+    }
+    if (this.dataWrites !== 0 && ((this.dataWrites >>= 1) & 1) !== 0) {
+      // The byte comes from the I/O latch. If the CPU has written to a
+      // register again by now (INC $2007 writes twice in a row), both writes
+      // store the newer one.
+      const addr = this.v & 0x3fff;
+      this.watchA12(addr);
+      if (addr >= 0x3f00) {
+        this.writePalette(addr, this.ioBus);
+      } else {
+        this.busWrite(addr, this.ioBus);
+      }
+      this.incrementV();
+      this.watchA12(this.v & 0x3fff); // bus follows the incremented v
+    }
+    this.inFlight =
+      (this.maskDelay | this.vCopyDelay | this.dataReads | this.dataWrites) !== 0;
   }
 
   /** All per-dot work for a rendering-enabled visible/pre-render line. */
   private renderDot(line: number, dot: number): void {
     const visible = line < 240;
-    const inFetchRegion = (dot >= 1 && dot <= 256) || (dot >= 321 && dot <= 336);
+    if (this.wasBlank) this.resumeRendering(visible, dot);
 
-    // ---- pixel output (visible lines only) ----
-    if (visible && dot >= 1 && dot <= 256) {
-      this.emitPixel(line, dot - 1);
-    }
+    if (dot <= 256) {
+      if (dot === 0) {
+        this.latchAddress(this.bgPatternAddr());
+        return;
+      }
+      if (visible) this.emitPixel(line, dot - 1);
+      if (this.sprCounting !== 0) this.countSprites();
+      this.backgroundDot(dot);
+      if (dot === 256) this.incY();
 
-    // ---- background fetch pipeline ----
-    if (inFetchRegion) {
-      // Shift AFTER the pixel was sampled.
-      this.bgShiftLo = (this.bgShiftLo << 1) & 0xffff;
-      this.bgShiftHi = (this.bgShiftHi << 1) & 0xffff;
-      this.atShiftLo = ((this.atShiftLo << 1) | this.atLatchLo) & 0xff;
-      this.atShiftHi = ((this.atShiftHi << 1) | this.atLatchHi) & 0xff;
-
-      switch (dot & 7) {
-        case 1:
-          this.ntByte = this.fetch(0x2000 | (this.v & 0x0fff));
-          break;
-        case 3: {
-          // Attribute byte: one byte covers a 32x32px area; pick the
-          // 2-bit quadrant for the tile v points at.
-          const at = this.fetch(
-            0x23c0 |
-              (this.v & 0x0c00) |
-              ((this.v >> 4) & 0x38) |
-              ((this.v >> 2) & 0x07),
-          );
-          const quad = ((this.v >> 4) & 4) | (this.v & 2);
-          this.atBits = (at >> quad) & 3;
-          break;
+      // ---- secondary OAM: clear, then evaluate ----
+      if (dot <= 64) {
+        // The clear is an ordinary copy whose source reads as $FF.
+        this.oamBuffer = 0xff;
+        if ((dot & 1) === 0) {
+          this.secondaryOam[this.oam2Addr] = 0xff;
+          this.stepOam2();
         }
-        // Pattern reads happen here on the dot the ADDRESS first hits
-        // the bus (the tail of the previous fetch slot) — one dot ahead
-        // of the documented 2-dot data windows (5-6 and 7-8). The data
-        // is identical; what moves is the A12 edge MMC3 listens to, and
-        // blargg's 4-scanline_timing measures it to the cycle for both
-        // $2000=$08 and $2000=$10 configurations.
-        case 4:
-          this.ptLowByte = this.fetch(this.bgPatternAddr());
-          break;
-        case 6:
-          this.ptHighByte = this.fetch(this.bgPatternAddr() + 8);
-          break;
-        case 0:
-          // Tile boundary: reload shifter low halves & step coarse X.
-          this.bgShiftLo = (this.bgShiftLo & 0xff00) | this.ptLowByte;
-          this.bgShiftHi = (this.bgShiftHi & 0xff00) | this.ptHighByte;
-          this.atLatchLo = this.atBits & 1;
-          this.atLatchHi = (this.atBits >> 1) & 1;
-          this.incCoarseX();
-          if (dot === 256) this.incY();
-          break;
-      }
-    } else if (dot === 337 || dot === 339) {
-      // Two throwaway nametable fetches close the line. (MMC3 hears
-      // these on its A12 watcher; some carts count on the rhythm.)
-      this.fetch(0x2000 | (this.v & 0x0fff));
-    }
-
-    if (dot === 257) {
-      // Copy horizontal scroll bits t→v for the next line's fetches.
-      this.v = (this.v & ~0x041f) | (this.t & 0x041f);
-    }
-
-    // ---- sprite pipeline ----
-    if (visible) {
-      if (dot === 1) {
-        // Dots 1-64 clear secondary OAM to $FF. We do it in one go; the
-        // observable side (reading $2004 returns $FF) is handled in
-        // oamDataRead().
-        this.secondaryOam.fill(0xff);
-        this.evalSecIdx = 0;
-        this.evalCopy = 0;
-        this.evalDone = false;
-        this.evalFull = false;
-        this.evalOverflowCopy = 0;
-        this.evalSprite0Next = false;
-      } else if (dot >= 65 && dot <= 256) {
+        if (dot === 64) this.oam2Reset = true;
+        if (dot === 1) {
+          this.evalCopy = 0;
+          this.evalDone = false;
+        }
+      } else if (visible) {
         this.evaluateSpritesDot(line, dot);
+      } else {
+        this.oamBuffer = this.secondaryOam[this.oam2Addr];
+        if (dot === 66) this.evalSprite0 = false;
       }
-    }
-    if (dot >= 257 && dot <= 320) {
-      // OAMADDR is forced to 0 throughout sprite fetches — this is why
-      // games must write $2003 before $4014, and why mid-frame OAMADDR
-      // trickery glitches.
-      this.oamAddr = 0;
-      if (dot === 257) {
-        // Hand evaluation results to the fetch/display stage. The
-        // pre-render line runs the fetches (the bus traffic matters for
-        // MMC3) but evaluation never ran, so it hands line 0 an EMPTY
-        // sprite set — this is why the first scanline never shows
-        // sprites on real hardware, and why a stale ghost from line
-        // 239 must not produce a sprite-0 hit (screen_bottom test #4).
-        this.sprCountLine = visible ? this.spriteCountNext : 0;
-        this.sprite0InLine = visible ? this.sprite0Next : false;
-      }
+      // Secondary OAM's counter restarts for each phase of the line — if
+      // rendering was on one dot before the phase ends.
+      if (dot === 255) this.oam2Reset = true;
+      else if (this.oam2Reset && (dot === 64 || dot === 256)) this.resetOam2();
+    } else if (dot <= 320) {
       this.spriteFetchDot(line, dot);
+      if (dot === 257) {
+        // Copy horizontal scroll bits t→v for the next line's fetches.
+        this.v = (this.v & ~0x041f) | (this.t & 0x041f);
+      } else if (!visible && dot >= 280 && dot <= 304) {
+        // Copy vertical scroll bits t→v, over and over (idempotent).
+        this.v = (this.v & ~0x7be0) | (this.t & 0x7be0);
+      }
+    } else {
+      if (dot <= 336) {
+        if (dot === 321) this.oamBuffer = this.secondaryOam[this.oam2Addr];
+        this.backgroundDot(dot);
+      } else if ((dot & 1) !== 0) {
+        // Two throwaway nametable fetches close the line. (MMC3 hears
+        // these on its A12 watcher; some carts count on the rhythm.)
+        this.latchAddress(0x2000 | (this.v & 0x0fff));
+        if (dot === 339) {
+          this.sprStartDelay = 3;
+          this.resetOam2();
+        }
+      } else {
+        this.fetch(0x2000 | (this.v & 0x0fff));
+      }
     }
-    if (visible && dot === 256) {
-      // Evaluation finished: hand the results to the fetch stage.
-      this.spriteCountNext = this.evalSecIdx >> 2;
-      this.sprite0Next = this.evalSprite0Next;
+  }
+
+  /** One dot of the 8-dot background ritual: shift, then fetch. */
+  private backgroundDot(dot: number): void {
+    // The pixel was sampled before the shift. The low plane shifts in 0s and
+    // the high plane 1s; that only shows if the reload below is skipped,
+    // which takes switching rendering off at just the right dot.
+    this.bgShiftLo = (this.bgShiftLo << 1) & 0xffff;
+    this.bgShiftHi = ((this.bgShiftHi << 1) | 1) & 0xffff;
+    this.atShiftLo = ((this.atShiftLo << 1) | this.atLatchLo) & 0xff;
+    this.atShiftHi = ((this.atShiftHi << 1) | this.atLatchHi) & 0xff;
+
+    switch (dot & 7) {
+      case 1:
+        this.latchAddress(0x2000 | (this.v & 0x0fff));
+        break;
+      case 2:
+        this.ntByte = this.fetch(0x2000 | (this.v & 0x0fff));
+        break;
+      case 3:
+        this.latchAddress(this.attributeAddr());
+        break;
+      case 4: {
+        // Attribute byte: one byte covers a 32x32px area; pick the
+        // 2-bit quadrant for the tile v points at.
+        const at = this.fetch(this.attributeAddr());
+        const quad = ((this.v >> 4) & 4) | (this.v & 2);
+        this.atBits = (at >> quad) & 3;
+        break;
+      }
+      case 5:
+        this.latchAddress(this.bgPatternAddr());
+        break;
+      case 6:
+        this.ptLowByte = this.fetch(this.bgPatternAddr());
+        break;
+      case 7:
+        this.latchAddress(this.bgPatternAddr() + 8);
+        break;
+      case 0:
+        this.ptHighByte = this.fetch(this.bgPatternAddr() + 8);
+        // Tile boundary: reload shifter low halves & step coarse X.
+        this.bgShiftLo = (this.bgShiftLo & 0xff00) | this.ptLowByte;
+        this.bgShiftHi = (this.bgShiftHi & 0xff00) | this.ptHighByte;
+        this.atLatchLo = this.atBits & 1;
+        this.atLatchHi = (this.atBits >> 1) & 1;
+        this.incCoarseX();
+        break;
     }
+  }
+
+  // ==========================================================================
+  // Secondary OAM's address counter
+  // ==========================================================================
+
+  private stepOam2(): void {
+    if (this.oam2Full) return;
+    this.oam2Addr = (this.oam2Addr + 1) & 31;
+    if (this.oam2Addr === 0) this.oam2Full = true;
+  }
+
+  private resetOam2(): void {
+    this.oam2Reset = false;
+    this.oam2Addr = 0;
+    this.oam2Full = false;
+  }
+
+  /**
+   * First dot after a blank: OAM CORRUPTION.
+   *
+   * OAM is a grid of 32 rows with 9 bytes each: 8 of primary OAM and 1 of
+   * secondary. An access puts the contents of a whole row on the column
+   * wires. While blank, the chip keeps reading the row OAMADDR points at. If
+   * rendering resumes on a dot that uses secondary OAM, the row changes in
+   * the middle of an access, and the column wires, still charged with the old
+   * row, overwrite the new one. Normally both addresses are 0 by then, and
+   * row 0 is copied onto itself.
+   */
+  private resumeRendering(visible: boolean, dot: number): void {
+    this.wasBlank = false;
+    const readsPrimary = visible && dot >= 65 && dot <= 256 && (dot & 1) !== 0;
+    if (readsPrimary) return;
+    const from = this.oamAddr >> 3;
+    const to = this.oam2Addr;
+    if (from !== to) {
+      this.oam.copyWithin(to << 3, from << 3, (from << 3) + 8);
+      this.secondaryOam[to] = this.secondaryOam[from];
+    }
+    this.oamBuffer = this.secondaryOam[to];
+  }
+
+  // ==========================================================================
+  // Sprite output units
+  // ==========================================================================
+
+  /**
+   * Dot 339 tells the units to start counting, and the signal takes two more
+   * dots to arrive: normally dot 0, just in time. After the odd-frame skip it
+   * arrives a dot late, so a unit that was still active shows its first pixel
+   * at x=0. (Lines before 0 have no sprites to show, except under the
+   * circumstances in AccuracyCoin's "Sprites On Scanline 0".)
+   */
+  private startSpritesSoon(dot: number): void {
+    if (--this.sprStartDelay !== 0) return;
+    this.settleSprites();
+    this.sprCounting = 0xff;
+    this.scheduleSprites();
+    // Arriving late, on dot 1, it still catches that dot's count.
+    if (dot === 1 && this.sprCounting !== 0) this.countSprites();
+  }
+
+  /** One dot off every X counter that is counting. */
+  private countSprites(): void {
+    if (--this.sprWait === 0) {
+      this.settleSprites();
+      this.scheduleSprites();
+    }
+  }
+
+  /** Bring sprX up to date with the dots counted since scheduleSprites(). */
+  private settleSprites(): void {
+    const passed = this.sprSpan - this.sprWait;
+    if (passed === 0) return;
+    for (let u = 0; u < 8; u++) {
+      if ((this.sprCounting & (1 << u)) !== 0) this.sprX[u] -= passed;
+    }
+    this.sprSpan = this.sprWait;
+  }
+
+  /** Activate the units that reached 0 and find the next one due. */
+  private scheduleSprites(): void {
+    let next = 256;
+    for (let u = 0; u < 8; u++) {
+      const bit = 1 << u;
+      if ((this.sprCounting & bit) === 0) continue;
+      if (this.sprX[u] === 0) this.sprCounting &= ~bit;
+      else if (this.sprX[u] < next) next = this.sprX[u];
+    }
+    this.sprWait = this.sprSpan = this.sprCounting === 0 ? 0 : next;
+    this.updateLiveSprites();
+  }
+
+  private updateLiveSprites(): void {
+    let live = 0;
+    for (let u = 0; u < 8; u++) {
+      if ((this.sprLo[u] | this.sprHi[u]) !== 0) live |= 1 << u;
+    }
+    this.sprLive = live & ~this.sprCounting;
   }
 
   // ==========================================================================
@@ -439,32 +687,36 @@ export class Ppu implements Serializable {
       }
     }
 
-    // First opaque sprite pixel wins (units are in OAM priority order).
+    // First opaque sprite pixel wins (units are in OAM priority order), but
+    // every active unit shifts.
     let sprPix = 0;
     let sprPal = 0;
     let sprBehind = false;
     let sprZero = false;
-    if (this.showSpr && (x >= 8 || this.showSprLeft)) {
-      for (let u = 0; u < this.sprCountLine; u++) {
-        const off = x - this.sprX[u];
-        if (off < 0 || off > 7) continue;
-        const p =
-          ((this.sprPatLo[u] >> (7 - off)) & 1) |
-          (((this.sprPatHi[u] >> (7 - off)) & 1) << 1);
-        if (p === 0) continue;
+    if (this.sprLive !== 0) {
+      const shown = this.showSpr && (x >= 8 || this.showSprLeft);
+      for (let u = 0; u < 8; u++) {
+        if ((this.sprLive & (1 << u)) === 0) continue;
+        const lo = this.sprLo[u];
+        const hi = this.sprHi[u];
+        const p = (lo >> 7) | ((hi >> 7) << 1);
+        this.sprLo[u] = lo << 1;
+        this.sprHi[u] = hi << 1;
+        if (((lo | hi) & 0x7f) === 0) this.sprLive &= ~(1 << u);
+        if (p === 0 || sprPix !== 0 || !shown) continue;
         sprPix = p;
         sprPal = this.sprAttr[u] & 3;
         sprBehind = (this.sprAttr[u] & 0x20) !== 0;
         sprZero = u === 0 && this.sprite0InLine;
-        break;
       }
     }
 
     // Sprite 0 hit: opaque sprite-0 pixel over opaque background. Never
     // at x=255 (pipeline quirk), never in a left-clipped column, and it
     // latches once per frame.
-    if (sprZero && sprPix !== 0 && bgPix !== 0 && x !== 255) {
-      this.sprite0Hit = true;
+    if (sprZero && bgPix !== 0 && x !== 255 && !this.sprite0Hit) {
+      this.flagsNext |= 0x40;
+      this.inFlight = true;
     }
 
     let palAddr: number;
@@ -500,133 +752,172 @@ export class Ppu implements Serializable {
     return this.sprite8x16 ? 16 : 8;
   }
 
+  /** Is `y` a sprite's Y position that puts it on the line after this one? */
+  private inRange(line: number, y: number): boolean {
+    // The comparator only gets 8 bits of the line number, so the pre-render
+    // line (261) counts as line 5.
+    const row = (line & 0xff) - y;
+    return row >= 0 && row < this.spriteHeight();
+  }
+
+  private readOam(): number {
+    const v = this.oam[this.oamAddr];
+    // The attribute byte's unimplemented bits (2-4) read back as 0.
+    return (this.oamAddr & 3) === 2 ? v & 0xe3 : v;
+  }
+
   private evaluateSpritesDot(line: number, dot: number): void {
     if ((dot & 1) === 1) {
       // Odd dots read from primary OAM at the current address.
-      this.evalTmp = this.oam[this.oamAddr];
+      this.oamBuffer = this.readOam();
       return;
     }
-    if (this.evalDone) return;
-
-    if (this.evalCopy > 0) {
-      // Copying bytes 1-3 of a sprite that matched.
-      this.secondaryOam[this.evalSecIdx++] = this.evalTmp;
-      this.evalCopy--;
-      this.oamAddr = (this.oamAddr + 1) & 0xff;
-      if (this.evalCopy === 0) {
-        if (this.oamAddr === 0) this.evalDone = true; // wrapped all of OAM
-        if (this.evalSecIdx >= 32) this.evalFull = true;
-      }
-      return;
-    }
-
-    if (this.evalOverflowCopy > 0) {
-      // The bogus reads after the overflow flag set; addresses advance
-      // byte-by-byte, nothing is stored.
-      this.evalOverflowCopy--;
-      this.oamAddr = (this.oamAddr + 1) & 0xff;
-      if (this.evalOverflowCopy === 0) this.evalDone = true;
-      return;
-    }
-
-    const inRange = line - this.evalTmp >= 0 && line - this.evalTmp < this.spriteHeight();
-
-    if (!this.evalFull) {
-      // Examining a Y byte with room left in secondary OAM. Y is copied
-      // unconditionally; the rest follows only if it's in range.
-      this.secondaryOam[this.evalSecIdx] = this.evalTmp;
-      if (inRange) {
-        if (this.oamAddr === 0) this.evalSprite0Next = true;
-        this.evalSecIdx++;
-        this.evalCopy = 3;
-        this.oamAddr = (this.oamAddr + 1) & 0xff;
-      } else {
-        // Skip to the next sprite's Y byte.
-        this.oamAddr = (this.oamAddr + 4) & 0xff;
-        if (this.oamAddr === 0) this.evalDone = true;
-      }
+    // Even dots write to secondary OAM — or, once that is full or the search
+    // is over, turn into reads from it, so nothing is overwritten.
+    const byte = this.oamBuffer;
+    const inRange = this.inRange(line, byte);
+    const wasFull = this.oam2Full;
+    if (wasFull || this.evalDone) {
+      this.oamBuffer = this.secondaryOam[this.oam2Addr];
     } else {
-      // Secondary OAM is full — the overflow scan. A correct chip would
-      // step sprite-by-sprite testing Y bytes; the real one increments
-      // the byte index TOO when a test fails, walking OAM diagonally and
-      // testing tile/attr/X bytes as if they were Y coordinates.
-      if (inRange) {
-        this.spriteOverflow = true;
-        this.evalOverflowCopy = 3;
-        this.oamAddr = (this.oamAddr + 1) & 0xff;
+      this.secondaryOam[this.oam2Addr] = byte;
+    }
+
+    // Whichever sprite comes first counts as "sprite zero". That is OAM's
+    // first one, unless the game moved OAMADDR since dot 320.
+    if (dot === 66) this.evalSprite0 = inRange;
+
+    const at = this.oamAddr;
+    if (this.evalCopy > 0) {
+      // Copying bytes 1-3 of a sprite that matched. (After an overflow only
+      // the addresses advance.)
+      if (!this.evalDone) this.stepOam2();
+      this.oamAddr = (at + 1) & 0xff;
+      if (at === 0xff) this.evalDone = true;
+      // The comparator looks at the X byte too. If that is not "in range",
+      // the address is rounded down to a whole sprite, which only makes a
+      // difference if OAMADDR started out misaligned.
+      if (--this.evalCopy === 0 && !inRange) this.oamAddr &= 0xfc;
+    } else if (this.evalDone) {
+      // Idling: OAM is still being walked, to no effect.
+      this.oamAddr = (at + 4) & 0xfc;
+    } else if (inRange) {
+      if (wasFull) {
+        this.flagsNext |= 0x20; // the 9th sprite on the line
+        this.inFlight = true;
+        this.evalDone = true;
       } else {
-        const lowBits = (this.oamAddr + 1) & 3; // the bug: m++
-        const next = ((this.oamAddr + 4) & 0xfc) | lowBits; // and n++
-        if ((next & 0xfc) === 0) this.evalDone = true; // n wrapped: stop
-        this.oamAddr = next;
+        this.stepOam2();
+        if (at === 0xff) this.evalDone = true;
       }
+      this.evalCopy = 3;
+      this.oamAddr = (at + 1) & 0xff;
+    } else {
+      if (wasFull) {
+        // The overflow scan. A correct chip would step sprite-by-sprite
+        // testing Y bytes; the real one increments the byte index TOO when a
+        // test fails, walking OAM diagonally and testing tile/attr/X bytes
+        // as if they were Y coordinates.
+        this.oamAddr = ((at + 4) & 0xfc) | ((at + 1) & 3);
+      } else {
+        this.oamAddr = (at + 4) & 0xfc;
+      }
+      if (at >= 0xfc) this.evalDone = true; // that was the last sprite
     }
   }
 
   // ==========================================================================
-  // Sprite pattern fetches (dots 257-320: 8 units x 8 dots)
+  // Sprite fetches (dots 257-320: 8 units x 8 dots)
   // ==========================================================================
 
   private spriteFetchDot(line: number, dot: number): void {
-    const idx = dot - 257;
-    const unit = idx >> 3;
-    const phase = idx & 7;
+    const unit = (dot - 257) >> 3;
+    const phase = (dot - 257) & 7;
+
+    // OAMADDR is forced to 0 throughout sprite fetches — this is why
+    // games must write $2003 before $4014, and why mid-frame OAMADDR
+    // trickery glitches.
+    this.oamAddr = 0;
+    if (dot === 257) this.sprite0InLine = this.evalSprite0;
+
+    // The sprite's four bytes leave secondary OAM one per dot, during the
+    // first half of the slot.
+    const byte = (this.oamBuffer = this.secondaryOam[this.oam2Addr]);
+    if (phase < 3 || phase === 7) this.stepOam2();
 
     switch (phase) {
+      // Garbage nametable fetches (the bus does them; MMC3 listens).
       case 0:
-      case 2:
-        // Garbage nametable fetches (the bus does them; MMC3 listens).
+        this.fetchY = byte;
+        this.latchAddress(0x2000 | (this.v & 0x0fff));
+        break;
+      case 1:
+        this.fetchTile = byte;
         this.fetch(0x2000 | (this.v & 0x0fff));
         break;
-      // The pattern ADDRESS hits the bus at the tail of the garbage AT
-      // fetch — one dot before the data transfer — which is where the
-      // MMC3's A12 watcher sees it. First unit's low fetch lands on dot
-      // 260, the classic "MMC3 clocks at 260" constant; blargg's
-      // 4-scanline_timing brackets it to the cycle.
+      case 2:
+        this.sprAttr[unit] = byte;
+        this.latchAddress(0x2000 | (this.v & 0x0fff));
+        break;
       case 3:
-        this.sprPatLo[unit] = this.fetchSpritePattern(line, unit, 0);
-        // Latch attributes & X while the fetches grind on.
-        this.sprAttr[unit] = this.secondaryOam[unit * 4 + 2];
-        this.sprX[unit] = this.secondaryOam[unit * 4 + 3];
+        this.settleSprites();
+        this.sprX[unit] = byte;
+        if (this.sprCounting !== 0) this.scheduleSprites();
+        this.fetch(0x2000 | (this.v & 0x0fff));
+        break;
+      // The first unit's pattern address goes out on dot 261: the moment
+      // an MMC3 counts its scanline if sprites use the $1000 table.
+      case 4:
+        this.latchAddress(this.spritePatternAddr(line, unit));
         break;
       case 5:
-        this.sprPatHi[unit] = this.fetchSpritePattern(line, unit, 8);
+        this.sprLo[unit] = this.fetchSpritePattern(line, unit, 0);
+        break;
+      case 6:
+        this.latchAddress(this.spritePatternAddr(line, unit) + 8);
+        break;
+      case 7:
+        this.sprHi[unit] = this.fetchSpritePattern(line, unit, 8);
+        this.updateLiveSprites();
         break;
     }
   }
 
   /**
-   * Pattern address for a sprite row, honoring size/flips. Note the
-   * read ALWAYS happens — even for empty units, which fetch tile $FF —
-   * because MMC3's IRQ counter is driven by these address transitions.
+   * Pattern address for a sprite row, honoring size/flips. The read ALWAYS
+   * happens — even for empty units, which fetch tile $FF — because MMC3's
+   * IRQ counter is driven by these address transitions.
    */
-  private fetchSpritePattern(line: number, unit: number, plane: number): number {
-    const y = this.secondaryOam[unit * 4];
-    const tile = this.secondaryOam[unit * 4 + 1];
-    const attr = this.secondaryOam[unit * 4 + 2];
+  private spritePatternAddr(line: number, unit: number): number {
+    const tile = this.fetchTile;
     const h = this.spriteHeight();
-
-    let row = (line - y) & (h - 1); // garbage for empty units; harmless
-    if ((attr & 0x80) !== 0) row = h - 1 - row; // vertical flip
-
-    let addr: number;
+    let row = ((line & 0xff) - this.fetchY) & (h - 1); // garbage if empty
+    if ((this.sprAttr[unit] & 0x80) !== 0) row = h - 1 - row; // vertical flip
     if (this.sprite8x16) {
       // 8x16: bit 0 of the tile index selects the pattern table; the
       // index proper is the even pair, bottom half = index+1.
-      let tileIdx = tile & 0xfe;
-      if (row >= 8) {
-        tileIdx++;
-        row -= 8;
-      }
-      addr = ((tile & 1) << 12) | (tileIdx << 4) | row;
-    } else {
-      addr = (this.sprPatternHi ? 0x1000 : 0) | (tile << 4) | row;
+      return (
+        ((tile & 1) << 12) | ((tile & 0xfe) << 4) | ((row & 8) << 1) | (row & 7)
+      );
     }
+    return (this.sprPatternHi ? 0x1000 : 0) | (tile << 4) | row;
+  }
 
-    let pat = this.fetch(addr + plane);
-    if (unit >= this.sprCountLine) return 0; // empty unit: transparent
-    if ((attr & 0x40) !== 0) pat = REVERSE[pat]; // horizontal flip
-    return pat;
+  private fetchSpritePattern(line: number, unit: number, plane: number): number {
+    const pat = this.fetch(this.spritePatternAddr(line, unit) + plane);
+    // Whether there is a sprite here at all is decided now, by comparing Y
+    // once more: secondary OAM doesn't record how many it holds.
+    if (!this.inRange(line, this.fetchY)) return 0;
+    return (this.sprAttr[unit] & 0x40) !== 0 ? REVERSE[pat] : pat;
+  }
+
+  private attributeAddr(): number {
+    return (
+      0x23c0 |
+      (this.v & 0x0c00) |
+      ((this.v >> 4) & 0x38) |
+      ((this.v >> 2) & 0x07)
+    );
   }
 
   private bgPatternAddr(): number {
@@ -687,53 +978,49 @@ export class Ppu implements Serializable {
     this.showBg = false;
     this.showSpr = false;
     this.emphasis = 0;
+    this.inFlight = false;
+    this.flagsNext = this.maskDelay = this.vCopyDelay = this.dataReads = this.dataWrites = 0;
+    this.rendering = false;
     this.w = false;
     this.t = 0;
     this.x = 0;
     this.readBuffer = 0;
     this.oddFrame = false;
-    this.dot = 0;
+    this.dot = POWER_ON_DOT;
     this.scanline = 0;
   }
 
-  renderingEnabled(): boolean {
-    return this.showBg || this.showSpr;
-  }
-
-  /**
-   * Level of the NMI output pin: VBL flag AND enable; the CPU edge-
-   * detects it every cycle.
-   *
-   * Timing subtlety: the pin tracks the flag *one dot ahead* of what a
-   * $2002 read returns. `this.dot` is the next dot to be processed, so
-   * when it reads 1 on line 241 the set is imminent — and on real
-   * hardware the NMI line has already moved by the time the CPU's
-   * end-of-cycle interrupt poll looks at it. Modeling the pin as
-   * "imminent flag state" reproduces blargg's measured NMI timing
-   * (05/07/08 of ppu_vbl_nmi) without disturbing read timing.
-   */
+  /** Level of the NMI output pin: VBL flag AND enable; the CPU edge-
+   *  detects it every cycle. */
   nmiLine(): boolean {
-    if (!this.nmiEnable) return false;
-    if (this.vblankFlag) {
-      // The pre-render clear is one dot away: the pin already dropped.
-      return !(this.scanline === PRERENDER_LINE && this.dot === 1);
-    }
-    // The VBL set is one dot away: the pin already rose (unless a
-    // racing $2002 read suppressed this frame's flag).
-    return (
-      this.scanline === VBLANK_LINE && this.dot === 1 && !this.suppressVbl
-    );
+    return this.nmiEnable && this.vblankFlag;
   }
 
   // ==========================================================================
   // PPU bus with A12 watching
   // ==========================================================================
 
-  /** All rendering-path reads funnel through here so the cart can watch
-   *  address line A12 (MMC3's scanline counter). */
-  private fetch(addr: number): number {
+  /**
+   * First dot of a fetch: the address goes out, and the latch keeps its low
+   * half. The cart can watch address line A12 here (MMC3's scanline counter).
+   */
+  private latchAddress(addr: number): void {
     this.watchA12(addr);
-    return this.busRead(addr);
+    if (this.refilling) {
+      // A $2007 refill wants to READ on this same dot, so the shared pins
+      // carry data while the latch is open, and it keeps that instead. (On
+      // the chip the two chase each other; this is the outcome when the data
+      // settles.) The rest of this fetch then reads from the wrong address.
+      this.addrLatch = this.adData;
+      this.adData = this.busRead((addr & 0x3f00) | this.addrLatch);
+    } else {
+      this.addrLatch = addr & 0xff;
+    }
+  }
+
+  /** Second dot: read. Only the upper address lines are still `addr`'s. */
+  private fetch(addr: number): number {
+    return (this.adData = this.busRead((addr & 0x3f00) | this.addrLatch));
   }
 
   private watchA12(addr: number): void {
@@ -774,51 +1061,37 @@ export class Ppu implements Serializable {
   // Register interface ($2000-$2007, index = addr & 7)
   // ==========================================================================
 
+  /**
+   * A $2002 read starts. The VBL flag is sampled now and cleared; the other
+   * bits are read when the cycle ends, a dot later (readRegister). In between
+   * the flag can't be set, which is how a read just before v-blank makes the
+   * game miss it.
+   */
+  beginStatusRead(): void {
+    this.statusVbl = this.vblankFlag ? 0x80 : 0;
+    this.vblankFlag = false;
+    this.statusRead = true;
+  }
+
   readRegister(reg: number): number {
     switch (reg) {
       case 2: {
-        // PPUSTATUS. Reading has three side effects: clears the VBL flag,
-        // resets the $2005/$2006 write toggle, and participates in the
-        // notorious NMI race (see below).
-        let flags =
-          (this.vblankFlag ? 0x80 : 0) |
+        // PPUSTATUS. Besides clearing the VBL flag, reading resets the
+        // $2005/$2006 write toggle.
+        const flags =
+          this.statusVbl |
           (this.sprite0Hit ? 0x40 : 0) |
           (this.spriteOverflow ? 0x20 : 0);
-
-        if (this.scanline === PRERENDER_LINE && this.dot === 1) {
-          // Reading on the exact clear dot already sees the flag down
-          // (the clear lands in this cycle's final PPU tick).
-          flags &= 0x7f;
-        }
-
-        if (this.scanline === VBLANK_LINE) {
-          // `this.dot` is the next dot to be processed; the flag-setting
-          // dot 1 runs in the post-access PPU tick when this.dot === 1.
-          if (this.dot === 0) {
-            // Read one dot before VBL sets: hardware returns 0 and the
-            // flag never sets this frame — no NMI either.
-            this.suppressVbl = true;
-          } else if (this.dot === 1) {
-            // Read on the exact set dot: returns 1, but the flag is
-            // dead on arrival — suppress the imminent set and any NMI.
-            flags |= 0x80;
-            this.suppressVbl = true;
-            this.cancelNmi();
-          } else if (this.dot === 2) {
-            // One dot after the set: reads 1 (normal clear below kills
-            // it) and still suppresses the NMI the CPU just latched.
-            this.cancelNmi();
-          }
-        }
-
-        this.vblankFlag = false;
+        this.statusRead = false;
         this.w = false;
         // Only bits 7-5 are driven; 4-0 ride the (decaying) open bus.
         this.ioBusDrive(0xe0, flags);
         return flags | (this.ioBusRead() & 0x1f);
       }
       case 4: {
-        const v = this.oamDataRead();
+        // OAMDATA. While rendering, OAM is busy, and the read shows whatever
+        // byte is passing through.
+        const v = this.rendering ? this.oamBuffer : this.readOam();
         this.ioBusDrive(0xff, v);
         return v;
       }
@@ -827,50 +1100,26 @@ export class Ppu implements Serializable {
         // returns a buffered copy of the *previous* access and refills
         // the buffer — except palette RAM, which sits inside the PPU and
         // answers immediately (the buffer still loads the nametable byte
-        // that shares the bus address, the $2Fxx "underneath").
+        // that shares the bus address, the $2Fxx "underneath"). The refill
+        // follows a few dots after the read: landRegisterEffects().
         const addr = this.v & 0x3fff;
-        this.watchA12(addr);
         let value: number;
-        if (addr >= 0x3f00) {
+        if (addr >= 0x3f00 && !this.rendering) {
           // Palette entries are 6 bits: only 5-0 are driven, 7-6 float.
           value = this.readPalette(addr) | (this.ioBusRead() & 0xc0);
-          this.readBuffer = this.busRead(addr & 0x2fff);
           this.ioBusDrive(0x3f, value);
         } else {
           value = this.readBuffer;
-          this.readBuffer = this.busRead(addr);
           this.ioBusDrive(0xff, value);
         }
-        this.incrementV();
-        // After the access the idle PPU address bus follows the NEW v —
-        // the increment itself can be the A12 rise (mmc3 3-A12_clocking
-        // checks "$0FFF +1 → $1000" clocks the counter).
-        this.watchA12(this.v & 0x3fff);
+        this.dataReads |= 1 << DATA_DELAY;
+        this.inFlight = true;
         return value;
       }
       default:
         // Write-only registers: the CPU sees whatever charge remains.
         return this.ioBusRead();
     }
-  }
-
-  private oamDataRead(): number {
-    if (this.renderingEnabled() && (this.scanline < 240 || this.scanline === PRERENDER_LINE)) {
-      const dot = this.dot;
-      // While secondary OAM is being cleared, reads see the $FF being
-      // written; during evaluation they see the byte in flight.
-      if (dot >= 1 && dot <= 64) return 0xff;
-      if (dot >= 65 && dot <= 256) return this.evalTmp;
-      if (dot >= 257 && dot <= 320) {
-        const idx = dot - 257;
-        const byte = (idx & 7) < 4 ? idx & 7 : 3;
-        return this.secondaryOam[(idx >> 3) * 4 + byte];
-      }
-    }
-    let v = this.oam[this.oamAddr];
-    // The attribute byte's unimplemented bits (2-4) read back as 0.
-    if ((this.oamAddr & 3) === 2) v &= 0xe3;
-    return v;
   }
 
   writeRegister(reg: number, value: number): void {
@@ -893,21 +1142,22 @@ export class Ppu implements Serializable {
         break;
       }
       case 1:
-        this.grayscale = (value & 0x01) !== 0;
-        this.showBgLeft = (value & 0x02) !== 0;
-        this.showSprLeft = (value & 0x04) !== 0;
-        this.showBg = (value & 0x08) !== 0;
-        this.showSpr = (value & 0x10) !== 0;
-        this.emphasis = (value >> 5) & 7;
+        this.maskNext = value;
+        this.maskDelay = MASK_DELAY;
+        this.inFlight = true;
         break;
       case 3:
         this.oamAddr = value;
         break;
       case 4:
-        // OAMDATA write. (Writes during rendering glitch OAMADDR on real
-        // hardware; games don't rely on it, so we model the sane path.)
-        this.oam[this.oamAddr] = value;
-        this.oamAddr = (this.oamAddr + 1) & 0xff;
+        // OAMDATA write. While rendering, OAM is busy: the byte is lost and
+        // OAMADDR moves on to the next sprite.
+        if (this.rendering) {
+          this.oamAddr = (this.oamAddr + 4) & 0xfc;
+        } else {
+          this.oam[this.oamAddr] = value;
+          this.oamAddr = (this.oamAddr + 1) & 0xff;
+        }
         break;
       case 5:
         // PPUSCROLL — two writes via the shared w toggle.
@@ -930,23 +1180,15 @@ export class Ppu implements Serializable {
           this.t = (this.t & 0x00ff) | ((value & 0x3f) << 8);
         } else {
           this.t = (this.t & 0x7f00) | value;
-          this.v = this.t;
-          this.watchA12(this.v & 0x3fff); // the new address hits the bus
+          this.vCopyDelay = V_COPY_DELAY;
+          this.inFlight = true;
         }
         this.w = !this.w;
         break;
-      case 7: {
-        const addr = this.v & 0x3fff;
-        this.watchA12(addr);
-        if (addr >= 0x3f00) {
-          this.writePalette(addr, value);
-        } else {
-          this.busWrite(addr, value);
-        }
-        this.incrementV();
-        this.watchA12(this.v & 0x3fff); // bus follows the incremented v
+      case 7:
+        this.dataWrites |= 1 << DATA_DELAY;
+        this.inFlight = true;
         break;
-      }
     }
   }
 
@@ -957,10 +1199,7 @@ export class Ppu implements Serializable {
    * games exploit for raster effects.
    */
   private incrementV(): void {
-    if (
-      this.renderingEnabled() &&
-      (this.scanline < 240 || this.scanline === PRERENDER_LINE)
-    ) {
+    if (this.rendering) {
       this.incCoarseX();
       this.incY();
     } else {
@@ -1016,28 +1255,39 @@ export class Ppu implements Serializable {
     w.bytes(this.oam);
     w.u8(this.oamAddr);
     w.bytes(this.secondaryOam);
-    w.u8(this.evalTmp);
-    w.u8(this.evalSecIdx);
+    w.u8(this.flagsNext);
+    w.u8(this.maskDelay);
+    w.u8(this.maskNext);
+    w.u8(this.vCopyDelay);
+    w.u8(this.dataReads);
+    w.u8(this.dataWrites);
+    w.bool(this.wasBlank);
+    w.u8(this.addrLatch);
+    w.u8(this.adData);
+    w.u8(this.oam2Addr);
+    w.bool(this.oam2Full);
+    w.bool(this.oam2Reset);
+    w.u8(this.oamBuffer);
     w.u8(this.evalCopy);
     w.bool(this.evalDone);
-    w.bool(this.evalFull);
-    w.u8(this.evalOverflowCopy);
-    w.bool(this.evalSprite0Next);
-    w.bytes(this.sprPatLo);
-    w.bytes(this.sprPatHi);
+    w.bool(this.evalSprite0);
+    w.bytes(this.sprLo);
+    w.bytes(this.sprHi);
     w.bytes(this.sprAttr);
     w.i32s(this.sprX);
-    w.u8(this.sprCountLine);
+    w.u8(this.sprCounting);
+    w.u8(this.sprLive);
+    w.u16(this.sprWait);
+    w.u16(this.sprSpan);
+    w.u8(this.sprStartDelay);
     w.bool(this.sprite0InLine);
-    w.u8(this.spriteCountNext);
-    w.bool(this.sprite0Next);
+    w.u8(this.fetchY);
+    w.u8(this.fetchTile);
     w.bytes(this.paletteRam);
     w.u8(this.ioBus);
     for (let b = 0; b < 8; b++) w.f64(this.ioBusStamp[b]);
     w.u8(this.prevA12);
     w.f64(this.a12FellAt);
-    w.bool(this.suppressVbl);
-    w.bool(this.skipDotArmed);
   }
 
   loadState(r: StateReader): void {
@@ -1081,27 +1331,46 @@ export class Ppu implements Serializable {
     r.bytes(this.oam);
     this.oamAddr = r.u8();
     r.bytes(this.secondaryOam);
-    this.evalTmp = r.u8();
-    this.evalSecIdx = r.u8();
+    this.flagsNext = r.u8();
+    this.maskDelay = r.u8();
+    this.maskNext = r.u8();
+    this.vCopyDelay = r.u8();
+    this.dataReads = r.u8();
+    this.dataWrites = r.u8();
+    this.wasBlank = r.bool();
+    this.addrLatch = r.u8();
+    this.adData = r.u8();
+    this.oam2Addr = r.u8();
+    this.oam2Full = r.bool();
+    this.oam2Reset = r.bool();
+    this.oamBuffer = r.u8();
     this.evalCopy = r.u8();
     this.evalDone = r.bool();
-    this.evalFull = r.bool();
-    this.evalOverflowCopy = r.u8();
-    this.evalSprite0Next = r.bool();
-    r.bytes(this.sprPatLo);
-    r.bytes(this.sprPatHi);
+    this.evalSprite0 = r.bool();
+    r.bytes(this.sprLo);
+    r.bytes(this.sprHi);
     r.bytes(this.sprAttr);
     r.i32s(this.sprX);
-    this.sprCountLine = r.u8();
+    this.sprCounting = r.u8();
+    this.sprLive = r.u8();
+    this.sprWait = r.u16();
+    this.sprSpan = r.u16();
+    this.sprStartDelay = r.u8();
     this.sprite0InLine = r.bool();
-    this.spriteCountNext = r.u8();
-    this.sprite0Next = r.bool();
+    this.fetchY = r.u8();
+    this.fetchTile = r.u8();
+    this.inFlight =
+      (this.flagsNext |
+        this.maskDelay |
+        this.vCopyDelay |
+        this.dataReads |
+        this.dataWrites) !==
+      0;
+    this.updateRendering();
     r.bytes(this.paletteRam);
     this.ioBus = r.u8();
     for (let b = 0; b < 8; b++) this.ioBusStamp[b] = r.f64();
     this.prevA12 = r.u8();
     this.a12FellAt = r.f64();
-    this.suppressVbl = r.bool();
-    this.skipDotArmed = r.bool();
   }
 }

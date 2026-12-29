@@ -13,7 +13,7 @@ timing model:
 
 > Every CPU memory access costs exactly one CPU cycle, and inside each
 > access the rest of the machine advances: 3 PPU dots (two before the
-> data transfer, one after) and 1 APU cycle.
+> data transfer, one during it) and 1 APU cycle.
 
 That single rule, in [bus.ts](../src/cores/nes/bus.ts), is why there is no
 scheduler, no event queue, and no "catch-up" logic anywhere: if the CPU
@@ -79,10 +79,18 @@ The PPU renders 341 dots × 262 scanlines, three dots per CPU cycle.
   overflow flag's false positives/negatives are faithfully wrong).
 - **Sprite 0 hit, $2002 races, the odd-frame skipped dot**: each is a
   few lines with a comment explaining which test ROM pins it down.
+- **Two-dot fetches**: the PPU's data pins double as the low address
+  pins, so each fetch is an address dot (`latchAddress()`) and a data dot
+  (`fetch()`). A $2006 write or $2007 read in between makes it read from
+  a mix of two addresses.
+- **Register writes in flight**: $2001, $2006 and $2007 take effect 2-4
+  dots after the CPU cycle ends (`landRegisterEffects()`).
 - **A12 watching**: every PPU bus address flows through `watchA12()`,
-  with the low-pass filter MMC3 needs. Pattern fetches are issued on
-  the dot the *address* appears (one before the data), which is exactly
-  where blargg's scanline-timing test says the MMC3 hears them.
+  with the low-pass filter MMC3 needs. It hears an address on the fetch's
+  first dot.
+- **Leftovers**: switching rendering off freezes this machinery instead of
+  resetting it, so switching it on mid-frame can overwrite OAM or draw
+  stale sprites. AccuracyCoin tests most of these cases.
 
 Color is a 512-entry lookup (64 colors × 8 emphasis states) built in
 [palette.ts](../src/cores/nes/ppu/palette.ts).

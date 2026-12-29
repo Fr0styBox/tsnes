@@ -431,7 +431,26 @@ its battery; that isn't confirmed. What can be seen nevertheless:
   of the second run, although a piece of the file took 124 ms.
 - Vanadium doesn't offer KHR_parallel_shader_compile. So new shaders are made
   one per picture, and some things were missing for up to 3.8 s. There,
-  compiling ahead matters most. It hasn't been measured on the phone yet.
+  compiling ahead matters most.
+
+**The fourth run**, the same version a few minutes later, but on the charger,
+was fast again. So it was the phone. It was also the first one with lists from
+the run before. The first 3 minutes, compared with those of the second run:
+
+| | Second run | Fourth run |
+|---|---|---|
+| Minute 1: time per field, 19 of 20 under | 21.7 ms, 58.3 ms | 14.6 ms, 26.3 ms |
+| Minute 2 | 11.8, 18.8 | 12.7, 15.6 |
+| Minute 3 | 11.7, 18.4 | 11.3, 14.0 |
+| Picture stood still, minute 1 | 113 times, 15.0 s | 42 times, 4.5 s |
+| Minute 2 | 28 times, 3.4 s | 9 times, 0.8 s |
+| Minute 3 | 23 times, 2.6 s | 2 times, 0.2 s |
+
+Before the start, it compiled for 9.5 s. After that, 27 of 247 shaders were
+new, and 318 draws were left out (13,528 in the third run). What is left is
+the first minute: of 5 s in pauses, 3.4 s are "the game itself", which includes
+what the browser does with new WebAssembly code when it first runs. How much
+that is wasn't measured.
 
 Two runs of 12 minutes showed no slowdown from heat, so the page now stops
 after 3 minutes, unless told otherwise.

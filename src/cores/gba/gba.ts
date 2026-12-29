@@ -41,17 +41,20 @@
  * 読む。
  */
 
+import type { Feature, Machine } from "../machine";
+import { type Cheat, CheatEngine } from "../shared/cheats";
 import { StateReader, StateWriter } from "../shared/serialize";
 import { runBios, start } from "./bios/bios";
 import { buildBios, LAST_WORD_OF_START } from "./bios/program";
 import { BIOS_SIZE, Bus } from "./bus";
-import { Cart, type CartOptions } from "./cart/cart";
+import { Cart, type CartOptions, type SaveType } from "./cart/cart";
 import { Arm7tdmi, Vector } from "./cpu/arm7tdmi";
 import { Dma } from "./dma";
 import { Timeline } from "./events";
+import { describeGbaHardware, type GbaHardware, sumOfWords } from "./hardware";
 import { Io } from "./io";
 import { Interrupts } from "./irq";
-import { Keypad } from "./keypad";
+import { GbaButton, Keypad } from "./keypad";
 import { CYCLES_PER_FRAME, Ppu } from "./ppu/ppu";
 import { SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/registers";
 import { Timers } from "./timers";
@@ -94,7 +97,24 @@ export interface GbaOptions extends CartOptions {
   bios?: Uint8Array;
 }
 
-export class Gba {
+/** For the status bar. / ステータスバー用。 */
+const SAVE_NAMES: Readonly<Record<SaveType, string>> = {
+  none: "no saves",
+  sram: "SRAM",
+  flash64: "flash 64 KB",
+  flash128: "flash 128 KB",
+  eeprom: "EEPROM",
+};
+
+/** From 1970, where computers begin to count seconds, to 2000, where this clock
+ *  does.
+ *  コンピューターが秒を数え始める 1970 年から、この時計が数え始める 2000 年
+ *  まで。 */
+const UNTIL_2000 = 946_684_800;
+
+export class Gba implements Machine {
+  readonly system = "gba";
+  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats"]);
   readonly screenWidth = SCREEN_WIDTH;
   readonly screenHeight = SCREEN_HEIGHT;
 
@@ -115,11 +135,25 @@ export class Gba {
    *  とき、プログラムが BIOS の途中にいることもあるので、同じ BIOS でしか
    *  読み込めない。 */
   readonly biosSum: number;
+  readonly hardware: GbaHardware;
+  readonly soldWith: { readonly saveType: SaveType };
+  /** None yet (see `lacks`), but every console has one.
+   *  まだ使わない（`lacks` を参照）が、どのゲーム機にも必要。 */
+  readonly cheats = new CheatEngine();
+  /** A savestate from the moment the console was switched on.
+   *  電源が入った瞬間のステートセーブ。 */
+  private readonly atPowerOn: Uint8Array;
+
+  private sampleRate = 48_000;
+  /** Up to when the sound has been fetched. / どの時刻までの音を渡したか。 */
+  private heardUntil = 0;
 
   constructor(rom: Uint8Array, options: GbaOptions = {}) {
     if (options.bios && options.bios.length !== BIOS_SIZE) throw new Error("a GBA BIOS has 16 KB");
     this.biosSum = options.bios ? sumOfWords(options.bios) : 0;
     this.cart = new Cart(rom, this.time, options);
+    this.soldWith = { saveType: this.cart.foundSaveType };
+    this.hardware = { saveType: this.cart.saveType, bios: options.bios ? "original" : "own" };
     this.bus = new Bus(this.time, this.irq, this.dma, this.io, this.ppu, this.cart, options.bios ?? buildBios());
     this.cpu = new Arm7tdmi(this.bus);
     this.bus.connect(this.cpu);
@@ -136,6 +170,8 @@ export class Gba {
       this.time.now = START_OF_GAME;
       this.ppu.startWithGame(PICTURE_AHEAD);
     }
+    this.heardUntil = this.time.now;
+    this.atPowerOn = this.saveState();
   }
 
   get framebuffer(): Uint32Array {
@@ -184,9 +220,114 @@ export class Gba {
     }
   }
 
+  /** There is no such button on this console. So this switches it off and on
+   *  again. What has a battery goes on: saves, and the clock.
+   *  この本体にリセットボタンはない。そこで、電源を入れ直す。電池のある
+   *  もの（セーブデータと時計）はそのまま続く。 */
+  reset(): void {
+    const { rtc } = this.cart;
+    const battery = this.cart.battery.slice();
+    const now = rtc?.now ?? 0;
+    const { frame } = this.ppu;
+    const { held } = this.keypad;
+    const { cheats } = this.cheats;
+    this.loadState(this.atPowerOn);
+    this.cart.battery.set(battery);
+    rtc?.setTime(now);
+    this.ppu.frame = frame;
+    this.keypad.press(held);
+    this.cheats.cheats = cheats;
+    this.cheats.refresh();
+  }
+
+  setButtons(_player: number, buttons: number): void {
+    this.keypad.press(buttons);
+  }
+
+  getButtons(): number {
+    return this.keypad.held;
+  }
+
+  buttonTable(): Readonly<Record<string, number>> {
+    return GbaButton;
+  }
+
   peek(address: number): number {
     return this.bus.peek(address);
   }
+
+  /** Both kinds of RAM, and saves if they are in SRAM.
+   *  2 種類の RAM と、SRAM にあるセーブデータ。 */
+  pokeRam(address: number, value: number): void {
+    const { largeRam, fastRam } = this.bus;
+    switch (address >>> 24) {
+      case 0x02:
+        largeRam[address & (largeRam.length - 1)] = value;
+        break;
+      case 0x03:
+        fastRam[address & (fastRam.length - 1)] = value;
+        break;
+      case 0x0e:
+      case 0x0f:
+        if (this.cart.saveType === "sram") this.cart.save.write(address, value & 0xff);
+        break;
+    }
+  }
+
+  gfxView(): null {
+    return null;
+  }
+
+  get hardwareText(): string {
+    return describeGbaHardware(this.hardware);
+  }
+
+  statusText(): string {
+    const parts = [SAVE_NAMES[this.cart.saveType]];
+    if (this.cart.rtc) parts.push("clock");
+    if (this.hardware.bios === "original") parts.push("Nintendo's BIOS");
+    return parts.join(" + ");
+  }
+
+  parseCheatInput(_input: string): Cheat {
+    throw new Error("the Game Boy Advance has no cheat codes yet");
+  }
+
+  // ---- saves and the clock / セーブデータと時計 ----------------------------------------
+
+  batteryRam(): Uint8Array | null {
+    return this.cart.battery.length > 0 ? this.cart.battery : null;
+  }
+
+  loadBattery(saved: Uint8Array): void {
+    this.cart.loadBattery(saved);
+  }
+
+  setWallClock(now: number): void {
+    this.cart.rtc?.setTime(now - UNTIL_2000);
+  }
+
+  // ---- sound / 音声 ----------------------------------------------------------------
+
+  readonly stereo = true;
+
+  setSampleRate(hz: number): void {
+    this.sampleRate = hz;
+  }
+
+  /** Silence, but the right amount of it: the page runs the console as fast as
+   *  its sound is played.
+   *  無音だが、長さは正しい。ページは、音が再生される速さに合わせて本体を
+   *  動かすため。 */
+  drainSamples(out: Float32Array): number {
+    const cycles = this.time.now - this.heardUntil;
+    const count = Math.min(Math.floor((cycles * this.sampleRate) / CLOCK), out.length >>> 1);
+    this.heardUntil += (count * CLOCK) / this.sampleRate;
+    out.fill(0, 0, 2 * count);
+    return 2 * count;
+  }
+
+  // ---- savestates / ステートセーブ ----------------------------------------------------
 
   saveState(): Uint8Array {
     const w = new StateWriter();
@@ -202,6 +343,7 @@ export class Gba {
     this.cart.saveState(w);
     this.bus.saveState(w);
     this.cpu.saveState(w);
+    this.cheats.saveState(w);
     return w.finish();
   }
 
@@ -219,16 +361,8 @@ export class Gba {
     this.cart.loadState(r);
     this.bus.loadState(r);
     this.cpu.loadState(r);
+    this.cheats.loadState(r);
     r.expectEnd();
+    this.heardUntil = this.time.now;
   }
-}
-
-/** What the BIOS itself calculates with SWI 0Dh. For a GBA's it is BAAE187Fh.
- *  BIOS 自身が SWI 0Dh で計算するのと同じもの。GBA の BIOS なら BAAE187Fh に
- *  なる。 */
-function sumOfWords(bios: Uint8Array): number {
-  const view = new DataView(bios.buffer, bios.byteOffset, bios.length);
-  let sum = 0;
-  for (let i = 0; i < bios.length; i += 4) sum = (sum + view.getUint32(i, true)) >>> 0;
-  return sum;
 }

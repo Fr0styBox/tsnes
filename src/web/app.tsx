@@ -8,7 +8,8 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
-import { type Player, PLAYERS, PORTS } from "../cores/machine";
+import { ROM_FILES } from "../cores/factory";
+import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
 import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { FILTERS } from "./filters";
@@ -17,6 +18,27 @@ import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
+
+/** What cheat codes look like on each console. Where it is empty, there are none
+ *  yet (see Machine.lacks).
+ *  ゲーム機ごとの、チートコードの書き方。空のものはまだ対応していない
+ *  （Machine.lacks を参照）。 */
+const CHEATS: Record<SystemId, { example: string; hint: string }> = {
+  nes: {
+    example: "GOSSIP or 04A7:09",
+    hint: "Game Genie (6/8 letters) or hex addr:value / addr?compare:value",
+  },
+  snes: {
+    example: "DD62-6D07 or 7E0DBE:09",
+    hint: "Game Genie (4-4 digits), Pro Action Replay (8 digits) or hex addr:value / addr?compare:value",
+  },
+  n64: {
+    example: "8011A5D9 00FF",
+    hint: "GameShark: one code, or several that belong together, one after the other",
+  },
+  gamecube: { example: "", hint: "" },
+  gba: { example: "", hint: "" },
+};
 
 const PHONE = isPhone();
 /** No ROM is bigger. Discs are, but those are opened in another way.
@@ -311,7 +333,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc,.z64,.n64,.v64,.iso,.gcm,.ciso"
+          accept={ROM_FILES}
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -555,7 +577,7 @@ export function App() {
           <div class="flex flex-wrap items-center gap-2">
             <input
               class="btn w-44"
-              placeholder={host.machine.system === "n64" ? "8011A5D9 00FF" : "GOSSIP or 04A7:09"}
+              placeholder={CHEATS[host.machine.system].example}
               value={cheatInput}
               onInput={(e) => setCheatInput(e.currentTarget.value)}
             />
@@ -583,11 +605,7 @@ export function App() {
             >
               Add
             </button>
-            <span class="text-ink-dim text-sm">
-              {host.machine.system === "n64"
-                ? "GameShark: one code, or several that belong together, one after the other"
-                : "Game Genie (6/8 letters) or hex addr:value / addr?compare:value"}
-            </span>
+            <span class="text-ink-dim text-sm">{CHEATS[host.machine.system].hint}</span>
           </div>
           {host.machine.cheats.cheats.map((c, i) => (
             <label class="flex items-center gap-2 text-sm">
@@ -638,13 +656,13 @@ export function App() {
           <div ref={overlayRef} class="plugin-overlay" />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM or a GameCube disc (.iso / .ciso) here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gba ROM or a GameCube disc (.iso / .ciso) here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
-                save · F5-F8 load · on the N64: arrows are the stick,
+                save · F5-F8 load · Q and W are L and R · on the N64: arrows are the stick,
                 LShift walks, C=Z, IJKL = C buttons · on the GameCube the
-                same, with C=X, S=Y, D=Z, Q and W = L and R
+                same, with C=X, S=Y, D=Z
               </div>
               {host && !host.starting && <KeptDiscs host={host} onError={setError} />}
             </div>

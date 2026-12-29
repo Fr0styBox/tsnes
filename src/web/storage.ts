@@ -108,6 +108,12 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
  *  でき、すべてのゲームで共有する。 */
 export const GAMECUBE_SETTINGS = "gamecubeSettings";
 
+/** And under what name Nintendo's BIOS for the Game Boy Advance is, if the player
+ *  has opened one. It never leaves the browser.
+ *  プレイヤーが開いた、ゲームボーイアドバンス用の任天堂の BIOS を保存する名前。
+ *  ブラウザの外に送ることはない。 */
+export const GBA_BIOS = "gbaBios";
+
 export interface PluginRecord {
   name: string;
   /** JavaScript, for a plugin that the user opened. Empty for one of ours.

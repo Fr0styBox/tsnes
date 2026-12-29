@@ -20,6 +20,7 @@ import { useEffect, useState } from "preact/hooks";
 import { KeptDiscs } from "./discs";
 import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
+import { gameName } from "../cores/factory";
 import { HardwareControls } from "./hardware";
 import type { PluginManager } from "./plugins/manager";
 import { TouchControls } from "./touch";
@@ -295,7 +296,7 @@ export function MobileUI(props: {
                     autoFullscreen();
                   }}
                 >
-                  Continue {last.replace(/\.\w+$/, "")}
+                  Continue {gameName(last)}
                 </button>
               )}
               <label class={`phone-btn ${last ? "" : "phone-primary"}`}>

@@ -43,7 +43,7 @@
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { Timeline } from "../events";
-import { EEPROM_SIZE, Eeprom } from "./eeprom";
+import { EEPROM_SIZE, Eeprom, SMALL_EEPROM } from "./eeprom";
 import { Flash } from "./flash";
 import { CLOCK_MEMORY, Rtc } from "./rtc";
 import { NO_CHIP, type SaveChip, Sram, SRAM_SIZE } from "./sram";
@@ -53,7 +53,7 @@ const MAX_ROM = 32 * 1024 * 1024;
 /** How a cartridge keeps saves. / セーブデータの保存方法。 */
 export type SaveType = "none" | "sram" | "flash64" | "flash128" | "eeprom";
 
-const SAVE_SIZE: Record<SaveType, number> = {
+export const SAVE_SIZE: Readonly<Record<SaveType, number>> = {
   none: 0,
   sram: SRAM_SIZE,
   flash64: 0x10000,
@@ -115,9 +115,6 @@ const SMALL_ROM = 16 * 1024 * 1024;
 export interface CartOptions {
   /** Instead of what is found in the ROM. / ROM から判断する代わりに使う。 */
   saveType?: SaveType;
-  /** Seconds from the beginning of 2000, local time, to now. For the clock.
-   *  2000 年の始まりから現在までの秒数。現地時間。時計のためのもの。 */
-  startTime?: number;
 }
 
 export class Cart {
@@ -127,6 +124,9 @@ export class Cart {
   /** Four letters. The last stands for the region.
    *  4 文字。最後の文字は地域を表す。 */
   readonly code: string;
+  /** What was found in the ROM, and what is used. / ROM から判断したものと、実際に
+   *  使うもの。 */
+  readonly foundSaveType: SaveType;
   readonly saveType: SaveType;
   /** Everything that survives without power: the save, and for a clock, its
    *  16 bytes.
@@ -135,9 +135,9 @@ export class Cart {
   readonly battery: Uint8Array;
   /** On the lines for 0E000000. / 0E000000 の線につながっているもの。 */
   readonly save: SaveChip;
-  /** These two are on the ROM's lines. / この 2 つは ROM の線につながっている。 */
+  // These two are on the ROM's lines. / この 2 つは ROM の線につながっている。
   private readonly eeprom: Eeprom | null;
-  private readonly rtc: Rtc | null;
+  readonly rtc: Rtc | null;
   /** The counter: address of the unit that comes next in the sequence.
    *  カウンタ。連続アクセスで次に来る単位のアドレス。 */
   private counter = 0;
@@ -155,6 +155,7 @@ export class Cart {
     this.code = text(rom.subarray(0xac, 0xb0));
 
     const { saveType, clock } = findLibraries(rom);
+    this.foundSaveType = saveType;
     this.saveType = options.saveType ?? saveType;
     const size = SAVE_SIZE[this.saveType];
     this.battery = new Uint8Array(size + (clock ? CLOCK_MEMORY : 0)).fill(0xff);
@@ -163,7 +164,27 @@ export class Cart {
     if (this.saveType === "sram") this.save = new Sram(memory);
     else if (this.saveType === "flash64" || this.saveType === "flash128") this.save = new Flash(memory);
     this.eeprom = this.saveType === "eeprom" ? new Eeprom(memory, time) : null;
-    this.rtc = clock ? new Rtc(this.battery.subarray(size), time, options.startTime ?? 0) : null;
+    this.rtc = clock ? new Rtc(this.battery.subarray(size), time) : null;
+  }
+
+  /**
+   * Put back what `battery` was in an earlier session, or a save from another
+   * emulator. Theirs may be a little different: an EEPROM's may have only the 512
+   * bytes of the small kind, and behind the save there may be 16 bytes for the
+   * clock, or none. (Rtc finds out whether those are ours.)
+   *
+   * 以前のセッションでの `battery` の内容、またはほかのエミュレーターの
+   * セーブデータを元に戻す。ほかのエミュレーターのものは、少し違うことがある。
+   * EEPROM では小さいほうの 512 バイトだけのことがあり、また、後ろに時計のための
+   * 16 バイトが付いていたり、いなかったりする。（それがこちらのものかどうかは、
+   * Rtc が見分ける）
+   */
+  loadBattery(saved: Uint8Array): void {
+    const size = SAVE_SIZE[this.saveType];
+    const sizes = this.saveType === "eeprom" ? [SMALL_EEPROM, size] : [size];
+    if (!sizes.some((n) => saved.length === n || saved.length === n + CLOCK_MEMORY)) return;
+    if (saved.length < size) this.battery.set(saved.subarray(0, SMALL_EEPROM));
+    else this.battery.set(saved.subarray(0, this.battery.length));
   }
 
   /** Does the EEPROM listen at this address? / EEPROM が応答するアドレスか。 */
@@ -253,6 +274,17 @@ export class Cart {
     this.eeprom?.loadState(r);
     this.rtc?.loadState(r);
   }
+}
+
+/** Is this file a GBA cartridge? One byte of the header is always 96h, and there
+ *  is a checksum over the title and the rest.
+ *  このファイルは GBA のカートリッジか。ヘッダーの 1 バイトは必ず 96h で、
+ *  タイトルなどのチェックサムもある。 */
+export function looksLikeGba(bytes: Uint8Array): boolean {
+  if (bytes.length < 0xc0 || bytes[0xb2] !== 0x96) return false;
+  let sum = 0x19;
+  for (let i = 0xa0; i <= 0xbd; i++) sum += bytes[i];
+  return (sum & 0xff) === 0;
 }
 
 function text(bytes: Uint8Array): string {

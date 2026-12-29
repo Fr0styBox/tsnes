@@ -36,9 +36,9 @@
  * == What time is it? ==
  *
  * The emulator has to be deterministic, so it may not look at a clock of the
- * computer. Instead it is told once, at the beginning, what time it is, and
- * counts the console's cycles from there. A movie that remembers this one number
- * sees the same times again.
+ * computer. Instead it is told what time it is (`setTime`), and counts the
+ * console's cycles from there. If nobody tells it, as in a movie, the console was
+ * switched on at the beginning of the year 2000.
  *
  * If a game sets the clock, what we remember is how far it is from the right
  * time. That stays with the save, in 16 bytes behind it.
@@ -79,8 +79,9 @@
  * == いま何時か ==
  *
  * エミュレーターは決定的でなければならないので、コンピューターの時計を見ることは
- * できない。その代わり、最初に一度だけ時刻を教わり、そこからは本体のサイクルを
- * 数える。この 1 つの数を覚えておけば、ムービーでも同じ時刻が再現される。
+ * できない。その代わり、時刻を教わり（`setTime`）、そこからは本体のサイクルを
+ * 数える。ムービーのように誰も教えない場合は、2000 年の始まりに電源が入ったことに
+ * なる。
  *
  * ゲームが時計を合わせたときは、正しい時刻との差を覚えておく。この差は、
  * セーブデータの後ろの 16 バイトに入れて、一緒に保存する。
@@ -136,9 +137,11 @@ const daysInMonth = (year: number, month: number) => (month === 1 && year % 4 ==
 class Calendar {
   private readonly view: DataView;
 
-  /** `start`: seconds from the beginning of 2000 to the console's start.
-   *  `start`: 2000 年の始まりから、本体の起動までの秒数。 */
-  constructor(memory: Uint8Array, private readonly time: Timeline, public start: number) {
+  /** Seconds from the beginning of 2000 to the console's start.
+   *  2000 年の始まりから、本体の起動までの秒数。 */
+  start = 0;
+
+  constructor(memory: Uint8Array, private readonly time: Timeline) {
     this.view = new DataView(memory.buffer, memory.byteOffset, CLOCK_MEMORY);
   }
 
@@ -165,8 +168,19 @@ class Calendar {
     this.view.setUint8(STATUS_AT, value & STATUS_BITS);
   }
 
-  private get right(): number {
+  /** What a clock would show that nobody has set.
+   *  誰も合わせていない時計なら、こう表示する。 */
+  get right(): number {
     return this.start + Math.floor(this.time.now / CYCLES_PER_SECOND);
+  }
+
+  /** The console doesn't run at exactly the right speed. But a clock that
+   *  jumps back and forth by a second would be worse than one that is a second
+   *  late.
+   *  本体の動く速さは、正確に実際の時間どおりではない。それでも、1 秒ずつ
+   *  前後に飛ぶ時計より、1 秒遅れた時計のほうがよい。 */
+  setTime(now: number): void {
+    if (Math.abs(now - this.right) >= 2) this.start += Math.floor(now) - this.right;
   }
 
   /** Seconds since the beginning of 2000, as this clock sees it.
@@ -268,8 +282,18 @@ export class Rtc {
    *  日付と時刻。ステータスは最初のバイト、時刻は最後の 3 バイトに入れる。 */
   private readonly bytes = new Uint8Array(7);
 
-  constructor(memory: Uint8Array, time: Timeline, start: number) {
-    this.calendar = new Calendar(memory, time, start);
+  constructor(memory: Uint8Array, time: Timeline) {
+    this.calendar = new Calendar(memory, time);
+  }
+
+  /** What time it is, in seconds since the beginning of 2000.
+   *  いまの時刻。2000 年の始まりからの秒数。 */
+  setTime(now: number): void {
+    this.calendar.setTime(now);
+  }
+
+  get now(): number {
+    return this.calendar.right;
   }
 
   /** Is one of the three registers at this place in the ROM?

@@ -17,6 +17,7 @@ const states = new Map<string, Uint8Array>();
 const settings = new Map<string, unknown>();
 
 vi.mock("../src/web/storage", () => ({
+  GBA_BIOS: "gbaBios",
   // Test cartridges carry a number in a byte that is never used.
   // テスト用のカートリッジには、使われることのないバイトに番号を入れてある。
   sha256Hex: async (rom: Uint8Array) => (rom[100] ? `hash${rom[100]}` : "hash"),
@@ -61,6 +62,7 @@ const { Movie } = await import("../src/cores/shared/movie");
 const { createPluginApi } = await import("../src/web/plugins/api");
 const { N64Server } = await import("../src/web/n64-server");
 type N64 = import("../src/cores/n64/n64").N64;
+type Gba = import("../src/cores/gba/gba").Gba;
 
 /** A cartridge with 8KB of battery RAM whose program is an endless loop.
  *  バッテリーバックアップ付き RAM が 8KB あり、プログラムは無限ループだけの
@@ -317,6 +319,78 @@ it("N64: movies are played with the hardware they were recorded with", async () 
   expect([...stored.keys()]).toEqual(["hash"]); // from before the movie / ムービーの前のもの
   host.playMovie(new Movie()); // an old one, which doesn't say / 古いムービーで、ハードウェアの情報がない
   expect(console64().hardware.save).toBe("eeprom4k");
+});
+
+/** A Game Boy Advance game that does nothing, with these parts of the library.
+ *  何もしないゲームボーイアドバンスのゲーム。ライブラリのこの部分が入っている。 */
+async function gbaPlaying(...names: string[]): Promise<{ host: InstanceType<typeof EmuHost>; gba: () => Gba }> {
+  const rom = new Uint8Array(0x400);
+  rom.set([0xfe, 0xff, 0xff, 0xea]); // b .
+  names.forEach((name, i) => rom.set(new TextEncoder().encode(name), 0x200 + 32 * i));
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(rom, "game.gba");
+  return { host, gba: () => host.machine as Gba };
+}
+
+it("GBA: save memory that the player chose has a place of its own", async () => {
+  const { host, gba } = await gbaPlaying("SRAM_V113");
+  gba().batteryRam()![0] = 1;
+  await host.setHardware({ saveType: "eeprom" });
+  expect(gba().batteryRam()).toHaveLength(0x2000);
+  gba().batteryRam()![0] = 2;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect([first(), stored.get("hash:eeprom")![0]]).toEqual([1, 2]);
+  await host.setHardware({});
+  expect([gba().hardware.saveType, gba().batteryRam()![0]]).toEqual(["sram", 1]);
+});
+
+it("GBA: the clock follows the one on the wall, but a movie's begins in 2000", async () => {
+  const wall = () => {
+    const now = new Date();
+    return (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds())
+      - Date.UTC(2000, 0, 1)) / 1000;
+  };
+  const { host, gba } = await gbaPlaying("SIIRTC_V001", "FLASH1M_V103");
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(3);
+  await host.saveStateSlot(1);
+  host.togglePause();
+  await vi.advanceTimersByTimeAsync(3_600_000); // an hour's break / 1 時間の休憩
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(8); // it is told every five seconds / 5 秒ごとに伝わる
+  await host.loadStateSlot(1);
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(3);
+
+  host.startRecording();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(gba().cart.rtc!.now).toBeLessThan(10);
+  host.stopMovie();
+});
+
+it("GBA: Nintendo's BIOS is kept for all games, and movies say which one they need", async () => {
+  const { host, gba } = await gbaPlaying("SRAM_V113");
+  await host.setGbaBios(new Uint8Array(0x4000)); // the right size, but not the right sum / 大きさは正しいが、合計が違う
+  expect([host.notice, gba().hardware.bios]).toEqual(["this is not the BIOS of a Game Boy Advance", "own"]);
+  const bios = new Uint8Array(0x4000);
+  bios.set([0xfe, 0xff, 0xff, 0xea]); // b .
+  new DataView(bios.buffer).setUint32(4, (0xbaae187f - 0xeafffffe) >>> 0, true);
+  gba().batteryRam()![0] = 7;
+  await host.setGbaBios(bios);
+  expect([gba().hardware.bios, gba().batteryRam()![0], host.gbaBios]).toEqual(["original", 7, bios]);
+  host.startRecording();
+  const { movie } = host.movieSession;
+  expect(movie.meta.hardware).toBe("saves=sram bios=original");
+  host.stopMovie();
+  const ours = new Movie();
+  ours.meta.hardware = "saves=sram bios=own";
+  host.playMovie(ours);
+  expect(gba().hardware.bios).toBe("own");
+  host.stopMovie();
+
+  await host.setGbaBios(null);
+  expect([gba().hardware.bios, settings.get("gbaBios")]).toEqual(["own", null]);
+  host.playMovie(movie);
+  expect(host.movieSession.mode).toBe("idle");
+  expect(host.notice).toContain("needs Nintendo's BIOS");
 });
 
 /** What the host tells plugins and shows, in order.

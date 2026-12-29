@@ -51,6 +51,7 @@ import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { Timeline } from "../events";
 
 export const EEPROM_SIZE = 0x2000;
+export const SMALL_EEPROM = 0x200;
 
 const BLOCK = 64;
 /** The two bits at the beginning, and the one at the end.

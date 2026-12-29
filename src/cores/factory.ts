@@ -8,17 +8,48 @@
  */
 
 import { looksLikeDisc } from "./gamecube/disc";
-import type { Machine, SystemId } from "./machine";
-import type { HardwareChoice } from "./n64/library";
+import { looksLikeGba } from "./gba/cart/cart";
+import { Gba } from "./gba/gba";
+import { parseGbaHardware } from "./gba/hardware";
+import type { HardwareChoice, Machine, SystemId } from "./machine";
+import { parseHardware as parseN64Hardware } from "./n64/library";
 import { N64 } from "./n64/n64";
 import { sniffN64 } from "./n64/rom";
 import { parseInes } from "./nes/cart/ines";
 import { Nes } from "./nes/nes";
 import { Snes } from "./snes/snes";
 
+/** How ROM files are named, for each console.
+ *  ゲーム機ごとの、ROM ファイルの拡張子。 */
+const EXTENSIONS: Readonly<Record<SystemId, readonly string[]>> = {
+  nes: ["nes"],
+  snes: ["sfc", "smc"],
+  n64: ["z64", "n64", "v64"],
+  gamecube: ["iso", "gcm", "ciso"],
+  gba: ["gba", "agb"],
+};
+
+/** All of them, as a file picker wants them: ".nes,.sfc,..."
+ *  すべての拡張子を、ファイル選択の画面に渡す形で並べたもの（".nes,.sfc,..."）。 */
+export const ROM_FILES = Object.values(EXTENSIONS)
+  .flat()
+  .map((extension) => `.${extension}`)
+  .join(",");
+
+function hasExtension(fileName: string, system: SystemId): boolean {
+  return EXTENSIONS[system].some((extension) => fileName.toLowerCase().endsWith(`.${extension}`));
+}
+
+/** The file's name without the extension, if it has one of these.
+ *  ファイル名から、上の拡張子のどれかが付いていれば取り除いたもの。 */
+export function gameName(fileName: string): string {
+  const known = Object.values(EXTENSIONS).flat().join("|");
+  return fileName.replace(new RegExp(`\\.(${known})$`, "i"), "");
+}
+
 /** Which console a ROM is for, or null if it doesn't look like one. The first
- *  few dozen bytes are enough.
- *  ROM がどのゲーム機のものかを返す。どれにも見えなければ null。先頭の数十
+ *  200 bytes are enough.
+ *  ROM がどのゲーム機のものかを返す。どれにも見えなければ null。先頭の 200
  *  バイトがあれば足りる。 */
 export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null {
   // iNES magic: "NES<EOF>".
@@ -40,20 +71,29 @@ export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null 
   // only if they don't settle it.
   // N64 の ROM は、マジックナンバーになる値（PI の設定ワード）で始まる。バイト
   // 順は 3 通りある。まずバイトを調べ、それで決まらないときだけ拡張子を見る。
-  if (sniffN64(bytes) !== null || /\.(z64|n64|v64)$/i.test(fileName)) {
-    return "n64";
-  }
+  if (sniffN64(bytes) !== null || hasExtension(fileName, "n64")) return "n64";
 
-  if (/\.(sfc|smc)$/i.test(fileName)) {
-    return "snes";
-  }
+  if (hasExtension(fileName, "snes")) return "snes";
+  if (hasExtension(fileName, "gba") || looksLikeGba(bytes)) return "gba";
   return null;
 }
 
-/** `hardware` is for the N64, if the game should get something else than what
- *  it was sold with.
- *  `hardware` は N64 用。販売時とは違う構成で動かしたいときに渡す。 */
-export function createMachine(bytes: Uint8Array, fileName: string, hardware?: HardwareChoice): Machine {
+/** What a console needs besides the game, and only the player can supply.
+ *  ゲームのほかに必要で、プレイヤーにしか用意できないもの。 */
+export interface SystemFiles {
+  /** Nintendo's BIOS for the Game Boy Advance. We have our own, so it is
+   *  optional.
+   *  ゲームボーイアドバンス用の任天堂の BIOS。自作のものがあるので、なくても
+   *  よい。 */
+  gbaBios?: Uint8Array | null;
+}
+
+/** `hardware`: if the game should get something else than what it was sold
+ *  with.
+ *  `hardware`: 販売時とは違う構成で動かしたいときに渡す。 */
+export function createMachine(
+  bytes: Uint8Array, fileName: string, hardware: HardwareChoice = {}, files: SystemFiles = {},
+): Machine {
   switch (romSystem(bytes, fileName)) {
     case "nes":
       return new Nes(parseInes(bytes));
@@ -61,10 +101,23 @@ export function createMachine(bytes: Uint8Array, fileName: string, hardware?: Ha
       return new Snes(bytes);
     case "n64":
       return new N64(bytes, false, hardware);
+    case "gba": {
+      if (hardware.bios === "original" && !files.gbaBios) throw new Error("this needs Nintendo's BIOS (see Settings)");
+      const bios = hardware.bios === "own" ? undefined : (files.gbaBios ?? undefined);
+      return new Gba(bytes, { saveType: hardware.saveType, bios });
+    }
     case "gamecube": // 1.4 GB: never in one piece (src/web/discs.ts)
                      // 1.4 GB あるので、一度に全部は読まない（src/web/discs.ts）
       throw new Error("a disc can't be opened like a ROM");
     default:
-      throw new Error("unrecognized ROM format (expected .nes, .sfc/.smc, .z64/.n64/.v64, or a GameCube disc as .iso/.gcm/.ciso)");
+      throw new Error(`unrecognized ROM format (expected ${ROM_FILES.replaceAll(",", ", ")})`);
   }
+}
+
+/** Reads back Machine.hardwareText. Each console has its own way to write it,
+ *  so there is no need to say which one it is from.
+ *  Machine.hardwareText を読み戻す。書き方はゲーム機ごとに違うので、どのゲーム
+ *  機のものかを指定する必要はない。 */
+export function parseHardware(text: string): HardwareChoice | null {
+  return parseN64Hardware(text) ?? parseGbaHardware(text);
 }

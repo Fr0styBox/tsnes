@@ -28,10 +28,11 @@
  *   （デバッガ、トレーサ、プラグインが好きなときに呼ぶ）。
  */
 
-import type { Hardware } from "./n64/library";
+import type { GbaChoice } from "./gba/hardware";
+import type { N64Choice } from "./n64/library";
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
-export type SystemId = "nes" | "snes" | "n64" | "gamecube";
+export type SystemId = "nes" | "snes" | "n64" | "gamecube" | "gba";
 
 /** Which controller, counted from 0. / 何番目のコントローラーか。0 から数える。 */
 export type Player = 0 | 1 | 2 | 3;
@@ -40,15 +41,28 @@ export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
  *  more, which aren't emulated.
  *  つなげるコントローラーの数。NES（ファミコン）と SNES（スーパーファミコン）に
  *  は、数を増やすアダプタもあったが、エミュレートしていない。 */
-export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4 };
+export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4, gba: 1 };
+
+/**
+ * What the player can choose for a single game: how its cartridge saves, what
+ * is in an N64's controllers, or which BIOS a Game Boy Advance has. Each console
+ * reads only its own part, and leaves what isn't chosen as the game had it.
+ *
+ * ゲームごとにプレイヤーが選べるもの。カートリッジのセーブ方法、N64 の
+ * コントローラーに挿すもの、ゲームボーイアドバンスの BIOS。それぞれのゲーム機は
+ * 自分に関係する部分だけを読み、選ばれていないものは、ゲームが想定するとおりに
+ * する。
+ */
+export interface HardwareChoice extends N64Choice, GbaChoice {}
+
 /** Which byte of a bigger number comes first in memory: the low one ("little")
- *  or the high one ("big"). The 6502 and 65816 are little-endian, the VR4300 and
- *  Gekko big-endian.
+ *  or the high one ("big"). The 6502, 65816 and ARM7TDMI are little-endian, the
+ *  VR4300 and Gekko big-endian.
  *  複数バイトの数で、メモリの先頭に来るのがどちらのバイトか。下位なら"little"、
- *  上位なら"big"。6502 と 65816 はリトルエンディアン、VR4300 と Gekko は
- *  ビッグエンディアン。 */
+ *  上位なら"big"。6502、65816、ARM7TDMI はリトルエンディアン、VR4300 と Gekko
+ *  はビッグエンディアン。 */
 export const BYTE_ORDER: Readonly<Record<SystemId, "little" | "big">> = {
-  nes: "little", snes: "little", n64: "big", gamecube: "big",
+  nes: "little", snes: "little", n64: "big", gamecube: "big", gba: "little",
 };
 
 /** What the page offers, but not every console has (yet): savestates, recording
@@ -176,12 +190,18 @@ export interface MachineHandle {
    *  カートリッジの、電源を切っても消えない RAM（なければ null）。N64 では、
    *  ゲームがコントローラパックを一度でも使っていれば、その内容も含む。 */
   batteryRam(): Uint8Array | null;
-  /** N64 only: how this game saves, and what is in the controllers; and what
-   *  the emulator would choose for it.
-   *  N64 だけ: このゲームのセーブ方法と、コントローラーに挿してあるもの。
-   *  soldWith は、エミュレーターがそのゲームに選ぶ構成。 */
-  readonly hardware?: Hardware;
-  readonly soldWith?: Hardware;
+  /** What this console is made of, if that isn't the same for every game; and
+   *  what the emulator would choose for this one.
+   *  このゲーム機の構成。どのゲームでも同じとは限らない機種にだけある。soldWith
+   *  は、エミュレーターがこのゲームに選ぶ構成。 */
+  readonly hardware?: HardwareChoice;
+  readonly soldWith?: HardwareChoice;
+  /** `hardware` as a line of text, for movies: the same input only does the
+   *  same thing on the same console. parseHardware() in factory.ts reads it.
+   *  `hardware` を 1 行の文字列にしたもの。ムービーに書き込む。同じ入力が同じ
+   *  結果になるのは、同じ構成のゲーム機だけだから。factory.ts の
+   *  parseHardware()が読む。 */
+  readonly hardwareText?: string;
   /** N64 and GameCube: which controllers are shaking, a bit for each player.
    *  N64 とゲームキューブ: 振動しているコントローラー。プレイヤーごとに 1
    *  ビット。 */
@@ -220,6 +240,15 @@ export interface Machine extends MachineHandle {
    *  以前のセッションで batteryRam()が返した内容を元に戻す。同じ種類の
    *  カートリッジのものでなければ無視する。 */
   loadBattery(saved: Uint8Array): void;
+
+  /** For a cartridge with a clock in it: what time it really is, in seconds
+   *  since 1970, as a clock on the wall shows it. The clock then catches up with
+   *  that. A core never asks for the time by itself, and nobody tells it during a
+   *  movie, so that those play back exactly.
+   *  時計のあるカートリッジ用。実際の時刻を、1970 年からの秒数で渡す。壁の
+   *  時計が指す時刻、つまり現地時間を使う。時計はそこまで追いつく。コアが自分から
+   *  時刻を尋ねることはない。ムービーの間は誰も伝えないので、正確に再生できる。 */
+  setWallClock?(now: number): void;
 
   /** Fast mode, for consoles that have one: how many pictures in a row may
    *  be left out to save time. 0, the default, is exact.

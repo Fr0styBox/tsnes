@@ -56,6 +56,35 @@ describe("which memory a cartridge has", () => {
   });
 });
 
+describe("saves from other places", () => {
+  const save = (length: number) => Uint8Array.from({ length }, (_, i) => (i * 7 + 1) & 0xff);
+
+  it("with or without the clock's 16 bytes", () => {
+    const [plain, clock] = [cartridge(["FLASH1M_V103"]), cartridge(["SIIRTC_V001", "FLASH1M_V103"])];
+    for (const gba of [plain, clock]) {
+      for (const length of [0x20000, 0x20010]) {
+        gba.cart.battery.fill(0);
+        gba.loadBattery(save(length));
+        expect(gba.batteryRam()!.subarray(0, 0x20000)).toEqual(save(0x20000));
+      }
+    }
+  });
+
+  it("a small EEPROM's 512 bytes", () => {
+    const gba = cartridge(["EEPROM_V124"]);
+    gba.loadBattery(save(512));
+    expect(gba.batteryRam()!.subarray(0, 512)).toEqual(save(512));
+  });
+
+  it("nothing that can't be from this kind of cartridge", () => {
+    const gba = cartridge(["SRAM_V113"]);
+    const before = gba.batteryRam()!.slice();
+    for (const length of [0, 512, 0x2000, 0x10000, 0x20000]) gba.loadBattery(save(length));
+    expect(gba.batteryRam()).toEqual(before);
+    expect(cartridge([]).batteryRam()).toBeNull();
+  });
+});
+
 describe("flash memory", () => {
   const command = (gba: Gba, value: number, address = 0x0e005555) => {
     write8(gba, 0x0e005555, 0xaa);
@@ -242,8 +271,10 @@ describe("the clock", () => {
 
   const [RESET, STATUS, DATE_TIME, TIME] = [0x60, 0x62, 0x64, 0x66];
 
-  function withClock(startTime?: number): Gba {
-    const gba = cartridge(["SIIRTC_V001", "FLASH1M_V103"], { startTime });
+  /** `now`: seconds since the beginning of 2000. / `now`: 2000 年の始まりからの秒数。 */
+  function withClock(now?: number): Gba {
+    const gba = cartridge(["SIIRTC_V001", "FLASH1M_V103"]);
+    if (now !== undefined) gba.setWallClock(Date.UTC(2000, 0, 1) / 1000 + now);
     write16(gba, CONTROL, 1);
     return gba;
   }
@@ -304,6 +335,18 @@ describe("the clock", () => {
     tell(gba, RESET, []);
     expect(hex(ask(gba, STATUS, 1))).toBe("00");
     expect(hex(ask(gba, DATE_TIME, 7))).toBe("00 01 01 06 00 00 00");
+  });
+
+  it("isn't corrected for a second, but for more", () => {
+    const start = secondsTo(2026, 11, 29, 12, 0, 0);
+    const wall = Date.UTC(2000, 0, 1) / 1000 + start;
+    const gba = withClock(start);
+    gba.setWallClock(wall + 1.9);
+    expect(hex(ask(gba, TIME, 3))).toBe("92 00 00");
+    gba.setWallClock(wall + 60.5);
+    expect(hex(ask(gba, TIME, 3))).toBe("92 01 00");
+    gba.setWallClock(wall - 60);
+    expect(hex(ask(gba, TIME, 3))).toBe("11 59 00"); // before noon, so without bit 7 / 午前なので、ビット 7 はない
   });
 
   it("a savestate while it is telling the time", () => {

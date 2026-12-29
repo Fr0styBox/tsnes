@@ -20,13 +20,13 @@
  *
  * == Two kinds of console ==
  *
- * The NES and SNES run right here, inside the display tick. The N64 runs in a
- * worker (n64-server.ts says why and how), so for it the loop only orders
- * frames, and they come back when they are done. The pacing is the same; frames
- * on order count as audio that is already there. Two may be on order at a time,
- * so that the worker can go straight on to the next one after a slow frame.
- * With plugins it is one: they expect the console to stand still while they
- * look at it, and their input to be in the very next frame.
+ * The NES, SNES and Game Boy Advance run right here, inside the display tick. The
+ * N64 runs in a worker (n64-server.ts says why and how), so for it the loop only
+ * orders frames, and they come back when they are done. The pacing is the same;
+ * frames on order count as audio that is already there. Two may be on order at a
+ * time, so that the worker can go straight on to the next one after a slow
+ * frame. With plugins it is one: they expect the console to stand still while
+ * they look at it, and their input to be in the very next frame.
  *
  * The GameCube also runs in a worker, but draws in another one, straight to the
  * screen (gamecube/remote-gamecube.ts). So its frames have no reason to wait
@@ -56,14 +56,14 @@
  *
  * == 2 種類のゲーム機 ==
  *
- * NES と SNES は、画面の更新の処理の中で、このスレッドで直接動く。N64 は
- * ワーカーで動く（理由と仕組みは n64-server.ts を参照）ので、ループはフレームを
- * 依頼するだけで、できあがると結果が返ってくる。速度の決め方は同じで、依頼中の
- * フレームは、すでに音があるものとして数える。同時に依頼できるのは 2 フレーム
- * まで。遅いフレームの後でも、ワーカーが待たずに次へ進めるようにするためだ。
- * プラグインが動いているときは 1 フレームだけにする。プラグインは、調べている間
- * はゲーム機が止まっていて、自分の入力がすぐ次のフレームに反映されることを前提
- * にしているからだ。
+ * NES、SNES、ゲームボーイアドバンスは、画面の更新の処理の中で、このスレッドで
+ * 直接動く。N64 はワーカーで動く（理由と仕組みは n64-server.ts を参照）ので、
+ * ループはフレームを依頼するだけで、できあがると結果が返ってくる。速度の決め方
+ * は同じで、依頼中のフレームは、すでに音があるものとして数える。同時に依頼でき
+ * るのは 2 フレームまで。遅いフレームの後でも、ワーカーが待たずに次へ進めるよ
+ * うにするためだ。プラグインが動いているときは 1 フレームだけにする。プラグイ
+ * ンは、調べている間はゲーム機が止まっていて、自分の入力がすぐ次のフレームに反
+ * 映されることを前提にしているからだ。
  *
  * ゲームキューブもワーカーで動くが、描画はさらに別のワーカーが画面に直接行う
  * （gamecube/remote-gamecube.ts）。そのため、フレームを画面の更新に合わせて待つ
@@ -72,9 +72,11 @@
  * 表れる。
  */
 
-import { createMachine, romSystem } from "../cores/factory";
-import { type Feature, type Machine, type MachineHandle, type Player, PLAYERS, PORTS } from "../cores/machine";
-import { describeHardware, type HardwareChoice, parseHardware } from "../cores/n64/library";
+import { createMachine, gameName, parseHardware, romSystem, type SystemFiles } from "../cores/factory";
+import { isOriginalBios } from "../cores/gba/hardware";
+import {
+  type Feature, type HardwareChoice, type Machine, type MachineHandle, type Player, PLAYERS, PORTS,
+} from "../cores/machine";
 import {
   exportFm2,
   exportTsm,
@@ -96,14 +98,16 @@ import { RemoteGameCube } from "./gamecube/remote-gamecube";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
-import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "./storage";
+import { GAMECUBE_SETTINGS, GBA_BIOS, sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 import { type FilterId, isFilterId } from "./filters";
 
 // Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
-// NES/SNES, 60 or in European games 50 for the N64.
+// NES/SNES, 60 or in European games 50 for the N64, 59.73 for the Game Boy
+// Advance.
 // フレームレートはゲーム機から得る（Machine.nominalFps）。NES と SNES は
-// 60.0988、N64 は 60、ヨーロッパ版のゲームでは 50。
+// 60.0988、N64 は 60、ヨーロッパ版のゲームでは 50、ゲームボーイアドバンスは
+// 59.73。
 
 /**
  * Hysteresis band for the audio buffer, in seconds. While the buffer level is
@@ -163,8 +167,20 @@ export type HostState = "empty" | "running" | "paused";
  *  ゲームのセーブ用メモリの保存先。プレイヤーがメモリの種類を選んだ場合は、別の
  *  場所に保存する。その内容は通常の種類のメモリとしては意味をなさず、通常の
  *  セーブデータを上書きしてはならないため。 */
-function batteryKey(romHash: string, { save }: HardwareChoice): string {
-  return save ? `${romHash}:${save}` : romHash;
+function batteryKey(romHash: string, { save, saveType }: HardwareChoice): string {
+  const chosen = save ?? saveType;
+  return chosen ? `${romHash}:${chosen}` : romHash;
+}
+
+/** The time in seconds since 1970, as a clock on the wall shows it: a computer
+ *  counts from the same moment everywhere in the world, so the time zone has to
+ *  be added. (getTimezoneOffset is in minutes, and positive to the west.)
+ *  1970 年からの秒数で表した、壁の時計が指す時刻。コンピューターは世界中で同じ
+ *  瞬間から数えているので、時差を足す必要がある。（getTimezoneOffset の単位は分
+ *  で、西側が正の値になる） */
+function wallClock(): number {
+  const now = new Date();
+  return now.getTime() / 1000 - now.getTimezoneOffset() * 60;
 }
 
 export class EmuHost {
@@ -203,9 +219,12 @@ export class EmuHost {
    *  最後に保存したセーブ用メモリ。ワーカーは何かがセーブされると新しいコピーを
    *  送ってくる。同じものが来たら、変化がないということ。 */
   private stored: Uint8Array | null = null;
-  /** N64: what the player chose for this game (hardware.tsx).
-   *  N64: このゲームに対してプレイヤーが選んだ設定（hardware.tsx）。 */
+  /** What the player chose for this game (hardware.tsx).
+   *  このゲームに対してプレイヤーが選んだ設定（hardware.tsx）。 */
   hardware: HardwareChoice = {};
+  /** What belongs to a console, for all of its games.
+   *  ゲーム機の側に属し、そのすべてのゲームに共通のもの。 */
+  private files: SystemFiles = {};
   private readonly rumble = new Rumble();
 
   /** TAS recording/playback state. / TAS の記録と再生の状態。 */
@@ -441,11 +460,12 @@ export class EmuHost {
         console.warn("the N64 has to run on the page:", e.message);
       }
     }
-    const machine = createMachine(bytes, name, hardware);
+    const machine = createMachine(bytes, name, hardware, this.files);
     // Battery-backed games expect their save RAM present from boot.
     // バッテリーバックアップのあるゲームは、起動した時点でセーブ用 RAM にデータ
     // があることを前提にしている。
     if (battery) machine.loadBattery(battery);
+    machine.setWallClock?.(wallClock());
     return machine;
   }
 
@@ -505,6 +525,7 @@ export class EmuHost {
     const hash = await sha256Hex(bytes);
     const hardware = (await Storage.loadSetting<HardwareChoice>(`hardware:${hash}`)) ?? {};
     const battery = (await Storage.loadBattery(batteryKey(hash, hardware))) ?? null;
+    this.files = { gbaBios: await Storage.loadSetting<Uint8Array | null>(GBA_BIOS) };
     const machine = await this.build(bytes, name, battery, hardware);
 
     this.romBytes = bytes;
@@ -678,7 +699,21 @@ export class EmuHost {
     };
   }
 
+  /** Some Game Boy Advance cartridges have a clock, which stands still while the
+   *  game is paused or the page is hidden, and is wrong after loading an old
+   *  savestate. This sets it right. Not during and after movies: those begin at a
+   *  fixed time, as with everything else in the cartridge.
+   *  ゲームボーイアドバンスのカートリッジには、時計が付いたものがある。一時停止
+   *  中やページが隠れている間は止まっていて、古いステートを読み込んだ後は時刻が
+   *  合わない。ここで正しい時刻にする。ムービーの間と、その後には行わない。
+   *  ムービーは、カートリッジのほかの部分と同じように、時計も決まった時刻から
+   *  始まる。 */
+  private tellTime(): void {
+    if (this.savesKept) this.local?.setWallClock?.(wallClock());
+  }
+
   async flushBattery(): Promise<void> {
+    this.tellTime();
     const battery = this.machine?.batteryRam();
     if (!battery || !this.romHash || !this.savesKept) return;
     if (this.remote && battery === this.stored) return;
@@ -727,6 +762,25 @@ export class EmuHost {
     await this.flushBattery();
     await Storage.saveSetting(`hardware:${this.romHash}`, hardware);
     await this.loadRom(this.romBytes, this.romName);
+  }
+
+  /** Nintendo's BIOS for the Game Boy Advance, if the player has opened one.
+   *  プレイヤーが開いた、ゲームボーイアドバンス用の任天堂の BIOS。なければ
+   *  null。 */
+  get gbaBios(): Uint8Array | null {
+    return this.files.gbaBios ?? null;
+  }
+
+  /** Use that from now on, or ours again (null), and start the game anew.
+   *  以後それを使う。null なら自作のものに戻す。ゲームは最初から始まる。 */
+  async setGbaBios(file: Uint8Array | null): Promise<void> {
+    if (this.movieSession.mode !== "idle") return;
+    if (file && !isOriginalBios(file)) {
+      this.setNotice("this is not the BIOS of a Game Boy Advance", 6000);
+      return;
+    }
+    await Storage.saveSetting(GBA_BIOS, file);
+    if (this.romBytes) await this.loadRom(this.romBytes, this.romName);
   }
 
   // ---- continue where you left off (phone UI) / 続きから遊ぶ（スマートフォン用の画面） ---
@@ -831,6 +885,7 @@ export class EmuHost {
 
   private async enterState(data: Uint8Array): Promise<void> {
     await this.machine!.loadState(data);
+    this.tellTime();
     this.restartPacing();
     this.stateLoaded();
   }
@@ -855,7 +910,7 @@ export class EmuHost {
    *  使ったりできる。 */
   async exportState(): Promise<void> {
     if (!this.machine) return;
-    download(await this.machine.saveState(), `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.tsnes-state`);
+    download(await this.machine.saveState(), `${gameName(this.romName)}.tsnes-state`);
   }
 
   async importState(bytes: Uint8Array): Promise<void> {
@@ -961,7 +1016,7 @@ export class EmuHost {
       if (machine instanceof RemoteN64) {
         result = await machine.measureSpeed(skip);
       } else {
-        const copy = createMachine(this.romBytes, this.romName, machine.hardware);
+        const copy = createMachine(this.romBytes, this.romName, machine.hardware, this.files);
         copy.loadState(machine.saveState());
         if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
         copy.skipPictures?.(skip);
@@ -1220,11 +1275,10 @@ export class EmuHost {
     if (!this.romBytes) return;
     this.powerCycle(this.hardware);
     this.tasSlots.clear();
-    const { hardware } = this.machine!;
     this.movieSession.startRecording({
       romFilename: this.romName,
       romChecksumMd5: fm2Checksum(this.romBytes),
-      hardware: hardware && describeHardware(hardware),
+      hardware: this.machine!.hardwareText,
     });
     this.state = "running";
     this.setNotice("recording from power-on");
@@ -1243,23 +1297,30 @@ export class EmuHost {
     if (this.remote instanceof RemoteN64) {
       void this.remote.powerOn(null, null, hardware).catch((e) => this.crashed(String(e)));
     } else {
-      this.local = createMachine(this.romBytes!, this.romName, hardware);
+      this.local = createMachine(this.romBytes!, this.romName, hardware, this.files);
       this.connectAudio();
     }
   }
 
   /**
    * Replay from power-on: a fresh console, given the same input frame by
-   * frame, does the same thing again. On the N64 it needs the same save
-   * memory and paks, too; the movie says which.
+   * frame, does the same thing again. It has to be the same console: with the
+   * same save memory, and on the N64 the same paks, on the Game Boy Advance the
+   * same BIOS. The movie says which.
    *
    * 電源投入から再生する。新しいゲーム機に、フレームごとに同じ入力を与えれば、
-   * 同じ動作を繰り返す。N64 ではセーブ用メモリとパックも同じでなければなら
-   * ない。どれを使うかはムービーに書いてある。
+   * 同じ動作を繰り返す。ゲーム機の構成も同じでなければならない。セーブ用メモリ、
+   * それに N64 ではパック、ゲームボーイアドバンスでは BIOS。どれを使うかは
+   * ムービーに書いてある。
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
-    this.powerCycle(parseHardware(movie.meta.hardware ?? "") ?? this.hardware);
+    const hardware = { ...this.hardware, ...parseHardware(movie.meta.hardware ?? "") };
+    if (hardware.bios === "original" && !this.gbaBios) {
+      this.setNotice("this movie needs Nintendo's BIOS: open it under Settings", 6000);
+      return;
+    }
+    this.powerCycle(hardware);
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";
@@ -1291,7 +1352,7 @@ export class EmuHost {
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.${nes ? "fm2" : "tsm"}`;
+    a.download = `${gameName(this.romName)}.${nes ? "fm2" : "tsm"}`;
     a.click();
     URL.revokeObjectURL(a.href);
   }

@@ -50,6 +50,7 @@
  */
 
 import { type Arm7tdmi, Mode } from "../cpu/arm7tdmi";
+import { GBA_BIOS_SUM } from "../hardware";
 import { backgroundMatrix, spriteMatrix } from "./affine";
 import { arcTangent, arcTangent2, divide, divideArm, squareRoot } from "./math";
 import { cpuFastSet, cpuSet, registerRamReset } from "./memory";
@@ -171,7 +172,7 @@ function softReset(cpu: Arm7tdmi): boolean {
  *  返す。時間は推定。 */
 function checksum(cpu: Arm7tdmi): boolean {
   if (cpu.r[PROGRESS] > 0) return wait(cpu);
-  cpu.r[0] = 0xbaae187f;
+  cpu.r[0] = GBA_BIOS_SUM;
   return wait(cpu, 7 * (0x4000 / 4));
 }
 

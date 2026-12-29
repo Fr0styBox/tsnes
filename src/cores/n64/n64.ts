@@ -56,7 +56,7 @@ import { CPU_HZ, N64Bus } from "./bus";
 import { GameShark, parseN64Cheat } from "./cheats";
 import { VR4300 } from "./cpu/cpu";
 import { CpuJit } from "./jit/cpu";
-import { chooseHardware, describeHardware, type Hardware, type HardwareChoice, hardwareFor } from "./library";
+import { chooseHardware, describeHardware, type Hardware, hardwareFor, type N64Choice } from "./library";
 import { simdSupported } from "./jit/rsp";
 import { ViJit } from "./jit/vi";
 import { N64Memory, RDRAM_SIZE, SPMEM_BASE } from "./memory";
@@ -179,7 +179,7 @@ export class N64 implements Machine {
    *  should be different from the console the game expects.
    *  `shared`: ほかのスレッドからもメモリが見えるようにする（memory.ts）。
    *  `choice`: ゲームが想定する本体から変えたいところ。 */
-  constructor(romBytes: Uint8Array, shared = false, choice: HardwareChoice = {}) {
+  constructor(romBytes: Uint8Array, shared = false, choice: N64Choice = {}) {
     this.rom = parseN64Rom(romBytes);
     this.soldWith = hardwareFor(this.rom);
     this.hardware = chooseHardware(this.soldWith, choice);
@@ -518,6 +518,10 @@ export class N64 implements Machine {
     return n;
   }
 
+  get hardwareText(): string {
+    return describeHardware(this.hardware);
+  }
+
   /**
    * What must be kept when the console is switched off: the cartridge's save
    * memory, and once a game has used one, the four Controller Paks behind it.
@@ -570,7 +574,7 @@ export class N64 implements Machine {
     const w = new StateWriter();
     writeEnvelope(w);
     w.u32(N64_STATE_FORMAT);
-    const hardware = new TextEncoder().encode(describeHardware(this.hardware));
+    const hardware = new TextEncoder().encode(this.hardwareText);
     w.u32(hardware.length);
     w.bytes(hardware);
     w.u32(this.frame);
@@ -595,7 +599,7 @@ export class N64 implements Machine {
     const hardware = new Uint8Array(r.u32());
     r.bytes(hardware);
     const other = new TextDecoder().decode(hardware);
-    if (other !== describeHardware(this.hardware)) {
+    if (other !== this.hardwareText) {
       throw new Error(`this savestate is from a console with other save hardware (${other})`);
     }
     this.frame = r.u32();

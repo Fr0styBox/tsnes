@@ -89,7 +89,7 @@ export function drawnText(gba: Gba, top: number, left = 0): string {
     const cell: number[] = [];
     for (let row = 0; row < 8; row++) {
       let bits = 0;
-      for (let i = 0; i < 8; i++) if (gba.ppu.vram[(top + row) * WIDTH + x + i] !== 0) bits |= 1 << i;
+      for (let i = 0; i < 8; i++) if (gba.ppu.memory.vram[(top + row) * WIDTH + x + i] !== 0) bits |= 1 << i;
       cell.push(bits);
     }
     const character = font.get(cell.join());
@@ -110,7 +110,7 @@ export function tileText(gba: Gba, n: number, offset = 0): string {
   for (let y = 0; y < 32; y++) {
     let line = "";
     for (let x = 0; x < 32; x++) {
-      const code = (gba.ppu.vram16[map + y * 32 + x] & 0x3ff) + offset;
+      const code = (gba.ppu.memory.vram16[map + y * 32 + x] & 0x3ff) + offset;
       line += code >= FIRST && code < 127 ? String.fromCharCode(code) : " ";
     }
     if (line.trim()) lines.push(line.trim());

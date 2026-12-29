@@ -187,10 +187,6 @@ export class Bus implements BusArm7, BusDma {
     image.set(bios);
     this.bios16 = new Uint16Array(image.buffer);
     this.bios32 = new Int32Array(image.buffer);
-    for (const first of [0, 16]) {
-      this.cycles32[first + Region.Palette] = 2;
-      this.cycles32[first + Region.Vram] = 2;
-    }
     this.setWaitControl(0);
     this.setRamControl(this.ramControl);
   }
@@ -266,13 +262,28 @@ export class Bus implements BusArm7, BusDma {
     }
   }
 
-  /** What an access costs. Above 0FFFFFFF there is nothing, and nothing takes
-   *  one cycle.
-   *  1 回のアクセスにかかる時間。0FFFFFFF より上には何もなく、何もない場所は
-   *  1 サイクル。 */
-  private cost(table: Uint8Array, address: number, access: Access): number {
+  /** Let as much time go by as an access costs. `units` is 2 for 32 bits.
+   *  アクセス 1 回にかかる分だけ、時間を進める。`units` は、32 ビットなら 2。 */
+  private pass(table: Uint8Array, address: number, access: Access, units: number): void {
     const region = address >>> 24;
-    return region < 16 ? table[(access << 4) | region] : 1;
+    if (region >= Region.Palette && region <= Region.Oam) this.waitForPicture(address, region === Region.Oam ? 1 : units);
+    // Above 0FFFFFFF there is nothing, and nothing takes one cycle.
+    // 0FFFFFFF より上には何もなく、何もない場所は 1 サイクル。
+    else this.time.advance(region < 16 ? table[(access << 4) | region] : 1);
+  }
+
+  /** The palette, VRAM and OAM take a cycle for each access, but the picture
+   *  chip comes first.
+   *  パレット、VRAM、OAM は 1 回のアクセスに 1 サイクル。ただし、画面用の
+   *  チップが優先される。 */
+  private waitForPicture(address: number, units: number): void {
+    const { time } = this;
+    const began = time.now;
+    for (; units > 0; units--) {
+      while (this.ppu.busy(address)) time.advance(1);
+      time.advance(1);
+    }
+    time.latest = time.now - began;
   }
 
   // ---- the CPU and DMA / CPU と DMA ------------------------------------------------
@@ -396,7 +407,7 @@ export class Bus implements BusArm7, BusDma {
         if (address < BIOS_SIZE) this.biosLines = this.lines32[0] = this.bios32[address >>> 2];
         return this.lines32[0];
       default:
-        this.time.advance(this.cost(this.cycles32, address, access));
+        this.pass(this.cycles32, address, access, 2);
         return (this.lines32[0] = this.get32(address, access));
     }
   }
@@ -423,11 +434,11 @@ export class Bus implements BusArm7, BusDma {
       case Region.Oam:
         // These two always put 32 bits on the lines.
         // この 2 つは、線にいつも 32 ビットを出す。
-        this.time.advance(1);
-        this.lines32[0] = this.ppu.oam32[(address & 0x3ff) >>> 2];
+        this.waitForPicture(address, 1);
+        this.lines32[0] = this.ppu.read32(address);
         return this.lines16[(address >>> 1) & 1];
       default:
-        this.time.advance(this.cost(this.cycles16, address, access));
+        this.pass(this.cycles16, address, access, 1);
         value = this.get16(address, access);
     }
     this.lines32[0] = value | (value << 16);
@@ -483,7 +494,7 @@ export class Bus implements BusArm7, BusDma {
   read8(address: number, access: Access): number {
     if (this.dma.ready !== 0 || this.afterDma) access = this.waitForDma(access);
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles16, address, access));
+    this.pass(this.cycles16, address, access, 1);
     const value = this.get8(address, access);
     this.leaveOnLines(address, value * 0x0101);
     return value;
@@ -501,7 +512,7 @@ export class Bus implements BusArm7, BusDma {
   private leaveOnLines(address: number, value: number): void {
     switch (address >>> 24) {
       case Region.FastRam: this.lines32[0] = this.ramLines32[0]; break;
-      case Region.Oam: this.lines32[0] = this.ppu.oam32[(address & 0x3ff) >>> 2]; break;
+      case Region.Oam: this.lines32[0] = this.ppu.read32(address); break;
       case Region.LargeRam:
       case Region.Palette:
       case Region.Vram:
@@ -525,7 +536,7 @@ export class Bus implements BusArm7, BusDma {
   write8(address: number, value: number, access: Access): void {
     if (this.dma.ready !== 0 || this.afterDma) access = this.waitForDma(access);
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles16, address, access));
+    this.pass(this.cycles16, address, access, 1);
     this.put8(address, value, access);
   }
 
@@ -534,25 +545,25 @@ export class Bus implements BusArm7, BusDma {
 
   load32(address: number, access: Access): number {
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles32, address, access));
+    this.pass(this.cycles32, address, access, 2);
     return this.get32(address, access);
   }
 
   load16(address: number, access: Access): number {
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles16, address, access));
+    this.pass(this.cycles16, address, access, 1);
     return this.get16(address, access);
   }
 
   store32(address: number, value: number, access: Access): void {
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles32, address, access));
+    this.pass(this.cycles32, address, access, 2);
     this.put32(address, value, access);
   }
 
   store16(address: number, value: number, access: Access): void {
     this.stopPrefetch(address);
-    this.time.advance(this.cost(this.cycles16, address, access));
+    this.pass(this.cycles16, address, access, 1);
     this.put16(address, value, access);
   }
 
@@ -575,9 +586,9 @@ export class Bus implements BusArm7, BusDma {
         const low = this.readRegister(address & ~3);
         return (low & 0xffff) | (this.readRegister(address | 2) << 16);
       }
-      case Region.Palette: return this.ppu.palette32[(address & 0x3ff) >>> 2];
-      case Region.Vram: return this.ppu.vram32[this.ppu.vramOffset(address) >>> 2];
-      case Region.Oam: return this.ppu.oam32[(address & 0x3ff) >>> 2];
+      case Region.Palette:
+      case Region.Vram:
+      case Region.Oam: return this.ppu.read32(address);
       case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
         return this.cart.read32(address & ~3, access === Access.NonSequential);
       case Region.Save:
@@ -592,9 +603,9 @@ export class Bus implements BusArm7, BusDma {
       case Region.LargeRam: return this.largeRam16[(address & 0x3ffff) >>> 1];
       case Region.FastRam: return (this.ramLines16[(address >>> 1) & 1] = this.fastRam16[(address & 0x7fff) >>> 1]);
       case Region.Registers: return this.readRegister(address & ~1);
-      case Region.Palette: return this.ppu.palette16[(address & 0x3ff) >>> 1];
-      case Region.Vram: return this.ppu.vram16[this.ppu.vramOffset(address) >>> 1];
-      case Region.Oam: return this.ppu.oam16[(address & 0x3ff) >>> 1];
+      case Region.Palette:
+      case Region.Vram:
+      case Region.Oam: return this.ppu.read16(address);
       case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
         return this.cart.read16(address & ~1, access === Access.NonSequential);
       case Region.Save:
@@ -659,9 +670,9 @@ export class Bus implements BusArm7, BusDma {
         this.writeRegister(address & ~3, value & 0xffff, 0xffff);
         this.writeRegister(address | 2, value >>> 16, 0xffff);
         break;
-      case Region.Palette: this.ppu.palette32[(address & 0x3ff) >>> 2] = value; break;
-      case Region.Vram: this.ppu.vram32[this.ppu.vramOffset(address) >>> 2] = value; break;
-      case Region.Oam: this.ppu.oam32[(address & 0x3ff) >>> 2] = value; break;
+      case Region.Palette:
+      case Region.Vram:
+      case Region.Oam: this.ppu.write32(address, value); break;
       case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
         this.cart.write32(address & ~3, value, access === Access.NonSequential);
         break;
@@ -677,9 +688,9 @@ export class Bus implements BusArm7, BusDma {
       case Region.LargeRam: this.largeRam16[(address & 0x3ffff) >>> 1] = value; break;
       case Region.FastRam: this.fastRam16[(address & 0x7fff) >>> 1] = this.ramLines16[(address >>> 1) & 1] = value; break;
       case Region.Registers: this.writeRegister(address & ~1, value & 0xffff, 0xffff); break;
-      case Region.Palette: this.ppu.palette16[(address & 0x3ff) >>> 1] = value; break;
-      case Region.Vram: this.ppu.vram16[this.ppu.vramOffset(address) >>> 1] = value; break;
-      case Region.Oam: this.ppu.oam16[(address & 0x3ff) >>> 1] = value; break;
+      case Region.Palette:
+      case Region.Vram:
+      case Region.Oam: this.ppu.write16(address, value); break;
       case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
         this.cart.write16(address & ~1, value & 0xffff, access === Access.NonSequential);
         break;
@@ -699,7 +710,7 @@ export class Bus implements BusArm7, BusDma {
       }
       case Region.Palette:
       case Region.Vram:
-      case Region.Oam: this.ppu.writeByte(address, value); break;
+      case Region.Oam: this.ppu.write8(address, value); break;
       case 0x8: case 0x9: case 0xa: case 0xb: case 0xc: case 0xd:
         this.cart.write16(address & ~1, (value & 0xff) * 0x0101, access === Access.NonSequential);
         break;

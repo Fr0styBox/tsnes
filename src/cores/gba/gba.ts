@@ -52,7 +52,8 @@ import { Timeline } from "./events";
 import { Io } from "./io";
 import { Interrupts } from "./irq";
 import { Keypad } from "./keypad";
-import { CYCLES_PER_FRAME, Ppu, SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/ppu";
+import { CYCLES_PER_FRAME, Ppu } from "./ppu/ppu";
+import { SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/registers";
 import { Timers } from "./timers";
 
 /** 2^24 cycles per second. / 1 秒に 2^24 サイクル。 */
@@ -124,8 +125,12 @@ export class Gba {
       this.io.started = 1;
       start(this.cpu);
       this.time.now = START_OF_GAME;
-      this.ppu.catchUpWithClock(PICTURE_AHEAD);
+      this.ppu.startWithGame(PICTURE_AHEAD);
     }
+  }
+
+  get framebuffer(): Uint32Array {
+    return this.ppu.framebuffer;
   }
 
   frameCount(): number {

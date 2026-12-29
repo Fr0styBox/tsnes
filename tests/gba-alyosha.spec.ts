@@ -38,17 +38,13 @@ const KNOWN_FAILURES: Record<string, string> = {
   // Looks at what Nintendo's BIOS has left in timer 0.
   // 任天堂の BIOS がタイマー 0 に残した値を見る。
   "timer/timer_reset": "needs the original BIOS",
-  // The CPU has to wait while the picture chip uses OAM.
-  // 画面用のチップが OAM を使っている間、CPU は待たされる。
-  "Interactions/Halt_DMA_IRQ_Read_OAM": "needs the picture chip",
-  "ppu/Sprite_Disable_Midline": "needs the picture chip",
-  "ppu/Sprite_Disable_on_VRAM_Access": "needs the picture chip",
-  "ppu/Sprite_Last_VRAM_Access": "needs the picture chip",
-  "ppu/Sprite_Last_VRAM_Access_Free": "needs the picture chip",
 };
 
 /** These only show a picture. / これらは画面を表示するだけ。 */
-const PICTURES = ["ppu/hello", "ppu/shades", "ppu/stripes", "ppu/stripes_x_offset"];
+const PICTURES = [
+  "ppu/hello", "ppu/shades", "ppu/stripes", "ppu/stripes_x_offset",
+  "ppu/Sprite_Disable_Midline", "ppu/Sprite_Disable_on_VRAM_Access",
+];
 
 /** For hardware that has tests of its own, or, in unsafe/, tests that their
  *  author doesn't trust on every console.

@@ -33,6 +33,24 @@
  *         1007   the H-blank flag goes on
  *         1008   request for an interrupt: H-blank
  *
+ * == Catching up ==
+ *
+ * On the console, the chip draws while the CPU works. Here, it does nothing at
+ * first. Nobody can tell whether a pixel has been drawn already, unless
+ * something changes that the pixel depends on. So it is enough to draw
+ * everything up to the current cycle at these moments:
+ *
+ *   - before a register, the palette, VRAM or OAM is written
+ *   - when the CPU or a DMA wants to use one of these memories, and may have to
+ *     wait because the chip is using it in the same cycle
+ *   - at the end of a line
+ *
+ * The parts of the chip all have a function `run(from, to)` for this. It does
+ * what the hardware does in those cycles, however many they are: background.ts
+ * and sprites.ts read tiles and prepare lines, and compose.ts puts the lines on
+ * top of each other. tests/gba-picture.spec.ts checks that the picture is the
+ * same as if every cycle was drawn on its own.
+ *
  * 画面用のチップ（PPU）。メモリ、レジスタ、そして動きのリズム。
  *
  * 画面は 240x160 ピクセルで、1 秒に 59.7 回、1 ラインずつ描かれる。チップは 1
@@ -65,16 +83,35 @@
  *            2   選んだラインの割り込み要求
  *         1007   HBlank のフラグが立つ
  *         1008   HBlank の割り込み要求
+ *
+ * == 追いつく ==
+ *
+ * 実機のチップは、CPU が動いている間も描き続ける。ここでは、すぐには何もしない。
+ * ピクセルがもう描かれたかどうかは、そのピクセルに関わるものが変わらないかぎり
+ * 誰にもわからない。そのため、次のときに今のサイクルまでをまとめて描けば十分で
+ * ある。
+ *
+ *   - レジスタ、パレット、VRAM、OAM に書き込む前
+ *   - CPU や DMA がこれらのメモリを使おうとするとき。同じサイクルにチップが
+ *     使っていれば、待たされるかもしれない
+ *   - ラインの終わり
+ *
+ * そのための関数 `run(from, to)` が、チップの各部分にある。何サイクル分でも、
+ * その間にハードウェアがすることをする。background.ts と sprites.ts がタイルを
+ * 読んでラインを用意し、compose.ts がそれらを重ね合わせる。1 サイクルずつ
+ * 描いた場合と同じ画面になることは、tests/gba-picture.spec.ts で確かめている。
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
 import { type Dma, Start } from "../dma";
 import { Event, type Timeline } from "../events";
 import { type Interrupts, Irq } from "../irq";
+import { Backgrounds } from "./background";
+import { Compositor } from "./compose";
+import { PictureMemory, SPRITE_TILES, SPRITE_TILES_BITMAP } from "./memory";
+import { LATCH, LINES, Registers, SCREEN_HEIGHT } from "./registers";
+import { LINE_SWITCH, Sprites } from "./sprites";
 
-export const SCREEN_WIDTH = 240;
-export const SCREEN_HEIGHT = 160;
-const LINES = 228;
 const CYCLES_PER_LINE = 1232;
 /** When the H-blank flag goes on. That is later than the 960 cycles for 240
  *  pixels, because drawing doesn't start with the line, but some 40 cycles into
@@ -115,33 +152,20 @@ const READABLE = [
 ];
 
 export class Ppu {
-  // Three memories of its own, which the program can reach as well. `16` and
-  // `32` are the same bytes, seen in larger units.
-  // チップ専用の 3 つのメモリ。プログラムからも触れられる。`16` と `32` は、
-  // 同じバイトを大きい単位で見たもの。
-  /** Colors: 256 for the backgrounds, 256 for the sprites.
-   *  色。背景用に 256 色、スプライト用に 256 色。 */
-  readonly palette = new Uint8Array(0x400);
-  readonly palette16 = new Uint16Array(this.palette.buffer);
-  readonly palette32 = new Int32Array(this.palette.buffer);
-  /** Tiles, maps and bitmaps, 96 KB. / タイル、マップ、ビットマップ。96 KB。 */
-  readonly vram = new Uint8Array(0x18000);
-  readonly vram16 = new Uint16Array(this.vram.buffer);
-  readonly vram32 = new Int32Array(this.vram.buffer);
-  /** Object attribute memory: where the 128 sprites are.
-   *  OAM（object attribute memory）。128 個のスプライトの位置など。 */
-  readonly oam = new Uint8Array(0x400);
-  readonly oam16 = new Uint16Array(this.oam.buffer);
-  readonly oam32 = new Int32Array(this.oam.buffer);
+  private readonly registers = new Registers();
+  readonly memory = new PictureMemory();
+  private readonly backgrounds = new Backgrounds(this.registers, this.memory);
+  private readonly sprites = new Sprites(this.registers, this.memory);
+  private readonly compositor = new Compositor(this.registers, this.memory, this.backgrounds, this.sprites);
+  /** The picture. / 画面。 */
+  readonly framebuffer = this.compositor.framebuffer;
 
-  /** The registers from 000h to 056h, as written.
-   *  000h〜056h のレジスタに書かれた値。 */
-  private readonly registers = new Uint16Array(READABLE.length);
-  /** The current line, VCOUNT. / 今のライン（VCOUNT）。 */
-  line = 0;
-  /** When it began. / それが始まった時刻。 */
+  /** When the current line began. / 今のラインが始まった時刻。 */
   private lineStart = 0;
   private inHblank = false;
+  /** Up to which cycle of the line everything has been drawn.
+   *  ラインのどのサイクルまで描き終えたか。 */
+  private drawn = 0;
   /** Pictures finished since power-on. / 電源投入から描き終えた画面の数。 */
   frame = 0;
 
@@ -160,31 +184,37 @@ export class Ppu {
   // ---- the rhythm / リズム ---------------------------------------------------------
 
   /** Continue as if the console had been drawing since time 0, or `ahead`
-   *  cycles before that.
-   *  本体が時刻 0（または、その `ahead` サイクル前）から描き
-   *  続けていたものとして動き始める。 */
-  catchUpWithClock(ahead: number): void {
+   *  cycles before that, and the BIOS had just handed over to the game.
+   *  本体が時刻 0（または、その `ahead` サイクル前）から描き続けていて、BIOS が
+   *  ちょうどゲームに処理を渡したところから始める。 */
+  startWithGame(ahead: number): void {
     const { now } = this.time;
     const cycle = (now + ahead) % CYCLES_PER_FRAME;
-    this.line = Math.floor(cycle / CYCLES_PER_LINE);
-    this.lineStart = now - (cycle % CYCLES_PER_LINE);
-    this.inHblank = now - this.lineStart >= HBLANK;
+    this.registers.prepare(Math.floor(cycle / CYCLES_PER_LINE));
+    this.drawn = cycle % CYCLES_PER_LINE;
+    this.lineStart = now - this.drawn;
+    this.inHblank = this.drawn >= HBLANK;
     this.time.schedule(Event.Line, this.lineStart + (this.inHblank ? CYCLES_PER_LINE : HBLANK));
   }
 
   private beginLine(): void {
+    const { registers } = this;
+    this.drawUntil(CYCLES_PER_LINE);
+    this.drawn = 0;
     this.lineStart = this.time.now;
     this.inHblank = false;
-    this.line = this.line === LINES - 1 ? 0 : this.line + 1;
+    registers.beginLine(registers.line === LINES - 1 ? 0 : registers.line + 1);
+    this.compositor.beginLine();
     this.time.schedule(Event.Line, this.lineStart + HBLANK);
 
-    if (this.line === SCREEN_HEIGHT) {
+    const { line } = registers;
+    if (line === SCREEN_HEIGHT) {
       this.frame++;
       this.interruptIf(VBLANK_INTERRUPT, Event.VBlankInterrupt, INTERRUPT_DELAY);
       this.dma.signal(Start.VBlank);
     }
-    if (this.line === this.registers[2] >>> 8) this.reachLine(0);
-    this.dma.signalLine(this.line);
+    if (line === registers.raw[2] >>> 8) this.reachLine(0);
+    this.dma.signalLine(line);
   }
 
   private beginHblank(): void {
@@ -195,7 +225,7 @@ export class Ppu {
     // 割り込みは VBlank の間にも来るが、DMA は来ない。準備する
     // ラインがないため。
     this.interruptIf(HBLANK_INTERRUPT, Event.HBlankInterrupt, INTERRUPT_DELAY);
-    if (this.line < SCREEN_HEIGHT) this.dma.signal(Start.HBlank);
+    if (this.registers.line < SCREEN_HEIGHT) this.dma.signal(Start.HBlank);
   }
 
   /** The line that the program has chosen is being drawn, as of `delay` cycles
@@ -206,62 +236,191 @@ export class Ppu {
   }
 
   private interruptIf(enabled: number, event: Event, delay: number): void {
-    if (this.registers[2] & enabled) this.time.schedule(event, this.time.now + delay);
+    if (this.registers.raw[2] & enabled) this.time.schedule(event, this.time.now + delay);
+  }
+
+  // ---- drawing / 描画 --------------------------------------------------------------
+
+  /** Draw everything up to this moment. / 今の時点まで、すべて描く。 */
+  private catchUp(): void {
+    this.drawUntil(this.time.now - this.lineStart);
+  }
+
+  private drawUntil(cycle: number): void {
+    let from = this.drawn;
+    if (cycle <= from) return;
+    this.drawn = cycle;
+    if (from < LATCH && cycle >= LATCH) {
+      this.draw(from, LATCH);
+      this.registers.latch();
+      from = LATCH;
+    }
+    if (from < LINE_SWITCH && cycle >= LINE_SWITCH) {
+      this.draw(from, LINE_SWITCH);
+      if (this.drawsSprites) this.sprites.beginLine();
+      from = LINE_SWITCH;
+    }
+    this.draw(from, cycle);
+  }
+
+  private draw(from: number, to: number): void {
+    if (from === to) return;
+    if (this.registers.line < SCREEN_HEIGHT) {
+      this.backgrounds.run(from, to);
+      this.compositor.run(from, to);
+    }
+    if (this.drawsSprites) this.sprites.run(from, to);
+  }
+
+  /** Sprites are drawn a line ahead, so also in the last line of the pause. And
+   *  the line after the picture has the rest of what began in the line before.
+   *  スプライトは 1 ライン先に描くので、休みの最後のラインでも描く。画面の
+   *  次のラインには、前のラインで始めた分の残りがある。 */
+  private get drawsSprites(): boolean {
+    const { line } = this.registers;
+    return line <= SCREEN_HEIGHT || line === LINES - 1;
+  }
+
+  /**
+   * Is the chip using the memory at this address in this cycle, so that the CPU
+   * (or a DMA) has to wait? `address` is in the palette, VRAM or OAM.
+   *
+   * VRAM consists of separate pieces for backgrounds and sprites. So the CPU
+   * can write a new tile for a sprite while a background is being read.
+   *
+   * チップがこのサイクルに、このアドレスのメモリを使っているか。使っていれば、
+   * CPU（または DMA）は待つ。`address` はパレット、VRAM、OAM のどれかの中。
+   *
+   * VRAM は、背景用とスプライト用の別々の部品でできている。そのため、背景が
+   * 読まれている間でも、CPU はスプライトの新しいタイルを書き込める。
+   */
+  busy(address: number): boolean {
+    if (!this.drawsSprites) return false;
+    const { line, mode } = this.registers;
+    const cycle = this.time.now - this.lineStart;
+    this.drawUntil(cycle);
+    switch (address >>> 24) {
+      case 5: return line < SCREEN_HEIGHT && this.compositor.reads(cycle);
+      case 6: {
+        const sprites = mode >= 3 ? SPRITE_TILES_BITMAP : SPRITE_TILES;
+        if ((address & 0x1ffff) >= sprites) return this.sprites.readsVram(cycle);
+        return line < SCREEN_HEIGHT && this.backgrounds.reads(cycle);
+      }
+      default: return this.sprites.readsOam(cycle);
+    }
   }
 
   // ---- registers / レジスタ --------------------------------------------------------
 
   /** -1: this one can't be read. / -1 なら読めない。 */
   read(address: number): number {
+    const { raw, line } = this.registers;
     const i = address >>> 1;
     const readable = READABLE[i];
     if (readable === undefined || readable < 0) return -1;
-    if (address === 0x04) return this.registers[2] | this.status;
-    if (address === 0x06) return this.line;
-    return this.registers[i] & readable;
+    if (address === 0x04) return raw[2] | this.status;
+    if (address === 0x06) return line;
+    return raw[i] & readable;
   }
 
   private get status(): number {
+    const { raw, line } = this.registers;
     let status = 0;
     // The last line already counts as part of the next picture.
     // 最後のラインは、もう次の画面に数える。
-    if (this.line >= SCREEN_HEIGHT && this.line !== LINES - 1) status |= IN_VBLANK;
+    if (line >= SCREEN_HEIGHT && line !== LINES - 1) status |= IN_VBLANK;
     if (this.inHblank) status |= IN_HBLANK;
     // For one cycle, it still shows the result for the line before.
     // 1 サイクルの間、まだ前のラインの結果が見える。
     const compared = this.time.now - this.lineStart >= COMPARISON;
-    const line = compared ? this.line : (this.line + LINES - 1) % LINES;
-    if (line === this.registers[2] >>> 8) status |= LINE_REACHED;
+    if ((compared ? line : (line + LINES - 1) % LINES) === raw[2] >>> 8) status |= LINE_REACHED;
     return status;
   }
 
   write(address: number, value: number, mask: number): void {
     if (address === 0x06 || address >= 2 * READABLE.length) return;
+    const { raw, line } = this.registers;
     const i = address >>> 1;
     // The lowest three bits of DISPSTAT only show what is going on.
     // DISPSTAT の下位 3 ビットは、今の状態を示すだけ。
     if (address === 0x04) mask &= 0xff38;
-    const before = this.registers[i];
-    this.registers[i] = (before & ~mask) | (value & mask);
+    else this.catchUp();
+    const before = raw[i];
+    raw[i] = (before & ~mask) | (value & mask);
+    if (address >= 0x28 && address < 0x30) this.backgrounds.writePoint(2);
+    if (address >= 0x38 && address < 0x40) this.backgrounds.writePoint(3);
     // Choosing the line that is being drawn counts as reaching it. Like many
     // registers, this one takes a cycle to pass on what was written. (Test ROM:
     // hw-test's ppu/vmatch-irq-timing.)
     // 今描いているラインを選んだ場合も、それに達したことになる。ほかの多くの
     // レジスタと同じように、書いた値が伝わるまで 1 サイクルかかる。（テスト
     // ROM: hw-test の ppu/vmatch-irq-timing）
-    if (address === 0x04 && this.registers[2] & LINE_INTERRUPT) {
-      const now = this.registers[2] >>> 8;
-      if (now === this.line && now !== before >>> 8) this.reachLine(1);
+    if (address === 0x04 && raw[2] & LINE_INTERRUPT) {
+      const now = raw[2] >>> 8;
+      if (now === line && now !== before >>> 8) this.reachLine(1);
     }
   }
 
   // ---- memory / メモリ -------------------------------------------------------------
 
-  /** VRAM is 96 KB, in a space of 128. The last 32 KB are there twice.
-   *  VRAM は 128 KB の範囲に 96 KB。最後の 32 KB は 2 回現れる。 */
-  vramOffset(address: number): number {
+  /**
+   * VRAM is 96 KB, in a space of 128. The last 32 KB are there twice, except for
+   * what a bitmap takes of them: -1 means that there is nothing. (Test ROM:
+   * hw-test's ppu/vram-mirror.)
+   *
+   * VRAM は 96 KB で、128 KB の空間にある。最後の 32 KB は 2 回現れる。ただし、
+   * そのうちビットマップが使う分は現れない。-1 は、そこに何もないことを表す。
+   * （テスト ROM: hw-test の ppu/vram-mirror）
+   */
+  private vramOffset(address: number): number {
     const offset = address & 0x1ffff;
-    return offset < 0x18000 ? offset : offset - 0x8000;
+    if (offset < 0x18000) return offset;
+    if (offset < 0x1c000 && this.registers.mode >= 3) return -1;
+    return offset - 0x8000;
+  }
+
+  read32(address: number): number {
+    const { memory } = this;
+    switch (address >>> 24) {
+      case 5: return memory.palette32[(address & 0x3ff) >>> 2];
+      case 6: {
+        const offset = this.vramOffset(address);
+        return offset < 0 ? 0 : memory.vram32[offset >>> 2];
+      }
+      default: return memory.oam32[(address & 0x3ff) >>> 2];
+    }
+  }
+
+  read16(address: number): number {
+    return (this.read32(address) >>> (8 * (address & 2))) & 0xffff;
+  }
+
+  write32(address: number, value: number): void {
+    const { memory } = this;
+    this.catchUp();
+    switch (address >>> 24) {
+      case 5: memory.palette32[(address & 0x3ff) >>> 2] = value; break;
+      case 6: {
+        const offset = this.vramOffset(address);
+        if (offset >= 0) memory.vram32[offset >>> 2] = value;
+        break;
+      }
+      default: memory.oam32[(address & 0x3ff) >>> 2] = value; break;
+    }
+  }
+
+  write16(address: number, value: number): void {
+    const { memory } = this;
+    this.catchUp();
+    switch (address >>> 24) {
+      case 5: memory.palette16[(address & 0x3ff) >>> 1] = value; break;
+      case 6: {
+        const offset = this.vramOffset(address);
+        if (offset >= 0) memory.vram16[offset >>> 1] = value;
+        break;
+      }
+      default: memory.oam16[(address & 0x3ff) >>> 1] = value; break;
+    }
   }
 
   /**
@@ -273,45 +432,43 @@ export class Ppu {
    * 起きるかは場所で決まる。パレットと背景では、16 ビットの両方の半分に同じ
    * バイトが入る。スプライトの領域と OAM では無視される。
    */
-  writeByte(address: number, value: number): void {
-    value &= 0xff;
-    const twice = value | (value << 8);
-    switch (address >>> 24) {
-      case 5:
-        this.palette16[(address & 0x3ff) >>> 1] = twice;
-        break;
-      case 6: {
-        const offset = this.vramOffset(address);
-        // In the bitmap modes, sprites have less room, and backgrounds more.
-        // ビットマップモードでは、スプライトの場所が狭く、背景の場所が広い。
-        const sprites = (this.registers[0] & 7) >= 3 ? 0x14000 : 0x10000;
-        if (offset < sprites) this.vram16[offset >>> 1] = twice;
-        break;
-      }
-    }
+  write8(address: number, value: number): void {
+    const twice = (value & 0xff) * 0x0101;
+    // In the bitmap modes, sprites have less room, and backgrounds more.
+    // ビットマップモードでは、スプライトの場所が狭く、背景の場所が広い。
+    const sprites = this.registers.mode >= 3 ? SPRITE_TILES_BITMAP : SPRITE_TILES;
+    if (address >>> 24 === 7) return;
+    if (address >>> 24 === 6 && (address & 0x1ffff) >= sprites) return;
+    this.write16(address, twice);
   }
 
   // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {
-    w.bytes(this.palette);
-    w.bytes(this.vram);
-    w.bytes(this.oam);
-    for (const register of this.registers) w.u16(register);
-    w.u8(this.line);
+    w.bytes(this.memory.palette);
+    w.bytes(this.memory.vram);
+    w.bytes(this.memory.oam);
+    this.registers.saveState(w);
+    this.backgrounds.saveState(w);
+    this.sprites.saveState(w);
+    this.compositor.saveState(w);
     w.f64(this.lineStart);
     w.bool(this.inHblank);
+    w.u32(this.drawn);
     w.u32(this.frame);
   }
 
   loadState(r: StateReader): void {
-    r.bytes(this.palette);
-    r.bytes(this.vram);
-    r.bytes(this.oam);
-    for (let i = 0; i < this.registers.length; i++) this.registers[i] = r.u16();
-    this.line = r.u8();
+    r.bytes(this.memory.palette);
+    r.bytes(this.memory.vram);
+    r.bytes(this.memory.oam);
+    this.registers.loadState(r);
+    this.backgrounds.loadState(r);
+    this.sprites.loadState(r);
+    this.compositor.loadState(r);
     this.lineStart = r.f64();
     this.inHblank = r.bool();
+    this.drawn = r.u32();
     this.frame = r.u32();
   }
 }

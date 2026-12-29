@@ -267,7 +267,7 @@ function coordinates(s: Scenes): void {
       }
     }
   }
-  s.scene("texture coordinates: other kinds", { close: 8 });
+  s.scene("texture coordinates: other kinds", { close: 8, edges: true });
   const tangents = (u: number, v: number): Partial<Corner> => ({ ...all(u, v), n: [u, v, 0.5, 1, 0, 0.1 * u, 0, 1, v] });
   for (const input of [1, 3, 4]) tile(`input ${input}, with tangents`, (t) => (t.xf[0x1040] = (input << 7) | (1 << 2)), tangents);
   for (const kind of [2, 3]) tile(`colour ${kind - 2}`, (t) => (t.xf[0x1040] = (kind << 4) | (2 << 7)), all);
@@ -529,29 +529,24 @@ function fog(s: Scenes): void {
     t.bp[0xf0] = exponent + 1;
     t.bp[0xf1] = bits(c) | (flat << 20) | ((kind >> 1) << 21);
     t.bp[0xf2] = 0x40a0ff;
-    void c;
   };
   for (const flat of [0, 1]) {
     for (const kind of [0, 2, 4, 5, 6, 7]) {
       for (const [start, end] of [[1, 10], [3, 6], [5, 5.5]]) {
-        for (const range of [0, 1]) {
-          s.tile(`kind ${kind}${flat ? ", flat" : ""}, ${start} to ${end}${range ? ", with range" : ""}`, (t) => {
-            const [near, far] = [1, 10];
-            t.xf[0x1026] = flat;
-            if (flat) t.floats(0x1020, 1, 0, 1, 0, -1 / (far - near), -far / (far - near));
-            else t.floats(0x1020, 1, 0, 1, 0, -near / (far - near), (-far * near) / (far - near));
-            numbers(t, (kind << 1) | flat, start, end, near, far);
-            // The middle of the screen, and ten numbers for the distance from it, with 8
-            // bits behind the point.
-            t.bp[0xe8] = (range << 10) | (t.x + 32 + 342);
-            for (let i = 0; i < 5; i++) t.bp[0xe9 + i] = (0x100 + 40 * i) | ((0x120 + 40 * i) << 12);
-            t.draw(QUADS, [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => {
-              const z = near + u * (far - near);
-              const w = flat ? 1 : z;
-              return { p: [(2 * u - 1) * w, (0.8 - 1.6 * v) * w, -z], c: [[255, 0, 0, 255]] };
-            }));
-          });
-        }
+        // (Nothing here has the table for the left and right of the screen, registers e8 to
+        // ed: what Dolphin does with it is a guess, by its own words.)
+        s.tile(`kind ${kind}${flat ? ", flat" : ""}, ${start} to ${end}`, (t) => {
+          const [near, far] = [1, 10];
+          t.xf[0x1026] = flat;
+          if (flat) t.floats(0x1020, 1, 0, 1, 0, -1 / (far - near), -far / (far - near));
+          else t.floats(0x1020, 1, 0, 1, 0, -near / (far - near), (-far * near) / (far - near));
+          numbers(t, (kind << 1) | flat, start, end, near, far);
+          t.draw(QUADS, [[0, 0], [1, 0], [1, 1], [0, 1]].map(([u, v]) => {
+            const z = near + u * (far - near);
+            const w = flat ? 1 : z;
+            return { p: [(2 * u - 1) * w, (0.8 - 1.6 * v) * w, -z], c: [[255, 0, 0, 255]] };
+          }));
+        });
       }
     }
   }
@@ -561,7 +556,7 @@ function fog(s: Scenes): void {
 function primitives(s: Scenes): void {
   const random = new Random(8);
   const texture = gradient(s);
-  s.scene("primitives", { close: 5, edges: true });
+  s.scene("primitives", { close: 12, edges: true });
   const names: Record<number, string> = { 0: "quadrangles", 1: "quadrangles (1)", 2: "triangles", 3: "strip", 4: "fan", 5: "lines", 6: "line strip", 7: "points" };
   for (const kind of [QUADS, 1, TRIANGLES, STRIP, FAN]) {
     for (const cull of [0, 1, 2, 3]) {

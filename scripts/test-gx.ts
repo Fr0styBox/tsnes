@@ -58,6 +58,9 @@ const [ours, software, chip] = await Promise.all([
 ]);
 console.log(`${scenes.list.length} scenes, ${Math.round((performance.now() - start) / 1000)} s`);
 
+/** So many pixels on slanted edges may be different: a line that is thinner than a pixel
+ *  is missing somewhere in every renderer, but not in the same places. */
+const STRAY = 8;
 /** Of the pixels of a tile: how many are different, and by how much at most. */
 function differ(a: Pixels, b: Pixels, tile: number, { close = 3, edges = false }: Rules): { most: number; pixels: number } {
   const [left, top] = [(tile % ACROSS) * TILE_WIDTH, Math.floor(tile / ACROSS) * TILE_HEIGHT];
@@ -77,7 +80,7 @@ function differ(a: Pixels, b: Pixels, tile: number, { close = 3, edges = false }
       if (d > close) pixels++;
     }
   }
-  return { most, pixels };
+  return { most, pixels: edges && pixels <= STRAY ? 0 : pixels };
 }
 
 scenes.list.forEach((scene, i) => {

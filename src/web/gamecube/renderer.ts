@@ -73,9 +73,9 @@
 import {
   C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT, type ProgramKey, R, RECORD, SHOW,
 } from "../../cores/gamecube/gx/records";
-import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
+import { mapsOf, pixelShader, readsScreen, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
-import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
+import { EXTRA_WORDS, VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 
 const WIDTH = 640;
 const HEIGHT = 528;
@@ -110,6 +110,8 @@ interface Program {
    *  値。-1: なし。 */
   alphaPlace: WebGLUniformLocation | null;
   alpha: number;
+  /** It needs to know what is on the screen. / 画面に今ある色を必要とする。 */
+  behind: boolean;
   /** When it was given to the compiler. / コンパイラに渡した時刻。 */
   since: number;
 }
@@ -217,13 +219,18 @@ export class Renderer {
    *  belong together, and what is where in a vertex.
    *  画像ごとに 1 組を使う。TURNS を参照。「頂点配列」（vertex array）は、どの
    *  バッファが組になっているかと、頂点のどこに何があるかを覚えておく。 */
-  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table }[];
+  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table; extras: Table }[];
   private turn = 0;
   private readonly screen: Image;
   /** How far away everything on it is. A texture, so that it can be copied.
    *  スクリーン上の各点の遠さ（深度）。コピーできるように、テクスチャにして
    *  ある。 */
   private readonly far: WebGLTexture;
+  /** A copy of the screen, for programs that need to know what is there. Few games do
+   *  that, so it's only made when the first one asks.
+   *  スクリーンのコピー。そこにある色を必要とするプログラムが使う。そうするゲームは
+   *  少ないので、最初に必要になったときに作る。 */
+  private behind: WebGLTexture | null = null;
   private readonly copyProgram: WebGLProgram;
   private readonly copyPlaces: Record<"part" | "format" | "light", WebGLUniformLocation | null>;
   /** For drawing without vertices from a buffer.
@@ -291,7 +298,8 @@ export class Renderer {
       gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, size, 28);
       gl.vertexAttribPointer(5, 2, gl.FLOAT, false, size, 32);
       gl.vertexAttribPointer(6, 2, gl.FLOAT, false, size, 40);
-      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: { texture: gl.createTexture(), rows: 0 }, colours: { texture: gl.createTexture(), rows: 0 } };
+      const table = (): Table => ({ texture: gl.createTexture(), rows: 0 });
+      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: table(), colours: table(), extras: table() };
     });
     // For what is the same in a whole triangle, one of its corners decides, by
     // default the last. Metal and Vulkan take the first, so the browser would
@@ -342,10 +350,11 @@ export class Renderer {
     const program: Program = {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
       transform: 64 + 96 * Math.max(key.coordinates.length, 1), pixels: key.indirect ? PIXELS_BYTES_INDIRECT : PIXELS_BYTES,
-      alphaPlace: null, alpha: -1, since: performance.now(),
+      alphaPlace: null, alpha: -1, behind: readsScreen(key), since: performance.now(),
     };
     this.known.set(settings, program);
     this.pending.push(program);
+    if (program.behind) this.behind ??= this.newTexture(WIDTH * this.scale, HEIGHT * this.scale);
   }
 
   /** The settings of all programs, for the next time (remember.ts).
@@ -437,6 +446,8 @@ export class Renderer {
     for (const map of p.maps) gl.uniform1i(gl.getUniformLocation(p.program, `map${map}`), map);
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
     gl.uniform1i(gl.getUniformLocation(p.program, "colours"), 9);
+    gl.uniform1i(gl.getUniformLocation(p.program, "extras"), 10);
+    gl.uniform1i(gl.getUniformLocation(p.program, "behind"), 11);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
     p.alphaPlace = gl.getUniformLocation(p.program, "constantAlpha");
     gl.uniform1f(p.alphaPlace, p.alpha);
@@ -591,6 +602,7 @@ export class Renderer {
     this.fill(2, 0, p.blocks, p.blockBytes);
     this.fillTable(8, turn.matrices, p.matrices, p.matrixCount, MATRIX_FLOATS, true);
     this.fillTable(9, turn.colours, p.colours, p.colourCount, COLOUR_WORDS, false);
+    if (p.extraCount) this.fillTable(10, turn.extras, p.extras, p.extraCount, EXTRA_WORDS, false);
 
     // And now the list.
     // 次に、リストを処理する。
@@ -673,7 +685,7 @@ export class Renderer {
    *  DRAW を 1 つ処理する。レコードの各ワードの説明は records.ts にある。704 は、
    *  ブロック"Lights"の大きさ。 */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
-    const { gl, last } = this;
+    const { gl, last, scale } = this;
     if (!r[at + R.count]) return;
     const program = this.programs.get(r[at + R.program])!;
     if (!program.ready) {
@@ -702,10 +714,19 @@ export class Renderer {
       }
       if (last.samplers[map] !== sampler) gl.bindSampler(map, this.sampler((last.samplers[map] = sampler)));
     }
+    // What is there now, for logic operations. Triangles of this draw don't see each
+    // other: where they overlap, only the last one counts.
+    // 論理演算のための、今の画面の色。この DRAW の三角形どうしは互いに見えないので、
+    // 重なったところでは最後のものだけが効く。
+    if (program.behind) {
+      gl.activeTexture(gl.TEXTURE0 + 11);
+      gl.bindTexture(gl.TEXTURE_2D, this.behind);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, WIDTH * scale, HEIGHT * scale);
+    }
     const draw = (depth: number, blend: number, alpha: number): void => {
       if (alpha !== program.alpha) gl.uniform1f(program.alphaPlace, (program.alpha = alpha));
       if (!this.setState(r, at, depth, blend, alpha >= 0)) return;
-      gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+      gl.drawElements(r[at + R.points] === 1 ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
       this.stats.draws++;
     };
     const [depth, blend] = [r[at + R.depth], r[at + R.blend]];

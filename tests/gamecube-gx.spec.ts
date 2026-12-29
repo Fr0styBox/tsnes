@@ -37,7 +37,9 @@ import { C, COLOUR_WORDS, COPY, DRAW, type Picture, R, RECORD, SHOW } from "../s
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
 import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
-import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
+import {
+  ARRAYS, decodeExtrasSlowly, decodeSlowly, Decoders, DEFAULTS, EXTRA_WORDS, SLOTS, VERTEX_WORDS, VERTICES,
+} from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
 
 /** The same random whole numbers every time. / 毎回同じ並びになる整数の乱数。 */
@@ -68,25 +70,35 @@ describe("vertices", () => {
       const type = (): number => next(5); // 5 to 7 don't exist / 5〜7 は存在しない
       const format = {
         parts: next(2) | (next(4) === 0 ? next(256) << 1 : 0) | ((1 + next(3)) << 9) | (next(4) << 11) | (next(4) << 13) | (next(4) << 15),
-        textures: next(16),
+        textures: next(0x10000),
         a: (next(2) | (type() << 1) | (next(32) << 4) | (next(2) << 9) | (type() << 10) | (next(6) << 14) | (next(6) << 18) |
           (next(2) << 21) | (type() << 22) | (next(32) << 25) | (next(2) << 31)) >>> 0,
-        b: next(2) | (type() << 1) | (next(32) << 4),
+        // Four more of 9 bits each, the last one's upper part in the next register.
+        // さらに 9 ビットずつ 4 つ。最後の 1 つの上位部分は、次のレジスタに入る。
+        b: (next(2) | (type() << 1) | (next(32) << 4) | (next(2) << 9) | (type() << 10) | (next(32) << 13) |
+          (next(2) << 18) | (type() << 19) | (next(32) << 22) | (next(2) << 27) | (type() << 28) | (1 << 31)) >>> 0,
+        c: (next(32) | (next(2) << 5) | (type() << 6) | (next(32) << 9) | (next(2) << 14) | (type() << 15) | (next(32) << 18) |
+          (next(2) << 23) | (type() << 24) | (next(32) << 27)) >>> 0,
       };
       const parser = new Parser(mem, { pixel: () => {} });
       parser.cp[0x50] = format.parts;
       parser.cp[0x60] = format.textures;
       parser.cp[0x70] = format.a;
       parser.cp[0x80] = format.b;
+      parser.cp[0x90] = format.c;
       const size = parser.vertexSize(0);
-      for (let i = 0; i < 6; i++) {
-        // Whole numbers of 16 bits and floats have to be where they belong.
-        // 16 ビットの整数と浮動小数点数は、それぞれの境界に揃っていなければなら
-        // ない。
-        mem.u32[(ARRAYS >> 2) + 2 * i] = next(0x1000) * 4;
-        mem.u32[(ARRAYS >> 2) + 2 * i + 1] = next(16) * 4;
+      // Half of the time, arrays are at multiples of 4, as in most games. If not,
+      // the code has to be careful (see strictness() in vertices.ts).
+      // 半分の回では、多くのゲームと同じように、配列を 4 の倍数の位置に置く。そう
+      // でなければ careful なコードが必要になる（vertices.ts の strictness()を
+      // 参照）。
+      const careful = next(2) === 1;
+      for (let i = 0; i < 12; i++) {
+        mem.u32[(ARRAYS >> 2) + 2 * i] = careful ? next(0x4000) : next(0x1000) * 4;
+        mem.u32[(ARRAYS >> 2) + 2 * i + 1] = careful ? next(64) : next(16) * 4;
       }
       for (let i = 0; i < 64; i++) mem.i32[(SLOTS >> 2) + i] = next(3) ? next(500) : -1;
+      for (let i = 0; i < 8; i++) mem.i32[(DEFAULTS >> 2) + i] = next(500);
       const from = RAM + 0x80000 + next(4);
       const count = 1 + next(5);
       const words = count * VERTEX_WORDS;
@@ -94,7 +106,7 @@ describe("vertices", () => {
       mem.u32.fill(0xdeadbeef, a >> 2, (a >> 2) + words + 1);
       mem.u32.fill(0xdeadbeef, b >> 2, (b >> 2) + words + 1);
       decodeSlowly(mem, format, from, a, count, size, 7, find);
-      decoders.get(format, size)(from, b, count, 7);
+      decoders.get(format, size).first(careful)(from, b, count, 7);
       const result = (at: number): number[] => Array.from(mem.u32.subarray(at >> 2, (at >> 2) + words + 1), (v, i) => {
         // Not every NaN is the same, and none of them matters.
         // NaN はビット列がいつも同じとは限らないが、どれであっても問題はない。
@@ -102,6 +114,16 @@ describe("vertices", () => {
         return float && (v & 0x7f800000) === 0x7f800000 && v & 0x7fffff ? NaN : v;
       });
       expect(result(b), JSON.stringify(format)).toEqual(result(a));
+      // The second table: all of it is floats, except words 12 to 15.
+      // 2 つ目の表。ワード 12〜15 のほかは、すべて float。
+      const more = count * EXTRA_WORDS;
+      mem.u32.fill(0xdeadbeef, a >> 2, (a >> 2) + more + 1);
+      mem.u32.fill(0xdeadbeef, b >> 2, (b >> 2) + more + 1);
+      decodeExtrasSlowly(mem, format, from, a, count, size, find);
+      decoders.get(format, size).extras(careful)(from, b, count, 0);
+      const extras = (at: number): number[] => Array.from(mem.u32.subarray(at >> 2, (at >> 2) + more + 1), (v, i) =>
+        (i % EXTRA_WORDS) >> 2 !== 3 && (v & 0x7f800000) === 0x7f800000 && v & 0x7fffff ? NaN : v);
+      expect(extras(b), JSON.stringify(format)).toEqual(extras(a));
       kinds.add(`${format.parts >> 9 & 3}${format.a >> 1 & 7}`);
     }
     expect(kinds.size).toBe(15); // every way to give a position, in every format
@@ -318,9 +340,9 @@ describe("pictures", () => {
     expect(p.programs.map(({ key }) => key.indirect)).toEqual([[1, 2, 0, 0, 1 << 9], undefined]);
     expect([first, second, third].map((r) => r[R.program])).toEqual([0, 0, 1]);
     const at = first[R.pixels] >> 2;
-    expect([...new Int32Array(p.blocks).subarray(at + 48, at + 55)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
+    expect([...new Int32Array(p.blocks).subarray(at + 60, at + 67)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
     expect([...new Float32Array(p.blocks).subarray(at + 32, at + 34)]).toEqual([64, 32]); // the coordinate counts in these / 座標の単位になるサイズ
-    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 48]).toBe(256);
+    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 60]).toBe(256);
     const text = pixelShader(p.programs[0].key);
     expect(text).toMatch(/uniform sampler2D map2/);
     expect(text).toMatch(/indirect0 = ivec3\(texture\(map2/);

@@ -63,7 +63,7 @@ The GameCube's tests need no downloads.
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
 the NES, SNES and N64 have all of them. The GameCube is new, and so far has
-only its in-game saves and the controllers.
+only its in-game saves, the controllers and the performance monitor.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -76,6 +76,9 @@ only its in-game saves and the controllers.
 - **Controllers**: keyboard and gamepads, all remappable. Two players, four on
   the N64 and GameCube, with rumble.
 - **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
+- **Performance monitor**: frames per second, time per frame with a graph, and
+  what each part of the console takes, in the corner of the picture. Off by
+  default. Choose *small* or *full* in Settings or the phone menu.
 - **Plugins**: small TypeScript programs that read the game's memory, press
   buttons, draw over the game, and have a panel next to the screen. Four
   examples are included, among them an auto-tracker for the A Link to the Past

@@ -82,6 +82,7 @@ import {
   type N64Memory,
 } from "../memory";
 import type { Rsp } from "../rsp";
+import { Times } from "../times";
 import { buildModule, Func, I32, type ImportedFunc, type Label, Mem, Op, Simd as S, V128 } from "./wasm";
 
 const EXIT_PC = RSP_FLAGS + 32;
@@ -249,6 +250,9 @@ export class RspJit {
   hot = 10000;
   /** For tests and tuning. / テストと調整のため。 */
   readonly stats = { compiled: 0, interpreted: 0, executed: 0 };
+  /** Shared by all of the console, once it has one: see bus.ts.
+   *  本体に組み込まれると、全体で 1 つのものを共有する。bus.ts を参照。 */
+  times = new Times();
 
   constructor(private readonly rsp: Rsp, private readonly mem: N64Memory) {
     const b = mem.memory.buffer;
@@ -347,11 +351,13 @@ export class RspJit {
    * の関数があれば、ガベージコレクションで回収される。
    */
   private compile(p: Program): void {
+    const start = this.times.now();
     const instance = new WebAssembly.Instance(new WebAssembly.Module(compileRsp(p, this.mem)), this.imports);
     p.run = instance.exports.run as Run;
     p.heat = 0;
     p.stale = false;
     this.stats.compiled++;
+    this.times.moduleDone(start);
   }
 }
 

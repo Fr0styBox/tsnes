@@ -35,7 +35,7 @@
  * emu-host.ts。依頼がどう処理されるかは、gamecube-server.ts を参照。
  */
 
-import type { Feature, GfxView, MachineHandle } from "../../cores/machine";
+import type { Feature, GfxView, MachineHandle, Meters } from "../../cores/machine";
 import { GcButton, UNPLUGGED } from "../../cores/gamecube/pad";
 import { type Cheat, CheatEngine } from "../../cores/shared/cheats";
 import type { AudioRing } from "../audio-ring";
@@ -82,6 +82,12 @@ export class RemoteGameCube implements MachineHandle {
   /** How drawing goes, as text: updated every second.
    *  描画の様子を表す文字列。毎秒更新される。 */
   drawingReport = "";
+  /** The latest totals from both workers: the game's come with a field, those
+   *  about drawing every second.
+   *  2 つのワーカーから届いた最新の累計。ゲーム側のものはフィールドと一緒に、
+   *  描画側のものは毎秒届く。 */
+  private totals: Meters = {};
+  private drawingTotals: Meters = {};
   /** The console as it was when the game started. start() sets it before
    *  anybody else gets this object.
    *  ゲームが始まったときの本体の情報。start()が、このオブジェクトをほかに渡す
@@ -114,7 +120,10 @@ export class RemoteGameCube implements MachineHandle {
     game.onerror = (e) => this.fail(e.message || "the GameCube's worker failed");
     render.onmessage = (e: MessageEvent<RenderMessage>) => {
       if (e.data.type === "failed") this.fail(`drawing: ${e.data.text}`);
-      else if (e.data.type === "drawing") this.drawingReport = e.data.text;
+      else if (e.data.type === "drawing") {
+        this.drawingReport = e.data.text;
+        if (e.data.meters) this.drawingTotals = e.data.meters;
+      }
     };
     render.onerror = (e) => this.fail(e.message || "the worker that draws failed");
   }
@@ -212,10 +221,10 @@ export class RemoteGameCube implements MachineHandle {
    *  null。（performance.now()はスレッドごとに、そのスレッドが始まったときから
    *  数える。ほかのスレッドにも通じるように、1970 年からのミリ秒に直して
    *  送る。） */
-  order(what: { sound: boolean; began: number | null }): void {
+  order(what: { sound: boolean; began: number | null; meters: boolean }): void {
     this.ordered.push(performance.now());
     const began = what.began === null ? 0 : performance.timeOrigin + what.began;
-    this.post({ type: "run", pads: [...this.pads], sound: what.sound, began });
+    this.post({ type: "run", pads: [...this.pads], sound: what.sound, began, meters: what.meters });
   }
 
   private post(request: Request, transfer: Transferable[] = []): void {
@@ -234,6 +243,7 @@ export class RemoteGameCube implements MachineHandle {
         this.count = reply.count;
         this.fps = reply.fps;
         this.rumble = reply.rumble;
+        if (reply.meters) this.totals = reply.meters;
         this.onFrame({ ...reply, busy });
         return;
       }
@@ -328,6 +338,10 @@ export class RemoteGameCube implements MachineHandle {
   }
   parseCheatInput(): Cheat {
     throw new Error("there are no cheats for the GameCube yet");
+  }
+
+  meters(): Meters {
+    return { ...this.totals, ...this.drawingTotals };
   }
 
   statusText(): string {

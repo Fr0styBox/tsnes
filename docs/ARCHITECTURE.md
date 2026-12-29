@@ -150,6 +150,13 @@ the scanline counter on A12).
 - [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
   Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
   default, and chosen in Settings or the phone menu.
+- [monitor.ts](../src/web/monitor.ts) and
+  [monitor-view.tsx](../src/web/monitor-view.tsx): the performance monitor over
+  the game. Each core keeps totals (`meters()` in
+  [machine.ts](../src/cores/machine.ts)), such as the frames in which the game
+  read the controller, and once a second the monitor looks at how much they have
+  grown. Cores have no clock, so for times they are given one, and only while
+  somebody is looking.
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
   feed the same controller word per frame as keyboard and gamepads.
 - [movie.ts](../src/cores/shared/movie.ts): a TAS recording is one number per

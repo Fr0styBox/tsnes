@@ -1,8 +1,14 @@
 /**
- * gamecube.html: the second and third stage of the GameCube feasibility
- * study. Is this device fast enough for a real game's processor work, and for
- * drawing it? Two workers do that, and the page only shows what they report;
- * like gekko.html, it isn't linked from the app.
+ * gamecube.html: is this device fast enough for a real game's processor work,
+ * and for drawing it? Two workers do that, and the page only shows what they
+ * report. Like gekko.html, it isn't linked from the app.
+ *
+ *   game-worker.ts     runs the game and measures it
+ *   render-worker.ts   draws, the same as in the app
+ *
+ * The page connects them with a channel, gives the first one the disc and the
+ * memory for sound, and the second one a canvas. It can be used to compare
+ * devices, browsers, and versions of the emulator.
  *
  * For development: #skip=1000 goes to that field as fast as possible, and
  * #slow=90 makes reading the disc's file take 90 ms longer.
@@ -34,10 +40,13 @@ const drawingNow = find("drawing");
 
 /** Where the development server offers a disc image (vite.config.ts). */
 const DISC = "/gamecube-disc";
-/** The limit agreed on before measuring, for a game with 60 pictures per
- *  second; twice that for 30. */
+/** Milliseconds that a field may take, for a game with 60 pictures per second;
+ *  twice that for 30. There are 16.7, but a device needs some reserve: it gets
+ *  hot, and other scenes are more work. A little more than this can still be
+ *  playable, as the sound that is waiting makes up for single slow fields. */
 const LIMIT = 12;
 
+/** What the result means. `slow`: 19 of 20 fields took less, in ms. */
 function verdict(slow: number, minutes: number): string {
   if (Number.isNaN(slow)) return "No result.";
   const meaning = slow <= LIMIT ? "fast enough" : slow <= 2 * LIMIT ? "fast enough for games with 30 pictures per second" : "too slow";
@@ -62,6 +71,7 @@ async function startSound(): Promise<StartGame["sound"]> {
   return audio.ring && { ring: audio.ring.buffer, rate: audio.sampleRate };
 }
 
+/** Is there a disc on the computer that this page came from? */
 let hasServed = false;
 /** Start the worker that draws. Returns the other end of its channel. */
 function startDrawing(): { worker: Worker; pictures: MessagePort } {
@@ -83,6 +93,7 @@ function startDrawing(): { worker: Worker; pictures: MessagePort } {
   return { worker, pictures: port2 };
 }
 
+/** One test, from a tap on a button to the end of the report. */
 async function start(source: DiscSource): Promise<void> {
   choose.hidden = served.hidden = kept.hidden = copy.hidden = options.hidden = true;
   stop.hidden = report.hidden = false;
@@ -93,6 +104,7 @@ async function start(source: DiscSource): Promise<void> {
   void awake.start().then((method) => {
     if (!method) report.textContent += "This browser can't keep the screen on. Please touch it now and then.\n";
   });
+  // Browsers slow down pages that nobody sees, which spoils the result.
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
@@ -127,6 +139,8 @@ async function start(source: DiscSource): Promise<void> {
 
 file.onchange = () => file.files?.[0] && void start(file.files[0]);
 served.onclick = () => void start(new URL(DISC, location.href).href);
+// Ask for the first 4 bytes, to see whether there is one. (206: "partial
+// content".)
 void fetch(DISC, { headers: { Range: "bytes=0-3" } }).then((r) => {
   served.hidden = !(hasServed = r.status === 206);
 }, () => {});

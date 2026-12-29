@@ -2,6 +2,10 @@
  * GameCube discs on the page: what to do with one that was just picked, those
  * that are kept on this device, and the wait before a game starts. The same
  * for desktop and phone. gamecube/discs.ts does the actual work.
+ *
+ * A ROM just starts when it's picked. A disc is too big for that: the player
+ * decides whether to keep a copy, copying can take more than half a minute, and
+ * even without it, a game needs some seconds to get ready.
  */
 
 import { useEffect, useState } from "preact/hooks";
@@ -22,11 +26,15 @@ export interface Picked {
  */
 export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone: (error?: string) => void }) {
   const { host, picked } = props;
+  /** The box is ticked. */
   const [keep, setKeep] = useState(false);
+  /** There is a copy already. */
   const [kept, setKept] = useState(false);
+  /** Bytes that can still be stored; null if the browser doesn't say. */
   const [free, setFree] = useState<number | null>(null);
   /** How much of the disc is copied, 0 to 1; null: nothing is being copied. */
   const [copied, setCopied] = useState<number | null>(null);
+  /** Who does that, to be able to stop it. */
   const [worker, setWorker] = useState<Worker | null>(null);
 
   useEffect(() => {
@@ -133,6 +141,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
   );
 }
 
+/** Covers the screen, for anything that needs an answer before the game goes on. */
 export function Sheet({ children }: { children: preact.ComponentChildren }) {
   return <div class="phone-sheet phone-start bg-bg! z-10">{children}</div>;
 }

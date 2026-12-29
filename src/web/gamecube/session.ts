@@ -3,6 +3,17 @@
  * file, somebody who draws, and what is known from the last time the game ran
  * (remember.ts). For the workers that run a game: the app's
  * (gamecube-server.ts) and the test page's (game-worker.ts).
+ *
+ * == Waiting without the game noticing ==
+ *
+ * The core knows nothing about waiting: it's called to run a field, and has
+ * done so when it returns. But the file or who draws may not be ready yet, and
+ * a worker only hears of them when no function is running. So all waiting
+ * happens between two fields, in ready(). Emulated time stands still
+ * meanwhile, and the game does the same thing on a fast device and a slow one.
+ *
+ * Read on in disc-file.ts (the disc), render-worker.ts (what happens to the
+ * pictures) and jit/cpu.ts in the core (what "compiling ahead" does).
  */
 
 import { boot } from "../../cores/gamecube/boot";
@@ -15,8 +26,12 @@ import { DiscFile, type DiscSource } from "./disc-file";
 import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
 
+/** Processor cycles in a field. A "field" is what a TV shows in a 60th of a
+ *  second; 59.94 is the exact number per second. */
 const FIELD_CYCLES = CLOCK / 59.94;
-/** Pictures that may be on their way or being drawn at the same time... */
+/** Pictures that may be on their way or being drawn at the same time. With
+ *  one, the two threads would take turns instead of working side by side; with
+ *  more, one would see later what one does... */
 const AHEAD = 2;
 /** ... and for a moment, if drawing is held up: 0.75 seconds. One takes 2.6 MB
  *  in Melee's fights, so this is much for a phone, but it's soon free again. */
@@ -30,20 +45,24 @@ const STRICT = 10_000;
 /** Milliseconds between two looks at whether there is something to remember. */
 const REMEMBER = 10_000;
 
+/** Give the browser a turn. While a function runs, however long it takes, a
+ *  worker does nothing else, such as receiving messages. */
 const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve));
 
 export class Session {
   /** For the name of lists. Other versions of a game have other code. */
   readonly name: string;
+  /** What was written down last: how many places in the code, and when. */
   private lists = { places: 0, at: 0 };
 
   private constructor(readonly gc: GameCube, readonly jit: CpuJit, readonly file: DiscFile, readonly drawing: Drawing | null) {
     this.name = `${gc.disc.id}-${gc.disc.version}`;
   }
 
-  /** Switch a console on. `pictures` leads to who draws (render-worker.ts).
-   *  `prepare` is for what has to be done while it's still off, such as
-   *  putting in a memory card. */
+  /** Switch a console on. `pictures` leads to who draws (render-worker.ts);
+   *  null: nobody does. `slow` is for tests, see DiscFile.open(). `prepare` is
+   *  for what has to be done while it's still off, such as putting in a memory
+   *  card. */
   static async start(
     source: DiscSource, pictures: MessagePort | null, slow = 0, prepare: (gc: GameCube) => Promise<void> = async () => {},
   ): Promise<Session> {
@@ -51,7 +70,7 @@ export class Session {
     const gc = new GameCube(new Disc(file.read, file.ahead));
     const jit = new CpuJit(gc.cpu, gc.mem);
     gc.runner = jit;
-    jit.clock = () => performance.now();
+    jit.clock = () => performance.now(); // only for statistics: the core has no clock
     await prepare(gc);
     boot(gc);
     return new Session(gc, jit, file, pictures && new Drawing(gc, pictures));
@@ -62,6 +81,9 @@ export class Session {
    * for numbers which the game sets up when it starts, so the game runs up to
    * there: `run` has to run a field. Returns how many KB it was, and the time
    * in seconds, or null if nothing is known yet.
+   *
+   * Without this, all of it would be compiled while the game is running, each
+   * piece at the moment when it's needed most.
    */
   async compileAhead(run: () => void, progress: (text: string) => void): Promise<{ kb: number; seconds: number } | null> {
     const { jit } = this;
@@ -69,13 +91,14 @@ export class Session {
     if (!learned) return null;
     const start = performance.now();
     // Two seconds are enough for a game to set itself up. If a format changes
-    // later (one does in Melee, at field 327), code that relies on it is compiled
-    // again. That's a pause, and still has to be avoided (docs/GAMECUBE.md).
+    // later (one does in Melee, at field 327), jit/cpu.ts has a version of the
+    // code for that one as well.
     for (let i = 0; !jit.hasFormats(learned) && i < 120; i++) run();
     for (const done of jit.compileAhead(learned)) {
       progress(`getting ready: the game's code, ${Math.floor(100 * done)}%`);
       await pause();
     }
+    // An instruction has 4 bytes, so 256 of them are a KB.
     return { kb: jit.stats.instructions / 256, seconds: (performance.now() - start) / 1000 };
   }
 
@@ -112,6 +135,8 @@ export class Session {
  * a pile says nothing: catching up can take longer than the shader did.
  */
 export class Backlog {
+  /** Pictures that were sent and aren't drawn yet. Drawing counts it up and
+   *  down. */
   waiting = 0;
   /** When the pile last shrank, or began. */
   private since = NaN;
@@ -123,7 +148,9 @@ export class Backlog {
   private fills = 0;
   private strictUntil = -Infinity;
 
-  /** May the game make another picture? */
+  /** May the game make another picture? Asked before each field, and again
+   *  after each picture that was drawn while it waits. `now` is in
+   *  milliseconds, on any clock. */
   hasRoom(now: number): boolean {
     if (this.waiting <= AHEAD) {
       this.since = NaN;
@@ -151,7 +178,14 @@ export class Backlog {
   }
 }
 
-/** The game's end of the channel to who draws. */
+/**
+ * The game's end of the channel to who draws (render-worker.ts):
+ *
+ *   ->  Hello              which game it is, first of all
+ *   <-  "ready"            its shaders are compiled
+ *   ->  Sent               a picture
+ *   <-  Buffers, "drawn"   it's drawn; with its arrays, if they weren't copies
+ */
 export class Drawing {
   readonly maker: PictureMaker;
   /** For the next picture: which field it's from, and when that should have
@@ -161,18 +195,22 @@ export class Drawing {
   /** Shaders from the last time are compiled. */
   readonly prepared: Promise<void>;
   private readonly backlog = new Backlog();
+  /** Lets keepsUp() go on, if it's waiting. */
   private wake = (): void => {};
 
   constructor(gc: GameCube, port: MessagePort) {
     this.maker = new PictureMaker(gc.mem, gc.parser);
     this.maker.onPicture = (picture) => {
-      // Not copied, but handed over: afterwards, we don't have the arrays any
-      // more. They come back when the picture is drawn. They have room for big
-      // pictures, though, so when many are waiting, better copy what's in them.
+      // Not copied, but handed over ("transferred"): afterwards, we don't have
+      // the arrays any more. They come back when the picture is drawn, and are
+      // used again, as making new ones for each picture would keep the browser
+      // busy with cleaning up. They have room for big pictures, though, so when
+      // many are waiting, better copy what's in them.
       const small = this.backlog.waiting++ > AHEAD;
       const { vertices, indices, matrices, colours, blocks, records } = picture;
       if (small) this.maker.spare.push({ vertices, indices, matrices, colours, blocks, records });
       const message: Sent = { picture: small ? trimmed(picture) : picture, field: this.field, began: this.began, small };
+      // The second list says what is handed over. All else is copied.
       port.postMessage(message, [...buffersOf(message.picture), ...picture.textures.map((t) => t.bytes.buffer)]);
     };
     this.prepared = new Promise((prepared) => {
@@ -188,6 +226,7 @@ export class Drawing {
     port.postMessage(hello);
   }
 
+  /** Wait until there is room for another picture. */
   async keepsUp(): Promise<void> {
     while (!this.backlog.hasRoom(performance.now())) await new Promise<void>((resolve) => (this.wake = resolve));
   }

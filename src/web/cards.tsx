@@ -14,8 +14,14 @@ import { download } from "./download";
 import type { EmuHost } from "./emu-host";
 import { count, fileName, withImport } from "./gamecube/card-import";
 
+/**
+ * Covers the screen: what's on the card, or, once a file was picked for import,
+ * what that would do. Nothing on the card changes before the player says yes.
+ * `onDone`: the player has seen enough, or the new card is in.
+ */
 export function CardSheet({ host, onDone }: { host: EmuHost; onDone: (error?: string) => void }) {
   const [error, setError] = useState("");
+  /** What an import would make of the card, waiting for the player's answer. */
   const [ready, setReady] = useState<{ card: Uint8Array; text: string } | null>(null);
   const { memoryCard } = host;
   if (!memoryCard || host.starting) return null;
@@ -90,7 +96,7 @@ export function CardSheet({ host, onDone }: { host: EmuHost; onDone: (error?: st
             onChange={(e) => {
               const file = e.currentTarget.files?.[0];
               if (file) void pick(file);
-              e.currentTarget.value = "";
+              e.currentTarget.value = ""; // or picking the same file again would do nothing
             }}
           />
         </label>

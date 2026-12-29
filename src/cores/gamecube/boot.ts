@@ -13,6 +13,10 @@
  * TypeScript in the place of the boot ROM. The apploader also puts the file
  * table where the game will look for it. What else a game expects to find in
  * the first 256 bytes of memory is written below.
+ *
+ * All of this takes no time on the machine's clock, and needs no hardware but
+ * the disc's contents. From then on, the game reads its files through the disc
+ * drive (hw/di.ts).
  */
 
 import { IDLE_JUMPS } from "./cpu/idle";
@@ -20,6 +24,7 @@ import type { GameCube } from "./gamecube";
 import { CLOCK } from "./hw/machine";
 import { CTR, GPR, LR, MSR, RAM_MASK } from "./memory";
 
+/** Where it is on the disc: a header of 32 bytes, then the program. */
 const APPLOADER = 0x2440;
 /** Special registers for writing the time base. */
 const TIME_LOW = 284;
@@ -32,7 +37,13 @@ const RETURN = 0x81300000;
 const RESULTS = 0x81300020;
 const STACK = 0x81340000;
 
-/** Call a function of the emulated machine. Returns what it returns. */
+/**
+ * Call a function of the emulated machine. Returns what it returns.
+ *
+ * All programs for PowerPC agree on how that's done: arguments go in r3, r4,
+ * and so on, and the result comes back in r3; r1 points to the stack; and the
+ * link register says where to go on afterwards.
+ */
 function call(gc: GameCube, address: number, ...args: number[]): number {
   const { i32 } = gc.mem;
   args.forEach((v, i) => (i32[(GPR >> 2) + 3 + i] = v));
@@ -40,6 +51,7 @@ function call(gc: GameCube, address: number, ...args: number[]): number {
   i32[LR >> 2] = RETURN | 0;
   i32[CTR >> 2] = address | 0;
   gc.cpu.pc = address;
+  // Not on the machine's clock: its time stands still until the game starts.
   for (let i = 0; gc.cpu.pc !== RETURN; i++) {
     if (i > 10_000_000) throw new Error("the apploader doesn't finish");
     gc.cpu.runBlock(1000);
@@ -47,6 +59,8 @@ function call(gc: GameCube, address: number, ...args: number[]): number {
   return i32[(GPR >> 2) + 3];
 }
 
+/** Load the game from the disc, and set the processor to its first
+ *  instruction. The machine has to be new. */
 export function boot(gc: GameCube): void {
   const { mem, disc } = gc;
   const word = (at: number, v: number): void => mem.writePhysical(at, v);
@@ -54,12 +68,12 @@ export function boot(gc: GameCube): void {
 
   mem.store(0, disc.read(0, 0x20)); // which game this is
   word(0x20, 0x0d15ea5e); // "disease": started the normal way
-  word(0x24, 1);
+  word(0x24, 1); // the version of this table
   word(0x28, 24 * 1024 * 1024); // memory
   word(0x2c, 3); // which revision of the machine
   word(0xcc, 0); // NTSC
   word(0xd0, 16 * 1024 * 1024); // ARAM
-  word(0xf0, 24 * 1024 * 1024);
+  word(0xf0, 24 * 1024 * 1024); // memory again: machines for developers have more
   word(0xf8, 162_000_000); // the clocks of the bus and the processor
   word(0xfc, 486_000_000);
   // The processor's time base says what time it is, in ticks since 2000. It's
@@ -71,6 +85,8 @@ export function boot(gc: GameCube): void {
   gc.writeSpr(TIME_HIGH, Number(BigInt.asIntN(32, ticks >> 32n)));
   mem.i32[MSR >> 2] = 0x3032; // floats allowed, addresses translated
 
+  // The apploader. Its header says where its first function is, and the length
+  // of its two parts, which are loaded in one piece.
   const head = new DataView(disc.read(APPLOADER, 0x20).slice().buffer);
   const [entry, size, trailer] = [0x10, 0x14, 0x18].map((at) => head.getUint32(at));
   mem.store(LOAD_ADDRESS, disc.read(APPLOADER + 0x20, size + trailer));
@@ -79,6 +95,7 @@ export function boot(gc: GameCube): void {
   for (let vector = 0x100; vector < 0x1800; vector += 0x100) word(vector, 0x4c000064); // rfi
   word(RETURN & RAM_MASK, 0x48000000); // b .
   word((RETURN & RAM_MASK) + 8, 0x4e800020); // blr: the function that prints
+  // The first function writes the addresses of the three others.
   call(gc, entry, RESULTS, RESULTS + 4, RESULTS + 8);
   const [init, main, close] = [0, 4, 8].map((i) => read(RESULTS + i));
   call(gc, init, RETURN + 8);
@@ -87,6 +104,8 @@ export function boot(gc: GameCube): void {
     mem.store(address, disc.read(offset, length));
   }
   gc.cpu.pc = call(gc, close) >>> 0;
+  // Loops that only wait, for games where they can't be recognized (cpu/idle.ts).
   gc.cpu.idleJumps = new Set(IDLE_JUMPS[`${disc.id}-${disc.version}`]);
+  // There is a new program everywhere: the compiler has to forget what it knows.
   gc.cpu.onCodeChange(0x80000000, 24 * 1024 * 1024);
 }

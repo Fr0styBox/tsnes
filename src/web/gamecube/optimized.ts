@@ -8,18 +8,25 @@
  * WebAssembly included, and no result means anything. No API tells, but a
  * loop does: well compiled, one round takes as long as one multiplication and
  * one addition, 4 cycles or so.
+ *
+ * Returns nanoseconds per round, of the fastest try: whatever else the device
+ * is doing can only make a try slower.
  */
 export function roundTime(): number {
   let best = Infinity;
   for (let i = 0; i < 12; i++) { // the first few aren't optimized yet
     const start = performance.now();
     const x = loop(500_000);
-    const ns = (performance.now() - start) * 2;
+    const ns = (performance.now() - start) * 2; // ms for half a million rounds
+    // The result has to be used for something, or a clever compiler would
+    // leave out the loop. It's never 0.5.
     if (x !== 0.5 && ns < best) best = ns;
   }
   return best;
 }
 
+/** Each round needs the result of the one before, so the processor can't do
+ *  several at once. */
 function loop(n: number): number {
   let x = 1;
   for (let i = 0; i < n; i++) x = (Math.imul(x, 1664525) + 1013904223) | 0;

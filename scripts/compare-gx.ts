@@ -17,6 +17,11 @@
  * twice, with its software renderer and with the graphics chip, and how much
  * those two differ from each other is what we are measured by.
  *
+ * Three programs take part. This one runs the game up to a field, without
+ * drawing, and writes the recording. A browser draws it with our renderer
+ * (compare-gx-page.ts). Dolphin plays it, too: the format is its own, meant for
+ * finding mistakes in its graphics.
+ *
  * Dolphin gets settings of its own in that folder. It opens a window for a
  * moment; the browser doesn't.
  */
@@ -35,6 +40,7 @@ import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter } from "../src/cores/gamecube/gx/log";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
 
+/** `list`: fields, or names of recordings. */
 const [image, dolphin, browser, folder, list, compared = "2"] = process.argv.slice(2);
 const work = resolve(folder);
 const names = list.split(",");
@@ -53,8 +59,17 @@ interface Pixels {
   rgb: Uint8Array;
 }
 
-/** PNG: parts with a name, the pixels compressed, and each row as its
- *  difference to what is left of it, above it, or both. */
+/**
+ * A PNG file: 8 bytes to recognize it, and then parts, each with its length, a
+ * name, content and a checksum. IHDR has the size and kind of the picture, IDAT
+ * the pixels, compressed.
+ *
+ * Before that, each row was replaced by its difference to a guess, as small
+ * numbers compress better. The first byte of a row says what the guess is: 0
+ * nothing, 1 the pixel to the left, 2 the one above, 3 the average of both, 4
+ * whichever of left, above and above left is closest to left + above - above
+ * left ("Paeth").
+ */
 function readPng(file: Buffer): Pixels {
   let [width, height, channels] = [0, 0, 3];
   const data: Buffer[] = [];
@@ -88,6 +103,7 @@ function readPng(file: Buffer): Pixels {
   for (let i = 0; i < width * height; i++) for (let k = 0; k < 3; k++) rgb[3 * i + k] = all[channels * i + k];
   return { width, height, rgb };
 }
+/** The simplest kind: 8 bits for each of red, green, blue, and no guessing. */
 function writePng({ width, height, rgb }: Pixels): Buffer {
   const raw = Buffer.alloc(height * (width * 3 + 1));
   for (let y = 0; y < height; y++) raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), y * (width * 3 + 1) + 1);
@@ -124,6 +140,7 @@ function compare(a: Pixels, b: Pixels): string {
   }
   return `${(sum / n).toFixed(1)} (${((100 * some) / n).toFixed(1)}%, ${((100 * much) / n).toFixed(1)}%)`;
 }
+/** Three pictures next to each other: both, and four times their difference. */
 function sideBySide(a: Pixels, b: Pixels): Pixels {
   const { width, height } = a;
   const rgb = new Uint8Array(3 * width * height * 3);
@@ -140,6 +157,7 @@ function sideBySide(a: Pixels, b: Pixels): Pixels {
 
 // ---- the three who draw ----------------------------------------------------------------
 
+/** Run the game, and write a recording at each field that has none yet. */
 function record(): void {
   const fields = names.filter((name) => !existsSync(recording(name))).map(Number).sort((a, b) => a - b);
   if (!fields.length) return;
@@ -163,11 +181,21 @@ function record(): void {
       bench.run();
     }
     log.stop();
+    // The ring buffer's first and last address, from CP's registers.
     const register = (at: number): number => gc.cp.read(at) | (gc.cp.read(at + 2) << 16);
     writeFileSync(recording(`${field}`), log.file(gc.disc.id, { start: register(0x20), end: register(0x24) }));
   }
 }
 
+/**
+ * Have Dolphin draw a recording with one of its renderers.
+ *
+ * It's controlled by its settings alone, which are written to a new folder
+ * (-u). They say: ask nothing, play the recording once, without sound, and save
+ * each picture as a file, in the console's own size. Copies of the screen go
+ * through RAM, as on the console; keeping them on the graphics card is one of
+ * its shortcuts for speed. -b ends Dolphin after playing, and -e is what to play.
+ */
 async function playInDolphin(field: string, backend: string): Promise<Pixels> {
   const user = join(work, `${field}-${backend.split(" ")[0]}`);
   mkdirSync(join(user, "Config"), { recursive: true });
@@ -210,7 +238,14 @@ SkipDuplicateXFBs = False
 }
 
 /** Ours needs WebGL, so a browser: it opens a page that draws the files
- *  (scripts/compare-gx-page.ts), and sends the pictures back. */
+ *  (scripts/compare-gx-page.ts), and sends the pictures back. For that, this is
+ *  a small web server for as long as it takes. It answers
+ *
+ *    GET /             the page, with what to draw in its attributes
+ *    GET /script       its program
+ *    GET /log/<name>   a recording
+ *    POST /picture/<name>, /notes/<name>, /failed   what comes back
+ */
 async function drawOurs(): Promise<Map<string, Pixels>> {
   const { outputFiles } = await build({ entryPoints: ["scripts/compare-gx-page.ts"], bundle: true, write: false, format: "iife" });
   const pictures = new Map<string, Pixels>();
@@ -234,6 +269,7 @@ async function drawOurs(): Promise<Map<string, Pixels>> {
       answer.end(`<body data-fields="${names.join(",")}" data-picture="${COMPARED}"><script src="/script"></script>`);
     }
   });
+  // Port 0: any that is free. Only this computer can reach it.
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   const process = spawn(browser, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "browser")}`, address], { stdio: "ignore" });

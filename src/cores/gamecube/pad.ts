@@ -2,7 +2,7 @@
  * What a GameCube controller says, in two numbers.
  *
  * Twelve buttons, two sticks and two shoulder buttons that know how far they
- * are pressed: 8 bytes, 64 times as much as a NES controller has to say. A
+ * are pressed: 8 bytes, 8 times as much as a NES controller has to say. A
  * JavaScript number holds 53 bits, so it takes two. They have the same layout
  * as the console's own registers (hw/si.ts), with one difference: there, a
  * stick goes from 0 to 255 with 128 in the middle, and here from -128 to 127
@@ -37,11 +37,14 @@ export const UNPLUGGED = 0x8000_0000;
 
 const BUTTONS = 0x1fff_0000;
 
+/** The first number, from GcButton's bits and the stick, -128 to 127. */
 export const packPad = (buttons: number, x: number, y: number): number =>
   ((buttons & BUTTONS) | ((x & 0xff) << 8) | (y & 0xff)) >>> 0;
-/** The shoulder buttons go from 0 to 255. */
+/** The second number. The shoulder buttons go from 0 to 255. */
 export const packMore = (cx: number, cy: number, left: number, right: number): number =>
   (((cx & 0xff) << 24) | ((cy & 0xff) << 16) | ((left & 0xff) << 8) | (right & 0xff)) >>> 0;
+
+// Back again: shifting a byte to the top, and down with >>, keeps its sign.
 
 export const stickX = (pad: number): number => (pad << 16) >> 24;
 export const stickY = (pad: number): number => (pad << 24) >> 24;

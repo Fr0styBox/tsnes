@@ -13,7 +13,8 @@
  * The DSP isn't emulated. What is here is AX itself, written anew: it reads
  * the same lists and leaves the same numbers in RAM, to the last bit. That's
  * many times faster than following the DSP instruction by instruction, but
- * only works for programs that are known (see PROGRAMS). How AX works can be
+ * only works for programs that are known (KNOWN_AX in ../hw/dsp.ts, which is
+ * also what receives the lists and calls run() here). How AX works can be
  * read from the program itself, with scripts/disassemble-dsp.ts. The names
  * are mine, in places after the ones that developers used.
  *
@@ -39,6 +40,18 @@
  * Within the 5 ms, everything happens in steps of 1 ms: 32 samples. Between
  * them, the game can change any number in the block; it says beforehand
  * which ones, and when. So a sound can start at the right millisecond.
+ *
+ * A step of a voice, in this order:
+ *
+ *   ARAM -> unpack (samples.ts) -> change the pitch (filters.ts)
+ *        -> envelope -> for each bus: volume, and add
+ *
+ * == Numbers ==
+ *
+ * The DSP calculates with whole numbers of 16 bits. A volume is a fraction:
+ * 32768 means 1. So a product has to be divided by 32768 afterwards, which is
+ * the ">> 15" that is everywhere here. Buses have 32 bits, as the sum of many
+ * loud voices doesn't fit into 16. Only the end result is cut down to those.
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK } from "../memory";
@@ -87,7 +100,7 @@ const enum V {
   Volumes = 9, //       for the buses: pairs of volume and change per sample
   Delay = 27, //        left and right at different times? (see `delay`)
   DelayAt = 28, //      address of the last samples
-  DelayLeft = 30,
+  DelayLeft = 30, //    32 is no delay, 0 the longest, of 32 samples
   DelayRight = 31,
   DelayLeftGoal = 32,
   DelayRightGoal = 33,
@@ -95,19 +108,19 @@ const enum V {
   ChangesAt = 39, //    address of the list: pairs of place and new value
   Lasts = 41, //        for each bus, the last value that was added
   Envelope = 50, //     volume of the voice itself
-  EnvelopeChange = 51,
-  Loop = 55,
-  Format = 56,
+  EnvelopeChange = 51, // ... and what is added to it with each sample
+  Loop = 55, //         1: at the end, go on at LoopStart; else the voice ends
+  Format = 56, //       what a sample is; all until LoopBefore is for samples.ts
   LoopStart = 57, //    addresses in ARAM
   End = 59,
-  At = 61,
+  At = 61, //           where it is now
   Coefficients = 63,
   Gain = 79,
   Header = 80, //       the decoder's state (samples.ts)
   Last = 81,
   Before = 82,
   Speed = 83, //        old samples per new one, in 65536ths
-  Between = 85, //      how far it is to the next old sample, as well
+  Between = 85, //      how far it has come between two old ones, as well
   History = 86, //      the last four old samples
   LoopHeader = 90, //   the decoder's state at the start of the loop
   LoopLast = 91,
@@ -137,13 +150,17 @@ export class Ax {
   /** What is on the buses, one after the other. */
   private readonly buses = new Int32Array(9 * LENGTH);
   private readonly voice = new Uint16Array(V.Size);
-  /** The same numbers with a sign. */
+  /** The same numbers with a sign. (Both arrays are the same memory. Writing to
+   *  either cuts off what doesn't fit in 16 bits, as storing does on the DSP.) */
   private readonly signed = new Int16Array(this.voice.buffer);
+  /** The voice's samples at the new pitch: see HISTORY. */
   private readonly samples = new Int16Array(HISTORY + LENGTH);
   /** Old samples for a step: the last four, and at most 4 per new one. */
   private readonly old = new Int16Array(4 + 4 * STEP);
   private readonly reader: SampleReader;
-  /** Where in `samples` the last step was that a voice played. */
+  /** Where in `samples` the last step was that a voice played. AX doesn't set
+   *  this back for the next voice. So one with a delay that is silent for the
+   *  whole list saves what is where the voice before it ended. */
   private lastStep = HISTORY;
   private firstVoice = 0;
 
@@ -171,6 +188,8 @@ export class Ax {
   private setHalf(at: number, v: number): void {
     this.mem.u16[((RAM + (at & RAM_MASK)) >> 1) ^ 1] = v;
   }
+  /** An address, or any number of 32 bits. It may begin in the middle of a
+   *  word, so it's read in halves. */
   private address(at: number): number {
     return ((this.half(at) << 16) | this.half(at + 2)) >>> 0;
   }
@@ -186,6 +205,7 @@ export class Ax {
   run(list: number): number {
     const { buses, mem } = this;
     let at = list;
+    /** The next address in the list. */
     const next = (): number => {
       at += 4;
       return this.address(at - 4);
@@ -239,6 +259,8 @@ export class Ax {
           buses.fill(0, 2 * LENGTH, 3 * LENGTH);
           break;
         }
+        // Here the third bus of aux B isn't used. Of what comes back, the
+        // first is added to the left, the second subtracted from the right.
         case Do.EffectB2: {
           this.save(AUX_B, 2, next());
           const from = this.words(next());
@@ -261,6 +283,8 @@ export class Ax {
     return TIME;
   }
 
+  /** Say once that this command isn't known. The rest of the list is lost, too,
+   *  as there is no telling how long the command is. */
   private unknown(command: number): void {
     if (this.told.has(command)) return;
     this.told.add(command);
@@ -333,6 +357,7 @@ export class Ax {
 
   // ---- voices --------------------------------------------------------------------
 
+  /** All voices of the chain, one after the other. */
   private play(): void {
     const { voice, mem } = this;
     // The chain ends with 0. (And if a broken one doesn't, here.)
@@ -347,10 +372,12 @@ export class Ax {
     }
   }
 
+  /** Two numbers of the voice as one. */
   private wide(i: number): number {
     return ((this.voice[i] << 16) | this.voice[i + 1]) >>> 0;
   }
 
+  /** The voice in `voice`, for 5 ms. */
   private playVoice(): void {
     const { voice, signed, samples } = this;
     const mix = MIXES[voice[V.Mix] & 31];
@@ -360,11 +387,14 @@ export class Ax {
     if (delay) for (let i = 0; i < HISTORY; i++) samples[i] = this.half(delayAt + 2 * i);
 
     let changes = this.wide(V.ChangesAt);
-    let to = HISTORY; // in `samples`
+    // Where the next step goes in `samples`, and where each side's samples
+    // begin: a delay means to begin further left, in what came before.
+    let to = HISTORY;
     let left = delay ? signed[V.DelayLeft] : HISTORY;
     let right = delay ? signed[V.DelayRight] : HISTORY;
     let played = false;
     for (let step = 0; step < STEPS; step++) {
+      // What the game wants changed before this step.
       for (let n = voice[V.Changes + step]; n > 0; n--) {
         voice[this.half(changes) % V.Size] = this.half(changes + 2);
         changes += 4;
@@ -392,7 +422,8 @@ export class Ax {
     if (delay) for (let i = 0; i < HISTORY; i++) this.setHalf(delayAt + 2 * i, samples[this.lastStep + i]);
   }
 
-  /** The reader has come to the end of the sound. */
+  /** The reader has come to the end of the sound. True: go on at the start of
+   *  the loop, with the decoder's state that belongs there. */
   private ended(): boolean {
     const { voice, signed, reader } = this;
     if (voice[V.Loop] !== 1) {
@@ -423,11 +454,13 @@ export class Ax {
     reader.last = signed[V.Last];
     reader.before = signed[V.Before];
 
-    if (converter === 2) {
+    if (converter === 2) { // as it is: 32 old samples are 32 new ones
       reader.read(samples, to, STEP);
       for (let i = 0; i < 4; i++) voice[V.History + i] = samples[to + STEP - 4 + i];
       voice[V.Between] = 0;
     } else {
+      // How many old samples are passed on the way: 32 steps of `speed`, and
+      // what was left over from the last time. Both are in 65536ths.
       const speed = this.wide(V.Speed);
       const between = voice[V.Between];
       const count = Math.min(Math.floor((speed * STEP + between) / 65536), 4 * STEP);
@@ -445,7 +478,9 @@ export class Ax {
     voice[V.Before] = reader.before;
   }
 
-  /** New samples from four old ones each: see filters.ts. */
+  /** New samples from four old ones each: see filters.ts. `at` is where the new
+   *  one is: its upper half says at which old sample, and the 7 bits after that
+   *  which of the 128 sets of weights to take. */
   private filter(to: number, speed: number, between: number, table: number): void {
     const { old, samples, filters } = this;
     let at = between;
@@ -454,6 +489,7 @@ export class Ax {
       const from = at >>> 16;
       const w = table + ((at >>> 7) & 0x1fc);
       const v = old[from] * filters[w] + old[from + 1] * filters[w + 1] + old[from + 2] * filters[w + 2] + old[from + 3] * filters[w + 3];
+      // What is too loud for 16 bits is limited, before >> 15 could go wrong.
       samples[to + i] = v >= 0x40000000 ? 32767 : v < -0x40000000 ? -32768 : v >> 15;
     }
   }
@@ -468,7 +504,8 @@ export class Ax {
       const a = old[(at >>> 16) + 2];
       const b = old[(at >>> 16) + 3];
       const product = clamp16(b - a) * (at & 0xffff);
-      // Rounded to the nearest, and halves to the even one.
+      // Rounded to the nearest, and halves to the even one: bit 16, the
+      // lowest of the result, says if it's odd.
       const rounded = product & 0x10000 ? product + 0x8000 : product + 0x7fff;
       samples[to + i] = clamp16(a + (rounded >> 16));
     }
@@ -486,7 +523,10 @@ export class Ax {
     signed[V.Envelope] = volume;
   }
 
-  /** Add 32 samples to a bus. */
+  /** Add 32 samples to a bus. `volumeAt` and `lastAt` are places in the voice's
+   *  block: its volume for this bus, and the last value that was added, which
+   *  the game needs if it stops the voice (see start()). With `ramp`, the volume
+   *  changes with every sample. Sudden jumps would crackle. */
   private mixTo(buses: Int32Array, to: number, from: number, volumeAt: number, lastAt: number, ramp: boolean): void {
     const { voice, samples } = this;
     let volume = voice[volumeAt];

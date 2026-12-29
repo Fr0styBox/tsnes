@@ -29,23 +29,27 @@ declare class FileReaderSync {
   readAsArrayBuffer(blob: Blob): ArrayBuffer;
 }
 
-const PIECE = 0x40000;
+const PIECE = 0x40000; // 256 KB
 /** Pieces to keep: 64 MB. */
 const MOST = 256;
 /** Pieces per command to fetch before the game asks for them: 1 MB. */
 const MORE = 4;
-/** What the emulated drive reads in a field, at most. */
+/** What the emulated drive reads in a field, at most: at 3 MB per second
+ *  (hw/di.ts), 50,000 bytes and some reserve. */
 const PER_FIELD = 60_000;
 
+/** For a URL: ask the server for one piece only. If it can do that, it answers
+ *  with status 206, "partial content"; 200 would be the whole disc. */
 const range = (at: number): string => `bytes=${at * PIECE}-${(at + 1) * PIECE - 1}`;
 
 export class DiscFile {
   /** Milliseconds spent waiting for the file, and how often. */
   waited = 0;
   waits = 0;
-  /** How long each piece took. */
+  /** How long each piece took that was read in the background. */
   readonly times: number[] = [];
 
+  /** By number: those that are here, and those that are on their way. */
   private readonly pieces = new Map<number, Uint8Array>();
   private readonly coming = new Map<number, Promise<void>>();
   /** Pieces for commands that aren't done. */
@@ -55,7 +59,10 @@ export class DiscFile {
     private readonly source: File | string, private readonly direct: AccessHandle | null, private readonly slow: number,
   ) {}
 
-  /** `slow`: milliseconds to add to everything that is read in the
+  /** A copy in the browser's storage is read `direct`ly, if the browser lets us.
+   *  Then there are no pieces, and nothing is fetched ahead.
+   *
+   *  `slow`: milliseconds to add to everything that is read in the
    *  background, to see on a fast computer what a phone does. */
   static async open(source: DiscSource, slow = 0): Promise<DiscFile> {
     if (typeof source === "string" || source instanceof File) return new DiscFile(source, null, slow);
@@ -65,6 +72,7 @@ export class DiscFile {
 
   // Disc (cores/gamecube/disc.ts) takes these two as functions.
 
+  /** The drive is done, and needs its data now. */
   readonly read = (offset: number, length: number): Uint8Array => {
     const out = new Uint8Array(length);
     if (this.direct) {
@@ -83,6 +91,7 @@ export class DiscFile {
     return out;
   };
 
+  /** The drive has begun to read this. */
   readonly ahead = (offset: number, length: number): void => {
     if (this.direct) return;
     const first = Math.floor(offset / PIECE);
@@ -106,6 +115,8 @@ export class DiscFile {
     this.waits++;
   }
 
+  /** Remember a piece. (A Map lists its keys in the order in which they were
+   *  put in, so the first one is the oldest.) */
   private keep(at: number, piece: Uint8Array): Uint8Array {
     const { pieces } = this;
     if (pieces.size >= MOST) pieces.delete(pieces.keys().next().value!); // the oldest one
@@ -113,6 +124,7 @@ export class DiscFile {
     return piece;
   }
 
+  /** Read a piece while everything waits. */
   private now(at: number): Uint8Array {
     const { source } = this;
     const start = performance.now();
@@ -133,6 +145,7 @@ export class DiscFile {
     return new Uint8Array(result);
   }
 
+  /** Read a piece in the background. */
   private async later(at: number): Promise<void> {
     const { source, slow } = this;
     const start = performance.now();

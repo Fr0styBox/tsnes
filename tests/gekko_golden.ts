@@ -1,5 +1,5 @@
 /**
- * A GameCube program that tries out the processor: is my interpreter right?
+ * A GameCube program that tries out the processor: is the interpreter right?
  *
  * tests/gekko-jit.spec.ts shows that compiler and interpreter agree. That
  * says nothing about a mistake in both. So here is a program that can run
@@ -34,6 +34,7 @@ export const DONE = 0x600d600d;
 const PLAYGROUND = 0x80003f40;
 
 const GQR0 = 912;
+/** The usual shape: major opcode, three registers, second opcode. */
 const f = (op: number, d: number, a: number, b: number, x: number): number => A.xform(op, d, a, b, x);
 
 /** The program. Registers of its own are r26 and up, r0 and f0. */
@@ -45,12 +46,13 @@ function program(lines: number): number[] {
   address(output, RESULTS);
   address(count, lines);
   address(play, PLAYGROUND);
-  address(slot, 0); // filled in below
+  address(slot, 0); // filled in below, once it's known where that is
   const fix = code.length - 2;
   const top = code.length;
   // Put the instruction where it will be executed. The processor may have
   // the old one in its instruction cache, and the new one is still in the
-  // data cache: write that back, drop the other, and wait for both.
+  // data cache: write that back, drop the other, and wait for both. (dcbst,
+  // sync, icbi, sync, isync.)
   code.push(A.lwz(0, 0, input), A.stw(0, 0, slot), f(31, 0, 0, slot, 54), 0x7c0004ac, A.icbi(0, slot), 0x7c0004ac, 0x4c00012c);
   for (let i = 0; i < 64; i += 4) code.push(A.lwz(0, 64 + i, input), A.stw(0, i, play));
   for (let i = 0; i < 8; i++) {
@@ -181,6 +183,8 @@ export const INSTRUCTIONS: readonly (readonly [name: string, make: Make])[] = ((
 
 // ---- the table -----------------------------------------------------------------------
 
+// Numbers where behavior changes: around zero, the limits of 8, 16 and 32
+// bits, and shifts by a whole register.
 const INTEGERS = [0, 1, 2, 31, 32, 33, 63, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0x80000001, 0xfffffffe, 0xffffffff];
 const FLOATS = [
   0, -0, 1, -1, 0.5, -0.5, 1.5, 2.5, -2.5, 3, 255.5, 65535, -32768.5, 2147483647, -2147483648, 2147483648, 4294967296, 1e10, 3.4028234663852886e38,

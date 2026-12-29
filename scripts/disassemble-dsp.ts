@@ -22,22 +22,35 @@
  * Most calculations leave the lower byte of the instruction unused. It then
  * holds a second instruction that moves something, done at the same time.
  * That's written as `add'l`: an addition and a load.
+ *
+ * "Conditional" instructions end in what must be true: `jnz` jumps if the last
+ * result wasn't zero, `calll` calls if it was less. `loop` repeats the next
+ * instruction, `bloop` all up to an address. The last letter of loads and stores
+ * like `lrri` says what happens to the address afterwards: i goes up by one, d
+ * down by one, n adds a step from an ix register.
+ *
+ * This was made to understand what AX does, for src/cores/gamecube/sound/ax.ts.
  */
 
 import { readFileSync } from "node:fs";
 
+/** Registers by their 5-bit number. */
 const REGS = [
   "ar0", "ar1", "ar2", "ar3", "ix0", "ix1", "ix2", "ix3", "wr0", "wr1", "wr2", "wr3", "st0", "st1", "st2", "st3",
   "ac0.h", "ac1.h", "config", "sr", "prod.l", "prod.m1", "prod.h", "prod.m2", "ax0.l", "ax1.l", "ax0.h", "ax1.h", "ac0.l", "ac1.l", "ac0.m", "ac1.m",
 ];
+/** By 4-bit number: greater or equal, less, ... The last one is "always". Those
+ *  with x aren't known by a name. */
 const CONDITIONS = ["ge", "l", "g", "le", "nz", "z", "nc", "c", "x8", "x9", "xa", "xb", "lnz", "lz", "o", ""];
-/** The hardware's registers, from 0xff00. */
+/** The hardware's registers, from 0xff00: DMA between RAM and the DSP, the
+ *  decoder for samples, and the mailboxes. */
 const IO: Record<number, string> = {
   0xc9: "DMA_CONTROL", 0xcb: "DMA_LENGTH", 0xcd: "DMA_DSP", 0xce: "DMA_RAM_H", 0xcf: "DMA_RAM_L",
   0xd1: "FORMAT", 0xd2: "ACUNK1", 0xd3: "RAW", 0xd4: "START_H", 0xd5: "START_L", 0xd6: "END_H", 0xd7: "END_L", 0xd8: "AT_H", 0xd9: "AT_L",
   0xda: "PRED_SCALE", 0xdb: "YN1", 0xdc: "YN2", 0xdd: "SAMPLE", 0xde: "GAIN", 0xdf: "ACIN", 0xef: "AMDM",
   0xfb: "IRQ", 0xfc: "TO_CPU_H", 0xfd: "TO_CPU_L", 0xfe: "FROM_CPU_H", 0xff: "FROM_CPU_L",
 };
+/** A number, and an address: hardware registers by name. */
 const hex = (v: number): string => `0x${v.toString(16).padStart(4, "0")}`;
 const at = (v: number): string => (v >= 0xff00 && IO[v & 0xff] ? `@${IO[v & 0xff]}` : `@${hex(v)}`);
 
@@ -174,7 +187,7 @@ const TABLE = `
 1111110r******** clrl {ac:r}
 1111111d******** movpz {ac:d}
 `;
-/** The second instructions. */
+/** The second instructions, in the same notation, for the bits marked with `*`. */
 const SECOND = `
 000000xx
 000001rr 'dr {ar:r}
@@ -202,6 +215,7 @@ const SECOND = `
 11dr10ss 'ldm ax0.{hl:d}, ax1.{hl:r}, @{ar:s}
 11dr11ss 'ldnm ax0.{hl:d}, ax1.{hl:r}, @{ar:s}
 `;
+/** How to write a field: a register of some kind, a number, an address. */
 const NAMES: Record<string, (v: number) => string> = {
   reg: (v) => REGS[v], r18: (v) => REGS[0x18 + v], r1c: (v) => REGS[0x1c + v],
   ar: (v) => `ar${v}`, ix: (v) => `ix${v}`, ac: (v) => `ac${v}`, ax: (v) => `ax${v}`, other: (v) => `ac${1 - v}`,
@@ -209,6 +223,10 @@ const NAMES: Record<string, (v: number) => string> = {
   s8: (v) => String((v << 24) >> 24), right: (v) => String((64 - v) & 63), // shifts to the right are stored as negative ones
 };
 
+/** A line of the tables: an instruction is this one if its bits in `mask` are
+ *  those of `bits`. `fields`: for each letter, its bits, and how far they are from
+ *  the right. `second`: the bits of a second instruction. `wide`: it has two
+ *  words. */
 interface Row { mask: number; bits: number; fields: Map<string, [number, number]>; text: string; second: number; wide: boolean }
 const parse = (table: string): Row[] => table.trim().split("\n").map((line) => {
   const [bits, ...rest] = line.split(" ");
@@ -228,6 +246,7 @@ const parse = (table: string): Row[] => table.trim().split("\n").map((line) => {
 const rows = parse(TABLE);
 const seconds = parse(SECOND);
 
+/** Fill in a row's text for the instruction `v`. `next`: the word after it. */
 const write = (row: Row, v: number, next: number): string =>
   row.text.replace(/\{(?:(\w+):)?(\w)\}/g, (_, name: string | undefined, letter: string) => {
     const [mask, shift] = row.fields.get(letter) ?? [0, 0];
@@ -253,6 +272,7 @@ export function disassemble(v: number, next: number): { text: string; words: num
   return { text, words: row.wide ? 2 : 1 };
 }
 
+// The whole file: address, the words themselves, text.
 const [file, base = "0"] = process.argv.slice(2);
 if (file) {
   const bytes = readFileSync(file);

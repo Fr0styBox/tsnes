@@ -26,32 +26,40 @@
  * What AX has mixed is in RAM. The game tells a DMA channel in here where it
  * is and how long, and that plays it; when it starts with one piece, it asks
  * for the next.
+ *
+ * == ARAM ==
+ *
+ * The sounds of a level don't fit into main memory next to everything else, so
+ * games put them into ARAM. The processor can't read that. It can only have
+ * pieces copied from and to main memory, by another DMA channel in here. The
+ * DSP reads its samples from there directly (../sound/samples.ts).
  */
 
 import { DMA_SLOW, type AudioInterface } from "./ai";
 import { Ax } from "../sound/ax";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
-const TO_DSP = 0x00;
+// Registers have 16 bits. What needs more has two, the upper half first.
+const TO_DSP = 0x00; //       the mailboxes
 const FROM_DSP = 0x04;
 const CONTROL = 0x0a;
 const ARAM_MODE = 0x16;
-const ARAM_RAM = 0x20;
-const ARAM_ADDRESS = 0x24;
+const ARAM_RAM = 0x20; //     ARAM's DMA: address in main memory, address in
+const ARAM_ADDRESS = 0x24; // ARAM, and how many bytes. Writing that starts it.
 const ARAM_COUNT = 0x28;
-const DMA_ADDRESS = 0x30;
-const DMA_CONTROL = 0x36;
-const DMA_LEFT = 0x3a;
+const DMA_ADDRESS = 0x30; //  the speakers' DMA: where the sound is,
+const DMA_CONTROL = 0x36; //  8000: play, and the number of blocks of 32 bytes,
+const DMA_LEFT = 0x3a; //     and how many of them are still to come
 
 /** Control. Three interrupts, "allowed" one bit above "has happened". */
 const RESET = 0x001;
-const HALT = 0x004;
-const AUDIO_IRQ = 0x008;
-const ARAM_IRQ = 0x020;
-const DSP_IRQ = 0x080;
+const HALT = 0x004; //      the DSP stands still
+const AUDIO_IRQ = 0x008; // the speakers' DMA has begun a piece
+const ARAM_IRQ = 0x020; //  ARAM's DMA is done
+const DSP_IRQ = 0x080; //   the DSP's program wants something
 const HAPPENED = AUDIO_IRQ | ARAM_IRQ | DSP_IRQ;
 const ARAM_BUSY = 0x200;
-const FROM_ROM = 0x800;
+const FROM_ROM = 0x800; //  after a reset, start with the boot ROM
 
 const ARAM_SIZE = 16 * 1024 * 1024;
 
@@ -78,11 +86,16 @@ export class Dsp implements Device {
   private control = HALT | FROM_ROM;
   readonly aram = new Uint8Array(ARAM_SIZE);
 
+  /** Mails to the processor that it hasn't read yet, oldest first. */
   private readonly mails: number[] = [];
+  /** The upper half of the mail that the processor is writing. */
   private high = 0;
-  /** The boot ROM's partner has said this, and its value comes next. */
+  // How far the conversation with the DSP's programs has come:
+  /** The boot ROM gets pairs of mails. This is the first of one, which says
+   *  what the second is. 0: none. */
   private booting = 0;
   private fresh = true; // hasn't run since the last reset
+  /** The next mail is the address of a list for AX. */
   private listNext = false;
   /** Sound lists that games have sent. */
   lists = 0;
@@ -100,7 +113,7 @@ export class Dsp implements Device {
   private heard = new Int16Array(0);
 
   private playing = 0; //  blocks of 32 bytes in the current DMA
-  private playingSince = 0;
+  private playingSince = 0; // the time when it began
 
   constructor(private readonly m: Machine, private readonly ai: AudioInterface) {
     this.ax = new Ax(m.mem, this.aram);
@@ -115,6 +128,8 @@ export class Dsp implements Device {
 
   read(reg: number): number {
     switch (reg) {
+      // Bit 31 of a mailbox: there is a mail that hasn't been read. (All mails
+      // from the DSP have it anyway.) Reading the lower half takes the mail.
       case TO_DSP: return this.high & 0x7fff; // it has always been read already
       case FROM_DSP: return this.mails.length ? this.mails[0] >>> 16 : 0;
       case FROM_DSP + 2: return this.mails.length ? this.mails.shift()! & 0xffff : 0;
@@ -122,6 +137,7 @@ export class Dsp implements Device {
       case ARAM_MODE: return this.regs[reg >> 1] | 1; // it has started up
       case DMA_LEFT: {
         if (!this.m.events.waiting(Event.AudioDma)) return 0;
+        // The block that is being played doesn't count any more.
         const played = Math.floor((this.m.now - this.playingSince) / this.cyclesPerBlock);
         return Math.max(this.playing - played - 1, 0);
       }
@@ -138,18 +154,22 @@ export class Dsp implements Device {
       case CONTROL: this.setControl(v); return;
       case ARAM_COUNT + 2: this.copyAram(); return;
       case DMA_CONTROL:
+        // From off to on it begins at once. If it's on already, this is about
+        // the next piece, and is looked at when the current one is over.
         if (v & 0x8000 && !(before & 0x8000)) this.nextBuffer();
         else if (!(v & 0x8000)) this.m.events.cancel(Event.AudioDma);
         return;
     }
   }
 
+  /** Two registers as one number. */
   private wide(reg: number): number {
     return ((this.regs[reg >> 1] << 16) | this.regs[(reg >> 1) + 1]) >>> 0;
   }
 
   private setControl(v: number): void {
     const before = this.control;
+    // 0x150: the three "allowed" bits. "Has happened" is taken back by ones.
     this.control = (v & (0x150 | HALT | FROM_ROM)) | (before & (HAPPENED | ARAM_BUSY) & ~(v & HAPPENED));
     if (v & RESET) {
       this.mails.length = 0;
@@ -165,6 +185,7 @@ export class Dsp implements Device {
     this.update();
   }
 
+  /** A mail to the processor, with an interrupt or without. */
   private say(mail: number, interrupt = false): void {
     this.mails.push(mail);
     if (interrupt) {
@@ -176,6 +197,8 @@ export class Dsp implements Device {
   /** A mail from the processor. */
   private hear(mail: number): void {
     if (this.booting) {
+      // The other pairs say where in the DSP's memory the program goes, which
+      // doesn't matter here.
       if (this.booting === 0x80f3a001) this.program = mail;
       else if (this.booting === 0x80f3a002) this.programLength = mail & 0xffff;
       else if (this.booting === 0x80f3d001) { // where to start: go
@@ -215,6 +238,7 @@ export class Dsp implements Device {
     this.m.events.at(Event.Aram, this.m.now + length * 6 + 100); // about 80 MB/s
   }
 
+  /** How long the speakers play 32 bytes. */
   private get cyclesPerBlock(): number {
     return (CLOCK / (this.ai.control & DMA_SLOW ? 32000 : 48000)) * 8; // 4 bytes per sample
   }
@@ -236,6 +260,8 @@ export class Dsp implements Device {
   get playingFrom(): number {
     return this.wide(DMA_ADDRESS);
   }
+  /** Read the whole piece from RAM, and pass it on. The real DMA reads it bit
+   *  by bit while it plays. */
   private listen(tell: Listener): void {
     const count = this.playing * 8; // 32 bytes: 8 times two samples
     if (this.heard.length < 2 * count) this.heard = new Int16Array(2 * count);
@@ -249,6 +275,7 @@ export class Dsp implements Device {
     tell(heard, count, this.ai.control & DMA_SLOW ? 32000 : 48000);
   }
 
+  /** Interrupt if something has happened that is allowed to. */
   private update(): void {
     this.m.irq(Irq.Dsp, (this.control & (this.control >> 1) & HAPPENED) !== 0);
   }

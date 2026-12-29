@@ -8,6 +8,19 @@
  *
  * Commands are executed here as soon as they arrive, so the buffer is always
  * empty, which is allowed: it only means a very fast graphics chip.
+ *
+ * == The ring buffer ==
+ *
+ * It's a piece of RAM. PI writes to it (pi.ts), CP reads from it, and both begin
+ * again at its start when they come to its end:
+ *
+ *   start          read            write          end
+ *   |    old       |  not read yet  |    old       |
+ *                  <-- distance --->
+ *
+ * So processor and graphics chip needn't wait for each other. CP knows how far
+ * PI is because they are LINKED: PI tells it about each 32 bytes. A program can
+ * also set a BREAKPOINT, an address where CP stops until it's told to go on.
  */
 
 import type { Parser } from "../gx/parser";
@@ -15,14 +28,15 @@ import { type Device, Event, Irq, type Machine } from "./machine";
 
 const STATUS = 0x00;
 const CONTROL = 0x02;
-const CLEAR = 0x04;
-const RING_START = 0x20;
+const CLEAR = 0x04; // resets warnings that never come here
+const RING_START = 0x20; // from here on in pairs, the LOWER half first
 const RING_END = 0x24;
 const DISTANCE = 0x30;
 const RING_WRITE = 0x34;
 const RING_READ = 0x38;
 const BREAKPOINT = 0x3c;
 
+/** Control. */
 const READ_ALLOWED = 0x01;
 const BREAK_ALLOWED = 0x02;
 const LINKED = 0x10;
@@ -31,6 +45,7 @@ const BREAK_IRQ = 0x20;
 export class CommandProcessor implements Device {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x40);
+  /** It has stopped at the breakpoint. */
   private atBreak = false;
 
   constructor(private readonly m: Machine, private readonly parser: Parser) {}
@@ -55,6 +70,7 @@ export class CommandProcessor implements Device {
     // below that doesn't exist: programs give the end as that of the last word.
     this.regs[(reg & 0x7f) >> 1] = reg >= RING_START && !(reg & 2) ? v & ~31 : v;
     if (reg === CONTROL) {
+      // Switching the breakpoint off is how a program lets CP go on.
       if (!(v & BREAK_ALLOWED)) this.atBreak = false;
       this.update();
       this.run();
@@ -63,6 +79,7 @@ export class CommandProcessor implements Device {
 
   /** PI has written 32 bytes. */
   burst(): void {
+    // Not linked: the program is making a display list somewhere else.
     if (!(this.regs[CONTROL >> 1] & LINKED)) return;
     const at = this.wide(RING_WRITE);
     this.setWide(RING_WRITE, at === this.wide(RING_END) ? this.wide(RING_START) : at + 32);
@@ -79,8 +96,10 @@ export class CommandProcessor implements Device {
     this.waiting = false;
     let distance = this.wide(DISTANCE);
     let at = this.wide(RING_READ);
-    const end = this.wide(RING_END) + 32;
+    const end = this.wide(RING_END) + 32; // (the register has the last line)
     while (distance >= 32 && !this.atBreak) {
+      // As much as possible in one piece: to the last that was written, the end
+      // of the buffer, the breakpoint, or what the parser takes at once.
       let count = Math.min(distance, end - at, 0x8000);
       if (count <= 0) break;
       const stop = this.wide(BREAKPOINT);
@@ -102,14 +121,19 @@ export class CommandProcessor implements Device {
   }
 }
 
+/** Bits 0 and 1: token and finish may interrupt. 2 and 3: they have happened. */
 const PE_STATUS = 0x0a;
 const PE_TOKEN = 0x0e;
-/** How long after the command the interrupt comes. */
+/** How long after the command the interrupt comes, in cycles. Not at once, as
+ *  the real chip would still be drawing. */
 const DELAY = 500;
 
+/** Most of its other registers say how pixels are written, for a processor that
+ *  draws some by itself. They only keep what they are given. */
 export class PixelEngine implements Device {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x80);
+  /** The token that comes with the next interrupt. */
   private nextToken = 0;
   /** Pictures sent to the screen. */
   pictures = 0;
@@ -137,14 +161,16 @@ export class PixelEngine implements Device {
     } else if (reg !== PE_TOKEN) this.regs[i] = v;
   }
 
-  /** From the parser: a pixel register was written. */
+  /** From the parser: a pixel register was written. These aren't those above:
+   *  they are set by graphics commands (BP, see ../gx/parser.ts), so this comes
+   *  when all commands before it are done. */
   pixel(reg: number, value: number): void {
     if (reg === 0x45 && value & 2) this.m.events.at(Event.Finish, this.m.now + DELAY);
     else if (reg === 0x47) this.regs[PE_TOKEN >> 1] = value; // a token without interrupt
     else if (reg === 0x48) {
       this.nextToken = value & 0xffff;
       this.m.events.at(Event.Token, this.m.now + DELAY);
-    } else if (reg === 0x52 && value & 0x4000) this.pictures++;
+    } else if (reg === 0x52 && value & 0x4000) this.pictures++; // copy it to the frame buffer
   }
 
   private update(): void {

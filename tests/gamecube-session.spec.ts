@@ -1,5 +1,11 @@
-/** The GameCube's game thread: may it go on while pictures wait to be drawn?
- *  (src/web/gamecube/session.ts) */
+/**
+ * The GameCube's game thread: may it go on while pictures wait to be drawn?
+ * (Backlog in src/web/gamecube/session.ts)
+ *
+ * No real threads here, and no real time. A test says how many pictures get
+ * drawn during each field, and sees how long the game had to wait. Waiting for
+ * longer than the sound lasts, 50 ms, is what a player would hear.
+ */
 
 import { describe, expect, it } from "vitest";
 import { Backlog } from "../src/web/gamecube/session";
@@ -7,11 +13,13 @@ import { Backlog } from "../src/web/gamecube/session";
 const FIELD = 1000 / 60;
 
 /** Play for some fields. `drawn` says how many pictures are finished during
- *  each. Returns how long the game had to wait, field by field. */
+ *  each. Returns how long the game had to wait, field by field, in ms. */
 function play(backlog: Backlog, fields: number, drawn: (field: number) => number): number[] {
   const waits: number[] = [];
   let [now, ready] = [0, 0];
   let field = 0;
+  /** A field's time passes, and some pictures are drawn. `ready` is what adds
+   *  up of those, as `drawn` may be 0.8. */
   const pass = (): void => {
     now += FIELD;
     ready += drawn(field++);

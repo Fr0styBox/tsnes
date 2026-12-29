@@ -12,6 +12,9 @@
  * pictures never come to the page. It hands its canvas to the drawing worker
  * when the game starts ("offscreen canvas"), and from then on that worker
  * draws on it directly, however busy the page is.
+ *
+ * Who decides when a field is ordered? emu-host.ts, for all consoles. Read on
+ * in gamecube-server.ts to see what happens to an order.
  */
 
 import type { Feature, GfxView, MachineHandle } from "../../cores/machine";
@@ -23,6 +26,7 @@ import type { DiscSource } from "./disc-file";
 import type { Condition, FieldReply, Reply, Request } from "./gamecube-server";
 import type { RenderMessage, Start } from "./render-worker";
 
+/** Pixels of the canvas: what a TV showed. The page stretches it. */
 const WIDTH = 640;
 const HEIGHT = 480;
 
@@ -33,6 +37,7 @@ export class RemoteGameCube implements MachineHandle {
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
   readonly framebuffer = null;
+  /** Stays empty (see `lacks`), but every console has one. */
   readonly cheats = new CheatEngine();
   /** Fields are ordered one by one, each at the moment when it should start.
    *  (The N64's are ordered when the display ticks. Its pictures come to the
@@ -50,19 +55,25 @@ export class RemoteGameCube implements MachineHandle {
   rumble = 0;
   /** How drawing goes, as text: updated every second. */
   drawingReport = "";
-  /** The console as it was when the game started. */
+  /** The console as it was when the game started. start() sets it before
+   *  anybody else gets this object. */
   private condition!: Condition;
 
   /** The console's settings, if a game has changed them. */
   settings: Uint8Array | null = null;
+  /** Has the game saved since it was started? */
   private saved = false;
 
+  /** For the next order: two numbers for each controller (setButtons). */
   private readonly pads = [0, 0, UNPLUGGED, 0, UNPLUGGED, 0, UNPLUGGED, 0];
+  /** As of the last field that is done. */
   private count = 0;
   private fps = 60;
   /** When each field that isn't done yet was ordered. */
   private readonly ordered: number[] = [];
+  /** When the last answer came. */
   private lastDone = 0;
+  /** Requests that wait for an answer, by id. */
   private readonly waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   private nextId = 1;
 
@@ -95,6 +106,9 @@ export class RemoteGameCube implements MachineHandle {
     try {
       canvas.width = WIDTH;
       canvas.height = HEIGHT;
+      // A channel has two ends, and what goes in at one comes out at the
+      // other. Each worker gets an end, and from then on they talk to each
+      // other without the page.
       const { port1, port2 } = new MessageChannel();
       const offscreen = canvas.transferControlToOffscreen();
       const start: Start = { canvas: offscreen, pictures: port1, scale: 1 };
@@ -113,6 +127,8 @@ export class RemoteGameCube implements MachineHandle {
     }
   }
 
+  /** Switch off. A worker doesn't have to be asked: whatever it's doing, it
+   *  ends, and all of its memory is free again. */
   stop(): void {
     this.onFrame = this.onCrash = this.onSaved = () => {};
     this.game.terminate();
@@ -146,7 +162,9 @@ export class RemoteGameCube implements MachineHandle {
 
   /** Have a field emulated, with the buttons as they are now. `began`: when it
    *  should start, in this page's time, or null if its picture should be
-   *  shown as soon as there is one. */
+   *  shown as soon as there is one. (Each thread's performance.now() counts
+   *  from when that thread began, so to be understood by others, the time is
+   *  sent as milliseconds since 1970.) */
   order(what: { sound: boolean; began: number | null }): void {
     this.ordered.push(performance.now());
     const began = what.began === null ? 0 : performance.timeOrigin + what.began;
@@ -191,6 +209,7 @@ export class RemoteGameCube implements MachineHandle {
     }
   }
 
+  /** The request with this id is answered: who was waiting for it? */
   private settle(id: number): { resolve: (v: never) => void; reject: (e: Error) => void } | undefined {
     const waiting = this.waiting.get(id);
     this.waiting.delete(id);

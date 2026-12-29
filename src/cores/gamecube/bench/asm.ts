@@ -1,6 +1,21 @@
 /**
  * A few PowerPC instructions as functions, for tests and benchmark programs.
- * Named as in assembly language, with the operands in the same order.
+ * Named as in assembly language, with the operands in the same order. Each
+ * returns the 32-bit number that the processor reads.
+ *
+ * All instructions have the same size, and similar ones have their parts in the
+ * same places. The manual calls such a group a "form":
+ *
+ *           31    26 25  21 20  16 15  11 10         1 0
+ *   D-form  opcode | D    | A    |  constant, 16 bits     lwz r3, 8(r4)
+ *   X-form  opcode | D    | A    | B    | more opcode |Rc add r3, r4, r5
+ *   A-form  opcode | D    | A    | B    | C   | more  |Rc fmadds f1, f2, f3, f4
+ *
+ * D is where the result goes, A and B (and C) are registers to calculate with,
+ * and Rc asks for the result to be compared with 0 as well. Instructions that
+ * store something have it in the place of D. Those that calculate with bits
+ * (or, rlwinm...) have result and first operand the other way round, which is
+ * why their functions name the parameters (a, s).
  */
 
 /** D, A, 16-bit constant: addi, lwz, stw... */
@@ -62,12 +77,16 @@ export const BLR = 0x4e800020;
 export const BCTR = 0x4e800420;
 export const BCTRL = 0x4e800421;
 export const NOP = 0x60000000;
-/** Jumps, by distance in instructions. */
+/** Jumps, by distance in instructions. `b` goes there; `bl` also notes in LR
+ *  where to come back to, which makes it a call. */
 export const b = (n: number): number => ((18 << 26) | ((n << 2) & 0x3fffffc)) >>> 0;
 export const bl = (n: number): number => (b(n) | 1) >>> 0;
+/** With a condition. `bo` says which kind: 12, if a bit is set; 4, if it
+ *  isn't; 16, count CTR down by one, and go there if it isn't 0 yet. */
 export const bc = (bo: number, bi: number, n: number): number => dform(16, bo, bi, (n << 2) & 0xfffc);
 export const bdnz = (n: number): number => bc(16, 0, n);
-/** Branch if a bit of the condition register is set, or if it isn't. */
+/** Branch if a bit of the condition register is set, or if it isn't. These are
+ *  the bits that comparing leaves there: less, greater, equal. */
 export const [LT, GT, EQ] = [0, 1, 2];
 export const bt = (bit: number, n: number): number => bc(12, bit, n);
 export const bf = (bit: number, n: number): number => bc(4, bit, n);

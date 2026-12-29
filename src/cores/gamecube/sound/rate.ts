@@ -14,6 +14,9 @@
  *
  * So all weights can be calculated beforehand, and nothing is rounded: after
  * hours, not a single sample is missing.
+ *
+ * This isn't part of the console. ../hw/dsp.ts passes on what the speakers would
+ * get (`onSound`), and whoever plays it converts it with this.
  */
 
 const TAPS = 16;
@@ -21,6 +24,7 @@ const TAPS = 16;
  *  Between that and 1, the filter gets from "all" to "nothing". */
 const HIGHEST = 0.92;
 
+/** Greatest common divisor: of 32000 and 48000 it's 16000. */
 const gcd = (a: number, b: number): number => (b ? gcd(b, a % b) : a);
 
 export class RateConverter {
@@ -28,22 +32,29 @@ export class RateConverter {
   out = new Float32Array(4096);
   /** The last old samples, which the next ones still need. */
   private readonly past = new Float32Array(2 * TAPS);
+  /** Those, and the new ones behind them. */
   private samples = new Float32Array(0);
+  /** The rates that everything below is for, in samples per second. */
   private from = 0;
   private to = 0;
   /** Places between two old samples, and how many of them from one new sample
    *  to the next. */
   private places = 1;
   private step = 1;
+  /** The place of the next new sample. */
   private at = 0;
+  /** 16 for each place. */
   private weights = new Float32Array(0);
 
+  /** Calculate the weights for a pair of rates. This is slow, but games change
+   *  their rate rarely, if ever. */
   private setRates(from: number, to: number): void {
     [this.from, this.to] = [from, to];
     const common = gcd(from, to);
     this.places = to / common;
     this.step = from / common;
     this.at = 0;
+    // To a lower rate, tones that it can't carry have to go.
     const cutoff = HIGHEST * Math.min(1, to / from);
     this.weights = new Float32Array(this.places * TAPS);
     for (let place = 0; place < this.places; place++) {
@@ -56,6 +67,7 @@ export class RateConverter {
         const window = Math.abs(t) >= 1 ? 0 : 0.42 + 0.5 * Math.cos(Math.PI * t) + 0.08 * Math.cos(2 * Math.PI * t);
         sum += this.weights[place * TAPS + tap] = sinc * window;
       }
+      // Together they make 1, or the volume would tremble.
       for (let tap = 0; tap < TAPS; tap++) this.weights[place * TAPS + tap] /= sum * 32768; // to -1 ... 1
     }
   }
@@ -70,6 +82,7 @@ export class RateConverter {
     samples.set(past);
     for (let i = 0; i < 2 * count; i++) samples[2 * TAPS + i] = input[i];
 
+    // Room for all that can come out.
     const most = 2 * (Math.ceil((count * places) / step) + 1);
     if (this.out.length < most) this.out = new Float32Array(most);
     const { out } = this;
@@ -87,6 +100,7 @@ export class RateConverter {
       out[n++] = left;
       out[n++] = right;
     }
+    // The next call begins `count` samples further on.
     this.at = at - count * places;
     past.set(samples.subarray(2 * count, 2 * (count + TAPS)));
     return n / 2;

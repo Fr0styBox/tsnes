@@ -1,7 +1,7 @@
 /**
- * The drawing worker: gets pictures from the game's worker (game-worker.ts)
- * through a channel of their own, draws them, and sends the big arrays back
- * for the next one. The page only hears how it goes.
+ * The drawing worker: gets pictures from the game's worker (Drawing in
+ * session.ts) through a channel of their own, draws them (renderer.ts), and
+ * sends the big arrays back for the next one. The page only hears how it goes.
  *
  * == In time ==
  *
@@ -14,33 +14,37 @@
  * Only a picture that comes later than that is really late.
  * The price is that everything is seen a 60th of a second later.
  *
- * After a short delay, the game catches up. After a long one it doesn't try
- * (game-worker.ts), and then all other pictures would be late by the same
- * amount, though they'd move evenly. So if ten in a row are late, the times
- * are moved, with a field held back again. The report also says how often the
- * picture stood still, which is closer to what somebody sees.
- *
  * If there is sound, the game goes by the speaker's clock (sound-out.ts),
  * and says when each field should have started. That moves a little with
  * every field, as sound is played in chunks, so we follow it slowly.
+ *
+ * Without sound, the game catches up after a short delay. After a long one it
+ * doesn't try (game-worker.ts), and then all other pictures would be late by the
+ * same amount, though they'd move evenly. So if ten in a row are late, the times
+ * are moved, with a field held back again.
  *
  * The screen has a rhythm of its own, and calls us before each refresh
  * (requestAnimationFrame): 60, 90 or 120 times per second. So a picture can
  * only be shown up to one refresh after it's due.
  *
- * The study's last question is about this: 60 pictures per second, 19 of 20
- * of them no more than a quarter of a field late. None is drawn before the
- * graphics chip is done with the last but one, so if the chip is too slow,
- * that shows, too.
+ * The report of the test page (game-page.ts) says how many pictures were late,
+ * by more than a quarter of a field and what the screen's rhythm explains. It
+ * also says how often the picture stood still, which is closer to what somebody
+ * sees. Usually, none is drawn before the graphics chip is done with the last
+ * but one, so if the chip is too slow, that shows, too.
  */
 
 import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/picture";
 import { recall, remember } from "./remember";
 import { Renderer } from "./renderer";
 
+/** The page's only message. A canvas that was given away ("offscreen") can be
+ *  drawn on by a worker, without the page having to do anything. */
 export interface Start {
   canvas: OffscreenCanvas;
+  /** The channel to the game's worker. */
   pictures: MessagePort;
+  /** Pixels to draw for each of the console's, in both directions. */
   scale: number;
 }
 /** What comes from the game's worker. First of all, which game it is. The
@@ -70,6 +74,7 @@ const below = (values: number[], part: number): number => {
   const sorted = Float64Array.from(values).sort();
   return sorted[Math.min(Math.floor(sorted.length * part), sorted.length - 1)] ?? NaN;
 };
+/** Milliseconds of a field. */
 const FIELD = 1000 / 59.94;
 /** Most pictures that the graphics chip has to do at a time. With more, one
  *  would see them later, */
@@ -92,6 +97,8 @@ const LATER = 1.8 * FIELD;
 const FOLLOW = 0.05;
 const JUMP = 50;
 
+/** Numbers for the report, about some time: the last second, the last minute, or
+ *  all of it. */
 class Pace {
   still = 0; //   times it stood still,
   stood = 0; //   for how long altogether,
@@ -122,6 +129,7 @@ class Pace {
   }
 }
 
+/** Everything begins with the page's message. */
 onmessage = (e: MessageEvent<Start>) => {
   const { canvas, pictures, scale } = e.data;
   let renderer: Renderer;
@@ -133,11 +141,14 @@ onmessage = (e: MessageEvent<Start>) => {
   }
   let [second, minute] = [new Pace(), new Pace()];
   const all = new Pace();
+  /** Pictures that aren't drawn yet, oldest first. */
   const waiting: Sent[] = [];
-  /** When field 0 would have been due. */
+  /** When field 0 would have been due. From that follows when each other is. */
   let zero = NaN;
   /** Late pictures in a row, and the least that one of them was late. */
   let [lates, least] = [0, Infinity];
+  /** Times between the screen's refreshes, their usual length (the median of a
+   *  hundred), and when the last one was. */
   let refreshes: number[] = [];
   let [refresh, before] = [FIELD, 0];
   /** The last picture, and when it was drawn. */
@@ -145,8 +156,8 @@ onmessage = (e: MessageEvent<Start>) => {
 
   // Programs from the last time, and for the next time (remember.ts).
   let list = "";
-  let kept = 0;
-  let keptAt = 0;
+  let kept = 0; //   how many programs were in the list when it was written,
+  let keptAt = 0; // and when that was
   const compileAhead = async ({ game }: Hello): Promise<void> => {
     list = `${game}/shaders`;
     const goOn = renderer.compileAhead((await recall<string[]>(list)) ?? []);
@@ -157,6 +168,7 @@ onmessage = (e: MessageEvent<Start>) => {
     kept = renderer.programCount;
     pictures.postMessage("ready");
   };
+  /** Write the list down if there are new ones, but at most every ten seconds. */
   const keep = (): void => {
     const now = performance.now();
     if (renderer.programCount === kept || now - keptAt < 10_000) return;
@@ -164,6 +176,7 @@ onmessage = (e: MessageEvent<Start>) => {
     void remember(list, renderer.learned);
   };
 
+  /** Draw one, give its arrays back, and count. `delay`: how late it is. */
   const draw = (p: Picture, delay: number, small: boolean): void => {
     const start = performance.now();
     try {
@@ -172,6 +185,7 @@ onmessage = (e: MessageEvent<Start>) => {
     } catch (error) {
       renderer.problems.add(error instanceof Error ? error.message : String(error));
     }
+    // The game's worker counts how many are waiting, so it has to know in any case.
     if (small) pictures.postMessage("drawn");
     else {
       const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
@@ -202,6 +216,7 @@ onmessage = (e: MessageEvent<Start>) => {
     stats.draws = 0;
   };
 
+  /** Called before each refresh of the screen: draw what is due. */
   const tick = (now: number): void => {
     requestAnimationFrame(tick);
     refreshes.push(now - before);
@@ -217,7 +232,7 @@ onmessage = (e: MessageEvent<Start>) => {
     while (waiting.length && renderer.keepsUp(most)) {
       const { picture, field, began, small } = waiting[0];
       const delay = now - (zero + field * FIELD);
-      if (delay < -0.5) break;
+      if (delay < -0.5) break; // not yet
       waiting.shift();
       for (const pace of [minute, all]) pace.gap(now - last.at - (field - last.field - 1) * FIELD);
       last = { at: now, field };
@@ -238,9 +253,11 @@ onmessage = (e: MessageEvent<Start>) => {
       void compileAhead(m.data);
       return;
     }
+    // A picture. Find out when it's due, by moving `zero`.
     const { field, began } = m.data;
     if (began === 0) zero = performance.now() - field * FIELD;
     else if (!Number.isNaN(began)) {
+      // From "since 1970" to this worker's own clock.
       const target = began - performance.timeOrigin + LATER - field * FIELD;
       if (Math.abs(target - zero) < JUMP) zero += FOLLOW * (target - zero);
       else zero = target; // the first one, or after a delay

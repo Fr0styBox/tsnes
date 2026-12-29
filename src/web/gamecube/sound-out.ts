@@ -12,13 +12,22 @@
  *
  * TARGET is a compromise. It's how long a field may take without a gap in
  * the sound, but also how much later one hears what one sees.
+ *
+ * Where it goes: the core delivers a piece of sound every few milliseconds
+ * (onSound); it's converted to the speaker's rate, and written into a ring of
+ * memory that this thread shares with the audio thread (audio-ring.ts), which
+ * takes it from there (public/audio-worklet.js). No message is sent for that,
+ * and the page has nothing to do with it.
  */
 
 import type { GameCube } from "../../cores/gamecube/gamecube";
 import { RateConverter } from "../../cores/gamecube/sound/rate";
 import { AudioRing } from "../audio-ring";
 
-/** Milliseconds of sound that are waiting when a field starts. */
+/** Milliseconds of sound that are waiting when a field starts. This has to be
+ *  more than the 40 which the audio thread wants to have before it starts to
+ *  play (audio-worklet.js). Otherwise, it and the game would wait for each
+ *  other forever. */
 const TARGET = 50;
 /** So long without anything being played, although there is enough: the sound
  *  is off, as during a phone call. Then the computer's clock has to do. */
@@ -33,12 +42,16 @@ export class SoundOut {
   private kept: Float32Array<ArrayBuffer>[] = [];
   /** Is it going to be heard? In fast-forward, only a part of it is. */
   on = true;
+  /** From the game's rate (32 or 48 kHz) to the speaker's. */
   private readonly converter = new RateConverter();
+  /** Pairs of samples (left and right) that went into the ring so far, those
+   *  of them that were played at the last look, and when that last changed. */
   private pushed = 0;
   private played = 0;
   private playedAt = -Infinity;
   /** Nobody is playing it. */
   private off = false;
+  /** For gaps(). */
   private gapsBefore = 0;
 
   constructor(gc: GameCube, buffer: SharedArrayBuffer | null, private readonly rate: number) {
@@ -47,7 +60,7 @@ export class SoundOut {
       if (!this.on) return;
       const n = this.converter.convert(samples, count, from, this.rate);
       if (!this.ring) {
-        this.kept.push(this.converter.out.slice(0, 2 * n));
+        this.kept.push(this.converter.out.slice(0, 2 * n)); // a copy: `out` is used again
         return;
       }
       // Nothing left: the game was too late. If it still is, each piece would
@@ -74,8 +87,9 @@ export class SoundOut {
     return all;
   }
 
-  /** When the next field should start, or NaN if the sound is off. Can be in
-   *  the past, if the game is late. */
+  /** When the next field should start: when the sound that is waiting has
+   *  gone down to TARGET. NaN if the sound is off. Can be in the past, if the
+   *  game is late. In milliseconds, like `now`. */
   next(now: number): number {
     const { ring } = this;
     if (!ring) return NaN;
@@ -88,12 +102,14 @@ export class SoundOut {
       this.off = false;
     }
     // After a gap, and at the start, the audio thread waits until enough has
-    // collected. That isn't silence, but our turn. This used to throw away
-    // what there was if the game had been late as well: so there was never
-    // enough again, and no sound for the rest of the game.
+    // collected. That doesn't mean that the sound is off: it's our turn. If it
+    // were taken for that, what there is would be thrown away below, so there
+    // would never be enough again, and no sound for the rest of the game.
     if (ms < TARGET) this.playedAt = now;
     if (now - this.playedAt > SILENT) this.off = true;
     if (!this.off) return now + ms - TARGET;
+    // The game goes on without being heard. Forget the older sound, or one
+    // would hear it when the sound is on again, late.
     if (ms > MOST) {
       ring.flush();
       this.played = this.pushed;

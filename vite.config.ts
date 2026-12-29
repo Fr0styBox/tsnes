@@ -55,7 +55,7 @@ export default defineConfig(({ command }) => ({
   preview: { headers: crossOriginIsolation },
   build: {
     target: "es2022",
-    // The app, and three speed tests for the GameCube feasibility study.
+    // The app, and three speed tests for the GameCube, which it doesn't link to.
     rollupOptions: { input: ["index.html", "gekko.html", "gamecube.html", "webgpu.html"] },
   },
   test: {

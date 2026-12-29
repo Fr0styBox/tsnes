@@ -81,6 +81,8 @@ function copyMemory(): void {
  *  instruction cache might; there is no right result to compare with. */
 let givenUp = 0;
 
+/** The same program on both, in turns of random length, compared after each.
+ *  Every third turn begins somewhere else, with new registers. */
 function race(seed: number, options: Options): void {
   let starts: number[] = [];
   for (const c of cpus) {

@@ -1,5 +1,5 @@
 /**
- * From the graphics chip's settings to programs for today's.
+ * From the graphics chip's settings to programs for today's ("shaders").
  *
  * The GameCube's chip can't be programmed, but it has so many switches that
  * it comes close. All of them together would make a program that is much too
@@ -10,11 +10,21 @@
  * What isn't a switch but a number, such as a colour or a matrix, isn't part
  * of the program (picture.ts, "Blocks"). Otherwise there would be thousands.
  *
- * The language is GLSL ES 3.00, that of WebGL 2.
+ * There are always two: the VERTEX program runs once for each vertex, and
+ * says where on the screen it is, how light falls on it, and where in the
+ * textures it is. It does the work of XF. The graphics chip then finds the
+ * pixels of each triangle, and for each of them runs the PIXEL program, with
+ * values in between those of the three corners. It does the work of TEV.
+ *
+ * The language is GLSL ES 3.00, that of WebGL 2. To see a finished program,
+ * print one in tests/gamecube-gx.spec.ts. The settings come from picture.ts
+ * (ProgramKey), and web/gamecube/renderer.ts compiles the result.
  */
 
 import type { ProgramKey } from "./picture";
 
+/** The first lines of all programs. "highp" is 32 bits for each number; for some
+ *  kinds, phones would take half of that. */
 const HEAD = `#version 300 es
 precision highp float;
 precision highp int;
@@ -22,13 +32,17 @@ precision highp sampler2D;
 precision highp isampler2D;
 `;
 
-/** Does a stage use the constant that is chosen for it? */
+/** Does a stage use the constant that is chosen for it? `c` and `a` are its two
+ *  registers, see combine(): each has four inputs, and 14 (for alpha 6) is the
+ *  constant. */
 const usesConstant = (c: number, a: number): boolean =>
   [12, 8, 4, 0].some((s) => ((c >> s) & 15) === 14) || [13, 10, 7, 4].some((s) => ((a >> s) & 7) === 6);
 
 /** What a program reads of the table of colours (picture.ts, addColours): which
  *  of the four registers, and whether it needs constants. The vertex program
- *  looks it up and passes it on: that is once per vertex, not per pixel. */
+ *  looks it up and passes it on: that is once per vertex, not per pixel.
+ *  (Colour inputs 0 to 7 are the registers, each as colour and as alpha; alpha
+ *  inputs 0 to 3 are the same registers.) */
 function coloursOf({ stages }: ProgramKey): { registers: number[]; constants: boolean } {
   const read = new Set<number>();
   let constants = false;
@@ -40,13 +54,14 @@ function coloursOf({ stages }: ProgramKey): { registers: number[]; constants: bo
   }
   return { registers: [...read].sort(), constants };
 }
-/** The variables for that, which are the same for the whole triangle. */
+/** The variables for that. "flat": they aren't a mixture of the three corners,
+ *  but the same for the whole triangle. */
 const passed = (key: ProgramKey, way: "in" | "out"): string => {
   const { registers, constants } = coloursOf(key);
   return registers.map((i) => `flat ${way} ivec4 start${i};\n`).join("") + (constants ? `flat ${way} ivec4 constants;\n` : "");
 };
 
-/** Lights 0 to 7 that are on for a channel. */
+/** Lights 0 to 7 that are on for a channel: bits 2-5 and 11-14. */
 const lightsOf = (control: number): number[] => {
   const mask = ((control >> 2) & 15) | ((control >> 7) & 0xf0);
   return [0, 1, 2, 3, 4, 5, 6, 7].filter((i) => (mask >> i) & 1);
@@ -56,7 +71,17 @@ const lightsOf = (control: number): number[] => {
  * One channel: a colour or an alpha. Without light it's just the material's.
  * With it, light is added up, beginning with that of the surroundings, and
  * the material is multiplied by it. Both can be constant or come with the
- * vertex. `part` is "rgb" or "a".
+ * vertex. `part` is "rgb" or "a". `control` is XF's register for it:
+ *
+ *   bit 0       material: constant, or the vertex's colour
+ *   bit 1       with light
+ *   bit 6       light of the surroundings: constant, or the vertex's colour
+ *   bits 7-8    does it matter how the surface is turned? 0 no, 1 yes, 2 yes,
+ *               but from behind, light doesn't become negative
+ *   bits 9-10   1 a highlight, 3 a spotlight, else equally strong everywhere
+ *
+ * In the text, p is the vertex's place, n its normal. The product dot(n, to) is
+ * 1 if the surface faces the light, and 0 if light only grazes it.
  */
 function channel(i: number, control: number, part: "rgb" | "a"): string {
   const type = part === "a" ? "float" : "vec3";
@@ -85,13 +110,35 @@ function channel(i: number, control: number, part: "rgb" | "a"): string {
   return `${text}    result${i}.${part} = ${material} * clamp(sum, 0.0, 1.0); }\n`;
 }
 
-/** Where a texture coordinate is made from. */
+/** Where a texture coordinate is made from: the position, the normal, or one of
+ *  the vertex's own, which begin at 5. */
 function source(row: number): string {
   if (row === 0) return "vec4(position, 1)";
   if (row === 1) return "vec4(normal.xyz * NORMAL, 1)";
   return `vec4(${row === 6 ? "uv1" : "uv0"}, 1, 1)`;
 }
 
+/**
+ * The vertex program.
+ *
+ * What it reads: the blocks "Transform" and "Lights", which transformBlock() and
+ * lightBlock() in picture.ts have filled; the two tables, as textures; and the
+ * vertex itself (vertices.ts). `which` has the numbers of its matrix and of its
+ * colours. In a table, 128 entries are next to each other in a row, and a matrix
+ * is six texels of four numbers: three rows for the position, three for the
+ * normal. An entry for colours is five texels.
+ *
+ * What it does, in this order: matrix, projection, light, texture coordinates.
+ * The last are made in two steps. The first multiplies one of the inputs with a
+ * matrix, and that way, textures are moved, turned, or projected onto things.
+ * The second one, if there is one, does it again with another matrix. Register
+ * 1040 + n says how, for coordinate n:
+ *
+ *   bit 1        three numbers, to be divided by the third for each pixel
+ *   bits 4-6     0 as described, 1 for bumps, 2 or 3 the first or second colour
+ *   bits 7-11    the input, see source()
+ *   bits 12-14   for bumps: which coordinate to begin with
+ */
 export function vertexShader(key: ProgramKey): string {
   const { channels, control, coordinates, second } = key;
   let text = `${HEAD}
@@ -141,6 +188,7 @@ void main() {
 `;
   for (let i = 0; i < channels; i++) text += channel(i, control[i], "rgb") + channel(i, control[2 + i], "a");
   text += "  light0 = result0;\n  light1 = result1;\n";
+  // From the table of colours: texels 0 to 3 are the registers, 4 the constants.
   const { registers, constants } = coloursOf(key);
   for (const i of registers) text += `  start${i} = colour(int(which >> 16), ${i});\n`;
   if (constants) text += "  constants = colour(int(which >> 16), 4);\n";
@@ -170,13 +218,22 @@ void main() {
 // ---- pixels --------------------------------------------------------------------------
 
 /**
- * TEV, the colour stages. Each has four inputs, a to d, for colour and for
- * alpha, and calculates, with whole numbers where 255 is 1,
+ * TEV, the colour stages ("texture environment"). Each has four inputs, a to d,
+ * for colour and for alpha, and calculates, with whole numbers where 255 is 1,
  *
  *   d + a * (1 - c) + b * c       (or minus; then times 1, 2, 4 or a half)
  *
  * or compares a with b, and adds c if it's larger. The result goes to one of
  * four registers, that later stages can use.
+ *
+ * With that, nearly everything can be said. A texture with light on it: b is the
+ * texture, c the light, a and d are 0. A mixture of two textures: a is the one
+ * from the stage before, b that of this stage, and c how much of it.
+ *
+ * Inputs by number: the four registers, each as colour and as alpha; the
+ * stage's texture; its light ("ras", for the rasterizer that brings it); 1 and a
+ * half; its constant; 0. The first register is called "previous", because
+ * stages hand on their result in it. For alpha there are fewer.
  */
 const COLOUR_INPUT = [
   "prev.rgb", "prev.aaa", "c0.rgb", "c0.aaa", "c1.rgb", "c1.aaa", "c2.rgb", "c2.aaa",
@@ -185,8 +242,9 @@ const COLOUR_INPUT = [
 const ALPHA_INPUT = ["prev.a", "c0.a", "c1.a", "c2.a", "tex.a", "ras.a", "constant.a", "0"];
 const REGISTER = ["prev", "c0", "c1", "c2"];
 
-/** Constants: eighths, or one of four registers or one part of one. A register
- *  is one number with 8 bits for each part. */
+/** The constant of a stage: 0 to 7 are 8 eighths to 1 eighth, 12 to 15 one of
+ *  four registers, and from 16 on one part of one: four times red, four times
+ *  green and so on. A register is one number with 8 bits for each part. */
 function constant(select: number, alpha: boolean): string {
   const all = (x: string): string => (alpha ? x : `ivec3(${x})`);
   if (select < 8) return all(String(Math.round((255 * (8 - select)) / 8)));
@@ -195,8 +253,20 @@ function constant(select: number, alpha: boolean): string {
   return all(`(constants.${"xyzw"[select & 3]} >> ${8 * ((select - 16) >> 2)} & 255)`);
 }
 
-/** One stage's calculation, from the number that describes it. (Mind the
- *  brackets: + comes before << in this language, as in most.) */
+/**
+ * One stage's calculation, from the number that describes it: the registers
+ * c0 + 2n for colour, c1 + 2n for alpha.
+ *
+ *   colour   bits 0-3 d, 4-7 c, 8-11 b, 12-15 a
+ *   alpha    bits 4-6 d, 7-9 c, 10-12 b, 13-15 a (0-3: see swap() below)
+ *   both     bits 16-17   add 0, a half, or minus a half; 3: compare
+ *            bit 18       minus; or, comparing, "equal" instead of "larger"
+ *            bit 19       limit the result to 0 to 255
+ *            bits 20-21   times 1, 2, 4, or a half; or what to compare
+ *            bits 22-23   the register for the result
+ *
+ * (Mind the brackets: + comes before << in this language, as in most.)
+ */
 export function combine(e: number, alpha: boolean): string {
   const inputs = alpha ? ALPHA_INPUT : COLOUR_INPUT;
   const at = (shift: number): string => inputs[(e >> shift) & (alpha ? 7 : 15)];
@@ -225,8 +295,20 @@ export function combine(e: number, alpha: boolean): string {
   return (e >> 19) & 1 ? `clamp(${result}, 0, 255)` : `clamp(${result}, -1024, 1023)`;
 }
 
+/** The alpha test's comparisons, by number. REF becomes what to compare with. */
 const COMPARE = ["false", "a < REF", "a == REF", "a <= REF", "a > REF", "a != REF", "a >= REF", "true"];
 
+/**
+ * The pixel program: the stages one after the other, then the alpha test, the
+ * depth, and fog. It reads the block "Pixels" (pixelBlock() in picture.ts).
+ *
+ * Everything is calculated with whole numbers, as in the original. With floats,
+ * results would be off by one here and there, and comparisons would go wrong.
+ *
+ * What a stage reads is in half of a RAS1_TREF register: bits 0-2 the texture,
+ * 3-5 the coordinate, 6 whether it reads one at all, 7-9 the light: 0 or 1 for
+ * the two colours of the vertex, all others are 0 here.
+ */
 export function pixelShader(key: ProgramKey): string {
   const { coordinates, stages, swaps, alphaTest, fog, depth } = key;
   let text = `${HEAD}
@@ -247,7 +329,9 @@ void main() {
   ivec4 lit0 = ivec4(light0 * 255.0 + 0.5), lit1 = ivec4(light1 * 255.0 + 0.5);
   ivec4 tex, ras, constant; ivec3 colour, ca, cb; int alpha;
 ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}`;
-  /** Parts of a colour in another order: one of four tables. */
+  /** Parts of a colour in another order: one of four tables, chosen for the light
+   *  by bits 0-1 of the stage's register for alpha, and for the texture by bits
+   *  2-3. That's how a stage for alpha gets the red of a texture, for example. */
   const swap = (table: number): string => {
     const [rg, ba] = [swaps[2 * table], swaps[2 * table + 1]];
     return [rg & 3, rg >> 2, ba & 3, ba >> 2].map((i) => "rgba"[i]).join("");
@@ -270,9 +354,12 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}`;
     text += `  colour = ${combine(c, false)};\n  alpha = ${combine(a, true)};\n`;
     text += `  ${REGISTER[(c >> 22) & 3]}.rgb = colour; ${REGISTER[(a >> 22) & 3]}.a = alpha;\n`;
   }
-  // What counts is what the last stage wrote, wherever that went.
+  // What counts is what the last stage wrote, wherever that went. The screen has
+  // 8 bits, so a register's other bits are cut off.
   const [c, a] = stages.slice(-4);
   text += `  prev = ivec4(${REGISTER[(c >> 22) & 3]}.rgb, ${REGISTER[(a >> 22) & 3]}.a) & 255;\n`;
+  // The alpha test: leaves of a tree are squares with holes, for example.
+  // "Discard" means that the pixel isn't drawn, and leaves no depth either.
   const tests = [COMPARE[alphaTest & 7], COMPARE[(alphaTest >> 3) & 7]].map((t, i) => `(${t.replaceAll("a ", "prev.a ").replace("REF", `d.test.${"xy"[i]}`)})`);
   const pass = `${tests[0]} ${["&&", "||", "!=", "=="][alphaTest >> 6]} ${tests[1]}`;
   if (pass !== "(true) && (true)" && pass !== "(true) || (true)") text += `  if (!(${pass})) discard;\n`;
@@ -288,7 +375,9 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}`;
   }
   if (fog) {
     // The depth that is stored isn't the distance, but goes up less and less.
-    // Turn it back, except if there is no perspective.
+    // Turn it back, except if there is no perspective. Then how much fog there
+    // is, from 0 to 1: in proportion to the distance (type 2), or by one of four
+    // curves (4 to 7).
     text += `  float z = ${depth ? "gl_FragDepth" : "gl_FragCoord.z"};
   float far = clamp(${fog & 1 ? "d.fog.x * z" : "d.fog.x / (d.fog.y - z * d.fog.w)"} - d.fog.z, 0.0, 1.0);\n`;
     const type = fog >> 1;
@@ -297,7 +386,7 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}`;
   } else text += "  result = vec4(prev) / 255.0;\n";
   return `${text}}\n`;
 }
-/** Which textures a program looks at. */
+/** Which of the 8 maps a program looks at. */
 export function mapsOf(key: ProgramKey): number[] {
   const maps = new Set<number>();
   for (let i = 0; i < key.stages.length; i += 4) if (key.stages[i + 2] & 64) maps.add(key.stages[i + 2] & 7);

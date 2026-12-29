@@ -1,5 +1,16 @@
 /**
- * Draws the pictures that gx/picture.ts makes, with WebGL 2.
+ * Draws the pictures that gx/picture.ts makes, with WebGL 2. render-worker.ts
+ * says when.
+ *
+ * == A picture's way ==
+ *
+ * draw() first sends what is new: shader programs to the compiler, textures,
+ * and the big arrays with vertices, matrices and constants. Then it goes
+ * through the list of records. Each DRAW becomes one call to drawElements(),
+ * after setting what is different from the last one: program, blocks, textures,
+ * depth, blending.
+ *
+ * == The screen ==
  *
  * The GameCube's graphics chip draws into 2 MB of memory of its own, EFB,
  * 640 x 528 pixels. That is `screen` here, a texture. Its first row is the
@@ -8,7 +19,19 @@
  * can be used like all other textures. Only what goes to the canvas is
  * turned around.
  *
- * (gl-bench.ts explains some of WebGL's peculiarities.)
+ * == WebGL in short ==
+ *
+ * It's a big set of switches: "bind" this texture, this buffer, "use" this
+ * program, and what is drawn next goes by all that. A FRAMEBUFFER is what is
+ * drawn to: textures for colour and depth, or, if it's null, the canvas.
+ * Textures and blocks are handed to programs through numbered places, "units"
+ * and "binding points". Ours are always the same:
+ *
+ *   texture units 0-7   the game's 8 maps        blocks 0   Transform
+ *                 8     table of matrices               1   Lights
+ *                 9     table of colours                2   Pixels
+ *
+ * (gl-bench.ts explains some more of WebGL's peculiarities.)
  */
 
 import { C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
@@ -20,6 +43,8 @@ const WIDTH = 640;
 const HEIGHT = 528;
 /** Entries per row of the textures that hold matrices and colours. */
 const PER_ROW = 128;
+/** Sets of buffers. While the graphics chip still reads one, writing to it would
+ *  mean waiting. One more than there are pictures on their way, usually. */
 const TURNS = 3;
 
 interface Program {
@@ -27,8 +52,10 @@ interface Program {
   shaders: WebGLShader[];
   /** Becomes true when it's compiled and set up. */
   ready: boolean;
+  /** Which of the 8 maps it reads. */
   maps: number[];
-  /** Sizes of its blocks. */
+  /** Bytes of its first block, which has room for as many matrices as it has
+   *  texture coordinates. The others always have the same size. */
   transform: number;
   /** When it was given to the compiler. */
   since: number;
@@ -48,6 +75,9 @@ interface Image {
   target: WebGLFramebuffer | null;
 }
 
+/** One triangle that is twice as wide and high as what is drawn to, and so covers
+ *  all of it. Its corners are made from the numbers 0 to 2, without a buffer.
+ *  `part` is which part of the screen: left, top, width, height, from 0 to 1. */
 const COPY_VERTEX = `#version 300 es
 uniform vec4 part; out vec2 at;
 void main() {
@@ -57,7 +87,8 @@ void main() {
 }`;
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
- *  gx/picture.ts. Of the formats for depth, only 6 is known from a game. */
+ *  gx/picture.ts. Of the formats for depth, only 6 is known from a game.
+ *  Brightness goes from 16 to 235, as on television, not from 0 to 255. */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
 precision highp int;
@@ -82,17 +113,24 @@ void main() {
 
 export class Renderer {
   /** For measurements. `blocked`: milliseconds in which everything waited for
-   *  a compiler. `fresh`: programs that weren't compiled ahead. `slowest`: the longest it took until a program could be used.
-   *  `left`: draws left out because their program wasn't ready. */
+   *  a compiler. `fresh`: programs that weren't compiled ahead. `slowest`: the
+   *  longest it took until a program could be used. `left`: draws left out
+   *  because their program wasn't ready. `draws`, `textures`: how many. */
   stats = { fresh: 0, blocked: 0, slowest: 0, left: 0, draws: 0, textures: 0 };
+  /** What went wrong, for the report; each only once. */
   readonly problems = new Set<string>();
   readonly gl: WebGL2RenderingContext;
 
+  /** By the ids that records use. */
   private readonly programs = new Map<number, Program>();
   /** The same by their settings, as text (JSON). */
   private readonly known = new Map<string, Program>();
+  /** Textures, also by id. */
   private readonly images = new Map<number, Image>();
+  /** Ways to read a texture, see sampler(). */
   private readonly samplers = new Map<number, WebGLSampler>();
+  /** One is used per picture, see TURNS. A "vertex array" remembers which buffers
+   *  belong together, and what is where in a vertex. */
   private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table }[];
   private turn = 0;
   private readonly screen: Image;
@@ -100,18 +138,23 @@ export class Renderer {
   private readonly far: WebGLTexture;
   private readonly copyProgram: WebGLProgram;
   private readonly copyPlaces: { part: WebGLUniformLocation | null; format: WebGLUniformLocation | null };
+  /** For drawing without vertices from a buffer. */
   private readonly nothing: WebGLVertexArrayObject;
+  /** Instead of a texture that isn't there. */
   private readonly white: WebGLTexture;
 
   /** `scale`: how many pixels to draw for each of the console's, in both
    *  directions. */
   constructor(private readonly canvas: OffscreenCanvas | HTMLCanvasElement, private readonly scale: number) {
+    // The canvas only gets finished pictures, so it needs neither depth nor alpha.
     const gl = canvas.getContext("webgl2", {
       alpha: false, antialias: false, depth: false, powerPreference: "high-performance",
     }) as WebGL2RenderingContext | null;
     if (!gl) throw new Error("there is no WebGL 2 here");
     this.gl = gl;
     this.parallel = gl.getExtension("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null;
+    // The screen: a texture for colours and one for depths, with 24 bits as on
+    // the console.
     this.screen = this.newTarget(WIDTH * scale, HEIGHT * scale);
     this.far = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, this.far);
@@ -130,8 +173,10 @@ export class Renderer {
     gl.useProgram(this.copyProgram);
     gl.uniform1i(gl.getUniformLocation(this.copyProgram, "far"), 1);
 
-    // Vertices, see gx/vertices.ts. Three of everything: while the graphics chip
-    // reads one, the next can be filled.
+    // Vertices, see gx/vertices.ts. For each part: how many numbers of which
+    // type, if whole numbers become 0 to 1 (or -1 to 1), bytes per vertex, and
+    // where in it the part begins. "IPointer" is for numbers that stay whole. The
+    // first number is the "location" in the vertex program.
     this.turns = Array.from({ length: TURNS }, () => {
       const [array, vertices, indices, blocks] = [gl.createVertexArray(), gl.createBuffer(), gl.createBuffer(), gl.createBuffer()];
       const size = 4 * VERTEX_WORDS;
@@ -157,6 +202,8 @@ export class Renderer {
 
   // ---- programs ----------------------------------------------------------------------
 
+  /** Text to program: compiled one by one, then joined. All this only hands it to
+   *  the browser, see `parallel`. */
   private link(vertex: string, pixel: string): { program: WebGLProgram; shaders: WebGLShader[] } {
     const { gl } = this;
     const program = gl.createProgram();
@@ -171,6 +218,8 @@ export class Renderer {
     return { program, shaders };
   }
 
+  /** A program that a picture brings. It may be known by its settings, from the
+   *  list of the last time. Then only its id is new. */
   private add(id: number, key: ProgramKey): void {
     const settings = JSON.stringify(key);
     if (!this.known.has(settings)) {
@@ -194,6 +243,7 @@ export class Renderer {
   get learned(): string[] {
     return [...this.known.keys()];
   }
+  /** Including those that are still being compiled. */
   get programCount(): number {
     return this.known.size;
   }
@@ -247,6 +297,8 @@ export class Renderer {
     if (!gl.getProgramParameter(p.program, gl.LINK_STATUS)) {
       this.problems.add(`program: ${gl.getProgramInfoLog(p.program) ?? ""} ${p.shaders.map((s) => gl.getShaderInfoLog(s) ?? "").join(" ")}`);
     }
+    // Tell it once and for all in which places it finds its blocks and textures.
+    // (A program that doesn't use one of them has no place for it.)
     gl.useProgram(p.program);
     ["Transform", "Lights", "Pixels"].forEach((name, i) => {
       const block = gl.getUniformBlockIndex(p.program, name);
@@ -264,6 +316,8 @@ export class Renderer {
 
   // ---- textures ----------------------------------------------------------------------
 
+  /** Texture unit 0 is used for making them, which changes what is bound there:
+   *  see forget(). */
   private newTexture(width: number, height: number, levels = 1): WebGLTexture {
     const { gl } = this;
     const texture = gl.createTexture();
@@ -275,6 +329,7 @@ export class Renderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return texture;
   }
+  /** A texture that can be drawn to. */
   private newTarget(width: number, height: number): Image {
     const { gl } = this;
     const texture = this.newTexture(width, height);
@@ -292,7 +347,11 @@ export class Renderer {
   }
 
   /** How to read a texture: beyond its edges, smoothed or not, and which of
-   *  its levels. `mode` is explained at R and findTextures() in picture.ts. */
+   *  its levels. `mode` is explained at R and findTextures() in picture.ts. In
+   *  WebGL, that is a "sampler", an object of its own, as one texture may be read
+   *  in different ways. MAG is for textures that are enlarged, MIN for smaller
+   *  ones. In names like LINEAR_MIPMAP_NEAREST, the first part is about texels,
+   *  the second about levels: mix the nearest ones, or take only one. */
   private sampler(mode: number): WebGLSampler {
     const { gl } = this;
     let s = this.samplers.get(mode);
@@ -317,6 +376,8 @@ export class Renderer {
 
   // ---- a picture ---------------------------------------------------------------------
 
+  /** Send `length` bytes to one of this turn's buffers: 0 vertices, 1 indices, 2
+   *  blocks. A buffer that is too small is replaced by a larger one. */
   private fill(kind: number, at: number, bytes: ArrayBuffer, length: number): void {
     const { gl } = this;
     const turn = this.turns[this.turn];
@@ -326,7 +387,10 @@ export class Renderer {
     if (length) gl.bufferSubData(target, at, new Uint8Array(bytes, 0, length));
   }
 
-  /** `count` entries of `words` words each. */
+  /** Send a table: `count` entries of `words` words each, to a texture at `unit`.
+   *  Four words are a texel, so an entry is a few neighbours in a row. Textures
+   *  can't be very wide, so there are several rows. Smoothing must be off: it
+   *  would mix the numbers of neighbours. */
   private fillTable(unit: number, table: Table, bytes: ArrayBuffer, count: number, words: number, floats: boolean): void {
     const { gl } = this;
     const [inside, format, type] = floats ? [gl.RGBA32F, gl.RGBA, gl.FLOAT] : [gl.RGBA32I, gl.RGBA_INTEGER, gl.INT];
@@ -348,6 +412,7 @@ export class Renderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, format, type, all);
   }
 
+  /** Draw a whole picture, and show it. */
   draw(p: Picture): void {
     const { gl, stats } = this;
     // Before anything new is sent: a question may have to wait until the
@@ -366,6 +431,7 @@ export class Renderer {
       stats.textures++;
     }
 
+    // The big arrays, into the buffers that weren't used for the longest time.
     this.turn = (this.turn + 1) % TURNS;
     const turn = this.turns[this.turn];
     gl.bindVertexArray(turn.array);
@@ -375,6 +441,7 @@ export class Renderer {
     this.fillTable(8, turn.matrices, p.matrices, p.matrixCount, MATRIX_FLOATS, true);
     this.fillTable(9, turn.colours, p.colours, p.colourCount, COLOUR_WORDS, false);
 
+    // And now the list.
     this.toScreen();
     const r = new Int32Array(p.records, 0, p.recordCount * RECORD);
     for (let at = 0; at < r.length; at += RECORD) {
@@ -387,10 +454,15 @@ export class Renderer {
         this.toScreen();
       }
     }
-    for (const id of p.gone) this.remove(id);
+    for (const id of p.gone) this.remove(id); // only now: this picture may have used them
   }
 
   // ---- not too far ahead ---------------------------------------------------------------
+
+  // Calls to WebGL return long before anything is drawn: they are put into a
+  // queue. So it's easy to send more than the graphics chip can do, and then all
+  // is seen later and later. A FENCE is a mark in that queue, and one can ask if
+  // it has gone by.
 
   /** One mark in the graphics chip's queue behind each picture. */
   private readonly fences: WebGLSync[] = [];
@@ -398,7 +470,7 @@ export class Renderer {
   mark(): void {
     const { gl } = this;
     this.fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!);
-    gl.flush();
+    gl.flush(); // begin now, don't wait for more
   }
   /** Does the graphics chip have fewer than `most` pictures to do? It gets
    *  through with some only between two tasks of this thread, so `most` is
@@ -414,6 +486,7 @@ export class Renderer {
   private readonly last = {
     program: -1, state: "", blocks: new Int32Array(3), size: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
   };
+  /** Something else has changed the switches: set everything anew. */
   private forget(): void {
     const { last } = this;
     [last.program, last.state] = [-1, ""];
@@ -421,6 +494,7 @@ export class Renderer {
     last.textures.fill(-2); // -1 is "none"
     last.samplers.fill(-1);
   }
+  /** Draw to the screen again, after something else. */
   private toScreen(): void {
     const { gl, scale } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
@@ -429,6 +503,8 @@ export class Renderer {
     this.forget();
   }
 
+  /** One DRAW: the record's words are explained at R in picture.ts. 704 and 128
+   *  are the sizes of the blocks "Lights" and "Pixels". */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
     const { gl, last } = this;
     if (!r[at + R.count]) return;
@@ -461,11 +537,13 @@ export class Renderer {
     this.stats.draws++;
   }
 
-  /** Depth, blending and so on. False if nothing would be seen. */
+  /** Depth, blending and so on, from the registers 40 and 41: their bits are at
+   *  BP_CHANGES and blending() in picture.ts. False if nothing would be seen. */
   private setState(r: Int32Array, at: number): boolean {
     const { gl, scale } = this;
     const [depth, blend, cull] = [r[at + R.depth], r[at + R.blend], r[at + R.cull]];
     if (cull === 3) return false;
+    // "Scissor": the part of the screen to draw to. It may begin outside.
     const x = Math.max(r[at + R.x], 0);
     const y = Math.max(r[at + R.y], 0);
     const [w, h] = [r[at + R.x] + r[at + R.width] - x, r[at + R.y] + r[at + R.height] - y];
@@ -487,11 +565,13 @@ export class Renderer {
     gl.colorMask(colour, colour, colour, (blend & 16) !== 0);
     if (blend & 1) {
       gl.enable(gl.BLEND);
-      if (blend & 0x800) {
+      if (blend & 0x800) { // the old colour minus the new one, whatever the factors are
         gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
         gl.blendFunc(gl.ONE, gl.ONE);
       } else {
         gl.blendEquation(gl.FUNC_ADD);
+        // By number. 2 and 3 are "the other colour", so they depend on which of
+        // the two is multiplied. WebGL has each "1 minus" right behind its factor.
         const factors = (other: number): number[] =>
           [gl.ZERO, gl.ONE, other, other + 1, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA];
         gl.blendFunc(factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]);
@@ -500,7 +580,9 @@ export class Renderer {
     return true;
   }
 
-  /** From the screen to a texture. */
+  /** From the screen to a texture. By drawing a triangle, since a program can put
+   *  the parts of the colours elsewhere, and read depths; WebGL's own ways to copy
+   *  can't. If the copy is half as large, smoothing mixes four pixels to one. */
   private copy(r: Int32Array, at: number): void {
     const { gl, scale } = this;
     const half = r[at + C.half];
@@ -527,7 +609,8 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /** To the canvas, turned around: its first row is the bottom one. */
+  /** To the canvas, turned around: its first row is the bottom one. If the canvas
+   *  has another size, "blit" makes it fit. The scissor would count here, too. */
   private show(r: Int32Array, at: number): void {
     const { gl, scale, canvas } = this;
     gl.disable(gl.SCISSOR_TEST);
@@ -540,6 +623,9 @@ export class Renderer {
     );
   }
 
+  /** After a copy, the part of the screen that was copied can be cleared for the
+   *  next picture. The scissor limits it, and colour and depth are only cleared if
+   *  the game allows writing them. */
   private clear(r: Int32Array, at: number): void {
     if (!r[at + C.clear]) return;
     const { gl, scale } = this;

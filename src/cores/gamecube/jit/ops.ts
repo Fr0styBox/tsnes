@@ -1,11 +1,14 @@
 /**
- * WebAssembly opcodes the N64's compilers had no use for. They belong in
- * ../../n64/jit/wasm.ts, which explains them, and will move there when the
- * assembler moves to a place that both consoles share.
+ * WebAssembly opcodes that the N64's compilers have no use for, and an
+ * assembler that knows a few more things than theirs. Both add to
+ * ../../n64/jit/wasm.ts, which explains how the names are made up and what an
+ * opcode is.
  */
 
 import { Func } from "../../n64/jit/wasm";
 
+/** For single numbers. `extend8_s` copies bit 7 of an i32 to all bits above it:
+ *  a signed byte becomes a signed number. */
 export const Op2 = {
   i32_extend8_s: 0xc0, i32_extend16_s: 0xc1,
   i64_lt_u: 0x54, i64_gt_u: 0x56,
@@ -13,7 +16,14 @@ export const Op2 = {
   f32_gt: 0x5e, f32_ge: 0x60,
 } as const;
 
-/** Vectors of two doubles (f64x2) or four singles (f32x4). */
+/**
+ * Vectors of two doubles (f64x2) or four singles (f32x4). They are written with
+ * a prefix, 0xfd, in front.
+ *
+ * Two of them change between the two: `demote_f64x2_zero` rounds two doubles to
+ * the first two singles and makes the others zero, and `promote_low_f32x4`
+ * makes doubles of the first two. `load32_zero` loads the first single only.
+ */
 export const Simd2 = {
   f64x2_splat: 0x14, f64x2_extract_lane: 0x21, f64x2_replace_lane: 0x22, i64x2_splat: 0x12,
   f64x2_eq: 0x47, f64x2_ge: 0x4c,
@@ -28,6 +38,8 @@ export const Simd2 = {
 export class Code extends Func {
   /** Positions of the jumps marked with unlikely(). */
   readonly rare: number[] = [];
+
+  // The bytes themselves are private in Func. Brackets get at them.
 
   get size(): number {
     return this["len"];

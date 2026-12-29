@@ -1,5 +1,6 @@
 /** The entry point of the worker that runs a GameCube game: connects
- *  gamecube-server.ts to the page, as n64-worker.ts does for the N64. */
+ *  gamecube-server.ts to the page, as n64-worker.ts does for the N64. A worker
+ *  is started with a file of its own, and this is that file. */
 
 import { GameCubeServer, type Request } from "./gamecube-server";
 

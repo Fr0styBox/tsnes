@@ -7,10 +7,15 @@
  * Newton's method. Its exact bits still matter: they decide how the final
  * result is rounded, and with that whether a recorded game replays.
  *
+ * Newton's step for y = 1/x is y * (2 - x * y), and each one doubles the number
+ * of digits that are right: from 12 bits, one leads to a single's 24.
+ *
  * The tables are properties of the chip, found by trying operands on real
  * consoles. tests/gekko-golden.spec.ts compares results with Dolphin's.
  */
 
+/** Pairs of (start, slope). The start is what comes behind the "1." of the
+ *  result, as 26 bits. */
 const RSQRT = new Int32Array([
   0x3ffa000, 0x7a4, 0x3c29000, 0x700, 0x38aa000, 0x670, 0x3572000, 0x5f2, 0x3279000, 0x584, 0x2fb7000, 0x524,
   0x2d26000, 0x4cc, 0x2ac0000, 0x47e, 0x2881000, 0x43a, 0x2665000, 0x3fa, 0x2468000, 0x3c2, 0x2287000, 0x38e,
@@ -20,6 +25,8 @@ const RSQRT = new Int32Array([
   0x0218800, 0x226, 0x0105800, 0x20b,
 ]);
 
+/** The same for 1/x, as 23 bits, which is what a single has. The slopes are in
+ *  halves of the last one. */
 const RECIPROCAL = new Int32Array([
   0x7ff800, 0x3e1, 0x783800, 0x3a7, 0x70ea00, 0x371, 0x6a0800, 0x340, 0x638800, 0x313, 0x5d6200, 0x2ea,
   0x579000, 0x2c4, 0x520800, 0x2a0, 0x4cc800, 0x27f, 0x47ca00, 0x261, 0x430800, 0x245, 0x3e8000, 0x22a,
@@ -29,6 +36,8 @@ const RECIPROCAL = new Int32Array([
   0x041c00, 0x108, 0x020c00, 0x106,
 ]);
 
+// A double is a sign bit, 11 bits of exponent (plus 1023), and the 52 bits
+// behind the "1.". This is for looking at them.
 const f64 = new Float64Array(1);
 const u32 = new Uint32Array(f64.buffer); // [low, high]
 
@@ -41,7 +50,7 @@ export function frsqrte(x: number): number {
   let extra = 0;
   if (x < 2.2250738585072014e-308) { // denormal: give it a proper exponent
     x *= 2 ** 108;
-    extra = 54;
+    extra = 54; // and this is its root, to be undone at the end
   }
   f64[0] = x;
   const exponent = u32[1] >>> 20;
@@ -52,6 +61,9 @@ export function frsqrte(x: number): number {
   const index = (exponent & 1 ? 0 : 16) + (mantissa >>> 16);
   const along = (mantissa & 0xffff) >>> 5; // next 11 bits
   const bits = RSQRT[2 * index] - RSQRT[2 * index + 1] * along;
+  // For 1 to 4, the result is between 1/2 and 1. Those have an exponent of -1,
+  // stored as 1022, and from it goes half of what x has. That makes 3068 - x's,
+  // divided by two. Then the 26 bits: 20 in the upper word, 6 in the lower.
   u32[1] = ((((3068 - exponent) >> 1) << 20) | (bits >>> 6)) >>> 0;
   u32[0] = (bits << 26) >>> 0;
   return f64[0] * 2 ** extra;
@@ -64,6 +76,7 @@ export function fres(x: number): number {
   const magnitude = Math.abs(x);
   // The result would be too small for an ordinary single: make it zero.
   if (magnitude >= 2 ** 126) return x < 0 ? -0 : 0;
+  // Too large for a single: the largest there is, rather than infinity.
   if (magnitude < 2 ** -128) return x < 0 ? -3.4028234663852886e38 : 3.4028234663852886e38;
   f64[0] = x;
   const exponent = (u32[1] >>> 20) & 0x7ff;
@@ -71,6 +84,8 @@ export function fres(x: number): number {
   const index = mantissa >>> 15;
   const along = (mantissa & 0x7fff) >>> 5; // next 10 bits
   const bits = RECIPROCAL[2 * index] - ((RECIPROCAL[2 * index + 1] * along + 1) >> 1);
+  // x = m * 2^e with m from 1 to 2, so 1/x = (2/m) * 2^(-e - 1), and the table is
+  // for 2/m, which is from 1 to 2 as well. With e = exponent - 1023:
   const value = (1 + bits / 2 ** 23) * 2 ** (1022 - exponent);
   return Math.fround(x < 0 ? -value : value);
 }

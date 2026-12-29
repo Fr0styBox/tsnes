@@ -14,8 +14,8 @@ import { CLOCK } from "../src/cores/gamecube/hw/machine";
 import { fileName, withImport } from "../src/web/gamecube/card-import";
 
 const ID = Uint8Array.from({ length: 12 }, (_, i) => 200 + 7 * i); // wraps around
-const TIME = 800_000_000;
-const SMALL = 0x80000;
+const TIME = 800_000_000; // seconds since 2000
+const SMALL = 0x80000; // bytes: the smallest card there is, with 59 blocks
 const blank = (): Uint8Array => newCard(SMALL, ID, TIME);
 
 /** A save with a recognizable pattern. */
@@ -36,7 +36,8 @@ const HEAD = new Uint8Array(0x1000);
 new DataView(HEAD.buffer).setUint32(0x1c, 0xc2339f3d);
 const LOOP = 0x80004000;
 
-/** A program that talks to a channel's device, at the registers. */
+/** Does what a program does that talks to a channel's device: it uses the
+ *  channel's registers (hw/exi.ts), which reg() and set() count from 0 on. */
 class Line {
   readonly gc = new GameCube(new Disc((at, n) => HEAD.slice(at, at + n)));
   private readonly base: number;
@@ -57,16 +58,19 @@ class Line {
   select(on: boolean): void {
     this.set(0, (on ? 0x80 << this.device : 0) | 0x40 | 1);
   }
+  /** Send bytes, one at a time. */
   put(...bytes: number[]): void {
     for (const b of bytes) {
       this.set(4, b << 24);
       this.set(3, 1 | (1 << 2));
     }
   }
+  /** Read up to 4 bytes. */
   get(count: number): number {
     this.set(3, 1 | ((count - 1) << 4));
     return this.reg(4) >>> (32 - 8 * count);
   }
+  /** Start to send or read many bytes, from RAM or into it. */
   dma(write: boolean, at: number, count: number): void {
     this.set(1, at);
     this.set(2, count);
@@ -78,6 +82,7 @@ class Line {
     this.put(...bytes);
     this.select(false);
   }
+  /** The same, for a command that is answered with `count` bytes. */
   ask(count: number, ...bytes: number[]): number {
     this.select(true);
     this.put(...bytes);
@@ -150,7 +155,7 @@ describe("memory card", () => {
     line.select(true);
     line.put(0x52, ...parts(at & -512), 0, 0, 0, 0);
     line.dma(false, 0x6000, 512);
-    expect(line.reg(3) & 1).toBe(1);
+    expect(line.reg(3) & 1).toBe(1); // it's under way
     gc.run(CLOCK / 100);
     expect(line.reg(3) & 1).toBe(0);
     line.select(false);
@@ -215,6 +220,7 @@ describe("settings", () => {
     expect(gc.exi.settings.changes).toBe(changes + 3);
   });
 
+  // SRAM has 12 bytes for each slot, from 0x14 on, and a checksum from 0x3a on.
   it("knows which card is in which slot", () => {
     const { gc } = new Line(0, 1);
     gc.exi.insert(1, blank());

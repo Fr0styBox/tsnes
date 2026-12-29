@@ -2,11 +2,11 @@
  * Can this device's graphics chip draw what Melee sends, 60 times a second?
  *
  * Nothing here emulates anything. It is a made-up picture that is as much
- * work as one of a fight in Melee. How much that is was counted in the
- * command stream (docs/GAMECUBE-POC.md): 4,700 draw commands, which can be
- * joined into 850 where nothing changes in between, with 70,000 vertices, 90
- * different settings of the pixel stages, and 190 textures. If even this is
- * too slow, the real thing doesn't need to be written.
+ * work as one of a fight in Melee. How much that is was counted in what the
+ * game sends to its graphics chip: 4,700 draw commands, which can be joined
+ * into 850 where nothing changes in between, with 70,000 vertices, 90
+ * different settings of the pixel stages, and 190 textures. A device that is too
+ * slow for this is too slow for the real thing.
  *
  * It is drawn in two ways, to compare them: with WebGPU (gpu-bench.ts), and
  * with WebGL 2 (gl-bench.ts), which is older, but which every phone has. This
@@ -22,16 +22,19 @@
  * the middle of a picture, as Melee does six times, forces a new pass.
  */
 
+/** What is drawn with one set of settings. */
 export const BATCHES = 850;
 /** Per batch: strips of triangles, each one a draw command of the game. */
 export const STRIPS = 5;
 const STRIP = 16; // vertices
 export const INDICES_PER_STRIP = 3 * (STRIP - 2);
+/** Different programs with their settings. "Pipeline" is WebGPU's name. */
 export const PIPELINES = 90;
 export const TEXTURES = 190;
 export const TEXTURE = 128; // width and height
+/** In between, the screen is copied to a texture. */
 export const PASSES = 6;
-/** How often each pixel is drawn over. Not counted yet, but assumed. */
+/** How often each pixel is drawn over. This one isn't counted, but assumed. */
 const LAYERS = 6;
 
 /** Position (3 floats), normal and colour (4 bytes each), texture coordinates
@@ -39,6 +42,7 @@ const LAYERS = 6;
 export const VERTEX_BYTES = 32;
 /** Settings per batch. Offsets into a buffer have to be multiples of this. */
 export const UNIFORM = 256;
+/** Bytes that they really have: see Motion. */
 export const UNIFORM_USED = 128;
 export const MATRICES = 1000; // 3 x 4 each: 12,000 numbers. Melee changes 33,000
 
@@ -48,12 +52,14 @@ export const HEIGHT = 528;
 
 const FIELD = 1000 / 59.94;
 
+/** Where text goes: what is being done now, and lines of the report. */
 export interface Output {
   now(text: string): void;
   line(text: string): void;
 }
 
-/** The same random numbers every time. */
+/** The same random numbers every time, from 0 to 1 ("xorshift"). So all devices
+ *  draw the same scene. */
 export function random(seed: number): () => number {
   let x = seed;
   return () => {
@@ -77,7 +83,8 @@ export const isMixed = (n: number): boolean => n % 3 === 1;
  *   d + a * (1 - c) + b * c
  *
  * from textures, light, constants and the result of the stage before. Which
- * of them goes where is a setting, so each setting becomes a program.
+ * of them goes where is a setting, so each setting becomes a program. (The real
+ * ones are made in cores/gamecube/gx/shader.ts.)
  *
  * Returns the stages of pipeline `n`. `int4` is what the language calls four
  * whole numbers; apart from that, WGSL and GLSL look the same here.
@@ -123,6 +130,7 @@ export function makeVertices(): Float32Array<ArrayBuffer> {
     const [x, y, z] = [chance() * 2 - 1, chance() * 2 - 1, chance() * 0.9 + 0.05];
     for (let strip = 0; strip < STRIPS; strip++) {
       for (let i = 0; i < STRIP; i++, at += VERTEX_BYTES / 4) {
+        // A strip goes from left to right, up and down: / \ / \ /
         const u = (i >> 1) / (STRIP / 2 - 1);
         const v = (strip + (i & 1)) / STRIPS;
         vertices.set([x + (u - 0.5) * side, y + (v - 0.5) * side, z], at);
@@ -145,7 +153,9 @@ export function makeIndices(): Uint32Array<ArrayBuffer> {
   return indices;
 }
 
-/** Everything moves a little, so that everything has to be sent anew. */
+/** Everything moves a little, so that everything has to be sent anew. A matrix
+ *  has 3 rows of 4: here, a 1 in each row for "no turning", and in the fourth
+ *  column how far it's moved. */
 export class Motion {
   readonly matrices = new Float32Array(MATRICES * 12);
   readonly uniforms = new Float32Array(BATCHES * UNIFORM / 4);
@@ -199,7 +209,7 @@ export interface Painter {
    *  worked on it, or null if it can't tell. */
   draw(frame: number, visible: boolean): Promise<number | null>;
   /** Number of different colours in the last picture. */
-  colours(): Promise<number>;
+  colours(): Promise<number>; // tells an empty picture from a real one
   close(): void;
 }
 
@@ -210,9 +220,11 @@ function spread(times: number[]): string {
   return `${sorted[sorted.length >> 1].toFixed(1)} ms, slowest 5% from ${sorted[Math.floor(sorted.length * 0.95)].toFixed(1)}`;
 }
 
+/** How long to measure at full speed, and at the speed of a game. */
 const FLAT_OUT = 5000; // milliseconds
 const NORMAL = 15_000;
 
+/** Draw one test's pictures for a while, and write what came out. */
 export async function measure(test: Test, painter: Painter, out: Output): Promise<void> {
   let chip: number[] = []; //   times of the graphics chip
   let ours: number[] = []; //   of us, telling it what to do

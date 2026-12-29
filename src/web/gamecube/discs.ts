@@ -12,6 +12,10 @@
  * belong to one site, which nobody else sees. Browsers may throw such things
  * away when the device runs out of space, unless the site has asked for
  * "persistent" storage and got it.
+ *
+ * Who does what: the page calls recognize() and keepDisc(), and shows the
+ * progress (../discs.tsx). keep-worker.ts makes the copy. The game's worker
+ * reads it (disc-file.ts).
  */
 
 import { Disc, HEAD_BYTES, looksLikeDisc } from "../../cores/gamecube/disc";
@@ -38,7 +42,9 @@ interface Accessible {
   createSyncAccessHandle(options?: { mode: "read-only" }): Promise<AccessHandle>;
 }
 
-/** What disc is it? Null if it isn't one; throws if we can't play it. */
+/** What disc is it? Null if it isn't one; throws if we can't play it. A File
+ *  only stands for what is on the disk, and slice() reads nothing yet, so this
+ *  looks at 33 KB of the 1.4 GB. */
 export async function recognize(file: File): Promise<DiscInfo | null> {
   if (/\.(rvz|wia|gcz|wbfs|nkit\.iso)$/i.test(file.name)) {
     throw new Error("this disc image is compressed: Dolphin can convert it to .iso (right-click the game, Convert File)");
@@ -55,9 +61,11 @@ export async function recognize(file: File): Promise<DiscInfo | null> {
 /** The list of complete copies is a setting. A file that isn't on it is what
  *  remained of a copy that was interrupted. */
 const LIST = "discs";
+/** The files are in a folder of that name, and each has its key as its name. */
 const folder = async (): Promise<FileSystemDirectoryHandle> =>
   (await navigator.storage.getDirectory()).getDirectoryHandle("discs", { create: true });
 
+/** The copies there are. */
 export async function keptDiscs(): Promise<DiscInfo[]> {
   return (await Storage.loadSetting<DiscInfo[]>(LIST)) ?? [];
 }
@@ -80,7 +88,8 @@ export async function freeSpace(): Promise<number> {
 }
 
 /** Copy a disc. `progress` gets values from 0 to 1. To stop it, terminate the
- *  worker, which `started` gets. */
+ *  worker, which `started` gets. The copy is put on the list at the very end,
+ *  so whatever goes wrong before, there is never half a disc on it. */
 export async function keepDisc(
   file: File, info: DiscInfo, progress: (part: number) => void, started: (worker: Worker) => void = () => {},
 ): Promise<void> {
@@ -112,6 +121,7 @@ export async function keepDisc(
   await Storage.saveSetting(LIST, [...(await keptDiscs()).filter((d) => d.key !== info.key), info]);
 }
 
+/** Remove a copy, first from the list. */
 export async function forgetDisc(key: string): Promise<void> {
   await Storage.saveSetting(LIST, (await keptDiscs()).filter((d) => d.key !== key));
   await (await folder()).removeEntry(key).catch(() => {}); // or it wasn't there
@@ -125,7 +135,8 @@ export interface Keep {
   key: string;
 }
 
-/** Open a copy. `direct` is the fast way; null if the browser doesn't let us. */
+/** Open a copy. `direct` is the fast way; null if the browser doesn't let us.
+ *  Then it can still be read like a file that was picked. */
 export async function openKept(key: string): Promise<{ file: File; direct: AccessHandle | null }> {
   const handle = await (await folder()).getFileHandle(key);
   const file = await handle.getFile();
@@ -139,13 +150,13 @@ export async function copy({ file, key }: Keep, progress: (part: number) => void
   const handle = await (await folder()).getFileHandle(key, { create: true });
   const access = await (handle as unknown as Accessible).createSyncAccessHandle();
   try {
-    const PART = 0x400000;
+    const PART = 0x400000; // 4 MB
     for (let at = 0; at < file.size; at += PART) {
       const part = new Uint8Array(await file.slice(at, at + PART).arrayBuffer());
       if (access.write(part, { at }) !== part.length) throw new Error("there isn't enough space for the copy");
-      progress(Math.min((at + PART) / file.size, 0.999));
+      progress(Math.min((at + PART) / file.size, 0.999)); // 1 means that it's really done
     }
-    access.flush();
+    access.flush(); // from the system's memory to the disk
   } finally {
     access.close();
   }

@@ -9,7 +9,8 @@
  *
  * All numbers are little-endian, unlike the console's own.
  *
- *   header        128 bytes: where everything else is, and how much
+ *   header        128 bytes: where everything else is, and how much. file()
+ *                 has the details
  *   frames        64 bytes each: where its commands and memory updates are
  *   registers     of BP, CP and XF, as they were before the first command
  *   texture memory, 1 MB. We leave it empty: see below
@@ -27,29 +28,38 @@
  *
  * What the chip itself made earlier and still uses: copies of its screen in
  * textures, and palettes in its texture memory. Most games make both anew for
- * each picture. So it's best to record three pictures, and look at the last.
+ * each picture. So it's best to record three pictures, and look at a later one.
+ *
+ * LogWriter makes a recording, and playLog() plays one. That is tested, too:
+ * the pictures have to be the same both times (tests/gamecube-gx.spec.ts).
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK, RAM_SIZE } from "../memory";
 import type { Drawing, Parser } from "./parser";
 
-const MAGIC = 0x0d01f1f0;
+const MAGIC = 0x0d01f1f0; // how to recognize such a file
 const VERSION = 5;
+/** Sizes of the header and of the entries for a frame and a memory update. */
 const HEADER = 128;
 const FRAME = 64;
 const UPDATE = 24;
 /** Memory is compared in big pieces first, then in small ones. */
 const PAGE = 4096;
 const LINE = 32;
+/** XF has 4096 words of memory, and then these, from 0x1000 on. */
 const XF_REGISTERS = 88;
 const TEXTURE_MEMORY = 0x100000;
 /** Kind of update: a texture. Dolphin only tells them apart for its display. */
 const TEXTURE = 1;
 
 /** Registers of BP that make something happen, or only count for the next
- *  write. Loading them as part of the state would be wrong. */
+ *  write. Loading them as part of the state would be wrong. "Finished" (45) and
+ *  tokens (47, 48), copies of the screen (52), loading textures and palettes (63,
+ *  65), forgetting cached textures (66), and the mask (fe). */
 const ACTIONS = new Set([0x45, 0x47, 0x48, 0x52, 0x63, 0x65, 0x66, 0xfe]);
 
+/** RAM has changed: what is there, from which command on (`position`, in bytes
+ *  from the frame's first command). */
 interface Update {
   position: number;
   address: number;
@@ -60,7 +70,8 @@ interface Frame {
   updates: Update[];
 }
 
-/** Records from the next picture on. */
+/** Records from the next picture on. It puts itself between those who send
+ *  commands and the parser. */
 export class LogWriter {
   private readonly frames: Frame[] = [];
   private frame: Frame = { commands: [], updates: [] };
@@ -74,12 +85,16 @@ export class LogWriter {
   /** Registers e0 to e7 have two values each: see picture.ts. The last of
    *  both kinds. The file only has room for one. */
   private readonly constants = new Uint32Array(16);
+  /** The parser's own feed(), which take() replaces. */
   private readonly feed: Parser["feed"];
+  /** The last line of commands. */
   private last: Uint8Array = new Uint8Array(32);
 
   /** `pictures`: how many. Attach it some pictures before `begin`. */
   constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, private readonly pictures: number) {
     this.feed = parser.feed.bind(parser);
+    // Nothing is drawn, but we hear of registers: 52 with bit 14 is the end of a
+    // picture, and bit 23 of a constant is its kind.
     const watch: Drawing = {
       cp() {}, xf() {}, primitive() {},
       bp: (reg) => {
@@ -126,6 +141,9 @@ export class LogWriter {
    *  to the next. In each, the other's part is replaced by 0, which is the
    *  command that does nothing. */
   private finish(line: Uint8Array): void {
+    // The command for the end is 61 52 and three more bytes, the middle one with
+    // bit 14 of the value. It may begin in the line before. Look for it from the
+    // back; its last byte is at end - 1.
     const both = new Uint8Array(64);
     both.set(this.last);
     both.set(line, 32);
@@ -145,7 +163,9 @@ export class LogWriter {
     this.position = 0;
     if (this.done) return;
     if (this.frames.length === 0) {
-      // After this, the state is complete.
+      // The first frame begins with the constants of both kinds, as commands.
+      // After this, the state is complete. 96: 16 commands of 5 bytes, and zeros
+      // up to a multiple of 32.
       const both = new Uint8Array(96);
       this.constants.forEach((v, i) => {
         both[5 * i] = 0x61;
@@ -161,6 +181,7 @@ export class LogWriter {
   private addChanges(): void {
     const { mem, seen } = this;
     let from = -1; // where the current run of changed lines begins
+    /** The run ends before `at`. */
     const end = (at: number): void => {
       if (from < 0) return;
       seen.set(mem.u8.subarray(RAM + from, RAM + at), from);
@@ -186,10 +207,26 @@ export class LogWriter {
     return false;
   }
 
-  /** The file. `ring`: where in RAM the game keeps commands on their way. */
+  /**
+   * The file. `ring`: where in RAM the game keeps commands on their way.
+   *
+   *   header   00  magic number, version, oldest version that can read it
+   *            0c  registers of BP, of CP, XF's memory, XF's registers, and the
+   *                frames: for each, where it is (8 bytes) and how many (4)
+   *            4c  texture memory: where, and how many bytes
+   *            58  size of RAM
+   *            60  the game's id
+   *   frame    00  commands: where (8 bytes), and how many bytes (4)
+   *            0c  first and last address of the ring buffer
+   *            14  memory updates: where (8), and how many (4)
+   *   update   00  before which command, address in RAM
+   *            08  its bytes: where (8), and how many (4)
+   *            14  its kind, one byte
+   */
   file(game: string, ring: { start: number; end: number }): Uint8Array<ArrayBuffer> {
     if (!this.state || !this.done) throw new Error("log: not complete");
     const { frames, state } = this;
+    // First, where everything goes: place() reserves some bytes at the end.
     let size = HEADER + FRAME * frames.length;
     const place = (bytes: number): number => (size += bytes) - bytes;
     const [bp, cp, xf, registers, texture] = [256, 256, 4096, XF_REGISTERS, TEXTURE_MEMORY / 4].map((words) => place(4 * words));
@@ -217,7 +254,7 @@ export class LogWriter {
     word(0x58, RAM_SIZE);
     for (let i = 0; i < Math.min(game.length, 8); i++) out[0x60 + i] = game.charCodeAt(i);
     words(bp, state.bp, 256);
-    word(bp + 4 * 0xfe, 0xffffff);
+    word(bp + 4 * 0xfe, 0xffffff); // the mask: all bits
     words(cp, state.cp, 256);
     words(xf, state.xf, 4096);
     words(registers, state.xf, XF_REGISTERS, 0x1000);
@@ -259,6 +296,7 @@ export function playLog(file: Uint8Array, mem: GameCubeMemory, parser: Parser): 
   if (word(0) !== MAGIC) throw new Error("log: not a FIFO log");
   const frames = word(0x3c);
   const ring = word(frames + 0x0c) & RAM_MASK;
+  // Commands have to be in RAM for the parser, as in the console.
   const send = (bytes: Uint8Array): void => {
     for (let at = 0; at < bytes.length; at += STEP) {
       const some = bytes.subarray(at, at + STEP);
@@ -267,7 +305,8 @@ export function playLog(file: Uint8Array, mem: GameCubeMemory, parser: Parser): 
     }
   };
 
-  // The registers, as commands.
+  // The registers, as commands (see parser.ts): 61 for BP, 08 for CP, 10 for XF,
+  // with 8 words at a time.
   const start: number[] = [];
   const bytes = (v: number): void => void start.push(v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255);
   for (let reg = 0; reg < 256; reg++) {
@@ -292,6 +331,7 @@ export function playLog(file: Uint8Array, mem: GameCubeMemory, parser: Parser): 
   while (start.length & 31) start.push(0);
   send(Uint8Array.from(start));
 
+  // Frame by frame: commands up to a memory update, the update, and so on.
   for (let i = 0; i < word(0x44); i++) {
     const at = frames + FRAME * i;
     const commands = file.subarray(word(at), word(at) + word(at + 0x08));

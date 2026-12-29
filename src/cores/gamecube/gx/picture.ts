@@ -4,12 +4,19 @@
  * another worker, which only has to walk through it (web/gamecube/
  * renderer.ts).
  *
+ * parser.ts calls cp(), xf() and bp() here when a register changes, and
+ * primitive() for vertices. Nothing much happens with the registers until
+ * vertices come: only then it's clear which settings matter. update() then
+ * turns them into a DRAW, one record in a list. The other kinds of records are
+ * a COPY of the screen to a texture, and SHOW, the end of the picture.
+ *
  * == Joining ==
  *
  * Games draw in many small pieces, each a strip of a few triangles. Telling
  * today's graphics chips about each costs more than drawing it. So as long as
  * nothing that matters has changed, new triangles are added to the ones
- * before. What matters is in a few groups, each with a flag in `changed`.
+ * before. What matters is in a few groups, each with a flag in `changed`:
+ * PROGRAM, TRANSFORM and so on. Only what is flagged is looked at again.
  *
  * What changes most are matrices: a figure is made of bones, and each bone
  * has its own. They shouldn't separate what could be joined, so all matrices
@@ -18,14 +25,16 @@
  *
  * The same goes for the constants of the colour stages. Sparks and smoke are
  * squares of two triangles, and each has its own colour. In Melee, when Master
- * Hand explodes, this and leaving out what only seemed to change make 570
- * draws of 1320.
+ * Hand explodes, this and leaving out what only seemed to change make 580
+ * draws of 1319.
  *
  * == Blocks ==
  *
- * The numbers that a shader program needs besides vertices and textures:
- * three kinds of blocks, as they change at different times. A new one is
- * added only when something in it has changed.
+ * The numbers that a shader program needs besides vertices and textures
+ * (WebGL calls that "uniform blocks"): three kinds, as they change at
+ * different times. A new one is added only when something in it has changed.
+ * How they look to a program is in shader.ts. Its rules for where things are
+ * ("std140") say that nearly everything begins at a multiple of four words.
  *
  *   transform   projection, viewport, matrices for texture coordinates
  *   lights      8 lights and the colours of the material
@@ -40,47 +49,74 @@ import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "
 // ---- what a picture consists of ------------------------------------------------------
 
 /** Floats per entry in the table of matrices: 3 rows of 4 for positions, and
- *  the same for normals. */
+ *  the same for normals, where the fourth of each row isn't used. */
 export const MATRIX_FLOATS = 24;
 
 /** Words per entry in the table of colours: four registers to start from, with
  *  4 words each, and then the four constants, with 8 bits for each part. */
 export const COLOUR_WORDS = 20;
 
-/** Blocks start at multiples of this. */
+/** Blocks start at multiples of this, in bytes. No graphics chip asks for more
+ *  in WebGL, and many ask for exactly this. */
 export const BLOCK = 256;
 
-/** What to do, in RECORD words each. The first word is one of these. */
+/** What to do, in RECORD words each. The first word is one of these. A list of
+ *  numbers and not of objects, since it can be handed to another thread
+ *  without copying, and used again without making garbage. */
 export const DRAW = 0;
 export const COPY = 1;
 export const SHOW = 2;
 export const RECORD = 32;
-/** Words of a DRAW. It consists of triangles or of points. From `texture` on: which texture for each of the 8 maps, -1
- *  for none, and from `sampler` on, how to read it: the lowest 8 bits are
- *  those of the register (see findTextures), then the lowest and highest
- *  level to use, in 16ths. */
+/**
+ * Words of a DRAW:
+ *
+ *   program                    its id, from `programs`
+ *   first, count               which of the indices
+ *   transform, lights, pixels  where its blocks begin, in bytes
+ *   depth, blend               the registers 40 and 41, see below
+ *   cull                       leave out triangles that show us their back (1),
+ *                              their front (2), or both (3)
+ *   x, y, width, height        nothing is drawn outside of this ("scissor")
+ *   points                     1 if it's points, 0 for triangles
+ *   texture                    8 words: which texture for each of the 8 maps, or
+ *                              -1 for none
+ *   sampler                    8 words: how to read it. The lowest 8 bits are
+ *                              those of the register (see findTextures), then
+ *                              the lowest and highest level to use, in 16ths
+ */
 export const R = {
   program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
   depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, texture: 16, sampler: 24,
 } as const;
 /** Words of a COPY from the screen to a texture, and of SHOW, the end. For
- *  `format`, see copy(). */
+ *  `format`, see copy(). `half`: make it half as wide and high. `clear`: clear
+ *  this part of the screen afterwards, to `colour` and `depthValue`; and
+ *  `depth` and `blend` are registers 40 and 41 again, because their bits "write
+ *  depth" and "write colour" count for clearing, too. */
 export const C = {
   texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12,
 } as const;
 
-/** The settings that a shader program is made of (shader.ts). */
+/** The settings that a shader program is made of (shader.ts, which explains
+ *  their bits). Two draws with the same key can use the same program. */
 export interface ProgramKey {
-  /** Colours to calculate, and how: colour 0, colour 1, alpha 0, alpha 1. */
+  /** How many colours to calculate with light, 0 to 2, and how: colour 0,
+   *  colour 1, alpha 0, alpha 1 (XF registers 100e to 1011). */
   channels: number;
   control: number[];
-  /** Per texture coordinate: how it's made, and the second step, or -1. */
+  /** Per texture coordinate: how it's made (1040 to 1047). And the second step:
+   *  1 or 0, whether to normalize before it, or -1 if there is none. */
   coordinates: number[];
   second: number[];
-  /** Four words per stage: colour, alpha, inputs, constants. */
+  /** Four words per stage: what it does with colour, with alpha (BP registers c0
+   *  to df), its inputs (28 to 2f), and its constants (f6 to fd). */
   stages: number[];
+  /** Four orders of red, green, blue, alpha (also f6 to fd). */
   swaps: number[];
+  /** Which pixels to leave out, by alpha: two comparisons, and how to combine
+   *  them (f3). */
   alphaTest: number;
+  /** Bit 0: no perspective; then the kind of fog (f1). 0: none. */
   fog: number;
   /** Depth from a texture: bits 0-1 are its size (8, 16 or 24 bits), bits 2-3
    *  say whether it's added to the triangle's depth (1) or replaces it (2).
@@ -89,6 +125,8 @@ export interface ProgramKey {
   depth?: number;
 }
 
+/** A texture as it is in RAM, with its palette, if it has one. Who draws decodes
+ *  it (texture.ts), so that the game's thread doesn't have to. */
 export interface TextureData {
   id: number;
   width: number;
@@ -101,6 +139,7 @@ export interface TextureData {
   paletteFormat: number;
 }
 
+/** The arrays may be larger than what is in them, so each has a count. */
 export interface Picture {
   vertices: ArrayBuffer;
   vertexCount: number;
@@ -114,7 +153,8 @@ export interface Picture {
   blockBytes: number;
   records: ArrayBuffer;
   recordCount: number;
-  /** What is new, and what isn't needed any more. */
+  /** What is new, and what isn't needed any more after this picture. Everything
+   *  that was new once is known from then on, by its id. */
   programs: { id: number; key: ProgramKey }[];
   textures: TextureData[];
   gone: number[];
@@ -138,7 +178,8 @@ export const trimmed = (p: Picture): Picture => ({
 
 // ---- making one ----------------------------------------------------------------------
 
-/** Groups of settings that have changed. */
+/** Groups of settings that have changed. STATE is what the graphics chip still
+ *  has as switches today: depth, blending, the part of the screen. */
 const PROGRAM = 1;
 const TRANSFORM = 2;
 const LIGHTS = 4;
@@ -147,7 +188,36 @@ const TEXTURES = 16;
 const STATE = 32;
 const ALL = 63;
 
-/** What a write to each BP register changes. */
+/**
+ * What a write to each BP register changes. The registers, with the names that
+ * documents about the GameCube use for them:
+ *
+ *   00       GEN_MODE     bits 0-3 how many texture coordinates, 4-6 colours,
+ *                         10-13 stages - 1, 14-15 culling, 16-18 indirect stages
+ *   20, 21   SU_SCIS      corners of the part of the screen to draw to
+ *   22       SU_LPSIZE    width of lines and points, in 6ths of a pixel
+ *   28-2f    RAS1_TREF    two stages each: which texture (bits 0-2), with which
+ *                         coordinate (3-5), whether at all (6), which light (7-9)
+ *   30-3f    SU_SSIZE,    width and height - 1 that texture coordinates count in
+ *            SU_TSIZE
+ *   40       PE_ZMODE     bit 0 compare depths, 1-3 how, 4 write them
+ *   41       PE_CMODE0    bit 0 blend, 1 logic operation, 3 write colour, 4 write
+ *                         alpha, 5-7 and 8-10 factors, 11 subtract, 12-15 which
+ *                         logic operation
+ *   42       PE_CMODE1    constant alpha
+ *   43       PE_CONTROL   bits 0-2 format of the screen, 6 compare depths early
+ *   49-52                 copies of the screen, see copy()
+ *   59                    where the corner of the screen is
+ *   64, 65                load a palette, see loadPalette()
+ *   80-bb    TX_...       textures, see findTextures()
+ *   c0-df    TEV_..._ENV  for each stage one for colour and one for alpha
+ *   e0-e7    TEV_REGISTER their constants, see constant()
+ *   ee-f2    TEV_FOG_...  fog
+ *   f3       TEV_ALPHAFUNC  bits 0-7 and 8-15 what alpha is compared with, 16-18
+ *                         and 19-21 how, 22-23 and, or, different, the same
+ *   f4, f5   TEV_Z_ENV    depth from a texture
+ *   f6-fd    TEV_KSEL     which constants stages use, and orders of colours
+ */
 const BP_CHANGES = new Uint8Array(256);
 const mark = (from: number, to: number, groups: number): void => void BP_CHANGES.fill(groups, from, to + 1);
 mark(0x00, 0x00, PROGRAM | STATE | TRANSFORM); // how many of everything, culling
@@ -157,25 +227,27 @@ mark(0x28, 0x2f, PROGRAM | TEXTURES | PIXELS); // inputs of the stages
 mark(0x30, 0x3f, PIXELS); //                      sizes of textures
 mark(0x40, 0x42, STATE); //                       depth, blending
 mark(0x43, 0x43, STATE | PROGRAM); //             what the screen consists of
-mark(0x59, 0x59, STATE | TRANSFORM);
+mark(0x59, 0x59, STATE | TRANSFORM); //           where its corner is
 mark(0x65, 0x65, TEXTURES); //                    a palette was loaded
-mark(0x80, 0xbb, TEXTURES | PIXELS);
+mark(0x80, 0xbb, TEXTURES | PIXELS); //           which textures, and how to read them
 mark(0xc0, 0xdf, PROGRAM); //                     what the stages do
 mark(0xee, 0xf2, PROGRAM | PIXELS); //            fog
 mark(0xf3, 0xf3, PROGRAM | PIXELS); //            transparent or not
 mark(0xf4, 0xf4, PIXELS); //                      depth from a texture: what to add
 mark(0xf5, 0xf5, PROGRAM); //                     and whether to
-mark(0xf6, 0xfd, PROGRAM);
+mark(0xf6, 0xfd, PROGRAM); //                     constants of the stages
 
 /** Of the register that says how to read a texture: use more than one level. */
 const LEVELS = 0x60;
 
+/** A texture that was already handed on, and how to notice that it changed. */
 interface Known {
   id: number;
   hash: number;
   /** The picture in which it was last looked at. */
   picture: number;
 }
+/** One that the graphics chip made from its screen. */
 interface Copied extends Known {
   width: number;
   height: number;
@@ -188,6 +260,7 @@ export class PictureMaker implements Drawing {
   /** Things that a game asked for and that aren't drawn, or not right. */
   readonly missing = new Set<string>();
 
+  /** The registers and matrices of XF as floats. */
   private readonly xff: Float32Array;
   private readonly decoders: Decoders;
   private changed = ALL;
@@ -202,6 +275,7 @@ export class PictureMaker implements Drawing {
   private matrixCount = 0;
   private colours!: Int32Array;
   private colourCount = 0;
+  /** The same memory twice, as blocks have floats and whole numbers. */
   private blocks!: Float32Array;
   private blockBits!: Int32Array;
   private blockBytes = 0;
@@ -213,7 +287,8 @@ export class PictureMaker implements Drawing {
   /** Where the current DRAW is in `records`, or -1. */
   private current = -1;
 
-  /** Used arrays that came back. */
+  /** Arrays of earlier pictures that came back after drawing. They are used
+   *  again: making new ones of several MB for each picture would be slow. */
   readonly spare: Buffers[] = [];
 
   constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser) {
@@ -224,6 +299,7 @@ export class PictureMaker implements Drawing {
     this.begin();
   }
 
+  /** Start a new picture. Sizes are for a busy one, and grow if needed. */
   private begin(): void {
     const b = this.spare.pop() ?? {
       vertices: new ArrayBuffer(100_000 * 4 * VERTEX_WORDS), indices: new ArrayBuffer(1 << 20),
@@ -251,6 +327,9 @@ export class PictureMaker implements Drawing {
 
   // ---- what changes ------------------------------------------------------------------
 
+  /** Registers a0 to a5: address of an array for a part of the vertices (position,
+   *  normal, two colours, two texture coordinates), b0 to b5: bytes from one
+   *  entry to the next. All others are read when they are needed. */
   cp(reg: number): void {
     if (reg >= 0xa0 && reg < 0xc0 && (reg & 15) < 6) this.array(reg & 15);
   }
@@ -261,14 +340,38 @@ export class PictureMaker implements Drawing {
     this.mem.u32[(ARRAYS >> 2) + 2 * i + 1] = cp[0xb0 + i] & 0xff;
   }
 
+  /**
+   * XF: memory and registers of the unit that transforms vertices.
+   *
+   *   000-0ff     matrices for positions and texture coordinates, 64 rows of 4
+   *   400-45f     for normals, 32 rows of 3
+   *   500-5ff     for the second step of texture coordinates, 64 rows of 4
+   *   600-67f     8 lights with 16 words each, see lightBlock()
+   *   1009        how many colours to calculate
+   *   100a-100d   colours of the surroundings (2) and of the material (2)
+   *   100e-1011   how to calculate them: 2 for colour, 2 for alpha
+   *   1012        whether texture coordinates have a second step
+   *   1018, 1019  numbers of matrices, 6 bits each: the one for positions, then
+   *               those of the 8 texture coordinates
+   *   101a-101f   viewport: from the projection to pixels
+   *   1020-1026   projection
+   *   103f        how many texture coordinates
+   *   1040-1047   how each is made; 1050-1057, the same for the second step
+   *
+   * Games write here all the time, mostly matrices. A new one doesn't have to
+   * begin a new draw. It's enough to forget where the old one is in the
+   * picture's table, in `slots`, and the next vertex that wants it adds it.
+   */
   xf(from: number, count: number): void {
     const end = from + count;
     if (from < 0x100) {
       // Matrices for positions and textures. One is 3 rows of 4, and may
-      // start at any row.
+      // start at any row, so one that begins 2 rows before is changed as well.
+      // Those for textures are in a block instead of the table (`rows`).
       for (let row = Math.max((from >> 2) - 2, 0); row < Math.min((end + 3) >> 2, 64); row++) this.slots[row] = -1;
       for (let row = from >> 2; row < Math.min((end + 3) >> 2, 64); row++) if (this.rows[row]) this.changed |= TRANSFORM;
     } else if (from < 0x500) {
+      // Normals. Their 32 rows belong to rows 0 to 31, and to 32 to 63 again.
       const row = Math.floor((from - 0x400) / 3);
       for (let i = Math.max(row - 2, 0); i < Math.min((end - 0x400 + 2) / 3, 32); i++) this.slots[i] = this.slots[i + 32] = -1;
     } else if (from < 0x600) this.changed |= TRANSFORM;
@@ -286,10 +389,13 @@ export class PictureMaker implements Drawing {
   }
   /** Registers that say which matrices textures use, when last looked at. */
   private readonly rowsSeen = new Uint32Array(2);
+  /** Would textures use other matrices now? Games also write these registers to
+   *  choose the matrix for positions, which changes nothing here. */
   private rowsMoved(i: number): boolean { // the lowest 6 bits of the first are for positions
     return ((this.rowsSeen[i] ^ this.parser.xf[0x1018 + i]) & (i ? 0xffffff : 0x3fffffc0)) !== 0;
   }
 
+  /** BP: everything after XF. Some registers do something at once. */
   bp(reg: number, before: number): void {
     const v = this.parser.bp[reg];
     if (reg === 0x52) this.copy(v);
@@ -298,8 +404,13 @@ export class PictureMaker implements Drawing {
     else if (v !== before) this.changed |= BP_CHANGES[reg];
   }
 
-  /** Constants of the colour stages. The same registers set two kinds: 11
-   *  bits with sign to start from, and 8 bits that never change. */
+  /**
+   * Constants of the colour stages. The same registers set two kinds: 11
+   * bits with sign to start from, and 8 bits that never change. Each kind has
+   * four colours, and a colour has two registers: e0 has red in bits 0-10 and
+   * alpha in bits 12-22, e1 blue and green in the same places. Bit 23 says which
+   * kind is meant. Here, there are four words per colour.
+   */
   private readonly start = new Int32Array(16);
   private readonly constants = new Int32Array(16);
   private constant(reg: number, v: number): void {
@@ -328,6 +439,7 @@ export class PictureMaker implements Drawing {
     }
     const { colours, start, constants: c, slots } = this;
     colours.set(start, at);
+    // Those with 8 bits: a whole colour in one word.
     for (let i = 0; i < 4; i++) colours[at + 16 + i] = c[4 * i] | (c[4 * i + 1] << 8) | (c[4 * i + 2] << 16) | (c[4 * i + 3] << 24);
     // Many games set a colour and take it back.
     let same = at > 0;
@@ -343,6 +455,7 @@ export class PictureMaker implements Drawing {
 
   // ---- a new DRAW --------------------------------------------------------------------
 
+  /** Room for a record. Returns its first word. */
   private newRecord(op: number): number {
     if ((this.recordCount + 1) * RECORD > this.records.length) {
       const bigger = new Int32Array(2 * this.records.length);
@@ -354,6 +467,11 @@ export class PictureMaker implements Drawing {
     return at;
   }
 
+  /**
+   * Something has changed, and vertices are coming: begin a new DRAW. It starts
+   * as a copy of the last one, and then gets what is flagged in `changed`. If it
+   * turns out to be the same as the last one after all, that one goes on.
+   */
   private update(): void {
     const { changed } = this;
     const { bp } = this.parser;
@@ -372,10 +490,15 @@ export class PictureMaker implements Drawing {
     if (changed & STATE) {
       r[at + R.depth] = bp[0x40];
       r[at + R.blend] = this.blending();
+      if (bp[0x42] & 0x100) this.missing.add("constant alpha");
+      // 3 is the operation that only copies, as if there were none.
+      if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add("logic operations");
       r[at + R.cull] = (bp[0] >> 14) & 3;
       r[at + R.points] = this.points ? 1 : 0;
       // Coordinates on the screen have 342 added, so that they are never
-      // negative. Register 59 says how much, in halves.
+      // negative. Register 59 says how much, in halves: 10 bits for each
+      // direction. Registers 20 and 21 have the first and the last pixel, each
+      // with the vertical one in the lower bits.
       const [left, top] = [2 * (bp[0x59] & 0x3ff), 2 * ((bp[0x59] >> 10) & 0x3ff)];
       const [x, y] = [((bp[0x20] >> 12) & 0x7ff) - left, (bp[0x20] & 0x7ff) - top];
       r[at + R.x] = x;
@@ -393,7 +516,7 @@ export class PictureMaker implements Drawing {
   }
 
   /** The last block of each kind: where it begins. */
-  private readonly latest = new Int32Array(3);
+  private readonly latest = new Int32Array(3); // -1: none in this picture
   /** Keep a new block only if it isn't the same as the last of its kind. */
   private unlessSame(kind: number, block: number): number {
     const { blockBits: b, latest } = this;
@@ -407,9 +530,14 @@ export class PictureMaker implements Drawing {
   }
   /**
    * How to blend, from register 41. Bits 8-10 say what the new colour is
-   * multiplied by, and bits 5-7 the same for the old one. 6 is the alpha that
-   * the screen has there, and 7 is 1 minus that. But the screen has alpha only
-   * in one of its formats (register 43, bits 0-2):
+   * multiplied by, and bits 5-7 the same for the old one; then both are added:
+   *
+   *   0   0      2   the other colour     4   new alpha        6   old alpha
+   *   1   1      3   1 minus that         5   1 minus that     7   1 minus that
+   *
+   * The usual transparency is 4 for the new colour and 5 for the old one. 6 and 7
+   * are about the alpha that the screen has there. But it has alpha only in one
+   * of its formats (register 43, bits 0-2):
    *
    *   0   red, green, blue with 8 bits each        1   6 bits each, and alpha
    *   2   5, 6 and 5 bits, for smooth edges        3   nothing but depth
@@ -430,6 +558,8 @@ export class PictureMaker implements Drawing {
 
   /** Words of the last DRAW before something else came in between. */
   private readonly kept = new Int32Array(RECORD - 1);
+  /** A record of another kind follows. Triangles after it can't be added to the
+   *  ones before it. */
   private interrupt(): void {
     if (this.current >= 0) this.kept.set(this.records.subarray(this.current + 1, this.current + RECORD));
     this.current = -1;
@@ -442,6 +572,13 @@ export class PictureMaker implements Drawing {
   private programCount = 0;
   private readonly settings = new Int32Array(128);
 
+  /**
+   * The id of the program for the current settings. All that matters for it is
+   * collected in `settings`, as numbers, in the order of ProgramKey. Bits that
+   * mean nothing at the moment are left out or made 0, or the same program would
+   * be made twice. This happens hundreds of times per picture, so looking it up
+   * must be quick: with a check number (a "hash") of all the settings.
+   */
   private program(): number {
     const { bp, xf } = this.parser;
     const s = this.settings;
@@ -453,6 +590,7 @@ export class PictureMaker implements Drawing {
     for (let i = 0; i < 4; i++) s[n++] = (i & 1) < channels ? xf[0x100e + i] & 0x7fff : 0;
     for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1040 + i] & 0x3ffff;
     for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1012] & 1 ? (xf[0x1050 + i] >> 8) & 1 : -1;
+    // Registers 28 and f6 have two stages each, the second one higher up.
     for (let i = 0; i < stages; i++) {
       s[n++] = bp[0xc0 + 2 * i];
       s[n++] = bp[0xc1 + 2 * i];
@@ -468,6 +606,8 @@ export class PictureMaker implements Drawing {
     const depth = bp[0xf5] & 15;
     s[n++] = depth >> 2 && !(bp[0x43] & 64) ? depth : 0;
 
+    // 0x01000193 is a prime number from a well-known hash, FNV. It spreads each
+    // bit over many others.
     let hash = n;
     for (let i = 0; i < n; i++) hash = Math.imul(hash ^ s[i], 0x01000193) ^ (hash >>> 15);
     let same = this.known.get(hash);
@@ -490,8 +630,6 @@ export class PictureMaker implements Drawing {
     if (settings[at + 2]) key.depth = settings[at + 2];
     this.programs.push({ id, key });
     if ((bp[0] >> 16) & 7) this.missing.add("indirect textures");
-    if (bp[0x42] & 0x100) this.missing.add("constant alpha");
-    if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add(`logic operation ${(bp[0x41] >> 12) & 15}`);
     return id;
   }
 
@@ -509,11 +647,22 @@ export class PictureMaker implements Drawing {
     return at;
   }
 
-  /** Rows of matrix memory that hold matrices for texture coordinates. */
+  /** Rows of matrix memory that hold matrices for texture coordinates: if they
+   *  change, a new block is needed. */
   private readonly rows = new Uint8Array(64);
   /** If a vertex brings the number of its first texture matrix, this is it. */
   private ownRow = -1;
 
+  /**
+   * Block "Transform" in shader.ts. 16 words, then for each texture coordinate a
+   * matrix of 3 rows for the first step and one for the second.
+   *
+   * The projection isn't a matrix here, but only the six numbers of it that are
+   * ever anything else than 0 or 1. The viewport has, for each direction, a size
+   * and where the middle is: a projected point is multiplied by one, and the
+   * other is added. For the depth, both are in units of the farthest depth that
+   * 24 bits can express.
+   */
   private transformBlock(): number {
     const { xf, bp } = this.parser;
     const { xff } = this;
@@ -522,7 +671,7 @@ export class PictureMaker implements Drawing {
     const f = this.blocks;
     let at = byte >> 2;
     f.set(xff.subarray(0x1020, 0x1026), at);
-    f[at + 6] = xf[0x1026] & 1;
+    f[at + 6] = xf[0x1026] & 1; //                 1: without perspective
     f[at + 7] = ((bp[0x22] >> 8) & 255) / 6; // size of points
     f[at + 8] = xff[0x101a];
     f[at + 9] = xff[0x101b];
@@ -535,6 +684,8 @@ export class PictureMaker implements Drawing {
     this.rowsSeen[0] = xf[0x1018];
     this.rowsSeen[1] = xf[0x1019];
     for (let i = 0; i < (bp[0] & 15); i++, at += 24) {
+      // Four numbers of matrices in the first register, after that for positions,
+      // and four in the second. A "number" is the row where the matrix begins.
       let row = i < 4 ? (xf[0x1018] >> (6 * i + 6)) & 63 : (xf[0x1019] >> (6 * (i - 4))) & 63;
       if (i === 0 && this.ownRow >= 0) row = this.ownRow;
       for (let k = row; k < Math.min(row + 3, 64); k++) this.rows[k] = 1;
@@ -545,6 +696,9 @@ export class PictureMaker implements Drawing {
     return byte;
   }
 
+  /** Block "Lights". In XF, a light has 16 words: 3 unused, its colour, and four
+   *  groups of 3. The numbers for the angle and the distance are those of a
+   *  curve: a + b * x + c * x * x (see channel() in shader.ts). */
   private lightBlock(): number {
     const { xf } = this.parser;
     const byte = this.newBlock(704);
@@ -557,12 +711,22 @@ export class PictureMaker implements Drawing {
       colour(xf[light + 3]);
       for (let i = 4; i < 16; i += 3) { // by angle, by distance, position, direction
         this.blocks.set(this.xff.subarray(light + i, light + i + 3), at);
-        at += 4;
+        at += 4; // the fourth isn't used
       }
     }
     return byte;
   }
 
+  /**
+   * Block "Pixels": 32 words.
+   *
+   *   0, 1    what alpha is compared with
+   *   2, 3    what to add to the level of each texture, 8 bits each
+   *   4-19    per texture: what to multiply its coordinates with
+   *   20-22   colour of the fog
+   *   24-27   and its numbers, see the end of pixelShader()
+   *   28      what to add to the depth from a texture
+   */
   private pixelBlock(): number {
     const { bp } = this.parser;
     const byte = this.newBlock(128);
@@ -572,7 +736,8 @@ export class PictureMaker implements Drawing {
     bits[at] = bp[0xf3] & 255;
     bits[at + 1] = (bp[0xf3] >> 8) & 255;
     // Texture coordinates count in texels of a size of their own, which is
-    // usually, but not always, that of the texture.
+    // usually, but not always, that of the texture. For WebGL, 1 is the whole
+    // texture, so what remains is one size divided by the other.
     const stages = ((bp[0] >> 10) & 15) + 1;
     for (let i = 0; i < stages; i++) {
       const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
@@ -602,14 +767,20 @@ export class PictureMaker implements Drawing {
 
   // ---- textures ----------------------------------------------------------------------
 
-  /** Palettes are loaded into the graphics chip's own memory first. */
+  /** Palettes are loaded into the graphics chip's own memory first. It has 1 MB
+   *  for textures (TMEM), and palettes are in the upper half. The rest is a cache
+   *  for textures, which we don't need. */
   private readonly paletteMemory = new Uint16Array(0x40000);
+  /** Check numbers of what was loaded, by place. */
   private readonly paletteHashes = new Int32Array(0x400);
+  /** Textures from RAM, by address, format, size and palette. */
   private readonly found = new Map<string, Known>();
   /** By address: pictures that the graphics chip put there itself. */
   private readonly copies = new Map<number, Copied>();
   private nextId = 0;
 
+  /** Register 65: load one. Bits 0-9 say where to, in units of 256 colours, bits
+   *  10-20 how much, in units of 16. Where from is in register 64. */
   private loadPalette(v: number): void {
     const to = v & 0x3ff;
     const from = this.parser.bp[0x64] << 5;
@@ -644,7 +815,17 @@ export class PictureMaker implements Drawing {
    *   bit 7           smooth if it's made smaller
    *   bits 9-16       added to the level (see pixelBlock)
    *
-   * The second one has the lowest and the highest level.
+   * The second one has the lowest and the highest level, 8 bits each. There are
+   * seven registers for each map, with those of maps 0 to 3 next to each other:
+   *
+   *   maps 0-3   4-7
+   *   80         a0    TX_SETMODE0    how to read it, as above
+   *   84         a4    TX_SETMODE1    levels
+   *   88         a8    TX_SETIMAGE0   width and height - 1, 10 bits each, format
+   *   94         b4    TX_SETIMAGE3   address in RAM, divided by 32
+   *   98         b8    TX_SETTLUT     palette: where it is (10 bits), its format
+   *
+   * The others (8c, 90) say where in the chip's memory it's cached.
    */
   private findTextures(r: Int32Array, at: number): void {
     const { bp } = this.parser;
@@ -663,6 +844,11 @@ export class PictureMaker implements Drawing {
     }
   }
 
+  /**
+   * The id of a texture, from its registers. Three cases: it's a copy of the
+   * screen; it's known and hasn't changed; or it has to be sent. The first two
+   * need a check of what is in RAM, but only once per picture.
+   */
   private texture(size: number, where: number, palette: number, highest: number): number {
     const at = (where << 5) & RAM_MASK;
     const [width, height, format] = [(size & 0x3ff) + 1, ((size >> 10) & 0x3ff) + 1, (size >> 20) & 15];
@@ -721,6 +907,21 @@ export class PictureMaker implements Drawing {
    *
    * We don't write textures to RAM, but remember that the graphics chip has
    * them. A game that looks at them with the processor would be disappointed.
+   *
+   * The registers: 49 the upper left corner, 4a width and height - 1, both with 10
+   * bits for each; 4b where to, divided by 32; 4f and 50 the colour to clear with,
+   * 51 the depth. Writing to 52 starts it, and has, in `v`:
+   *
+   *   bits 3-6   format of the texture, with its highest bit in bit 3
+   *   bit 9      half as wide and high
+   *   bit 11     clear afterwards
+   *   bit 14     it goes to the screen, and isn't a texture
+   *   bit 15     brightness instead of colours
+   *
+   * Formats 0 to 6 are those of texture.ts, with the first four taking red as
+   * brightness if bit 15 isn't set. 7 is alpha alone, 8, 9 and 10 red, green or
+   * blue alone, 11 red and green, 12 green and blue. The game then uses such a
+   * texture with a normal format of the same size, I8 or IA8.
    */
   private copy(v: number): void {
     const { bp } = this.parser;
@@ -738,6 +939,7 @@ export class PictureMaker implements Drawing {
       const half = (v >> 9) & 1;
       const [w, h] = [width >> half, height >> half];
       const plain = format & 15;
+      // What it takes in RAM, to notice if something else is written there.
       const bytes = textureBytes(plain < 7 ? plain : plain === 11 || plain === 12 ? 3 : 1, w, h);
       const old = this.copies.get(at);
       id = old && old.width === w && old.height === h ? old.id : this.nextId++;
@@ -762,7 +964,8 @@ export class PictureMaker implements Drawing {
     if (show) this.finish();
   }
 
-  /** A copy: the machine's memory can't be given away. */
+  /** A copy: vertices are in the machine's memory, where generated code has put
+   *  them, and that can't be given away. */
   private takeVertices(): ArrayBuffer {
     const words = this.vertexCount * VERTEX_WORDS;
     if (words > this.vertices.length) this.vertices = new Float32Array(Math.ceil(words * 1.2));
@@ -770,6 +973,7 @@ export class PictureMaker implements Drawing {
     return this.vertices.buffer as ArrayBuffer;
   }
 
+  /** The picture is complete: hand it on. */
   private finish(): void {
     if (this.n % 64 === 0) this.sweep();
     this.onPicture({
@@ -791,6 +995,8 @@ export class PictureMaker implements Drawing {
    *  writes it into each vertex. The upper 16 bits are the current colours. */
   private readonly slots: Int32Array;
 
+  /** Put the matrix that starts at `row` into the table. Returns what vertices
+   *  have to say to use it: its number, and that of the current colours. */
   private addMatrix(row: number): number {
     const n = this.matrixCount++;
     if (this.matrixCount * MATRIX_FLOATS > this.matrices.length) {
@@ -812,6 +1018,10 @@ export class PictureMaker implements Drawing {
   /** The last DRAW is of points, not of triangles. */
   private points = false;
 
+  /** Vertices: see Drawing in parser.ts. They are added to the current DRAW, or
+   *  begin a new one. WebGL has strips and fans as well, but one can't be added
+   *  to another. So everything becomes single triangles, by indices: numbers of
+   *  vertices, three for each. */
   primitive(kind: number, format: number, count: number, at: number, size: number): void {
     if (kind === 5 || kind === 6) {
       this.missing.add("lines");
@@ -840,6 +1050,7 @@ export class PictureMaker implements Drawing {
 
     const first = this.vertexCount;
     this.vertexCount += count;
+    // All vertices use the same matrix, unless each brings the number of its own.
     const row = xf[0x1018] & 63;
     const matrix = parts & 1 ? 0 : this.slots[row] >= 0 ? this.slots[row] : this.addMatrix(row);
     this.decoder(format, size)(at, VERTICES + 4 * VERTEX_WORDS * first, count, matrix);
@@ -888,7 +1099,8 @@ export class PictureMaker implements Drawing {
     this.indexCount = n;
   }
 
-  /** The last one used for each of the 8 formats, and for what. */
+  /** The last decoder used for each of the 8 formats, and for which registers.
+   *  Most of the time it still fits, and nothing has to be looked up. */
   private readonly recent = Array.from({ length: 8 }, () => ({ parts: -1, textures: 0, a: 0, b: 0, decode: null as ReturnType<Decoders["get"]> | null }));
   private decoder(format: number, size: number): ReturnType<Decoders["get"]> {
     const { cp } = this.parser;
@@ -903,6 +1115,7 @@ export class PictureMaker implements Drawing {
 
 const floatBits = new Uint32Array(1);
 const floatValue = new Float32Array(floatBits.buffer);
+/** A float of which there are only the upper 20 bits. The others are 0. */
 function shortFloat(v: number): number {
   floatBits[0] = (v & 0xfffff) << 12;
   return floatValue[0];

@@ -2,6 +2,17 @@
  * Runs a GameCube game and measures it (see game-page.ts and
  * bench/game.ts). At normal speed, waiting between fields like a console
  * would: running flat out would make the phone hotter than playing does.
+ *
+ * It takes the place of gamecube-server.ts, which does this in the app. There,
+ * the page orders each field. Here, the page only says "start", and this has a
+ * loop of its own, so that nothing the page does can disturb the measurement.
+ *
+ * == Reading the report ==
+ *
+ * A field has 16.7 ms. What counts is "slowest 5% from": 19 of 20 busy fields
+ * took less. Those over 16.7 are late, which the sound that is waiting can
+ * hide now and then, but not if there are many in a row. "Pauses" are fields
+ * that took three times as long or more, with what they were spent on.
  */
 
 import { describe, GameBench } from "../../cores/gamecube/bench/game";
@@ -27,22 +38,28 @@ export interface StartGame {
 }
 
 export type Message =
+  /** What it's doing at the moment. */
   | { type: "now"; text: string }
+  /** For the report. */
   | { type: "line"; text: string }
   /** The end. `slow`: 19 of 20 busy fields took less, in milliseconds. */
   | { type: "done"; slow: number; minutes: number };
 
+/** Milliseconds. */
 const FIELD = 1000 / 59.94;
 const send = (m: Message): void => postMessage(m);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** The player pressed Stop. */
 let stopped = false;
 
 /** Where the time goes in fields that take so long that it's seen. */
 class Pauses {
   private n = 0;
+  /** Milliseconds for each. */
   private readonly times = { "game code to compile": 0, disc: 0, drawing: 0, "the game itself": 0 };
 
+  /** A field that took `ms`, and how much of that was spent on what. */
   add(ms: number, compiling: number, disc: number, drawing: number): void {
     if (ms < 3 * FIELD) return;
     this.n++;
@@ -58,6 +75,7 @@ class Pauses {
   }
 }
 
+/** The whole test: get ready as the app does, run for some minutes, report. */
 async function test({ source, minutes, pictures, sound, skip, slow }: StartGame): Promise<void> {
   const session = await Session.start(source, pictures, slow);
   const { gc, jit, file, drawing } = session;
@@ -87,14 +105,16 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
   const out = sound && new SoundOut(gc, sound.ring, sound.rate);
   const start = performance.now();
   let due = start; //    when the next field should start
-  let shown = start;
+  let shown = start; //  when "now" was last sent
   let minute = 1;
-  let late = 0;
-  const pauses = new Pauses();
-  let recent = new Pauses();
+  let late = 0; //       milliseconds that were given up
+  const pauses = new Pauses(); // all of them,
+  let recent = new Pauses(); //   and those of this minute
   while (!stopped) {
     const [before, compiling, disc] = [performance.now(), jit.stats.time, file.waited];
     await session.ready();
+    // When drawing had room for another picture: waiting that wasn't for the
+    // disc was for that.
     const free = performance.now() - (file.waited - disc);
     if (drawing) {
       drawing.field = bench.field;
@@ -104,7 +124,8 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
     due += FIELD;
     const now = performance.now();
     for (const p of [pauses, recent]) p.add(now - before, jit.stats.time - compiling, file.waited - disc, free - before);
-    // The sound's clock counts, if there is one.
+    // The sound's clock counts, if there is one. (NaN is the only number that
+    // isn't equal to itself, so the comparison asks whether there is a time.)
     const next = out ? out.next(now) : NaN;
     if (next === next) due = next;
     else if (now > due + 100) { // can't catch up: don't try
@@ -127,7 +148,8 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
       recent = new Pauses();
       if (minute++ >= minutes) break;
     }
-    // Also lets messages in and out.
+    // Even if it's 0: a worker gets messages only while no function is
+    // running, and one may be "stop", or say that a picture is drawn.
     await sleep(Math.max(due - now, 0));
   }
   if (drawing?.maker.missing.size) send({ type: "line", text: `not drawn: ${[...drawing.maker.missing].join(", ")}` });
@@ -135,6 +157,7 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
   const { stats } = jit;
   const { times } = file;
   times.sort((a, b) => a - b);
+  // The time that this part of all pieces stayed below.
   const part = (x: number): string => times[Math.floor(x * times.length)]?.toFixed(0) ?? "-";
   send({ type: "line", text: `in total: ${pauses.text}${out ? `; the sound broke off ${out.allGaps} times` : ""}` });
   if (s) send({ type: "line", text: `all ${s.fields} fields: ${describe(s)}` });

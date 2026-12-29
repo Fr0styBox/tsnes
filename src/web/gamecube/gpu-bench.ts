@@ -11,6 +11,13 @@
  *   - Commands are first written into a list by an ENCODER, in PASSES that
  *     draw to the same picture, and then handed in all at once. The graphics
  *     chip works on them later, on its own.
+ *
+ * Compared to WebGL (gl-bench.ts), nearly everything is said once, before
+ * drawing, and checked then. So a draw needs only three or four short commands.
+ * The emulator still uses WebGL 2, because phones without WebGPU have it.
+ *
+ * As there, programs and textures come first, and what is done for each picture
+ * is in draw().
  */
 
 import {
@@ -20,7 +27,10 @@ import {
 } from "./gpu-scene";
 
 /** Program text. `run` is different each time: browsers keep compiled
- *  programs, and the first time is what we want to measure. */
+ *  programs, and the first time is what we want to measure. The text has both
+ *  programs: "vertex" runs for each vertex, and "pixel" for each pixel, with a
+ *  mixture of what the three corners have returned. "group" and "binding" say in
+ *  which bind group something is, and where. */
 const shader = (n: number, run: number): string => /* wgsl */ `
 struct Uniforms { projection: mat4x4f, light: vec4f, ambient: vec4f, colour: vec4i, texture: vec4f }
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -78,6 +88,7 @@ async function findAdapter(gpu: GPU, out: Output): Promise<GPUAdapter> {
   throw new Error("WebGPU is there, but no graphics chip for it");
 }
 
+/** Everything from finding a graphics chip to the last test. */
 export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out: Output): Promise<void> {
   const { gpu } = navigator;
   if (!gpu) throw new Error("there is no WebGPU here");
@@ -85,6 +96,7 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   // The time that the graphics chip needed; not every one can tell.
   const timed = adapter.features.has("timestamp-query");
   const device = await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] });
+  // Errors aren't thrown where they happen, but reported later.
   const problems = new Set<string>();
   device.addEventListener("uncapturederror", (e) => problems.add(e.error.message));
   void device.lost.then((l) => l.reason === "destroyed" || problems.add(`device lost: ${l.message}`));
@@ -97,7 +109,9 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   const format = gpu.getPreferredCanvasFormat();
   context.configure({ device, format });
 
-  // Pipelines. All have the same kinds of inputs.
+  // Pipelines. All have the same kinds of inputs: group 0 has numbers, and group 1
+  // textures. With a "dynamic offset", all batches can share one group, and only
+  // say where in the buffer their own numbers begin.
   const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
   const numbers = device.createBindGroupLayout({
     entries: [
@@ -114,6 +128,8 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [numbers, images] });
   const run = Math.floor(Math.random() * 65536);
+  /** Text and settings to a pipeline. What are single calls in WebGL is all here:
+   *  what is where in a vertex, blending, depth. */
   const compile = (n: number): Promise<GPURenderPipeline> => {
     const module = device.createShaderModule({ code: shader(n, run) });
     return device.createRenderPipelineAsync({
@@ -168,6 +184,8 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
     entries: [{ binding: 0, resource: sampler }, { binding: 1, resource: view }, { binding: 2, resource: views[partner(n)] }],
   }));
 
+  // `usage` has to say in advance what something will be used for. One buffer of
+  // each is enough: writeBuffer() makes a copy, and the order is kept.
   const buffer = (size: number, usage: number): GPUBuffer => device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
   const [vertices, indices, motion] = [makeVertices(), makeIndices(), new Motion()];
   const vertexBuffer = buffer(vertices.byteLength, GPUBufferUsage.VERTEX);
@@ -203,6 +221,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
   const stamps = timed ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
   const stampBuffer = timed ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
 
+  /** For one test. It draws to a texture and not to the canvas, as an emulator
+   *  has to: games copy from the screen. */
   const painter = (test: Test): Painter => {
     const size = [WIDTH * test.scale, HEIGHT * test.scale];
     const target = (format: GPUTextureFormat, usage: number): GPUTexture => device.createTexture({ size, format, usage });
@@ -224,6 +244,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
         device.queue.writeBuffer(uniformBuffer, 0, motion.uniforms);
         const encoder = device.createCommandEncoder();
         for (let p = 0; p < PASSES; p++) {
+          // The first pass begins with an empty picture. The others need what was
+          // there, and all keep what they have drawn.
           const load = p === 0 ? "clear" : "load";
           const pass = encoder.beginRenderPass({
             colorAttachments: [{ view: colourView, loadOp: load, storeOp: "store", clearValue: [0.1, 0.1, 0.2, 1] }],
@@ -257,6 +279,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
           pass.draw(3);
           pass.end();
         }
+        // The times are in the chip's memory. To read them, they are copied to a
+        // buffer that can be "mapped": then it's ordinary memory for a while.
         let reader: GPUBuffer | undefined;
         if (stamps) {
           reader = spare.pop() ?? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -270,7 +294,7 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
           const [from, to] = new BigUint64Array(reader.getMappedRange());
           reader.unmap();
           spare.push(reader);
-          return to > from ? Number(to - from) / 1e6 : null;
+          return to > from ? Number(to - from) / 1e6 : null; // from nanoseconds
         });
       },
       async colours() {

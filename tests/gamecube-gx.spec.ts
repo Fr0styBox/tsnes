@@ -1,7 +1,17 @@
 /**
  * The GameCube's graphics commands, as far as they can be tested without a
  * graphics chip: taking vertices apart, texture formats, joining, and what
- * a picture consists of.
+ * a picture consists of. If the pictures look right is for scripts/compare-gx.ts
+ * to find out, with a real game and Dolphin.
+ *
+ * What the commands and registers mean, whose numbers are all over this file, is
+ * in src/cores/gamecube/gx/: parser.ts for commands and CP (cp), picture.ts for
+ * XF (xf) and BP (bp). Some that appear everywhere:
+ *
+ *   cp 50, 70   what a vertex consists of, and in which format
+ *   bp 28       bit 6: the first stage reads a texture
+ *   bp 41       how to blend. In here, just something that makes a difference
+ *   bp 52       0x4000: the picture is complete. Otherwise, a copy to a texture
  */
 
 import { describe, expect, it } from "vitest";
@@ -13,6 +23,7 @@ import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/
 import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
 
+/** The same random whole numbers every time. */
 function random(seed: number): (below: number) => number {
   let x = seed | 1;
   return (below) => {
@@ -24,6 +35,8 @@ function random(seed: number): (below: number) => number {
 }
 
 describe("vertices", () => {
+  // Random formats, random vertices in random memory: both must write the same
+  // words. One word more is compared, to see if anything is written behind them.
   it("generated code does the same as decodeSlowly()", () => {
     const mem = new GameCubeMemory();
     const next = random(20261229);
@@ -111,7 +124,8 @@ describe("textures", () => {
   });
 });
 
-/** Writes commands into RAM and has them executed. */
+/** Writes commands into RAM and has them executed: call what is needed one after
+ *  the other, and then run(). `pictures` has what came out. */
 class Commands {
   readonly mem = new GameCubeMemory();
   readonly parser = new Parser(this.mem, { pixel: () => {} });
@@ -155,7 +169,9 @@ class Commands {
     return this;
   }
 }
+/** Vertices have nothing but a position, written directly: x, y, z as bytes. */
 const setup = (): Commands => new Commands().cp(0x50, 1 << 9).cp(0x70, 1);
+/** The records of a picture, see DRAW, COPY and SHOW in picture.ts. */
 const recordsOf = (p: Picture): Int32Array[] =>
   Array.from({ length: p.recordCount }, (_, i) => new Int32Array(p.records, 4 * RECORD * i, RECORD));
 
@@ -183,6 +199,7 @@ describe("pictures", () => {
     const c = setup().xf(0, one, 0, 0, 0).draw(2, 3).draw(2, 3).xf(0, one, one, 0, 0).draw(2, 3).bp(0x52, 0x4000).run();
     const [p] = c.pictures;
     expect(recordsOf(p).map((r) => r[0])).toEqual([DRAW, SHOW]);
+    // Word 7 of each vertex: which matrix (and which colours).
     const which = Array.from({ length: 9 }, (_, i) => new Uint32Array(p.vertices)[12 * i + 7]);
     expect(which).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1]);
     expect(new Float32Array(p.matrices)[24 + 1]).toBe(1);
@@ -201,6 +218,8 @@ describe("pictures", () => {
     const second = new Int32Array(p.colours, 4 * COLOUR_WORDS, COLOUR_WORDS);
     expect([second[4], second[17]]).toEqual([20, 7 << 16]); // red of c0, blue of constant 1
   });
+  // f5: 2 is a texture with 24 bits of depth; + 8, it replaces the triangle's own,
+  // + 4, it's added. 43 with bit 6: compared early.
   it("depth from a texture, unless it's compared before that", () => {
     const using = (type: number, screen: number): number | undefined =>
       setup().bp(0xf5, type).bp(0x43, screen).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0].key.depth;
@@ -243,6 +262,7 @@ describe("pictures", () => {
   });
   it("smaller versions of a texture come with it, and how to choose one", () => {
     const [none, nearest, mixed] = [0, 1 << 5, 2 << 5];
+    // Map 5 has the registers a1, a5, a9 and b5: how to read it, levels, size, place.
     // 32 x 16 in format I8: 512 bytes, then 128, 32, and 32 for each of the rest.
     const using = (mode: number, lowest: number, highest: number): [number, number, number, number] => {
       const c = setup().bp(0x28, 64 | 5).bp(0xa1, mode).bp(0xa5, lowest | (highest << 8));
@@ -320,6 +340,7 @@ describe("recordings", () => {
     game(a[0], a[1], () => {});
     expect(new Set(real).size).toBe(4); // they do differ
 
+    // The same game three times: drawn directly, recorded, and played from that.
     const log = new LogWriter(b[0], b[1], 2);
     game(b[0], b[1], (n) => (log.begin = n >= 1));
     expect(log.done).toBe(true);

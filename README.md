@@ -1,7 +1,7 @@
 # tsnes
 
-An emulator for the NES, SNES and N64 that runs in the browser. It is
-written in TypeScript, and written to be **read**: the source explains how
+An emulator for the NES, SNES, N64 and GameCube that runs in the browser. It
+is written in TypeScript, and written to be **read**: the source explains how
 these consoles work, at the place where each piece of hardware is
 implemented, and test ROMs check that it tells the truth.
 
@@ -14,6 +14,7 @@ entirely on your device.
 | [NES](src/cores/nes/README.md) | Cycle-accurate | Passes all 147 AccuracyCoin tests, nestest and blargg's suites. Runs six cartridge types, which cover most licensed games. |
 | [SNES](src/cores/snes/README.md) | Exact CPUs, picture drawn line by line | Both CPUs pass every SingleStepTests vector. No games with extra chips in the cartridge, no high-resolution modes. |
 | [N64](src/cores/n64/README.md) | Low-level, compiled to WebAssembly while it runs | Built for the whole standard cartridge library, without per-game hacks. Instruction timing is approximate. |
+| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee is playable at full speed on a phone. No other game has been tried yet. |
 
 Each core has a README with what it covers, what it leaves out, and how it is
 tested.
@@ -38,7 +39,7 @@ Needs Node 22 or newer.
 
 ```sh
 npm install
-npm run dev    # then drop a .nes, .sfc or .z64 file onto the page
+npm run dev    # then drop a .nes, .sfc, .z64 or GameCube .iso file onto the page
 ```
 
 To run the tests, download the test ROMs first. They are not in the
@@ -53,10 +54,13 @@ npm run download-n64-tests   # N64 test ROMs (about 300 MB)
 npm test                     # about 1,700 tests, no browser needed
 ```
 
+The GameCube's tests need no downloads.
+
 ## Features
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
-all three consoles have them:
+the NES, SNES and N64 have all of them. The GameCube is new, and so far has
+only its in-game saves and the controllers.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -67,7 +71,7 @@ all three consoles have them:
 - **Cheats**: Game Genie and raw addresses on the NES and SNES (there also as
   Pro Action Replay codes), GameShark on the N64.
 - **Controllers**: keyboard and gamepads, all remappable. Two players, four on
-  the N64, with rumble.
+  the N64 and GameCube, with rumble.
 - **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
 - **Plugins**: JavaScript modules that read the game's memory, press buttons,
   and draw a panel next to the screen. Four examples are included, among them
@@ -78,21 +82,35 @@ all three consoles have them:
 
 These are the defaults. Change them in Settings.
 
-| | NES | SNES | N64 |
-|---|---|---|---|
-| Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) |
-| X / Z | A / B | A / B | A / B |
-| S / A | | X / Y | |
-| Q / W | | L / R | L / R |
-| C | | | Z |
-| I J K L | | | C buttons |
-| T F G H | | | D-pad |
-| B | | | GameShark button |
-| Enter | Start | Start | Start |
-| Right Shift | Select | Select | |
+| | NES | SNES | N64 | GameCube |
+|---|---|---|---|---|
+| Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) | Stick (hold left Shift to walk) |
+| X / Z | A / B | A / B | A / B | A / B |
+| S / A | | X / Y | | Y / – |
+| Q / W | | L / R | L / R | L / R |
+| C | | | Z | X |
+| D | | | | Z |
+| I J K L | | | C buttons | C stick |
+| T F G H | | | D-pad | D-pad |
+| B | | | GameShark button | |
+| Enter | Start | Start | Start | Start |
+| Right Shift | Select | Select | | |
 
-For every console: `P` pauses, `\` advances one frame, holding `Tab` fast
-forwards, `F1`-`F4` save a state and `F5`-`F8` load it.
+For every console: `P` pauses, `\` advances one frame, and holding `Tab` fast
+forwards. `F1`-`F4` save a state and `F5`-`F8` load it, except on the GameCube.
+
+## GameCube discs
+
+A disc has 1.4 GB, so it isn't loaded as a whole. Open an `.iso`, `.gcm` or
+`.ciso` file, and tick **Keep on this device** if there is space: the browser
+then stores a copy, which it reads much faster than the file. Next time, you can
+start the game without choosing the file. Without the tick, the game is played
+from the file, and nothing is copied.
+
+The first minute stutters, because the game is being translated for your device.
+That is remembered, so later starts are smoother. If a game is slow all the
+time, check that the browser is allowed to optimize JavaScript (JIT). Some
+privacy-minded browsers turn that off.
 
 ## On a phone
 
@@ -118,9 +136,10 @@ the end of the address force either layout.
   of the NES in the order the code runs, then the frontend.
 - The core READMEs say where to begin in each one:
   [NES](src/cores/nes/README.md), [SNES](src/cores/snes/README.md),
-  [N64](src/cores/n64/README.md).
+  [N64](src/cores/n64/README.md), [GameCube](src/cores/gamecube/README.md).
 - [docs/WEBASSEMBLY.md](docs/WEBASSEMBLY.md) explains what WebAssembly is good
-  for, and how the N64 core generates it while a game runs.
+  for, and how the N64 core generates it while a game runs. The GameCube core
+  works alike.
 - [docs/PLUGINS.md](docs/PLUGINS.md) is the plugin API.
 - [AGENTS.md](AGENTS.md) has the rules for changing the code. They are written
   for AI agents, and hold for people too.
@@ -144,8 +163,9 @@ tsnes rests on work by others:
   [SNES](https://github.com/PeterLemon/SNES) and
   [N64](https://github.com/PeterLemon/N64) ROMs;
   [nemu64-test](https://github.com/thelemmy/nemu64-test).
-- **Reference emulators**: ares, angrylion's RDP, parallel-rdp, snes9x, bsnes
-  and blargg's snes_spc. Where a table or list was taken from one of them, the
-  file that has it says so.
+- **Reference emulators**: ares, angrylion's RDP, parallel-rdp, snes9x, bsnes,
+  blargg's snes_spc, and [Dolphin](https://dolphin-emu.org/) for the GameCube.
+  Where a table or list was taken from one of them, the file that has it says
+  so.
 
 No games are included. Bring your own.

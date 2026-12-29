@@ -1,7 +1,10 @@
 /**
  * gekko.html: is this device fast enough for a GameCube's processor? The
  * page only starts the worker and shows what it reports. It isn't linked
- * from the app; it is the first stage of a feasibility study.
+ * from the app.
+ *
+ * It needs no game, as it runs programs of its own (bench/programs.ts in the
+ * core). bench-worker.ts says how to read the results.
  */
 
 import type { Message } from "./bench-worker";
@@ -13,7 +16,13 @@ const report = find("report");
 const copy = find<HTMLButtonElement>("copy");
 const buttons = [find<HTMLButtonElement>("quick"), find<HTMLButtonElement>("full")];
 
-/** The limits agreed on before measuring. */
+/**
+ * What the result means. A field, a 60th of a second, has 16.7 ms. If the
+ * processor may have 12 of them, and a demanding game executes 4 to 6 million
+ * instructions, that makes 2 to 3 ns for each. A game with 30 pictures per
+ * second has twice the time for each picture. `sustained`: it was the full
+ * test, long enough for the device to get hot.
+ */
 function verdict(ns: number, sustained: boolean): string {
   if (Number.isNaN(ns)) return "No result.";
   const meaning = ns <= 2 ? "fast enough to go on" : ns <= 3.5 ? "enough for 30 fps or lighter games" : "too slow so far";
@@ -29,6 +38,7 @@ function start(full: boolean): void {
   void awake.start().then((method) => {
     if (!method) report.textContent += "This browser can't keep the screen on. Please touch it now and then.\n";
   });
+  // Browsers slow down pages that nobody sees, which spoils the result.
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);

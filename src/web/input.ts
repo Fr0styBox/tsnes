@@ -95,6 +95,8 @@ const CLICK = 0.9;
 type GcPad = readonly [pad: number, more: number];
 const GC_NOTHING: GcPad = [0, 0];
 
+/** Put those two together. Sticks are x and y, up to about GC_EDGE; `left` and
+ *  `right` are how far the shoulder buttons are pressed, 0 to 1. */
 function gcPad(buttons: number, [x, y]: [number, number], [cx, cy]: [number, number], left = 0, right = 0): GcPad {
   // Whoever clicks with a key or a finger has pressed all the way.
   const l = buttons & Gc.GcButton.L ? 255 : Math.round(255 * left);
@@ -102,6 +104,7 @@ function gcPad(buttons: number, [x, y]: [number, number], [cx, cy]: [number, num
   return [Gc.packPad(buttons, x, y), Gc.packMore(cx, cy, l, r)];
 }
 
+/** What a keyboard's keys add up to, as a GameCube pad. */
 function gcKeys(held: number): GcPad {
   if (!held) return GC_NOTHING;
   const part = held & GcKey.Walk ? WALK : 1;
@@ -526,6 +529,7 @@ export class Input {
     return this.system === "gamecube" ? this.pollGc(player)[1] : 0;
   }
 
+  /** Keyboard, gamepad and touch together, or that nothing is plugged in. */
   private pollGc(player: Player): GcPad {
     // Games look at which controllers are plugged in. Without a gamepad, that
     // is player 1's, and those of whom has chosen some keys.

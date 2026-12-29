@@ -24,7 +24,7 @@ export const CASE = 0x10000;
 export const CASES_AT = 0x80400000;
 /** Within a case. */
 const LISTS = 0x0000; //    256 bytes each
-const LEVELS = 0x0800;
+const LEVELS = 0x0800; //   what buses begin with, 64 bytes for each list
 const VOICES = 0x1000; //   256 bytes each
 const CHANGES = 0x2000; //  128 bytes each
 const DELAYS = 0x2800; //   64 bytes each
@@ -46,10 +46,12 @@ export interface AxCase {
   ignore: [number, number][];
 }
 
+/** All cases, and the ARAM that they share, with the sounds. */
 export interface AxGolden {
   aram: Uint8Array;
   cases: AxCase[];
 }
+/** The address of a list in the console's memory. */
 export const listAt = (i: number, list: number): number => CASES_AT + CASE * i + LISTS + 256 * list;
 
 const word = (rng: Rng): number => ((rng.next() << 16) ^ rng.next()) >>> 0;
@@ -65,6 +67,8 @@ const sounds = (rng: Rng): Uint8Array => {
 const pick = <T>(rng: Rng, from: readonly T[]): T => rng.pick(from);
 const upTo = (rng: Rng, n: number): number => rng.below(n);
 
+/** What a case is to test. The numbers are those that a voice's block has: see
+ *  V in sound/ax.ts. The rest of the case is random. */
 export interface Kind {
   name: string;
   converter: number;
@@ -78,10 +82,13 @@ export interface Kind {
   loop?: number;
 }
 
+/** Formats: see sound/samples.ts. */
 const ADPCM = 0x00;
 const WIDE = 0x0a;
 const NARROW = 0x19;
 
+/** Fill a case's memory. `put` and `wide` write to a voice's block, by the
+ *  numbers of V in sound/ax.ts; commands are those of Do. */
 function makeCase(rng: Rng, index: number, kind: Kind): AxCase {
   const ram = new Uint8Array(CASE);
   const view = new DataView(ram.buffer);
@@ -224,6 +231,7 @@ export function playCases({ aram, cases }: AxGolden, filters?: Int16Array): Uint
   });
 }
 
+/** A checksum of a case's result, without the parts that don't count. */
 export const sumOf = (c: AxCase, after: Uint8Array): number => {
   const copy = after.slice();
   for (const [from, to] of c.ignore) copy.fill(0, from, to);

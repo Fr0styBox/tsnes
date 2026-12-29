@@ -7,6 +7,18 @@
  * of the picture, then the even ones. Four comparators can interrupt the
  * processor when the beam gets to a certain place; games use one at the end
  * of a field, and that is what makes them run at the right speed.
+ *
+ * == Half lines ==
+ *
+ * The half line at the end of a field is what moves the next field's lines
+ * between those of this one. So the hardware counts in half lines, and only
+ * two fields together, a FRAME, are a whole number of lines:
+ *
+ *   0                     525                  1050   half lines (NTSC)
+ *   |       field 1        |       field 2       |    and again
+ *
+ * Nothing happens from line to line here. The scheduler only calls when the
+ * beam gets to a comparator's place or to the end of a field.
  */
 
 import type { GameCubeMemory } from "../memory";
@@ -15,12 +27,15 @@ import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 /** The beam moves with 13.5 MHz: 36 processor cycles per position. */
 const POSITION = 36;
 
-const DISPLAY_CONTROL = 0x02;
-const HALF_LINE = 0x06;
-const TOP_FIELD = 0x1c;
+const DISPLAY_CONTROL = 0x02; // DCR: which TV standard, and if it's interlaced
+const HALF_LINE = 0x06; //       its length, in positions of the beam
+const TOP_FIELD = 0x1c; //       TFBL, BFBL: addresses of the two fields' pictures
 const BOTTOM_FIELD = 0x24;
-const LINE = 0x2c;
+const LINE = 0x2c; //            DPV, DPH: where the beam is now, counted from 1
 const COLUMN = 0x2e;
+/** DI0 to DI3, 4 bytes each: bit 31 "has happened", 28 "allowed", then the line
+ *  and the column, also counted from 1. Unlike in other devices, "has
+ *  happened" is taken back by writing a ZERO. */
 const COMPARATORS = 0x30;
 
 export class VideoInterface implements Device {
@@ -28,9 +43,11 @@ export class VideoInterface implements Device {
   private readonly regs = new Uint16Array(0x80);
   /** When the current frame (two fields) began. */
   private start = 0;
-  /** The part of it that has been dealt with. */
+  /** The part of it that has been dealt with, in cycles. */
   private done = 0;
+  /** Fields since power on. */
   fields = 0;
+  /** A field has ended. */
   onField: () => void = () => {};
 
   constructor(private readonly m: Machine) {
@@ -38,6 +55,7 @@ export class VideoInterface implements Device {
     this.schedule();
   }
 
+  /** Cycles for half a line. Until the program has said something, NTSC's. */
   private get halfLine(): number {
     return ((this.regs[HALF_LINE >> 1] & 0x1ff) || 429) * POSITION;
   }
@@ -75,6 +93,8 @@ export class VideoInterface implements Device {
     this.m.events.at(Event.Video, this.start + next);
   }
 
+  /** The beam has come to such a moment: see which comparators it has passed
+   *  since the last time, and if a field has ended. */
   private step(): void {
     const { regs } = this;
     const field = this.perField * this.halfLine;
@@ -87,7 +107,7 @@ export class VideoInterface implements Device {
     this.done = now;
     if ((before < field && now >= field) || now >= 2 * field) {
       this.fields++;
-      if (now >= 2 * field) {
+      if (now >= 2 * field) { // both have: the next frame begins
         this.start += 2 * field;
         this.done = Math.max(now - 2 * field, 0);
       }
@@ -97,6 +117,7 @@ export class VideoInterface implements Device {
     this.schedule();
   }
 
+  /** Interrupt if a comparator has struck (0x8000) and is allowed to (0x1000). */
   private update(): void {
     let on = false;
     for (let i = 0; i < 4; i++) on ||= (this.regs[(COMPARATORS + 4 * i) >> 1] & 0x9000) === 0x9000;
@@ -115,6 +136,8 @@ export class VideoInterface implements Device {
     if (reg === LINE || reg === COLUMN) return;
     this.regs[(reg & 0xff) >> 1] = v;
     if (reg >= COMPARATORS && reg < COMPARATORS + 16) this.update();
+    // The length of lines and fields, or a comparator's place, may be different
+    // now. What is already behind the beam doesn't strike any more.
     if (reg < 0x0c || (reg >= COMPARATORS && reg < COMPARATORS + 16)) {
       this.done = Math.max(this.m.now - this.start, 0);
       this.schedule();
@@ -140,6 +163,7 @@ export class VideoInterface implements Device {
     for (let y = 0; y < height; y++) {
       for (let x = 0; x < width; x += 2) {
         const v = mem.readPhysical(at + 2 * (y * width + x));
+        // Two pixels in a word: brightness, U, brightness, V.
         const [y0, u, y1, w] = [v >>> 24, ((v >>> 16) & 255) - 128, (v >>> 8) & 255, (v & 255) - 128];
         for (const [i, luma] of [[0, y0], [1, y1]]) {
           const l = 1.164 * (luma - 16);

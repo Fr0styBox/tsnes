@@ -17,17 +17,25 @@
  * exchange them with Dolphin and other programs. They store a single file as
  * "GCI": its 64 bytes from the directory, then its blocks. A whole card is
  * stored as it is ("raw").
+ *
+ * Games don't need this file: they do all of that themselves, through the
+ * card's commands. It's for the page, which makes new cards and shows, imports
+ * and exports what is on them.
  */
 
 import { CARD_ID_BYTES } from "./hw/settings";
 import { isCardSize, SECTOR } from "./hw/card";
 
-/** Blocks that aren't for files. */
+/** Blocks that aren't for files: the first five. */
 const SYSTEM = 5;
+/** Bytes per file in the directory, and how many files it can have. */
 const ENTRY = 64;
 const FILES = 127;
+/** In the map: the file ends here. */
 const LAST = 0xffff;
-/** Where the number is that says which copy is newer, and the checksums. */
+/** Where the number is that says which copy is newer, and the checksums. The
+ *  map also has the number of free blocks, and the block that was given to a
+ *  file last. */
 const DIRECTORY_COUNT = 0x1ffa;
 const DIRECTORY_SUM = 0x1ffc;
 const MAP_COUNT = 4;
@@ -35,11 +43,11 @@ const MAP_FREE = 6;
 const MAP_RECENT = 8;
 const HEADER_SUM = 0x1fc;
 
-/** In a file's entry in the directory. */
-const NAME = 0x08;
-const TIME = 0x28;
-const FIRST = 0x36;
-const LENGTH = 0x38;
+/** In a file's entry in the directory. It begins with the game's ID. */
+const NAME = 0x08; //   32 letters, with zeros at the end
+const TIME = 0x28; //   seconds since 2000
+const FIRST = 0x36; //  its first block; the map has the others
+const LENGTH = 0x38; // in blocks
 
 export interface CardFile {
   /** Its place in the directory. */
@@ -74,11 +82,13 @@ const HEADER: Part = { from: 0, to: HEADER_SUM, at: HEADER_SUM };
 const DIRECTORY: Part = { from: 0, to: DIRECTORY_SUM, at: DIRECTORY_SUM };
 const MAP: Part = { from: 4, to: SECTOR, at: 0 };
 
+/** Write the checksum. */
 function seal(block: Uint8Array, { from, to, at }: Part): void {
   const [sum, inverse] = sums(block.subarray(from, to));
   viewOf(block).setUint16(at, sum);
   viewOf(block).setUint16(at + 2, inverse);
 }
+/** Is the checksum right? */
 function isSealed(block: Uint8Array, { from, to, at }: Part): boolean {
   const [sum, inverse] = sums(block.subarray(from, to));
   return viewOf(block).getUint16(at) === sum && viewOf(block).getUint16(at + 2) === inverse;
@@ -93,6 +103,10 @@ const blockOf = (card: Uint8Array, n: number): Uint8Array => card.subarray(n * S
  * are added that follow from the time it was formatted. The library compares
  * them with what unlocking the card has told it. That's how it notices a card
  * whose contents were copied from another one.
+ *
+ * The numbers come from the random numbers of C's old standard library: each is
+ * the one before * 1103515245 + 12345, without its lowest 16 bits. `use` is
+ * called with each number for the 12 bytes.
  */
 function disguise(time: bigint, use: (i: number, add: number) => void): void {
   let r = time;
@@ -115,14 +129,14 @@ export function cardId(card: Uint8Array): Uint8Array {
  *  `time` is in seconds since 2000. */
 export function newCard(bytes: number, id: Uint8Array, time: number): Uint8Array {
   if (!isCardSize(bytes)) throw new Error("no memory card has this size");
-  const card = new Uint8Array(bytes).fill(0xff);
+  const card = new Uint8Array(bytes).fill(0xff); // like erased flash memory
   const header = blockOf(card, 0);
   header.fill(0, 0, 0x26);
   // In ticks, a 12th of the processor's clock.
   const ticks = BigInt(Math.floor(time)) * 40_500_000n;
   viewOf(header).setBigInt64(12, ticks);
   disguise(ticks, (i, add) => (header[i] = id[i] + add));
-  viewOf(header).setUint16(0x22, bytes / 0x20000);
+  viewOf(header).setUint16(0x22, bytes / 0x20000); // its size in megabits
   seal(header, HEADER);
   for (const copy of [0, 1]) {
     const directory = blockOf(card, 1 + copy);
@@ -151,7 +165,8 @@ function current(card: Uint8Array, first: number, part: Part, count: number): Ui
 const directoryOf = (card: Uint8Array): Uint8Array => current(card, 1, DIRECTORY, DIRECTORY_COUNT);
 const mapOf = (card: Uint8Array): Uint8Array => current(card, 3, MAP, MAP_COUNT);
 
-/** Write both copies, so that no old one is left to go back to. */
+/** Write both copies, so that no old one is left to go back to. (Games write
+ *  one at a time. Here, the power can't fail halfway.) */
 function replace(card: Uint8Array, first: number, part: Part, count: number, block: Uint8Array): void {
   for (const copy of [0, 1]) {
     viewOf(block).setInt16(count, viewOf(block).getInt16(count) + 1);
@@ -160,9 +175,11 @@ function replace(card: Uint8Array, first: number, part: Part, count: number, blo
   }
 }
 
+/** An entry that was never used, or erased, is all ones. */
 const isUsed = (entry: Uint8Array): boolean => entry[0] !== 0xff;
 const entryOf = (directory: Uint8Array, i: number): Uint8Array => directory.subarray(ENTRY * i, ENTRY * (i + 1));
 
+/** Texts end with a 0, unless they fill their whole space. */
 function text(b: Uint8Array): string {
   const end = b.indexOf(0);
   return String.fromCharCode(...(end < 0 ? b : b.subarray(0, end)));
@@ -191,6 +208,7 @@ export function isGci(bytes: Uint8Array): boolean {
   return bytes.length === ENTRY + SECTOR * viewOf(bytes).getUint16(LENGTH);
 }
 
+/** What's on the card, in the order of its directory. */
 export function files(card: Uint8Array): CardFile[] {
   const directory = directoryOf(card);
   const list: CardFile[] = [];
@@ -198,7 +216,9 @@ export function files(card: Uint8Array): CardFile[] {
   return list;
 }
 
-/** The numbers of a file's blocks, in order. */
+/** The numbers of a file's blocks, in order. The card may come from anywhere, so
+ *  this doesn't trust it: a chain could go round in circles, or lead out of
+ *  the card. */
 function chain(map: Uint8Array, first: number, length: number): number[] {
   const blocks: number[] = [];
   const view = viewOf(map);
@@ -228,11 +248,14 @@ export function takeFile(card: Uint8Array, index: number): Uint8Array {
  *  replaced. If it doesn't fit, the card stays as it is. */
 export function putFile(card: Uint8Array, gci: Uint8Array): CardFile {
   if (!isGci(gci)) throw new Error("this isn't a GameCube save");
+  // Work on copies until it's certain that it fits.
   const directory = directoryOf(card).slice();
   const map = mapOf(card).slice();
   const view = viewOf(map);
   const same = (entry: Uint8Array): boolean =>
     isUsed(entry) && entry.subarray(0, 6).every((b, i) => b === gci[i]) && text(entry.subarray(NAME, TIME)) === text(gci.subarray(NAME, TIME));
+  // Its place in the directory: that of the old one, whose blocks become free,
+  // or else the first that isn't used.
   let index = -1;
   for (let i = 0; i < FILES; i++) {
     const entry = entryOf(directory, i);
@@ -244,6 +267,7 @@ export function putFile(card: Uint8Array, gci: Uint8Array): CardFile {
     }
     if (index < 0 && !isUsed(entry)) index = i;
   }
+  // Take the first blocks that are free, wherever they are.
   const need = (gci.length - ENTRY) / SECTOR;
   const total = card.length / SECTOR;
   const free: number[] = [];
@@ -254,6 +278,7 @@ export function putFile(card: Uint8Array, gci: Uint8Array): CardFile {
     else left++;
   }
   if (index < 0 || free.length < need) throw new Error("there isn't enough space on the memory card");
+  // Fill them, and have each point to the next one in the map.
   free.forEach((n, i) => {
     view.setUint16(2 * n, free[i + 1] ?? LAST);
     blockOf(card, n).set(gci.subarray(ENTRY + SECTOR * i, ENTRY + SECTOR * (i + 1)));

@@ -8,6 +8,13 @@
  * in between, which rounds), the bits that are too many are simply missing,
  * and an exponent that is too large comes out as nonsense.
  *
+ *             sign   exponent      fraction
+ *   double     1     11 bits       52 bits
+ *   single     1      8 bits       23 bits
+ *
+ * Compiled code only calls this for the rare values where rounding, which is
+ * what WebAssembly offers, would give something else (../jit/floats.ts).
+ *
  * Checked against Dolphin with tests/gekko_golden.ts.
  */
 
@@ -20,8 +27,8 @@ export function singleBits(v: number): number {
   f64[0] = v;
   const [low, high] = u32;
   const exponent = (high >>> 20) & 0x7ff; // off by 1023, a single's by 127
-  const bits = (high << 3) | (low >>> 29);
-  if (exponent >= 874 && exponent <= 896) {
+  const bits = (high << 3) | (low >>> 29); // the 32 bits that follow the first three
+  if (exponent >= 874 && exponent <= 896) { // below 2^-126, and at least 2^-149
     // Too small for an ordinary single: these have no leading one that goes
     // without saying, so it has to be written, and moved to where it belongs.
     return (high & 0x80000000) | ((0x800000 | (bits & 0x7fffff)) >>> (897 - exponent));

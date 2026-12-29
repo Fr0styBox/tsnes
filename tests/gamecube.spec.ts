@@ -3,6 +3,12 @@
  * small programs instead of a game: interrupts, clocks, waiting, the
  * graphics pipe, and disc images. Programs run on the interpreter and on
  * compiled code, which have to do the same at the same time.
+ *
+ * The programs are written with bench/asm.ts, a function per instruction. Jumps
+ * count in instructions: A.bt(A.LT, -2) goes back by two if "less than". When an
+ * interrupt or another exception happens, the processor goes to a fixed address
+ * (0x500: a device, 0x800: floating point is off, 0x900: the decrementer), and
+ * RFI returns from there.
  */
 
 import { describe, expect, it } from "vitest";
@@ -18,6 +24,7 @@ import { GcButton, packMore, packPad, UNPLUGGED } from "../src/cores/gamecube/pa
 import { GameCubeMemory, GPR, MSR, PIPE_COUNT, SKIPPED } from "../src/cores/gamecube/memory";
 
 const RFI = 0x4c000064;
+// Read a special register; write and read MSR, which allows interrupts.
 const mfspr = (d: number, n: number): number => A.xform(31, d, n & 31, n >> 5, 339);
 const mtmsr = (s: number): number => A.xform(31, s, 0, 0, 146);
 const mfmsr = (d: number): number => A.xform(31, d, 0, 0, 83);
@@ -38,7 +45,8 @@ const discOf = (bytes: Uint8Array): Disc => new Disc((at, n) => {
   return part;
 });
 
-/** Two machines with the same program, which run for `cycles`. */
+/** Two machines with the same program, which run for `cycles`: interpreted, and
+ *  compiled. `handlers`: programs for exceptions, by address. */
 function run(cycles: number, main: number[], handlers: Record<number, number[]> = {}): GameCube[] {
   const machines = [false, true].map((compiled) => {
     const gc = new GameCube(discOf(image(0x1000)));
@@ -66,7 +74,7 @@ const gpr = (gc: GameCube): number[] => [...gc.mem.u32.subarray(GPR >> 2, (GPR >
 
 describe("GameCube", () => {
   it("interrupts once per field, and skips the waiting", () => {
-    const fields = 10;
+    const fields = 10; // of 8,108,100 cycles: 525 half lines of 429 * 36
     const [gc] = run(8_108_100 * fields + 1000, [
       A.lis(3, 0xcc00), A.lis(4, 0x1001), A.ori(4, 4, 1), A.stw(4, 0x2034, 3), // comparator 1: line 1, column 1
       A.lis(4, 0x1107), A.ori(4, 4, 430), A.stw(4, 0x2030, 3), //                 comparator 0: the middle of line 263
@@ -97,6 +105,20 @@ describe("GameCube", () => {
     expect(gc.mem.u32[MSR >> 2] & MSR_EE).toBe(MSR_EE);
   });
 
+  it("has a time base whose halves can be set in any order", () => {
+    const [TBL, TBU, SET_TBL, SET_TBU] = [268, 269, 284, 285];
+    const gc = new GameCube(discOf(image(0x1000)));
+    // Running for so long would take hours, so set the time from outside.
+    const time = gc as unknown as { turnStart: number };
+    time.turnStart = 12 * 1000; // 1000 ticks have gone by
+    gc.writeSpr(SET_TBL, 0);
+    gc.writeSpr(SET_TBU, 7);
+    gc.writeSpr(SET_TBL, 5000); // no reason for the upper half to change
+    expect([gc.readSpr(TBU), gc.readSpr(TBL)]).toEqual([7, 5000]);
+    time.turnStart += 12 * (2 ** 32 - 5000); // until the lower half is full
+    expect([gc.readSpr(TBU), gc.readSpr(TBL)]).toEqual([8, 0]);
+  });
+
   it("makes an exception of floating point when that is off", () => {
     const [gc] = run(2000, [
       A.li(5, 0x1030), mtmsr(5), A.li(6, 0), A.lis(8, 0x8000),
@@ -105,6 +127,9 @@ describe("GameCube", () => {
     expect(gpr(gc).slice(6, 8)).toEqual([5, 1]); // it's on after the first
   });
 
+  // First the ring buffer is set up, from 0x100000 to 0x101000. Then 7 bytes are
+  // written 64 times: 1, 4 and 2 of them. They must arrive in RAM in this
+  // order, but only as many as make up whole pieces of 32.
   it("sends graphics commands through the pipe, in pieces of any size", () => {
     const [gc, compiled] = run(5000, [
       A.lis(3, 0xcc00), A.lis(4, 0x0010), A.stw(4, 0x300c, 3), A.stw(4, 0x3014, 3), A.ori(5, 4, 0x1000), A.stw(5, 0x3010, 3),
@@ -133,6 +158,7 @@ describe("GameCube", () => {
 });
 
 describe("idle loops", () => {
+  /** The code ends with the jump back. */
   const check = (code: number[]): boolean => isIdleLoop(0, 4 * (code.length - 1), (pc) => code[pc >> 2]);
   it("are those where nothing changes", () => {
     expect(check([A.lwz(0, 4, 3), A.cmpwi(0, 0), A.bt(A.EQ, -2)])).toBe(true);
@@ -276,6 +302,7 @@ describe("the disc drive", () => {
     /** Milliseconds until a piece has been read. */
     const read = (offset: number): number => {
       const [start, before] = [gc.now, gc.di.total];
+      // The registers from COMMAND to CONTROL: see hw/di.ts.
       [0xa8000000, offset / 4, PIECE, 0x100000, PIECE, 3].forEach((v, i) => gc.di.write(8 + 4 * i, v));
       while (gc.di.total === before) gc.run(CLOCK / 10000);
       return ((gc.now - start) / CLOCK) * 1000;
@@ -301,6 +328,8 @@ describe("graphics commands", () => {
 });
 
 describe("controllers", () => {
+  /** Which controllers to ask. Each one's three registers are from 0xcc006400
+   *  on: command, and two for the answer (hw/si.ts). */
   const POLL = 0xcc006430;
   it("answer in the hardware's format, say if they aren't there, and rumble", () => {
     const gc = new GameCube(discOf(image(0x1000)));
@@ -321,6 +350,7 @@ describe("controllers", () => {
 
   it("the reset button interrupts, and is up again some fields later", () => {
     const gc = new GameCube(discOf(image(0x1000)));
+    // In PI: bit 1 is the interrupt, and bit 16 says "not pressed".
     const cause = (): number => gc.read(0xcc003000, 4) & 0x10002;
     expect(cause()).toBe(0x10000);
     gc.pressReset();

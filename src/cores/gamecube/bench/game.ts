@@ -2,9 +2,14 @@
  * Measuring a real game: how long does each field (a 60th of a second) take
  * the processor, and what is the time spent on?
  *
- * The question of the feasibility study's second stage is about the slowest
- * 5% of fields in which there is something to see. Average speed doesn't
- * say much: one late picture in ten is what a player notices.
+ * What counts are the slowest 5% of fields in which there is something to see.
+ * Average speed doesn't say much: one late picture in ten is what a player
+ * notices.
+ *
+ * GameBench runs a console field by field and takes the times. It can't look at
+ * a clock by itself, as nothing in the core may, so it's given one. The test
+ * page uses it in the browser (src/web/gamecube/game-worker.ts), scripts in
+ * node.
  */
 
 import type { GameCube } from "../gamecube";
@@ -27,7 +32,8 @@ type Player = (field: number, memory: (at: number) => number) => number;
  *  depends on the disc drive, so count from something that the game shows. */
 const press = (field: number, at: number): number => (field >= at && field < at + 4 ? GcButton.A : 0);
 
-/** By game and version. */
+/** By game and version. All others are left alone, and show what they show
+ *  when nobody plays. */
 const PLAYERS: Readonly<Record<string, () => Player>> = {
   // Melee, USA, 1.02. Say yes to the questions about the missing memory card.
   // Then the title screen, left alone, shows two demo fights and then a
@@ -63,6 +69,7 @@ export interface Summary {
   interpreted: number;
 }
 
+/** Adds up fields, and makes a Summary of them. */
 class Collector {
   private times: number[] = [];
   private graphics = 0;
@@ -94,6 +101,7 @@ class Collector {
       compiling: this.compiling / total,
       instructions: this.instructions / n,
       most: this.most,
+      // What is left is the processor, and the bit that sound takes.
       ns: ((total - this.graphics - this.compiling) / this.instructions) * 1e6,
       interpreted: this.interpreted / this.instructions,
     };
@@ -101,8 +109,9 @@ class Collector {
 }
 
 export class GameBench {
+  /** Fields so far. */
   field = 0;
-  /** Of the last field. */
+  /** Of the last field: milliseconds, and whether it counts. */
   ms = 0;
   busy = false;
   /** All busy fields, and those since the last call of lap(). */
@@ -121,8 +130,12 @@ export class GameBench {
     this.player = PLAYERS[`${gc.disc.id}-${gc.disc.version}`]?.();
   }
 
+  /** Run a field. The console has counters that only go up, so each is read
+   *  before and after. */
   run(): void {
     const { gc, jit } = this;
+    // (Memory is stored word by word in the order of the computer this runs on.
+    // That's why a single byte needs the ^ 3: see memory.ts.)
     gc.si.setPad(0, this.player?.(this.field, (at) => gc.mem.u8[(RAM + at) ^ 3]) ?? 0, 0);
     const skipped = gc.mem.i32[SKIPPED >> 2];
     const [cycles, draws, graphics] = [gc.now, gc.parser.draws, gc.graphicsTime];
@@ -133,12 +146,15 @@ export class GameBench {
     this.field++;
     this.busy = gc.parser.draws - draws >= BUSY;
     if (!this.busy) return;
+    // Every instruction takes one cycle here (cpu/gekko.ts). Cycles that were
+    // skipped, since the game only waited, didn't cost anything.
     const instructions = gc.now - cycles - ((gc.mem.i32[SKIPPED >> 2] - skipped) >>> 0);
     for (const c of [this.all, this.recent]) {
       c.add(this.ms, gc.graphicsTime - graphics, jit.stats.time - compiling, instructions, jit.stats.interpreted - interpreted);
     }
   }
 
+  /** The busy fields since the last call, for a result per minute. */
   lap(): Summary | null {
     const { summary } = this.recent;
     this.recent = new Collector();

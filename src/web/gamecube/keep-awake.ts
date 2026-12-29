@@ -16,7 +16,9 @@ export type Method = "wake lock" | "video" | null;
 export class KeepAwake {
   private lock: WakeLockSentinel | null = null;
   private video: HTMLVideoElement | null = null;
+  /** Draws the video's pictures. */
   private timer = 0;
+  /** Between start() and stop(). */
   private active = false;
 
   /** Call this when a button was pressed: a page that nobody has touched may
@@ -40,6 +42,7 @@ export class KeepAwake {
     this.video = null;
   }
 
+  /** The first choice. */
   private async request(): Promise<boolean> {
     try {
       const lock = await navigator.wakeLock.request("screen");
@@ -59,6 +62,7 @@ export class KeepAwake {
     else if (this.lock) void this.request();
   };
 
+  /** The second choice. */
   private async play(): Promise<boolean> {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 16;

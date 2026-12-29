@@ -31,6 +31,10 @@ re-read from `public/plugins/`, so they stay current); a thrown exception
 disables the plugin and shows the error on its card — the emulator
 keeps running.
 
+**On the GameCube**, plugins can't read the game's memory yet: `mem.read`
+returns 0. `mem.write`, `gfx`, `tas`, `state` and `cheats` don't work either.
+Counting frames, pressing buttons and controlling the emulator do.
+
 ## The API (v1)
 
 ### Emulator state

@@ -1,18 +1,44 @@
 /**
- * Understanding graphics commands: the first half of the GameCube's graphics
+ * Understanding graphics commands: the first part of the GameCube's graphics
  * chip, "GX".
+ *
+ * == The way of a triangle ==
+ *
+ * A game writes commands into a ring buffer in RAM, the FIFO, and the chip
+ * reads them there on its own (hw/cp.ts). In the chip, they go through units
+ * that work one after the other:
+ *
+ *   CP    reads the commands, and collects the parts of each vertex
+ *   XF    moves vertices with matrices, and calculates light
+ *   ...   finds the pixels inside of a triangle, and reads textures
+ *   TEV   mixes textures, light and constants to a colour, in up to 16 stages
+ *   PE    compares depths, blends, and writes into the chip's own memory
+ *
+ * CP, XF and "BP" (all that comes after XF) have registers of their own, and
+ * drawing means: set registers, send vertices, set some others, send more.
+ * What we make of that:
+ *
+ *   parser.ts     (here) takes the commands apart and keeps the registers
+ *   vertices.ts   brings vertices into one format
+ *   picture.ts    makes a list of draws out of it, for another thread
+ *   texture.ts    reads the texture formats
+ *   shader.ts     turns the settings of XF and TEV into programs
+ *   log.ts        records all of it, to compare with Dolphin
+ *
+ * and web/gamecube/renderer.ts draws. This file is the best to start with, and
+ * then picture.ts.
  *
  * == Commands ==
  *
  * A byte that says what it is, and then:
  *
  *   00       nothing
- *   08       a register of this parser (CP): 1 byte number, 4 bytes value
- *   10       registers or memory of the transform unit (XF), many at once
+ *   08       a register of CP: 1 byte number, 4 bytes value
+ *   10       registers or memory of XF, many at once
  *   20..38   the same, but the values are in RAM, by index
  *   40       go through a list of commands in RAM ("display list")
  *   48       forget cached vertices
- *   61       a register of the pixel units (BP): number and value in 4 bytes
+ *   61       a register of BP: number and value in 4 bytes
  *   80..bf   vertices: what kind of triangles, format 0 to 7, how many
  *
  * How long a vertex is isn't written anywhere: it follows from CP registers
@@ -28,29 +54,38 @@
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import { COMMANDS, COMMANDS_SIZE, LIST, makeCopier } from "./vertices";
 
-/** What happens as a result. */
+/** What the rest of the console has to know: some BP registers cause
+ *  interrupts, or show a picture (hw/cp.ts, PixelEngine). */
 export interface Listener {
-  /** A pixel register was written: 24 bits. */
+  /** A BP register was written: 24 bits. */
   pixel(reg: number, value: number): void;
 }
 
 /** Whoever draws: is told what changes, and what to draw. See picture.ts. */
 export interface Drawing {
-  /** Something in CP, XF or BP has a new value; `count` words of XF. */
+  /** Something in CP, XF or BP has a new value; `count` words of XF. For BP,
+   *  also what it was before: many writes change nothing. */
   cp(reg: number): void;
   xf(from: number, count: number): void;
   bp(reg: number, before: number): void;
-  /** Vertices: `count` of them, `size` bytes each, in memory from `at` on. */
+  /** Vertices: `count` of them, `size` bytes each, in memory from `at` on.
+   *  `kind`: 0 quadrangles, 2 triangles, 3 a strip, 4 a fan, 5 lines, 6 a strip
+   *  of lines, 7 points. `format`: which of the 8 vertex formats. */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
 }
 
-/** Bytes of one coordinate: u8, s8, u16, s16, float. */
+/** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean
+ *  nothing; they are here so that every value of the 3 bits has an entry.) */
 export const NUMBER = [1, 1, 2, 2, 4, 4, 4, 4];
-/** Bytes of a colour: 565, 888, 888x, 4444, 6666, 8888. */
+/** Bytes of a colour: 565, 888, 888x, 4444, 6666, 8888, as bits for red, green,
+ *  blue and alpha. x is a byte that nobody uses. */
 export const COLOUR = [2, 3, 4, 2, 3, 4, 4, 4];
 
 export class Parser {
   readonly cp = new Uint32Array(256);
+  /** XF has memory for matrices and lights below 0x1000, in words, and its
+   *  registers after that. Most of both are floats, kept here as their bits.
+   *  picture.ts says what is where. */
   readonly xf = new Uint32Array(0x1100);
   readonly bp = new Uint32Array(256);
 
@@ -64,10 +99,11 @@ export class Parser {
 
   /** Null: commands are only followed, not drawn. */
   drawing: Drawing | null = null;
-  /** Which bits the next write to BP changes: register fe, for once only. */
+  /** Which bits the next write to BP changes: register fe, for once only. With
+   *  it, games change one setting without knowing the others in a register. */
   private mask = 0xffffff;
 
-  /** For statistics. */
+  /** For statistics: commands that draw, their vertices, and display lists. */
   draws = 0;
   vertices = 0;
   lists = 0;
@@ -78,7 +114,15 @@ export class Parser {
     this.copy = makeCopier(mem);
   }
 
-  /** More commands: `count` bytes from RAM, both multiples of 32. */
+  /**
+   * More commands: `count` bytes from RAM, both multiples of 32.
+   *
+   * They are copied to a place of our own first, for two reasons. RAM is in
+   * this computer's byte order (see memory.ts), and reading bytes that don't
+   * begin at a multiple of 4 would be cumbersome there. And a command that began
+   * in the last piece can be put in front of its rest, which in the ring buffer
+   * may be somewhere else.
+   */
   feed(at: number, count: number): void {
     if (this.length + count > COMMANDS_SIZE) throw new Error("gx: a command is too long");
     this.copy(at & RAM_MASK, COMMANDS + this.length, count);
@@ -89,20 +133,21 @@ export class Parser {
   }
 
   /** Execute what is complete between two places in memory. Returns where the
-   *  rest begins. */
+   *  rest begins. `left` is how many bytes there are, and each command first asks
+   *  if that is enough for all of it. */
   private parse(from: number, end: number): number {
     const { bytes: b, view } = this;
     let at = from;
     while (at < end) {
       const op = b[at];
       const left = end - at;
-      if (op === 0 || op === 0x48) {
+      if (op === 0 || op === 0x48) { // our vertices aren't cached
         at++;
       } else if (op === 0x08) {
         if (left < 6) break;
         this.setCp(b[at + 1], view.getUint32(at + 2));
         at += 6;
-      } else if (op === 0x10) {
+      } else if (op === 0x10) { // 16 bits how many, minus 1; 16 bits where to; the values
         if (left < 5) break;
         const count = view.getUint16(at + 1) + 1;
         if (left < 5 + 4 * count) break;
@@ -114,11 +159,11 @@ export class Parser {
         if (left < 5) break;
         this.indexed((op >> 3) & 3, view.getUint32(at + 1));
         at += 5;
-      } else if (op === 0x40) {
+      } else if (op === 0x40) { // address and size
         if (left < 9) break;
         this.list(view.getUint32(at + 1), view.getUint32(at + 5));
         at += 9;
-      } else if (op === 0x61) {
+      } else if (op === 0x61) { // 8 bits which register, 24 bits its value
         if (left < 5) break;
         const v = view.getUint32(at + 1);
         const reg = v >>> 24;
@@ -128,7 +173,7 @@ export class Parser {
         this.listener.pixel(reg, this.bp[reg]);
         this.drawing?.bp(reg, before);
         at += 5;
-      } else if (op >= 0x80 && op < 0xc0) {
+      } else if (op >= 0x80 && op < 0xc0) { // 10kkkfff: kind, format; 16 bits how many
         if (left < 3) break;
         const count = view.getUint16(at + 1);
         const size = count * this.vertexSize(op & 7);
@@ -142,6 +187,10 @@ export class Parser {
     return at;
   }
 
+  /** A display list: commands that a game has prepared, often long before, such
+   *  as the triangles of a model. It has a place of its own in our memory, since
+   *  the commands after this one are still waiting at COMMANDS. A list never calls
+   *  another one, so one place is enough. */
   private list(at: number, size: number): void {
     this.lists++;
     if (size > COMMANDS_SIZE) throw new Error("gx: a display list is too long");
@@ -152,12 +201,15 @@ export class Parser {
 
   private setCp(reg: number, v: number): void {
     this.cp[reg] = v;
-    if (reg >= 0x50 && reg < 0xa0) this.sizes.fill(0);
+    if (reg >= 0x50 && reg < 0xa0) this.sizes.fill(0); // what vertices consist of
     this.drawing?.cp(reg);
   }
 
   /** Load matrices or lights from an array in RAM. `which` has its own array:
-   *  position matrices, normal matrices, texture matrices, lights. */
+   *  position matrices, normal matrices, texture matrices, lights. In `v`: 16 bits
+   *  which entry of the array, 4 how many words minus 1, 12 where in XF. A model's
+   *  display list can't contain its matrices, as they change with every picture;
+   *  but it can say which ones it needs, like this. */
   private indexed(which: number, v: number): void {
     // Registers a0 to ab say where vertex data is, ac to af where these are;
     // b0 to bf, how far apart the entries.
@@ -169,9 +221,36 @@ export class Parser {
   }
 
   /**
-   * Bytes per vertex. Registers 0x50 and 0x60 have two bits per part: 0 it
-   * isn't there, 1 it is, 2 an index of 8 bits, 3 one of 16. The formats of
-   * the numbers are in 0x70, 0x80 and 0x90, eight of each.
+   * Bytes per vertex.
+   *
+   * Registers 0x50 and 0x60, the "vertex descriptor" (VCD), say which parts a
+   * vertex has, in this order:
+   *
+   *   50   bit 0        number of its matrix for the position, one byte
+   *        bits 1-8     the same for each of the 8 texture coordinates
+   *        bits 9-10    position           bits 11-12   normal
+   *        bits 13-14   first colour       bits 15-16   second colour
+   *   60   bits 0-15    8 texture coordinates
+   *
+   * Where there are two bits: 0 it isn't there, 1 it is, 2 an index of 8 bits,
+   * 3 one of 16. The index is an entry of an array in RAM (vertices.ts).
+   *
+   * How the numbers are written is in the "vertex attribute table" (VAT). It has
+   * eight formats, and each command that draws picks one. Format n is in the
+   * registers 70 + n, 80 + n and 90 + n:
+   *
+   *   70   bit 0        position: 2 or 3 numbers
+   *        bits 1-3     their type (NUMBER)
+   *        bits 4-8     how many bits are behind the point
+   *        bit 9        normal alone, or with two tangents
+   *        bits 10-12   type
+   *        bits 14-16   type of the first colour (COLOUR)
+   *        bits 18-20   and of the second
+   *        bit 31       normal and tangents have an index each
+   *   then for each texture coordinate 9 bits, from bit 21 of 70 on: one or two
+   *   numbers (1 bit), type (3), bits behind the point (5). The first one ends
+   *   at bit 29, the next four are in 80 and the rest in 90. The fifth begins in
+   *   80 and has its last part in 90.
    */
   vertexSize(format: number): number {
     if (this.sizes[format]) return this.sizes[format];
@@ -179,6 +258,7 @@ export class Parser {
     const [a, b, c] = [this.cp[0x70 + format], this.cp[0x80 + format], this.cp[0x90 + format]];
     let n = 0;
     for (let i = 0; i < 9; i++) n += (parts >> i) & 1; // which matrices to use: a byte each
+    // `kind` is one of the two bits' values, `direct` the size if it's here.
     const add = (kind: number, direct: number, indices = 1): void => {
       n += kind === 0 ? 0 : kind === 1 ? direct : (kind - 1) * indices;
     };

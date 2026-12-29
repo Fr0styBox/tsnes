@@ -25,6 +25,7 @@
  * ever, so it's faded out over the 4 weights there are (a "window").
  */
 
+/** Positions between two samples, and weights for each. */
 export const PHASES = 128;
 export const TAPS = 4;
 
@@ -42,6 +43,7 @@ export function makeFilters(): Int16Array {
         // The new sample is between the second and the third.
         const x = tap - 1 - phase / PHASES;
         const sinc = x === 0 ? 1 : Math.sin(Math.PI * x * cutoff) / (Math.PI * x * cutoff);
+        // The window: 1 in the middle, and 0 two samples away from it.
         const window = Math.cos((Math.PI * x) / TAPS) ** 2;
         weights[tap] = sinc * window;
         sum += weights[tap];

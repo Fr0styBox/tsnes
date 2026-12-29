@@ -11,10 +11,14 @@ import { SoundOut } from "../src/web/gamecube/sound-out";
 import { startWorklet } from "./audio_worklet";
 
 const RATE = 48000;
+/** Pairs of samples that an audio thread has to deliver at a time. */
 const QUANTUM = 128;
+/** Milliseconds. */
 const FIELD = 1000 / 59.94;
 
+/** A game that makes a loud tone all the time, a speaker, and a clock. */
 class Room {
+  /** Milliseconds. */
   now = 0;
   /** The phone rings: nobody asks for samples. */
   silent = false;
@@ -25,14 +29,18 @@ class Room {
   readonly out: SoundOut;
   private readonly worklet = startWorklet(this.ring.buffer, RATE, QUANTUM);
   private readonly dsp: { onSound: ((samples: Int16Array, count: number, from: number) => void) | null } = { onSound: null };
+  /** When the next field should start. */
   private due = 0;
+  /** Up to when the speaker has asked for samples. */
   private asked = 0;
+  /** Pieces of sound that the game has made. */
   private pieces = 0;
 
   constructor() {
     this.out = new SoundOut({ dsp: this.dsp } as unknown as GameCube, this.ring.buffer, RATE);
   }
 
+  /** Let time pass. The speaker asks for samples every 2.7 ms. */
   pass(ms: number): void {
     this.now += ms;
     for (; this.asked < this.now; this.asked += (1000 * QUANTUM) / RATE) {
@@ -43,7 +51,7 @@ class Room {
   /** Emulate a field, which takes `ms`, and wait as game-worker.ts does. */
   field(ms = 8): void {
     this.pass(ms);
-    // 5 ms of sound at a time.
+    // 5 ms of sound at a time: 160 pairs at 32 kHz.
     for (this.fields++; this.pieces * 5 < this.fields * FIELD; this.pieces++) this.dsp.onSound!(new Int16Array(320).fill(16000), 160, 32000);
     const next = this.out.next(this.now);
     this.due += FIELD;

@@ -10,6 +10,28 @@
  * to the top of the loop with the target's number in the local `entry`, and
  * the loop starts with a jump table on that. ../../n64/jit/cpu-code.ts does
  * the same, and docs/WEBASSEMBLY.md has a picture.
+ *
+ * Three nodes, of which node 1 is a loop, become
+ *
+ *     block                  ;; leave it to get to node 2
+ *       block                ;; ... to the loop
+ *         block              ;; ... to node 0
+ *         end
+ *         (node 0)
+ *       end
+ *       loop
+ *         block              ;; ... to node 1
+ *         end
+ *         (node 1)           ;; `br` to the loop: once more
+ *       end
+ *     end
+ *     (node 2)
+ *
+ * A block costs nothing. It only gives a place in the code a name, and
+ * those without a use are gone once the browser has compiled it. If node 1
+ * can also be entered from outside, a jump table goes into the first empty
+ * block: `br_table` takes a number from the stack and a list of blocks, and
+ * leaves the one with that number.
  */
 
 import { type Func, type Label, Op } from "../../n64/jit/wasm";
@@ -20,7 +42,10 @@ interface Group {
   readonly first: number;
   readonly last: number;
   readonly loop: boolean;
+  /** What is in it, in order: nodes, and smaller loops. */
   readonly parts: (number | Group)[];
+  /** While it is being written: the loop itself, and for each part the block
+   *  that ends where it begins. */
   top: Label | null;
   starts: Label[];
 }
@@ -31,6 +56,7 @@ export class Flow {
   /** What to put in `entry` to get to a node; for those that need it. */
   readonly numbers = new Map<number, number>();
   private readonly root: Group;
+  /** The groups we are in while writing, from the outside in. */
   private readonly groups: Group[] = [];
 
   /** `next[i]`: where node i can jump to. `outside`: nodes that can be
@@ -64,6 +90,9 @@ export class Flow {
       }
       return { first, last, loop, parts, top: null, starts: [] };
     };
+    // Give a number to each node that can't always be reached by leaving a
+    // block: entrances, and those in the middle of a loop (which begins at h)
+    // that something outside of it jumps to.
     const number = (i: number): void => {
       if (!this.numbers.has(i)) this.numbers.set(i, this.numbers.size + 1);
     };
@@ -80,11 +109,15 @@ export class Flow {
     this.writeGroup(this.root, f, entry, node);
   }
 
+  /** Write a loop, or the whole, and everything in it. */
   private writeGroup(g: Group, f: Func, entry: number, node: (i: number) => void): void {
     this.groups.push(g);
     g.top = g.loop ? f.loop() : null;
     g.starts = [];
     for (let p = g.parts.length - 1; p >= 0; p--) g.starts[p] = f.block();
+    // Where to go for each number. If the node is in a smaller loop, that is its
+    // top, where there is another table. Those that aren't in here at all can't
+    // occur.
     const table: Label[] = [g.starts[0]];
     let needed = false;
     for (const [i, no] of this.numbers) {
@@ -93,13 +126,15 @@ export class Flow {
       if (p > 0) needed = true;
     }
     if (needed) {
+      // Nearly always it's just the next time around, and `entry` is 0. A test
+      // for that is quicker than a jump through a table.
       if (g.loop) f.get(entry).op(Op.i32_eqz).brIf(g.starts[0]);
       f.get(entry).brTable(table, g.starts[0]);
     }
     for (const part of g.parts) {
       f.end();
       if (typeof part === "number") {
-        if (this.numbers.has(part)) f.i32(0).set(entry);
+        if (this.numbers.has(part)) f.i32(0).set(entry); // it has done its work
         node(part);
       } else this.writeGroup(part, f, entry, node);
     }
@@ -108,7 +143,8 @@ export class Flow {
   }
 
   /** Jump to node j. `behind`: we are at the very end of the node before it,
-   *  and can just go on. */
+   *  and can just go on. Otherwise, look for it from the inside out: in the
+   *  smallest group that has it, it's the top, a part, or inside a part. */
   goto(f: Func, entry: number, j: number, behind = false): void {
     if (behind) return;
     for (let d = this.groups.length - 1; ; d--) {

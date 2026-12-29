@@ -17,9 +17,12 @@
  * What was just written or read is still in memory, and reading it again says
  * nothing about the disk. So the picked file is read twice as well: its second
  * time compares with the copy's.
+ *
+ * game-worker.ts runs this at the end of a test. For how the app uses both
+ * ways, see disc-file.ts and discs.ts.
  */
 
-const PIECE = 0x40000;
+const PIECE = 0x40000; // 256 KB, as in disc-file.ts
 const PIECES = 200; // 50 MB
 const NAME = "speed-test";
 
@@ -31,11 +34,14 @@ interface AccessHandle {
   close(): void;
 }
 
+/** The middle one and the slow ones, as text: a few very slow ones would
+ *  spoil an average. */
 const median = (times: number[]): string => {
   times.sort((a, b) => a - b);
   return `${times[times.length >> 1].toFixed(1)} ms (slowest 5% from ${times[Math.floor(times.length * 0.95)].toFixed(1)})`;
 };
 
+/** Read all pieces, one after the other, and say how long one takes. */
 async function timed(read: (piece: number) => unknown): Promise<string> {
   const times: number[] = [];
   // Not in order, or the system would guess what comes next. 77 has no
@@ -48,6 +54,8 @@ async function timed(read: (piece: number) => unknown): Promise<string> {
   return median(times);
 }
 
+/** Try everything, on 50 MB from this file. Takes a few seconds, and leaves
+ *  nothing behind. The result is one line for the report. */
 export async function discSpeed(file: File): Promise<string> {
   // From the middle, where the game hasn't been.
   const start = Math.floor(file.size / PIECE / 2) * PIECE;

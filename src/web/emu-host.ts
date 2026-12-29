@@ -382,6 +382,8 @@ export class EmuHost {
     // Two machines at once would be too much for a phone, and the start takes
     // some seconds.
     if (this.state === "running") this.togglePause();
+    // The new game draws on a canvas that stays hidden until it's ready. The
+    // last game is still there meanwhile, in case the player cancels.
     const canvas = this.video.createForeign();
     let machine: RemoteGameCube;
     try {
@@ -411,6 +413,8 @@ export class EmuHost {
     this.disc = { source, info };
     this.begin(machine, info.title, machine.hash, {}, canvas);
     if (this.rememberSession) {
+      // A page can't open a picked file again by itself on the next visit. So
+      // there is only something to continue if the disc is kept here.
       const kept = typeof source === "object" && "kept" in source;
       void Storage.saveSetting("lastRom", kept ? { name: info.title, disc: info } : null);
     }
@@ -456,7 +460,8 @@ export class EmuHost {
 
     // Flush battery RAM on a timer + when the tab goes to background.
     if (this.batteryTimer) clearInterval(this.batteryTimer);
-    // (An N64 game may turn out to save to a Controller Pak at any time.)
+    // (An N64 game may turn out to save to a Controller Pak at any time. The
+    // GameCube says so when a game has saved, and needs no timer: see saved().)
     this.batteryTimer = machine.batteryRam() || machine.system === "n64"
       ? setInterval(() => {
           void this.flushBattery();
@@ -897,6 +902,8 @@ export class EmuHost {
     this.orderDueFrames();
   }
 
+  /** Is orderPunctually() in charge? Without sound to go by, and in
+   *  fast-forward, frames are ordered on the display's tick as for the N64. */
   private get punctual(): boolean {
     return this.remote instanceof RemoteGameCube && this.audioPaced;
   }

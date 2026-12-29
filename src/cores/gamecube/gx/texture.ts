@@ -1,5 +1,7 @@
 /**
- * The GameCube's texture formats.
+ * The GameCube's texture formats. The renderer calls decodeTexture() for each
+ * texture that is new, and WebGL gets 4 bytes per texel. (A TEXEL is a pixel of
+ * a texture.) picture.ts only needs to know how many bytes one has.
  *
  * Textures are stored in TILES of 32 bytes (64 for RGBA8), because that is
  * what the graphics chip's texture memory reads at a time: neighbours on the
@@ -34,7 +36,7 @@ export const CI8 = 9;
 export const CI14 = 10;
 const CMPR = 14;
 
-/** Bits per texel, and texels in a tile, by format. */
+/** Bits per texel, and texels in a tile, by format. 0: there is no such format. */
 const BITS = [4, 8, 8, 16, 16, 16, 32, 0, 4, 8, 16, 0, 0, 0, 4, 0];
 const TILE_WIDTH = [8, 8, 8, 4, 4, 4, 4, 0, 8, 8, 4, 0, 0, 0, 8, 0];
 const TILE_HEIGHT = [8, 4, 4, 4, 4, 4, 4, 0, 8, 4, 4, 0, 0, 0, 8, 0];
@@ -53,7 +55,8 @@ export function levelsBytes(format: number, width: number, height: number, level
   for (let i = 0; i < levels; i++) bytes += textureBytes(format, levelSize(width, i), levelSize(height, i));
   return bytes;
 }
-/** Colours that a texture can have in its palette. */
+/** Colours that a texture can have in its palette. (CI14 has two bits per texel
+ *  that aren't used.) */
 export const paletteSize = (format: number): number => (format === CI4 ? 16 : format === CI8 ? 256 : format === CI14 ? 16384 : 0);
 
 // Colours are red, green, blue, alpha from the lowest byte up, as WebGL wants.
@@ -64,6 +67,7 @@ const from4 = (x: number): number => x * 17;
 const from5 = (x: number): number => (x << 3) | (x >> 2);
 const from6 = (x: number): number => (x << 2) | (x >> 4);
 
+// Texels of 16 bits.
 export const rgb565 = (v: number): number => rgba(from5(v >> 11), from6((v >> 5) & 63), from5(v & 31), 255);
 export const ia8 = (v: number): number => rgba(v & 255, v & 255, v & 255, v >> 8);
 export const rgb5a3 = (v: number): number => v & 0x8000
@@ -72,7 +76,8 @@ export const rgb5a3 = (v: number): number => v & 0x8000
 /** Palettes have one of three formats. */
 const PALETTE = [ia8, rgb565, rgb5a3];
 
-/** To 4 bytes per texel. `bytes` is in the GameCube's order. */
+/** To 4 bytes per texel, row by row. `bytes` is in the GameCube's order. It goes
+ *  from tile to tile: `left` and `top` are where one begins. */
 export function decodeTexture(
   format: number, width: number, height: number, bytes: Uint8Array, palette: Uint16Array | null, paletteFormat: number,
 ): Uint32Array<ArrayBuffer> {
@@ -80,6 +85,7 @@ export function decodeTexture(
   const colours = palette && Uint32Array.from(palette, PALETTE[paletteFormat] ?? ia8);
   const [w, h] = [TILE_WIDTH[format], TILE_HEIGHT[format]];
   if (!w) return out;
+  // Tiles at the right and lower edge may have texels that aren't in the texture.
   const put = (x: number, y: number, v: number): void => {
     if (x < width && y < height) out[y * width + x] = v;
   };
@@ -92,7 +98,7 @@ export function decodeTexture(
       }
       for (let y = top; y < top + h; y++) {
         for (let x = left; x < left + w; x++) {
-          const i = (y - top) * w + x - left;
+          const i = (y - top) * w + x - left; // number of the texel in its tile
           if (BITS[format] === 4) {
             const v = (bytes[at + (i >> 1)] >> (i & 1 ? 0 : 4)) & 15;
             put(x, y, format === CI4 ? colours![v] : rgba(from4(v), from4(v), from4(v), from4(v)));
@@ -116,9 +122,12 @@ export function decodeTexture(
   return out;
 }
 
+/** One block of 4 x 4 texels: two colours in 565, then a byte for each row, with
+ *  two bits per texel, the leftmost in the highest bits. */
 function compressed(b: Uint8Array, at: number, left: number, top: number, put: (x: number, y: number, v: number) => void): void {
   const [c0, c1] = [(b[at] << 8) | b[at + 1], (b[at + 2] << 8) | b[at + 3]];
   const [x, y] = [rgb565(c0), rgb565(c1)];
+  /** p eighths of the first colour, and q eighths of the second. */
   const mix = (p: number, q: number, alpha: number): number => {
     const one = (shift: number): number => (((x >>> shift) & 255) * p + ((y >>> shift) & 255) * q) >> 3;
     return rgba(one(0), one(8), one(16), alpha);

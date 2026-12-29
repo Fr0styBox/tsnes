@@ -91,7 +91,8 @@ export class Video {
   }
 
   /** A canvas for a console that draws by itself. It isn't visible before
-   *  showForeign(). */
+   *  showForeign(). What the console draws appears wherever this element is,
+   *  so nobody has to copy the picture. */
   createForeign(): HTMLCanvasElement {
     const canvas = document.createElement("canvas");
     canvas.className = `${this.canvas.className} smooth`;

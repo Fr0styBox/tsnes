@@ -9,8 +9,12 @@
  *
  * GDB's protocol is text over a socket: `$command#checksum`, where the
  * checksum is the sum of the characters, and the other side answers `+` for
- * "received" and then with its own `$...#..`. Needed here: `c` to go on, the
- * byte 3 to interrupt, `maddress,length` to read memory as hex digits.
+ * "received" and then with its own `$...#..`. Needed here: `?` for "why did you
+ * stop?", which is how to begin, `c` to go on, the byte 3 to interrupt,
+ * `maddress,length` to read memory as hex digits, `p40` for a register.
+ *
+ * Nobody tells us when the program is done. It writes a certain number to a
+ * certain address then, and we stop it every second to look.
  */
 
 import { spawn } from "node:child_process";
@@ -26,17 +30,21 @@ export interface Run {
   /** Where to put its settings and the program. */
   folder: string;
   program: Uint8Array;
-  /** Lines for its settings: [section, line]. */
+  /** Lines for its settings: [section, line], besides those that are always
+   *  needed. */
   settings: [string, string][];
   /** The program is done when this address has this value. */
   flag: number;
   done: number;
+  /** How long to wait for that, at most. 60 if it isn't given. */
   seconds?: number;
 }
 
 /** One end of the conversation. */
 export class Debugger {
+  /** Text that has arrived and wasn't used yet. */
   private received = "";
+  /** Wakes up who waits for more. */
   private waiting: (() => void) | null = null;
   constructor(private readonly socket: Socket) {
     socket.setEncoding("latin1");
@@ -49,6 +57,7 @@ export class Debugger {
     const sum = [...command].reduce((n, c) => n + c.charCodeAt(0), 0) & 255;
     this.socket.write(`$${command}#${sum.toString(16).padStart(2, "0")}`);
   }
+  /** The next answer, without what is around it. Waits at most `ms`. */
   private async answer(ms: number): Promise<string> {
     const end = Date.now() + ms;
     for (;;) {
@@ -63,10 +72,12 @@ export class Debugger {
       await Promise.race([new Promise<void>((r) => (this.waiting = r)), sleep(rest)]);
     }
   }
+  /** Send a command that has an answer. */
   async ask(command: string): Promise<string> {
     this.send(command);
     return this.answer(5000);
   }
+  /** Let the program run. The answer only comes when it stops again. */
   goOn(): void {
     this.send("c");
   }
@@ -79,6 +90,7 @@ export class Debugger {
     this.received = "";
     this.socket.write("+");
   }
+  /** Read memory, 1 KB at a time. The program has to be stopped. */
   async read(address: number, length: number): Promise<Buffer> {
     const parts: Buffer[] = [];
     for (let at = 0; at < length; at += 1024) {
@@ -99,11 +111,13 @@ export async function runOnDolphin<T>(run: Run, look: (gdb: Debugger) => Promise
   rmSync(socketPath, { force: true }); // left behind by an earlier run
   mkdirSync(join(work, "user", "Config"), { recursive: true });
   writeFileSync(join(work, "test.dol"), run.program);
+  // Ask nothing, draw nothing, make no sound, and open the debugger's socket.
   const lines: [string, string][] = [
     ["Analytics", "Enabled = False"], ["Analytics", "PermissionAsked = True"], ["AutoUpdate", "UpdateTrack ="],
     ["Core", "GFXBackend = Null"], ["DSP", "Backend = No Audio Output"], ["General", `GDBSocket = ${socketPath}`],
     ["Interface", "ConfirmStop = False"], ["Interface", "UsePanicHandlers = False"], ...run.settings,
   ];
+  // The file wants the lines of a section together, below its name.
   const sections = [...new Set(lines.map(([section]) => section))];
   const text = sections.map((name) => `[${name}]\n${lines.filter(([s]) => s === name).map(([, line]) => `${line}\n`).join("")}`).join("");
   writeFileSync(join(work, "user", "Config", "Dolphin.ini"), text);
@@ -112,6 +126,7 @@ export async function runOnDolphin<T>(run: Run, look: (gdb: Debugger) => Promise
     stdio: ["ignore", "inherit", "inherit"],
   });
   try {
+    // With a socket set, Dolphin waits for a debugger before it runs anything.
     for (let i = 0; !existsSync(socketPath); i++) {
       if (i > 100 || dolphin.exitCode !== null) throw new Error("Dolphin didn't open its debugger socket");
       await sleep(200);

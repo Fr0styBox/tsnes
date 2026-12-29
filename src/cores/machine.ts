@@ -27,7 +27,9 @@ export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
  *  more, which aren't emulated. */
 export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4 };
 
-/** What the page offers, but not every console has (yet). */
+/** What the page offers, but not every console has (yet): savestates, recording
+ *  and playing movies, cheat codes, picture filters, and timing a game's frames
+ *  ("Measure speed"). Buttons for what is missing aren't shown, or are grey. */
 export type Feature = "states" | "movies" | "cheats" | "filters" | "measuring";
 
 /**

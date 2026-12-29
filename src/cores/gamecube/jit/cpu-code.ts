@@ -12,17 +12,70 @@
  *  - Guest calls are Wasm calls. A region that calls a function waits for
  *    it to come back.
  *
+ * "Guest" is the GameCube and its program; the "host" is the machine this
+ * runs on. The WebAssembly side is explained in ../../n64/jit/wasm.ts: the
+ * stack, blocks and loops, and how `f.get(0).i32(4).op(Op.i32_add)` writes
+ * instructions. What each PowerPC instruction does is in ../cpu/gekko.ts,
+ * under the same numbers. To read this file, begin with compileRegion(), then
+ * RegionCompiler.compile(), segment() and instruction().
+ *
+ * == An example ==
+ *
+ * This adds up numbers in memory, as many as CTR says:
+ *
+ *     80004000   lwz   r5, 0(r3)
+ *     80004004   add   r4, r4, r5
+ *     80004008   addi  r3, r3, 4
+ *     8000400c   bdnz  80004000
+ *     80004010   blr
+ *
+ * It becomes the following. (Names instead of numbers for locals, some lines
+ * joined, and without a test at the beginning, see ASLEEP.) `left` is the
+ * time that remains, and $r3 a local that has register r3:
+ *
+ *     (i32.load offset=0xc (i32.const 0))      ;; load what will be read:
+ *     local.set $r3                            ;; r3, r4, r5, LR and CTR
+ *     ...
+ *     loop
+ *       (i32.xor $r3 0x80000000) local.tee $place
+ *       (i32.and 0xfe000003)                   ;; not in RAM, or not aligned?
+ *       if                                     ;; hardly ever: a side exit
+ *         ...                                  ;;   store the registers
+ *         return (0x80004000 | INTERPRET, left)
+ *       end
+ *       $r5 = i32.load ($place + RAM)
+ *       $r4 = $r4 + $r5
+ *       $r3 = $r3 + 4
+ *       $left = $left - 4                      ;; four instructions
+ *       $ctr = $ctr - 1
+ *       if ($ctr != 0)
+ *         if ($left <= 0)                      ;; a checkpoint, time is up
+ *           ...                                ;;   store the registers
+ *           return (0x80004000 | STOP, left)
+ *         end
+ *         br 1                                 ;; to the top of the loop
+ *       end
+ *     end
+ *     $left = $left - 1
+ *     ...                                      ;; store the registers
+ *     return ($lr & ~3 | ($left <= 0), left)
+ *
+ * In the loop, no register is loaded or stored. The browser's compiler gives
+ * each of these locals a register of the host, and what is left are about a
+ * dozen of its instructions for four of the guest's. An interpreter needs more
+ * than that for one.
+ *
  * == The price of code that never runs ==
  *
  * An address could lead to a hardware register. The obvious thing is to test
- * for that and call a function if so. That was the first version, and most of
- * the machine code it became was those calls, although they hardly ever
- * happened: a call may change every register of the host processor, so each
- * was surrounded by instructions that saved all values in use and loaded them
- * again. That cost room in the instruction cache, the scarcest resource for
- * programs as large as games, and even the common path did some of the saving.
+ * for that and call a function if so. But then most of the machine code is
+ * those calls, although they hardly ever happen: a call may change every
+ * register of the host processor, so each is surrounded by instructions that
+ * save all values in use and load them again. That takes room in the
+ * instruction cache, the scarcest resource for programs as large as games, and
+ * even the common path does some of the saving.
  *
- * Now the region is left if an address isn't in RAM, and the interpreter does
+ * So the region is left if an address isn't in RAM, and the interpreter does
  * the instruction. Leaving needs no way back, so there is nothing to keep.
  * (Compilers call this a "side exit".) It is slow, but the few instructions
  * that do access hardware give themselves away: CpuJit counts, and has them
@@ -80,7 +133,8 @@ import { Flow } from "./flow";
 import { REGION_PARAMS, REGION_RESULTS, REGION_TYPE } from "./module";
 import { Code, Op2, Simd2 } from "./ops";
 
-/** What generated code can call. */
+/** What generated code can call: TypeScript, and some shared WebAssembly. A
+ *  module lists these as imports, and calls them by their place in the list. */
 export const IMPORTS: readonly ImportedFunc[] = [
   { name: "read", params: [I32, I32], results: [I32] }, // address, size
   { name: "write", params: [I32, I32, I32], results: [] }, // address, size, value
@@ -111,6 +165,7 @@ const INTERRUPTIBLE = 8;
  * `pc` is where to go on. Instructions are at multiples of 4, which leaves
  * two bits to say how:
  */
+// (In compiled code, comparing `left` with 0 gives 1 or 0, which is this flag.)
 export const STOP = 1; // at a checkpoint, and the time is up
 export const INTERPRET = 2; // the instruction there can't be compiled
 /** Not an address: a function that was called isn't compiled. */
@@ -120,7 +175,8 @@ export const TOP = 1;
 /** And for doing nothing at all: see CpuJit.wake(). */
 export const ASLEEP = 0;
 
-/** Number of a function in the table, and entry, in a word of CODE. */
+/** A word of CODE has the number of a function in the table, and in its lowest
+ *  bits the entry. This is how many those are. */
 export const ENTRY_BITS = 10;
 /** Nested guest calls, at most: a browser's stack isn't endless. */
 export const MAX_DEPTH = 100;
@@ -162,12 +218,16 @@ const COUNT = 42;
 const FPRS = 43; // floating point registers
 const ALL = FPRS + 32;
 
+/** Condition fields are 64-bit numbers (../cpu/cr.ts), and a floating point
+ *  register is a vector of two doubles. */
 const typeOf = (r: number): ValType => (r < CRS ? I32 : r < CA ? I64 : r < FPRS ? I32 : V128);
+/** Where they are in memory between regions. */
 const placeOf = (r: number): number =>
   r < CRS ? GPR + 4 * r : r < CA ? CR + 8 * (r - CRS) : r === CA ? XER_CA : r === LINK ? LR : r === COUNT ? CTR
     : FPR + 16 * (r - FPRS);
 
-/** A set of those numbers. */
+/** A set of those numbers, a bit for each. There are 75, so it takes three
+ *  words, and joining two sets is three operations. */
 class RegSet {
   readonly bits = new Int32Array(3);
   has(r: number): boolean {
@@ -231,6 +291,7 @@ interface Segment {
   readonly link: number | null;
 }
 
+/** Does this instruction end a segment, and how? */
 function endOf(op: number): End {
   const x = (op >>> 1) & 0x3ff;
   switch (op >>> 26) {
@@ -245,9 +306,15 @@ function endOf(op: number): End {
   return isNative(op) ? End.Fall : End.Interpret;
 }
 
-/** BO says: neither a condition nor CTR. */
+/** Is this jump always taken? BO (see Gekko.condition()) says: neither a
+ *  condition, 16, nor CTR, 4. */
 const isAlways = (op: number): boolean => op >>> 26 === 18 || (op & 0x02800000) === 0x02800000;
 
+// What can be compiled, by second opcode. The rest is left to the interpreter,
+// as it is rare: string instructions, lwarx, byte-reversed loads, FPSCR. For
+// some, it's also necessary. mtspr to a GQR, mtxer, the arithmetic that reports
+// overflow, icbi and rfi all change something that compiled code takes for
+// granted, and while the interpreter works, no compiled code is running.
 const NATIVE_31 = new Set([
   0, 32, 8, 10, 136, 138, 200, 202, 232, 234, 40, 266, 104, 75, 11, 235, 491, 459, // compare, arithmetic
   24, 536, 792, 824, 26, 28, 60, 124, 284, 316, 412, 444, 476, 922, 954, // logic
@@ -259,6 +326,7 @@ const NATIVE_19 = new Set([0, 33, 129, 193, 225, 257, 289, 417, 449]); // logic 
 const NATIVE_4 = new Set([0, 32, 64, 96, 72, 40, 136, 264, 528, 560, 592, 624]);
 const NATIVE_63 = new Set([0, 32, 12, 14, 15, 72, 40, 136, 264]);
 
+/** Can it be compiled? Jumps are not among these: see endOf(). */
 export function isNative(op: number): boolean {
   const major = op >>> 26;
   const x = (op >>> 1) & 0x3ff;
@@ -282,13 +350,16 @@ export function isNative(op: number): boolean {
     (major >= 32 && major <= 57) || major === 60 || major === 61;
 }
 
+/** Where b or bc goes. The constant is relative, unless the last bit but one
+ *  ("absolute") is set. */
 const targetOf = (op: number, pc: number): number => {
   const offset = op >>> 26 === 18 ? ((op << 6) >> 6) & ~3 : ((op << 16) >> 16) & ~3;
   return (op & 2 ? offset : pc + offset) >>> 0;
 };
 
 /** Can the function at `start` be inlined? Only if it's small, doesn't call
- *  others or change LR, has no loops, and returns in the usual way. */
+ *  others or change LR, has no loops, and returns in the usual way. Follows all
+ *  its paths: `work` has those that are still to be looked at. */
 function isSmall(start: number, fetch: (pc: number) => number, limit: number): boolean {
   const seen = new Set<number>();
   const work = [start];
@@ -320,6 +391,9 @@ function isSmall(start: number, fetch: (pc: number) => number, limit: number): b
  * `careful` says if the instruction at an address is known to use hardware.
  * `slotOf` is the place in the table of functions where code for an address
  * is or will be, or 0. `idleJumps`: see ../cpu/idle.ts.
+ *
+ * Three steps: find the code, cut it into segments, and have a RegionCompiler
+ * translate them.
  */
 export function compileRegion(
   roots: readonly number[],
@@ -330,12 +404,20 @@ export function compileRegion(
   slotOf: (pc: number) => number,
   idleJumps: ReadonlySet<number>,
 ): Region | null {
+  // Step 1. Start at the roots and follow the code. Each jump ends a path, and
+  // the places it can lead to are put on the list `work`, to be looked at later.
+  // Those become `labels`: something jumps there, so a segment begins. Machine
+  // code and data are mixed in memory, and this way only what is executed is
+  // ever taken for code.
   const code = new Map<number, number>();
   const labels = new Set<Place>();
+  /** Where the region can be entered. Those behind calls are for coming back
+   *  when something interrupted the call. */
   const outside = new Set<Place>(roots);
   const work: Place[] = [...roots].reverse();
-  /** Calls that are inlined, and where each copy returns to. */
+  /** Calls that are inlined, and the number of the copy. */
   const inlined = new Map<Place, number>();
+  /** By number, where each copy returns to. There is no copy 0. */
   const returns: Place[] = [0];
   let size = 0;
   while (work.length) {
@@ -364,7 +446,7 @@ export function compileRegion(
       }
       if (!isAlways(op)) work.push(after);
       if (end === End.Branch) {
-        const target = at - pc + targetOf(op, pc);
+        const target = at - pc + targetOf(op, pc); // in the same copy
         work.push(target);
         // When time runs out in a loop, this is where it goes on later.
         if (target <= at) outside.add(target);
@@ -374,7 +456,9 @@ export function compileRegion(
   }
   if (labels.size === 0) return null;
 
-  // In the order of addresses, with copies right behind the call.
+  // Step 2. In the order of addresses, with copies right behind the call. So
+  // most jumps go forwards, past a few segments, and only loops go back. Flow
+  // needs that order to make blocks and loops of them.
   const calls = [0, ...inlined.keys()];
   const order = (p: Place): number => (p < COPY ? p : calls[Math.floor(p / COPY)] + 1);
   const segments = [...labels].sort((a, b) => order(a) - order(b) || a - b).map((place): Segment => {
@@ -398,7 +482,7 @@ export function compileRegion(
       return { ...segment, end, target, after, conditional, check: end === End.Branch && target <= at };
     }
   });
-  // Loops that only wait: by the address of the jump, where they start.
+  // Step 3. Loops that only wait: by the address of the jump, where they start.
   const idle = new Map<number, number>();
   for (const s of segments) {
     if (!s.check || s.end !== End.Branch) continue;
@@ -412,8 +496,11 @@ export function compileRegion(
   return { root: roots[0], func, entries: compiler.entries(), code, gqrs: compiler.gqrs, inlined: inlined.size };
 }
 
+/** A function that writes some instructions. Methods here take them where they
+ *  need, for instance, "whatever pushes the address". */
 type Emit = () => void;
 
+/** A condition field in its 64-bit form. */
 const encoded = (v: number): bigint => (BigInt(encodeHigh(v) >>> 0) << 32n) | BigInt(encodeLow(v));
 
 /** A compare whose operands are still around: a branch can do it over, in
@@ -426,7 +513,7 @@ interface Compare {
 /** A general register, a local of the function, or a constant. */
 type Operand = { readonly reg: number } | { readonly local: number } | { readonly constant: number };
 
-/** Less, greater, equal. */
+/** Less, greater, equal, in the order of the bits in a condition field. */
 const COMPARE = {
   signed: [Op.i32_lt_s, Op.i32_gt_s, Op.i32_eq],
   unsigned: [Op.i32_lt_u, Op.i32_gt_u, Op.i32_eq],
@@ -434,7 +521,8 @@ const COMPARE = {
   double: [Op.f64_lt, Op2.f64_gt, Op.f64_eq],
 } as const;
 
-/** What is known at some point of the program, besides where it is. */
+/** What is known at some point of the program, besides where it is. It allows
+ *  shorter code, and it must be true however one got there. */
 interface Knowledge {
   /** Registers with constants. */
   readonly known: ReadonlyMap<number, number>;
@@ -446,7 +534,8 @@ interface Knowledge {
   readonly floats: Forms;
 }
 
-/** What is still known where several paths meet: that which is true on all. */
+/** What is still known where several paths meet: that which is true on all. For
+ *  pointers, that is the smaller of two alignments. */
 function meet(paths: readonly Knowledge[]): Knowledge {
   const [first, ...others] = paths;
   const same = <T>(of: (k: Knowledge) => ReadonlyMap<number, T>, both: (a: T, b: T) => T | undefined): Map<number, T> => {
@@ -470,11 +559,23 @@ function meet(paths: readonly Knowledge[]): Knowledge {
   };
 }
 
+/**
+ * Step 4: write the function.
+ *
+ * All values are in locals of the function, WebAssembly's variables: they are
+ * typed, belong to one call, and have no address. That's why they are fast,
+ * the browser's compiler can put them in registers, and also why nobody else
+ * can see them: before anything outside runs, they have to be stored.
+ */
 class RegionCompiler {
+  /** Where instructions are written to: `main`, or nowhere. */
   f = new Code(REGION_PARAMS, REGION_RESULTS);
+  // The parameters are the first locals. See REGION_PARAMS.
   private readonly entry = 0;
   private readonly depth = 1;
   private readonly left = 2;
+  // Then some for a moment, within one instruction. `addr` is the address of a
+  // load or store.
   private readonly addr = this.f.local(I32);
   private readonly place = this.f.local(I32); // the same, in RAM
   private readonly t = this.f.local(I32);
@@ -489,7 +590,9 @@ class RegionCompiler {
   private readonly v = this.f.local(V128);
   readonly main = this.f;
 
+  /** The local for each register that is used, or -1. */
   private readonly locals = new Int32Array(ALL).fill(-1);
+  /** The segment that begins at a place. */
   private readonly index = new Map<Place, number>();
   private flow!: Flow;
   readonly gqrs = new Set<number>();
@@ -503,8 +606,9 @@ class RegionCompiler {
   private readonly dirtyIn: RegSet[] = []; // at the start
   /** What had been written before the first side exit, if there is one. */
   private readonly beforeExit: (RegSet | null)[] = [];
-  /** The segment being noted down or written. */
+  /** Not null while segments are translated into the void, for taking notes. */
   private noting: { reads: RegSet; writes: RegSet; beforeExit: RegSet | null } | null = null;
+  /** The segment being translated. */
   private i = 0;
 
   /** See Knowledge. */
@@ -520,7 +624,8 @@ class RegionCompiler {
   private readonly atStart: (Knowledge | undefined)[] = [];
 
   /** The instruction being translated: its address, how many came before it
-   *  in this segment, and what those have written. */
+   *  in this segment, and what those have written. (`left` is only counted down
+   *  at the end of a segment. In the middle of it, `spent` is missing.) */
   private at = 0;
   private spent = 0;
   private written = new RegSet();
@@ -545,6 +650,7 @@ class RegionCompiler {
     this.floats = new Floats(this, FPRS, TIDY, SINGLE_BITS, options.exactNaN);
   }
 
+  /** Where the region can be entered, and with which number. */
   entries(): { pc: number; entry: number }[] {
     return this.segments.flatMap(({ place }, i) => (this.outside.has(place) ? [{ pc: place, entry: this.flow.numbers.get(i)! }] : []));
   }
@@ -569,6 +675,14 @@ class RegionCompiler {
     return calls && this.options.nested ? this.index.get(s.after) : undefined;
   }
 
+  /**
+   * "dirty" and "live" for every segment, as explained at the top. `jumps` says
+   * which segments follow each one.
+   *
+   * Both are found by repetition: begin with what each segment does by itself,
+   * pass that on along all jumps, and do so again until nothing changes any
+   * more. That happens, as sets only grow, and there are only so many registers.
+   */
   private analyse(jumps: number[][]): void {
     const { segments } = this;
     const n = segments.length;
@@ -592,6 +706,7 @@ class RegionCompiler {
     }
     this.noting = null;
     this.f = this.main;
+    // Forwards: what is dirty here is dirty in the ones that follow.
     for (let again = true; again; ) {
       again = false;
       for (let i = 0; i < n; i++) for (const j of jumps[i]) if (this.dirty[j].merge(this.dirty[i])) again = true;
@@ -609,6 +724,8 @@ class RegionCompiler {
       const before = this.beforeExit[i];
       if (before) this.live[i].merge(this.dirtyIn[i], before);
     }
+    // Backwards: what the ones that follow need has to be there now, unless this
+    // one writes it.
     for (let again = true; again; ) {
       again = false;
       for (let i = n - 1; i >= 0; i--) {
@@ -618,6 +735,8 @@ class RegionCompiler {
     }
   }
 
+  /** The whole function: load registers, then all segments in the right blocks
+   *  and loops (Flow). */
   compile(): Code {
     const { segments } = this;
     const jumps = segments.map((s) => this.jumps(s));
@@ -651,17 +770,23 @@ class RegionCompiler {
       this.load(this.live[top]);
     }
     this.flow.write(f, this.entry, (i) => this.segment(i));
+    // Each segment ends with a jump or a return, so nothing gets here. But a
+    // function has to end with its results on the stack. After `unreachable`,
+    // which would stop the program, any stack is accepted.
     f.op(Op.unreachable);
     return f;
   }
 
   // ---- registers -------------------------------------------------------------------
 
+  /** The local for a register. It's made when it is first asked for. */
   local(r: number): number {
     if (this.locals[r] < 0) this.locals[r] = this.main.local(typeOf(r));
     return this.locals[r];
   }
 
+  /** From memory to locals. A load adds a constant to an address from the
+   *  stack. Here the constant is all of it, and the address is 0. */
   private load(set: RegSet): void {
     const { f } = this;
     set.forEach((r) => {
@@ -673,7 +798,7 @@ class RegionCompiler {
     });
   }
 
-  /** `rare`: this is a path that is hardly ever taken. */
+  /** And back. `rare`: this is a path that is hardly ever taken. */
   private store(set: RegSet, rare = false): void {
     const { f } = this;
     const floats: number[] = [];
@@ -687,6 +812,8 @@ class RegionCompiler {
     this.floats.store(floats, rare);
   }
 
+  // Every translation of an instruction tells these two what it reads and
+  // writes. A register that is written first doesn't have to be loaded.
   used(r: number): void {
     if (this.noting && !this.noting.writes.has(r)) this.noting.reads.add(r);
   }
@@ -703,7 +830,8 @@ class RegionCompiler {
     else this.f.get(this.local(r));
   }
 
-  /** Pop into a register. */
+  /** Pop into a register. What was known about its old value is no longer true,
+   *  nor are compares that would have to be done over with it. */
   private set(r: number): void {
     this.changed(r);
     this.bases.delete(r);
@@ -716,6 +844,8 @@ class RegionCompiler {
     this.f.set(this.local(r));
   }
 
+  /** Put a constant into a register, and remember it. Programs make addresses
+   *  in two steps, lis and addi, so that the second is known here as well. */
   private constant(r: number, v: number): void {
     this.f.i32(v);
     this.set(r);
@@ -730,7 +860,8 @@ class RegionCompiler {
 
   // ---- leaving, and going elsewhere ---------------------------------------------------
 
-  /** Return from the region. `pc` pushes the address, with flags. */
+  /** Return from the region: store what has changed, then push both results.
+   *  `pc` pushes the address, with flags. */
   private leave(pc: Emit, rare = false): void {
     const { f } = this;
     if (!this.noting) this.store(this.dirty[this.i], rare);
@@ -780,6 +911,11 @@ class RegionCompiler {
    * both. If the callee doesn't come straight back, because it isn't compiled
    * or the time is up, it doesn't matter: all registers are in memory, so
    * we return too, and the region is entered again in the middle later.
+   *
+   * `call_indirect` calls a function by its number in the table (module.ts).
+   * Its parameters are pushed first, (entry, depth, left), and then the number.
+   * It leaves two results, the lower one being where the callee wants to go on.
+   * `target` pushes the address, which is `constant` if it's always the same.
    */
   private call(target: Emit, constant: number | null, after: number): void {
     const { f, t, u } = this;
@@ -794,6 +930,7 @@ class RegionCompiler {
     if (this.noting) return;
     target();
     f.set(t);
+    // The callee loads its registers from memory, and will change some.
     this.store(this.dirty[this.i]);
     // Out of time, or too deep?
     f.get(this.left).i32(0).op(Op.i32_le_s).unlikely().if_();
@@ -806,6 +943,7 @@ class RegionCompiler {
       f.i32(TOP).get(this.depth).i32(1).op(Op.i32_add).get(this.left);
       f.i32(slot).callIndirect(REGION_TYPE);
     } else {
+      // Look it up in CODE, as the dispatcher does. 0: not compiled.
       if (constant !== null) f.i32(constant & RAM_MASK);
       else f.get(t).i32(RAM_MASK).op(Op.i32_and);
       f.mem(Mem.i32_load, CODE).tee(u).op(Op.i32_eqz).unlikely().if_();
@@ -813,6 +951,7 @@ class RegionCompiler {
       f.get(u).i32((1 << ENTRY_BITS) - 1).op(Op.i32_and).get(this.depth).i32(1).op(Op.i32_add).get(this.left);
       f.get(u).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(REGION_TYPE);
     }
+    // Is it back where it was called from?
     f.set(this.left).tee(t).i32(after | 0).op(Op.i32_ne).unlikely().if_();
     if (slot) f.i32(constant! | 0).get(t).get(t).i32(NOWHERE).op(Op.i32_eq, Op.select).set(t);
     // Perhaps it went on to another function that will return here.
@@ -824,12 +963,14 @@ class RegionCompiler {
     this.flow.goto(f, this.entry, back, back === this.i + 1);
   }
 
+  /** Translate one segment: its instructions, the time they take, and the jump
+   *  at its end. Done twice, see analyse(). */
   private segment(i: number): void {
     const { f } = this;
     const s = this.segments[i];
     this.i = i;
     const n = s.ops.length;
-    const plain = s.end === End.Fall ? n : n - 1;
+    const plain = s.end === End.Fall ? n : n - 1; // without the jump
     this.written = new RegSet();
     const start = this.atStart[i];
     this.known = new Map(start?.known);
@@ -904,7 +1045,9 @@ class RegionCompiler {
     const start = this.idle.get(jump);
     if (start === undefined || s.end !== End.Branch) return;
     f.get(left).i32(0).op(Op.i32_gt_s);
-    // Unless a load wasn't from RAM.
+    // Unless a load wasn't from RAM. Then TOUCHED has its address, somewhere
+    // from `start` to `jump`. As unsigned numbers, everything in front of
+    // `start` becomes huge by the subtraction, so one comparison is enough.
     if (start < jump) {
       f.i32(0).mem(Mem.i32_load, TOUCHED).i32(start | 0).op(Op.i32_sub).i32(jump - start).op(Op.i32_ge_u, Op.i32_and);
     }
@@ -913,7 +1056,7 @@ class RegionCompiler {
     f.i32(0).set(left).end();
   }
 
-  /** Instructions of a loop that only waits, for slowRead(). */
+  /** Is this in a loop that only waits? slowRead() has to know. */
   private isInIdleLoop(pc: number): boolean {
     for (const [jump, start] of this.idle) if (pc >= start && pc < jump) return true;
     return false;
@@ -933,7 +1076,8 @@ class RegionCompiler {
 
   // ---- conditions ------------------------------------------------------------------
 
-  /** Push the condition of a branch. See Gekko.condition(). */
+  /** Push the condition of a branch. See Gekko.condition(), which has the bits
+   *  of BO. `i32.eqz` is WebAssembly's "not": 1 for zero, and 0 for all else. */
   private condition(op: number): void {
     const { f } = this;
     const bo = (op >>> 21) & 31;
@@ -958,6 +1102,7 @@ class RegionCompiler {
     const which = n & 3;
     const c = this.compares.get(field);
     if (c) {
+      // The operands are still there: compare them directly.
       if (which === 3) {
         if (c.type === "signed" || c.type === "unsigned") f.i32(0); // see CpuJit.run() about XER.SO
         else {
@@ -988,7 +1133,8 @@ class RegionCompiler {
     }
   }
 
-  /** Replace a bit of the condition register by `value`. */
+  /** Replace a bit of the condition register by `value`. The other three are
+   *  taken out of the 64-bit form, and all four are put in again. */
   private setBit(n: number, value: Emit): void {
     const { f, w } = this;
     const field = n >> 2;
@@ -999,7 +1145,10 @@ class RegionCompiler {
       else this.bit(4 * field + which);
       f.op(Op.i64_extend_i32_u);
     };
-    // Put together a number that has these four properties.
+    // Put together a number that has these four properties: the low half is 0
+    // if it's "equal", bit 63 is set if it isn't "greater", bit 62 is "less",
+    // and bit 61 is that too, unless there is an overflow. Bit 40 is as in
+    // encodeHigh().
     now(2);
     f.i64(1).op(Op.i64_xor);
     now(1);
@@ -1012,12 +1161,15 @@ class RegionCompiler {
     this.set(CRS + field);
   }
 
+  /** Push an operand of a compare. */
   private push(o: Operand): void {
     if ("reg" in o) this.get(o.reg);
     else if ("local" in o) this.f.get(o.local);
     else this.f.i32(o.constant);
   }
 
+  /** Set a condition field to the difference of both, in 64 bits, and remember
+   *  what was compared. */
   private compare(field: number, type: "signed" | "unsigned", a: Operand, b: Operand): void {
     const { f } = this;
     // The branch won't need this, as a rule. If nobody else does, the
@@ -1039,7 +1191,10 @@ class RegionCompiler {
     this.compares.set(0, { type: "signed", a: { reg: r }, b: { constant: 0 } });
   }
 
-  /** Compare one half of A with the same of B. */
+  /** Compare one half of A with the same of B. There is no difference to take
+   *  here, because of NaN and infinity, so one of four constants is chosen.
+   *  `select` pops a condition and two values, and pushes the first of these if
+   *  the condition is true: a choice without a jump. */
   private compareFloat(field: number, A: number, B: number, lane: number): void {
     const { f, floats } = this;
     const type = floats.isSingle(A, lane) && floats.isSingle(B, lane) ? "single" : "double";
@@ -1050,6 +1205,7 @@ class RegionCompiler {
     floats[type](B, lane);
     f.set(y);
     const [lt, gt, eq] = COMPARE[type];
+    // Equal, or else unordered; greater, or else that; less, or else that.
     f.i64(encoded(8)).i64(encoded(4)).i64(encoded(2)).i64(encoded(1));
     f.get(x).get(y).op(eq, Op.select);
     f.get(x).get(y).op(gt, Op.select);
@@ -1061,7 +1217,8 @@ class RegionCompiler {
   // ---- memory ----------------------------------------------------------------------
 
   /** Side exit: pops a condition, and if it's true, this instruction and
-   *  what follows are the interpreter's. */
+   *  what follows are the interpreter's. It must come before the instruction
+   *  has changed anything, as that will be done again from its beginning. */
   private exitIf(): void {
     const { f } = this;
     if (this.noting) {
@@ -1086,7 +1243,8 @@ class RegionCompiler {
     return this.options.sideExits && !this.careful(this.at);
   }
 
-  /** The local for where register `a` points to. */
+  /** The local for where register `a` points to: its address in linear memory,
+   *  not the guest's. */
   private placeOfBase(a: number): number {
     let p = this.places.get(a);
     if (p === undefined) this.places.set(a, (p = this.main.local(I32)));
@@ -1108,6 +1266,8 @@ class RegionCompiler {
     const { f } = this;
     const { baseReg: a } = this;
     const o = this.baseOffset + extra;
+    // address ^ RAM_BASE is the place in RAM, if none of the bits of RAM_TEST
+    // are in it, nor one of the lowest, which would mean "not aligned".
     if (a > 0 && o >= 0 && o % size === 0) {
       const p = this.placeOfBase(a);
       const known = this.bases.get(a) ?? 0;
@@ -1171,6 +1331,8 @@ class RegionCompiler {
     f.set(left);
   }
 
+  /** Read `addr` by calling TypeScript. In a loop that only waits, leave a note
+   *  that it wasn't RAM. */
   private slowRead(size: number, offset = 0): void {
     const { f } = this;
     if (this.isInIdleLoop(this.at)) f.i32(0).i32(this.at | 0).mem(Mem.i32_store, TOUCHED);
@@ -1218,7 +1380,16 @@ class RegionCompiler {
     f.get(t2).i32(24).op(Op.i32_rotl).i32(0xff00ff00 | 0).op(Op.i32_and, Op.i32_or);
   }
 
-  /** Numbered like Gekko.loadStore(). The address is in `addr`. */
+  /**
+   * Numbered like Gekko.loadStore(). The address is in `addr`.
+   *
+   * WebAssembly has loads for all sizes, which also extend the number to 32
+   * bits, with zeros (_u) or its sign (_s). Its memory is little-endian, and RAM
+   * is kept as words in that order, hence the 3 for bytes and the 2 for halves:
+   * see `flip`. A double is two words, the upper one first, and gets its halves
+   * swapped by a rotation. "reinterpret" looks at the same bits as another type,
+   * so an integer load can bring a double that must not be touched.
+   */
   private loadStore(kind: number, d: number): void {
     const { f, floats } = this;
     const F = FPRS + d;
@@ -1294,7 +1465,8 @@ class RegionCompiler {
     });
   }
 
-  /** lmw, stmw: all registers from D up. */
+  /** lmw, stmw: all registers from D up. One test is enough for them, and then
+   *  each is one instruction. */
   private multiple(d: number, isStore: boolean): void {
     const { f } = this;
     const each = (body: (r: number, offset: number) => void): void => {
@@ -1341,7 +1513,10 @@ class RegionCompiler {
   /**
    * psq_l and psq_st. The number format is in a register, which programs set
    * up once and leave alone. So the code is made for what is in there now.
-   * If it changes, CpuJit throws this region away.
+   * If it changes, CpuJit takes this region out of use.
+   *
+   * A pair of singles is one load of 64 bits: v128.load64_zero puts it in the
+   * lower half of a vector. Integers are loaded one by one and converted.
    */
   private quantized(isStore: boolean, d: number, gqr: number, one: boolean): void {
     const { f, floats } = this;
@@ -1394,6 +1569,8 @@ class RegionCompiler {
     if (isStore) {
       const [low, high] = [[0, 255], [0, 65535], [-128, 127], [-32768, 32767]][type - 4];
       for (const lane of one ? [0] : [0, 1]) {
+        // min and max return NaN if one operand is NaN. The conversion makes 0
+        // of that. It's the "saturating" one: the plain one would trap.
         floats.rounded(F, lane);
         f.op(Op.f64_promote_f32).double(scale).op(Op.f64_mul);
         f.double(low).op(Op2.f64_max).double(high).op(Op2.f64_min).truncToI32(true).set(this.t);
@@ -1423,6 +1600,7 @@ class RegionCompiler {
 
   // ---- instructions ----------------------------------------------------------------
 
+  /** Translate one instruction that isn't a jump. In the order of Gekko.step(). */
   private instruction(op: number): void {
     const { f } = this;
     if (usesFloats(op)) this.needFloats();
@@ -1432,6 +1610,7 @@ class RegionCompiler {
     const b = (op >>> 11) & 31;
     const imm = (op << 16) >> 16;
     const immU = op & 0xffff;
+    /** D = A + constant, which is done here and now if A is known. */
     const add = (v: number): void => {
       const from = a ? this.known.get(a) : 0;
       if (from !== undefined) {
@@ -1442,7 +1621,7 @@ class RegionCompiler {
       if (v) f.i32(v).op(Op.i32_add);
       this.set(d);
     };
-    /** A = D op constant. */
+    /** A = D op constant. The same: `change` does it here. */
     const logic = (code: number, v: number, change: (x: number) => number): void => {
       const from = this.known.get(d);
       if (from !== undefined) this.constant(a, change(from));
@@ -1484,7 +1663,9 @@ class RegionCompiler {
           this.get(b);
           f.op(Op.i32_rotl);
         } else if (n) {
-          // Most are really shifts, with or without cutting something off.
+          // Most are really shifts, with or without cutting something off. If
+          // the mask has exactly the bits that a shift by n leaves, going left
+          // or going right, one instruction will do.
           if (major === 21 && mask === -1 << n) {
             f.i32(n).op(Op.i32_shl);
             this.set(a);
@@ -1500,7 +1681,7 @@ class RegionCompiler {
           f.i32(n).op(Op.i32_rotl);
         }
         if (mask !== -1) f.i32(mask).op(Op.i32_and);
-        if (major === 20) {
+        if (major === 20) { // the rest of A stays
           this.get(a);
           f.i32(~mask).op(Op.i32_and, Op.i32_or);
         }
@@ -1518,7 +1699,8 @@ class RegionCompiler {
       case 59: this.single(op); return;
       case 63: this.double(op); return;
     }
-    // Loads and stores.
+    // Loads and stores. If the address isn't in RAM, the interpreter does the
+    // whole instruction, so A ("with update") is only changed at the end.
     const isPair = major >= 56;
     const offset = isPair ? (op << 20) >> 20 : imm;
     this.base(a);
@@ -1538,6 +1720,7 @@ class RegionCompiler {
     this.set(a);
   }
 
+  /** Group 19 without its jumps. */
   private conditionLogic(op: number): void {
     const { f } = this;
     const d = (op >>> 21) & 31;
@@ -1566,6 +1749,7 @@ class RegionCompiler {
     });
   }
 
+  /** Group 31: register to register, and memory with two registers. */
   private group31(op: number): void {
     const { f, t, u, w } = this;
     const d = (op >>> 21) & 31;
@@ -1613,7 +1797,7 @@ class RegionCompiler {
       case 467: this.get(d); this.set(a === 8 ? LINK : COUNT); return; // mtlr, mtctr
       case 54: case 86: case 246: case 278: case 470: case 598: case 854: return;
       case 83: f.i32(0).mem(Mem.i32_load, MSR); this.set(d); return; // mfmsr
-      case 146: // mtmsr: like Gekko.setMsr()
+      case 146: // mtmsr: like Gekko.setMsr(). Interrupts on, and one is waiting?
         this.get(d);
         f.set(this.t).i32(0).get(this.t).mem(Mem.i32_store, MSR);
         this.bases.delete(FLOATS_ON);
@@ -1643,7 +1827,10 @@ class RegionCompiler {
         this.set(d);
         break;
       }
-      case 491: // divw. Wasm traps where there is no result; here it's signs
+      // divw. WebAssembly traps where there is no result, for x / 0 and
+      // -2^31 / -1: the program would end. Gekko goes on, with all sign bits. An
+      // `if` can have a result: each side leaves one value on the stack.
+      case 491:
         A();
         f.set(t);
         B();
@@ -1727,7 +1914,16 @@ class RegionCompiler {
   // Which local has a value, and what to do about NaN, is up to `floats`.
   // Here: which instruction to use. It's one for singles where all operands
   // are known to be singles, and one for doubles otherwise, with the result
-  // rounded.
+  // rounded. "demote" makes a single of a double by rounding, "promote" a
+  // double of a single, exactly.
+  //
+  // For paired singles there is SIMD, "single instruction, multiple data": a
+  // v128 holds two doubles (f64x2) or four singles (f32x4, of which only the
+  // first two are used), its "lanes", and an operation works on all at once.
+  // "splat" fills all lanes with one value, "extract_lane" and "replace_lane"
+  // read and write one, "shuffle" picks 16 bytes from two vectors, and
+  // "bitselect" takes each bit from the first or the second operand, as the
+  // third says.
 
   /** A op B for singles; pushes an f32. The operands are ps0. */
   private singly(A: number, B: number, short: number, long: number): void {
@@ -1753,6 +1949,7 @@ class RegionCompiler {
     f.op(low & 1 ? Op.f64_add : Op.f64_sub);
   }
 
+  /** Group 59. The result, an f32, stands for both halves. */
   private single(op: number): void {
     const { f, floats } = this;
     const low = (op >>> 1) & 31;
@@ -1771,6 +1968,7 @@ class RegionCompiler {
     floats.setSingle(D);
   }
 
+  /** Group 63: doubles, conversions and copies. */
   private double(op: number): void {
     const { f, floats } = this;
     const low = (op >>> 1) & 31;
@@ -1790,6 +1988,8 @@ class RegionCompiler {
     switch (x) {
       case 14: case 15: // fctiw, fctiwz
         floats.double(B, 0);
+        // The saturating conversion does what Gekko does, but makes 0 of NaN.
+        // That should be the smallest number: only NaN isn't equal to itself.
         if (x === 14) f.op(Op.f64_nearest);
         f.tee(this.d).truncToI32(true).i32(-0x80000000).get(this.d).get(this.d).op(Op.f64_eq, Op.select);
         f.op(Op.i64_extend_i32_u).i64(0xfff80000n << 32n).op(Op.i64_or, Op.f64_reinterpret_i64);
@@ -1802,6 +2002,7 @@ class RegionCompiler {
       case 20: floats.double(A, 0); floats.double(B, 0); f.op(Op.f64_sub); break;
       case 21: floats.double(A, 0); floats.double(B, 0); f.op(Op.f64_add); break;
       case 23: { // fsel: copies C or B, bit by bit
+        /** Is A >= 0? Then the first of the two on the stack, else the second. */
         const zero = (): void => {
           if (floats.isSingle(A, 0)) {
             floats.single(A, 0);
@@ -1880,6 +2081,7 @@ class RegionCompiler {
     return true;
   }
 
+  /** Group 4: see Gekko.paired(). */
   private paired(op: number): void {
     const { f, floats } = this;
     const low = (op >>> 1) & 31;
@@ -1898,6 +2100,7 @@ class RegionCompiler {
       }
       floats.setSingles(D);
     };
+    /** ±(A * C ± B) for both halves, always with doubles: see floats.ts. */
     const madd = (c: Emit): void => {
       floats.doubles(A);
       c();
@@ -1961,6 +2164,7 @@ class RegionCompiler {
           floats.singles(C);
           floats.singles(B);
           floats.singles(A);
+          // A comparison of vectors gives lanes of all ones or all zeros.
           f.float(0).simd(Simd2.f32x4_splat).simd(Simd2.f32x4_ge).simd(Simd.v128_bitselect);
           floats.setSingles(D, nan);
           return;
@@ -2009,7 +2213,7 @@ class RegionCompiler {
         return;
       }
     }
-    // ps_merge: one half of A, one of B.
+    // ps_merge00 to 11: one half of A, one of B. 528, 560, 592 and 624.
     const n = (x - 528) >> 5;
     const [p, q] = [n >> 1, n & 1];
     if (!floats.isSingle(A, p) || !floats.isSingle(B, q)) {

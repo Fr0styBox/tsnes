@@ -42,13 +42,14 @@ export const IDLE_JUMPS: Readonly<Record<string, readonly number[]>> = {
 export const IDLE_LENGTH = 8;
 
 /** Registers that an instruction reads and writes, as bits; null if it's not
- *  allowed in an idle loop. */
+ *  allowed in an idle loop. Those are stores, calls, anything with a carry, and
+ *  loads that change their address ("with update"). */
 function effect(op: number): { reads: number; writes: number } | null {
   const bit = (r: number): number => 1 << r;
   const d = bit((op >>> 21) & 31);
   const a = bit((op >>> 16) & 31);
   const b = bit((op >>> 11) & 31);
-  const base = (op >>> 16) & 31 ? a : 0;
+  const base = (op >>> 16) & 31 ? a : 0; // as a base address, 0 isn't a register
   switch (op >>> 26) {
     case 10: case 11: return { reads: a, writes: 0 }; // cmplwi, cmpwi
     case 14: case 15: return { reads: base, writes: d }; // addi, addis
@@ -68,7 +69,8 @@ function effect(op: number): { reads: number; writes: number } | null {
 export function isIdleLoop(start: number, end: number, fetch: (pc: number) => number): boolean {
   if (end < start || end - start >= 4 * IDLE_LENGTH) return false;
   const jump = fetch(end);
-  // Not one that counts CTR down, or sets LR.
+  // `b` (18) or `bc` (16). Not one that counts CTR down, or sets LR: the last
+  // bit, and the one in BO that says "leave CTR alone".
   if (jump & 1 || !(jump >>> 26 === 18 || (jump >>> 26 === 16 && jump & 0x800000))) return false;
   let written = 0;
   let early = 0; // read before they were written
@@ -78,5 +80,6 @@ export function isIdleLoop(start: number, end: number, fetch: (pc: number) => nu
     early |= e.reads & ~written;
     written |= e.writes;
   }
+  // A register in both sets carries something from one time around to the next.
   return (early & written) === 0;
 }

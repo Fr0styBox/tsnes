@@ -7,6 +7,10 @@
  *
  * All results stay in the folder as results.bin; the output file only has a
  * check number per line. How Dolphin is run: see dolphin.ts.
+ *
+ * FPSCR is the start value of the register for rounding and exceptions of
+ * floating point numbers. A last parameter chooses Dolphin's CPUCore: 0, its
+ * interpreter, is the exact one, and what we compare with.
  */
 
 import { writeFileSync } from "node:fs";

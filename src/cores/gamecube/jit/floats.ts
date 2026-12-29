@@ -17,6 +17,23 @@
  * many digits as a single, which is enough to prove that for + - * and /.
  * It isn't true for multiply-add, which needs the exact product.)
  *
+ * For example,
+ *
+ *     fadds  f1, f1, f2
+ *     fmuls  f1, f1, f3
+ *     stfs   f1, 0(r3)
+ *
+ * becomes this, where $f1 is the local with the real register and $s1 one for
+ * a single:
+ *
+ *     $s1 = f32.demote(f64.add($f1.lane0, $f2.lane0))
+ *     $s1 = f32.demote(f64.mul(f64.promote($s1), $f3.lane0))
+ *     f32.store(place, $s1)         ;; and a test for NaN
+ *
+ * If all of f1, f2 and f3 came from other instructions for singles, it would be
+ * f32.add and f32.mul. Nothing is done for the ps1 of the first result, as
+ * nobody asks for it.
+ *
  * == NaN ==
  *
  * NaN, "not a number", is the result of 0/0 and the like. There are many of
@@ -25,7 +42,7 @@
  * look at the bits, so for the emulator to do the same thing everywhere,
  * each NaN that was calculated is replaced by the one that Gekko returns.
  *
- * Checking each result for this took a seventh of all instructions. But for
+ * Checking each result for this would be a seventh of all instructions. But for
  * calculating it doesn't matter which NaN it is, so the check can wait until
  * the bits are used: when the register is stored, or copied as bits. Most
  * results have been overwritten by then. And it needn't be a check for each:
@@ -68,7 +85,8 @@ export function meetForms(a: Form, b: Form): Form | undefined {
   return { type: a.type, half: a.half, nan: a.nan || b.nan, settled: a.settled && b.settled };
 }
 
-/** What is needed of the compiler. */
+/** What is needed of the compiler (RegionCompiler in cpu-code.ts). Registers
+ *  are called F here, by their number there. */
 export interface Registers {
   /** Where to write code, and the function that locals belong to. */
   readonly f: Code;
@@ -80,6 +98,8 @@ export interface Registers {
   local(F: number): number;
 }
 
+/** The NaN that Gekko returns: a double, twice, in pieces of 16 bits, and a
+ *  single. */
 const NAN_64 = [0, 0, 0, 0x7ff8, 0, 0, 0, 0x7ff8]; // as f64x2
 const NAN_32 = 0x7fc00000;
 
@@ -87,6 +107,7 @@ export class Floats {
   /** Forms are replaced, never modified: a copy of the map is a snapshot. */
   private forms = new Map<number, Form>();
   private readonly own = new Map<number, number>(); // register, type -> local
+  /** A local per type, for anyNaN(). */
   private readonly sums = new Map<ValType, number>();
 
   /** `first` is the number of register 0; `tidy` that of a function that
@@ -96,6 +117,8 @@ export class Floats {
     private readonly singleBits: number, private readonly exactNaN: boolean,
   ) {}
 
+  // Forms belong to a place in the program. Where a path begins, the compiler
+  // restores what was true there.
   snapshot(): Forms {
     return new Map(this.forms);
   }
@@ -103,6 +126,7 @@ export class Floats {
     this.forms = new Map(forms);
   }
 
+  /** The local for this register while it has a form of this type. */
   private ownLocal(F: number, type: ValType): number {
     const key = F * 256 + type;
     let l = this.own.get(key);
@@ -211,6 +235,7 @@ export class Floats {
     }
     this.double(F, 0);
     if (!this.mayBeNaN(F)) return;
+    // d === d ? d : NaN
     const d = this.ownLocal(F, F64);
     // (No harm in using that local, unless the form is F64: then it's the same value.)
     f.tee(d).double(NaN).get(d).get(d).op(Op.f64_eq, Op.select);
@@ -222,7 +247,8 @@ export class Floats {
     this.c.f.get(this.c.local(F));
   }
 
-  /** Put the real registers together. */
+  /** Put the real registers together, as a GameCube would have them: both
+   *  halves, as doubles, and with the right NaN. */
   settle(registers: readonly number[]): void {
     const { f } = this.c;
     const open = registers.filter((F) => this.forms.get(F)?.settled === false);
@@ -263,7 +289,8 @@ export class Floats {
       });
       let sum = this.sums.get(type);
       if (sum === undefined) this.sums.set(type, (sum = this.c.main.local(type)));
-      // Only a NaN isn't equal to itself.
+      // Only a NaN isn't equal to itself. A comparison of vectors makes all ones
+      // of each lane where it's true, so two lanes without NaN are -1 as an i64.
       f.tee(sum).get(sum);
       if (type === F32) f.op(Op.f32_ne);
       else if (type === F64) f.op(Op.f64_ne);
@@ -278,6 +305,9 @@ export class Floats {
   }
 
   // ---- writing ---------------------------------------------------------------------------
+
+  // `nan` is false if the value can't be a wrong NaN: it was an integer, or has
+  // to keep its bits (lfd), or was copied from something that couldn't be one.
 
   private pop(F: number, type: ValType, half: boolean, nan: boolean): void {
     this.c.changed(F);
@@ -334,6 +364,7 @@ export class Floats {
       this.anyNaN(wrong);
       f.unlikely().if_();
     }
+    // For each half, which registers: a bit each.
     const mask = (list: number[]): number => list.reduce((m, F) => m | (1 << (F - this.first)), 0);
     f.i32(mask(wrong)).i32(mask(wrong.filter((F) => !this.forms.get(F)!.half))).call(this.tidy);
     if (!rare) f.end();
@@ -448,6 +479,7 @@ export class Floats {
     if (this.exactNaN) f.tee(value).op(Op.i32_reinterpret_f32).i32(NAN_32).get(value).get(value).op(Op.f32_eq, Op.select);
     else f.op(Op.i32_reinterpret_f32);
   }
+  /** The same for an f32x4. */
   correctSingles(value: number): void {
     if (!this.exactNaN) return;
     this.c.f.tee(value).i32(NAN_32).simd(Simd.i32x4_splat).get(value).get(value).simd(Simd2.f32x4_eq).simd(Simd.v128_bitselect);

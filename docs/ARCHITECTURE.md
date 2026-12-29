@@ -135,6 +135,10 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   and its stand-in on the page. The page orders frames and the worker
   delivers them; each order carries its input, so movies stay exact. NES and
   SNES need so little time that they run on the page.
+- [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): the same for
+  the GameCube, which needs two threads: one runs the console, the other draws
+  its pictures with the graphics chip, on a canvas that belongs to it. The
+  page never sees those pixels.
 - [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
   already ImageData's memory layout — presenting is one copy.
 - [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
@@ -173,9 +177,10 @@ by breaking them — are the curriculum.
 
 This tour covers the NES core; the same philosophy — deterministic,
 serializable, DOM-free, comments-at-the-hardware-site — carries the
-[SNES core](../src/cores/snes/README.md) and the
-[N64 core](../src/cores/n64/README.md). Two shapes worth knowing before
-reading them:
+[SNES core](../src/cores/snes/README.md), the
+[N64 core](../src/cores/n64/README.md) and the
+[GameCube core](../src/cores/gamecube/README.md). Three shapes worth knowing
+before reading them:
 
 - **SNES**: same timing atom (one CPU memory access), but accesses map
   to 6/8/12 master clocks and the APU is a second computer synced by a
@@ -188,3 +193,8 @@ reading them:
   the certification battery. Its processors are compiled to WebAssembly
   while the game runs: [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and
   WebAssembly itself.
+- **GameCube**: the processor is compiled in the same way, but the rest is one
+  level higher. The graphics chip's commands are translated for WebGL 2
+  instead of being drawn in software, and the sound program is rebuilt instead
+  of executed. So the picture can differ slightly between devices. Memory,
+  timing and sound can't. Dolphin is what it is compared with.

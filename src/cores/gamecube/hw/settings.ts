@@ -11,6 +11,13 @@
  *   10  picture position, 12 language (in Europe), 13 flags: 04 is stereo
  *   14  for each memory card slot: 12 bytes that identify the card in it
  *   3A  a checksum for each of these
+ *
+ * A command is 4 bytes: bit 31 says if it's to write, and the rest is an address,
+ * times 64. What follows goes to that address and the ones after it.
+ *
+ *   20000000   the clock: seconds since 2000, 4 bytes
+ *   20000100   SRAM, its first byte; 20000140 is the second, and so on
+ *   20010000   the serial port: text for a developer's screen
  */
 
 import type { SerialDevice } from "./exi";
@@ -35,12 +42,13 @@ export class SettingsChip implements SerialDevice {
 
   /** What it was asked for, and how far that has come. */
   private command = 0;
-  private bytes = 0;
-  private position = 0;
+  private bytes = 0; //    of the command, 4 when it's complete
+  private position = 0; // bytes read or written since
 
   /** `seconds` since power on. */
   constructor(private readonly seconds: () => number) {
     this.sram[0x13] = 0x2c; // stereo, and the first start is over
+    // Without a valid checksum, a game would take all of this for garbage.
     let sum = 0;
     let inverse = 0;
     for (let i = 0x0c; i < 0x14; i += 2) {
@@ -87,6 +95,7 @@ export class SettingsChip implements SerialDevice {
     }
   }
 
+  /** The next byte of what the command asked for. */
   get(): number {
     const what = this.command & 0x7fffffff;
     const i = this.position++;

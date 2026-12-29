@@ -10,17 +10,24 @@
  * makes a display list, PI writes to another buffer, which CP doesn't read.
  *
  * Here the bytes wait in PIPE (../memory.ts) until something needs to know.
+ *
+ * == Interrupts ==
+ *
+ * The processor has a single line for all devices. PI's CAUSE register has a
+ * bit for each of them, which is 1 as long as that device wants something, and
+ * MASK says which ones may interrupt. A handler reads CAUSE to find out who it
+ * was, and then the registers of that device.
  */
 
 import { PENDING, PIPE, PIPE_COUNT, type GameCubeMemory } from "../memory";
 import { type Device, Irq } from "./machine";
 
-const CAUSE = 0x00;
-const MASK = 0x04;
-const RING_START = 0x0c;
-const RING_END = 0x10;
+const CAUSE = 0x00; //      INTSR
+const MASK = 0x04; //       INTMR
+const RING_START = 0x0c; // the ring buffer: its first line of 32 bytes, its
+const RING_END = 0x10; //   last one, and where the next one is written
 const RING_WRITE = 0x14;
-const REVISION = 0x2c;
+const REVISION = 0x2c; //   which version of the chip this is
 /** In CAUSE: the reset button isn't held down. */
 const NOT_PRESSED = 0x10000;
 
@@ -28,9 +35,11 @@ export class ProcessorInterface implements Device {
   readonly width = 4;
   private cause = NOT_PRESSED;
   private mask = 0;
+  /** RING_START, RING_END, RING_WRITE. */
   private start = 0;
   private end = 0;
   private at = 0;
+  /** For reading the pipe, whose bytes are in big-endian order. */
   private readonly view: DataView;
   /** 32 bytes more have arrived in RAM. */
   onBurst: () => void = () => {};
@@ -41,6 +50,7 @@ export class ProcessorInterface implements Device {
     this.view = new DataView(mem.memory.buffer);
   }
 
+  /** From a device: its line goes up or down. */
   irq(line: Irq, on: boolean): void {
     this.cause = on ? this.cause | (1 << line) : this.cause & ~(1 << line);
     this.update();
@@ -53,6 +63,8 @@ export class ProcessorInterface implements Device {
     if (down) this.irq(Irq.Reset, true); // until the program has seen it
   }
 
+  /** Tell the processor whether anything wants to interrupt it. PENDING is in
+   *  memory, where compiled code can see it, too. */
   private update(): void {
     const pending = this.cause & this.mask & 0x3fff ? 1 : 0;
     const at = PENDING >> 2;
@@ -76,8 +88,11 @@ export class ProcessorInterface implements Device {
 
   write(reg: number, v: number): void {
     switch (reg) {
-      case CAUSE: this.cause &= ~(v & 3); break; // others go away at their source
+      // Writing ones only clears the two lowest bits (an error, and the reset
+      // button). The others go away at their source.
+      case CAUSE: this.cause &= ~(v & 3); break;
       case MASK: this.mask = v; break;
+      // Addresses of lines of 32 bytes.
       case RING_START: this.start = v & 0x3ffffe0; return;
       case RING_END: this.end = v & 0x3ffffe0; return;
       case RING_WRITE: this.at = v & 0x3ffffe0; return; // (a 1 on top: it went around)
@@ -86,7 +101,9 @@ export class ProcessorInterface implements Device {
     this.update();
   }
 
-  /** Move what is in the pipe to RAM, as far as it makes up 32 bytes. */
+  /** Move what is in the pipe to RAM, as far as it makes up 32 bytes. The rest
+   *  has to wait, as on the real machine. That's why programs write zeros
+   *  after their last command: they mean "nothing", and push it out. */
   drain(): void {
     const { u32, u8 } = this.mem;
     const count = u32[PIPE_COUNT >> 2];

@@ -29,6 +29,7 @@
  * working program touches them.
  */
 
+/** What the console has, in bytes, and what we set aside. */
 export const RAM_SIZE = 24 * 1024 * 1024;
 export const RAM_WINDOW = 32 * 1024 * 1024;
 export const RAM_MASK = RAM_WINDOW - 1;
@@ -59,25 +60,32 @@ export const GPR = STATE;
 export const FPR = STATE + 0x100;
 /** The 8 fields of the condition register, 64 bits each (cpu/cr.ts). */
 export const CR = STATE + 0x300;
-/** Link and count register. */
+/** Link and count register: where to return to from a function, and a counter
+ *  for loops. Both can also be the target of a jump. */
 export const LR = STATE + 0x340;
 export const CTR = STATE + 0x344;
-/** XER is three flags and a number; the carry changes all the time and the
- *  others hardly ever, so each has a word of its own. */
+/** XER is three flags (carry, overflow, and "there was an overflow") and a
+ *  number, the length for string instructions. The carry changes all the time
+ *  and the others hardly ever, so each has a word of its own. */
 export const XER_CA = STATE + 0x348;
 export const XER_SO = STATE + 0x34c;
 export const XER_OV = STATE + 0x350;
 export const XER_COUNT = STATE + 0x354;
+/** The address of the current instruction; the processor's modes, like "are
+ *  interrupts allowed?"; and those of the floating point unit. */
 export const PC = STATE + 0x358;
 export const MSR = STATE + 0x35c;
 export const FPSCR = STATE + 0x360;
-/** Cycles until something else in the machine needs attention. */
+/** Cycles until something else in the machine needs attention. Whoever executes
+ *  instructions counts it down, and stops when it gets to 0 (gamecube.ts). */
 export const LEFT = STATE + 0x364;
 /** 64 bits on their way between compiled code and TypeScript. */
 export const VALUE = STATE + 0x368;
-/** Reservation of lwarx/stwcx. */
+/** Reservation of lwarx/stwcx, a pair of instructions that notices if somebody
+ *  else has written to an address in between. */
 export const RESERVED = STATE + 0x370;
-/** Not 0 while something wants to interrupt the processor. */
+/** Not 0 while something wants to interrupt the processor. Bit 0: a device
+ *  (hw/pi.ts). Bit 1: the decrementer. */
 export const PENDING = STATE + 0x374;
 /** Bytes waiting in PIPE. */
 export const PIPE_COUNT = STATE + 0x378;
@@ -89,9 +97,12 @@ export const SKIPPED = STATE + 0x3c0;
 export const SEGMENTS = STATE + 0x380;
 /** The other special registers, by number. */
 export const SPR = STATE + 0x1000;
-/** Graphics quantization registers: formats for psq_l and psq_st. */
+/** Graphics quantization registers, 8 of them from this number on: formats for
+ *  psq_l and psq_st, which load and store pairs of numbers. */
 export const GQR0 = 912;
 
+/** Main memory. After it come the locked cache, and what the emulator itself
+ *  needs. */
 export const RAM = 0x10000;
 
 /** Locked cache: half of the data cache can be turned into 16 KB of very
@@ -121,11 +132,13 @@ export const CODE = LOCKED_CACHE + 0x10000;
 export const GRAPHICS = CODE + RAM_WINDOW;
 export const GRAPHICS_SIZE = 0xb00000;
 
+/** WebAssembly counts memory in pages of 64 KB. */
 export const PAGES = (GRAPHICS + GRAPHICS_SIZE) >>> 16;
 
 export class GameCubeMemory {
   readonly memory: WebAssembly.Memory;
   readonly pages = PAGES;
+  // The same bytes, seen as numbers of different kinds.
   readonly u8: Uint8Array;
   readonly u16: Uint16Array;
   readonly u32: Uint32Array;
@@ -133,6 +146,7 @@ export class GameCubeMemory {
   readonly f32: Float32Array;
   readonly f64: Float64Array;
 
+  /** `shared`: other threads can see it as well. */
   constructor(readonly shared = false) {
     this.memory = new WebAssembly.Memory({ initial: PAGES, maximum: PAGES, shared });
     const b = this.memory.buffer;
@@ -145,7 +159,8 @@ export class GameCubeMemory {
   }
 
   /** Add a graphics command to those that wait, 1 to 4 bytes of it. True if
-   *  it's time to take them away. */
+   *  it's time to take them away: the pipe is full but for a few bytes.
+   *  Compiled code does the same without calling this (jit/cpu-code.ts). */
   pushPipe(size: number, v: number): boolean {
     const { u8, u32 } = this;
     const n = u32[PIPE_COUNT >> 2];
@@ -154,7 +169,8 @@ export class GameCubeMemory {
     return n + size > PIPE_SIZE - 64;
   }
 
-  // For hardware, which uses real addresses: 0 is the start of RAM.
+  // For hardware, which uses real addresses: 0 is the start of RAM. (Those that
+  // programs use work as well: what is different is above RAM_MASK.)
 
   /** The word at an address that is a multiple of 4. */
   readPhysical(at: number): number {
@@ -167,6 +183,7 @@ export class GameCubeMemory {
   store(at: number, bytes: Uint8Array): void {
     for (let i = 0; i < bytes.length; i++) this.u8[(RAM + ((at + i) & RAM_MASK)) ^ 3] = bytes[i];
   }
+  /** Copy bytes out of RAM, into the order in which programs see them. */
   load(at: number, length: number): Uint8Array {
     const out = new Uint8Array(length);
     for (let i = 0; i < length; i++) out[i] = this.u8[(RAM + ((at + i) & RAM_MASK)) ^ 3];

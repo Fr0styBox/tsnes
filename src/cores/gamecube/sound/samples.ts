@@ -1,6 +1,7 @@
 /**
  * Reading samples: the DSP's "accelerator", a small machine of its own that
- * fetches a voice's samples from ARAM and unpacks them.
+ * fetches a voice's samples from ARAM and unpacks them. The DSP's program only
+ * tells it where a sound is, and then reads one sample after the other.
  *
  * == ADPCM ==
  *
@@ -31,7 +32,7 @@
  * start, or ends the voice. Until it has decided, there are only zeros.
  */
 
-/** Bits of the format. */
+/** Bits of the format. AX uses three: 00 is ADPCM, 0A 16 bits, 19 8 bits. */
 const PCM = 0x08; //  not ADPCM
 const WIDE = 0x02; // 16 bits instead of 8
 /** By bits 4 and 5: the gain counts in 2048ths, ones, or 65536ths. AX uses
@@ -47,6 +48,7 @@ export class SampleReader {
   /** ADPCM: 8 pairs of coefficients, and the current frame's header. */
   readonly coefficients = new Int16Array(16);
   header = 0;
+  /** The last sample, and the one before it. */
   last = 0;
   before = 0;
   /** For the formats without compression: a factor. */
@@ -61,7 +63,7 @@ export class SampleReader {
   read(out: Int16Array, from: number, n: number): void {
     const to = from + n;
     const { aram, coefficients, end } = this;
-    const mask = aram.length - 1;
+    const mask = aram.length - 1; // its length is a power of two
     // A voice has a few dozen samples per millisecond, and there are dozens
     // of voices. So all that changes is kept in local variables, which
     // compiled code can have in registers.
@@ -83,7 +85,7 @@ export class SampleReader {
         before = last;
         last = v;
         const done = at++ === end;
-        if ((at & 15) === 0) {
+        if ((at & 15) === 0) { // this frame is over
           if (at === (end & ~1)) {
             // The end is in a header, where no sample can be. The chip goes
             // back to the start then, but doesn't tell the program, so it

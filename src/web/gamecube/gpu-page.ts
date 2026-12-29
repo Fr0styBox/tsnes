@@ -1,8 +1,10 @@
 /**
- * webgpu.html: before the third stage of the GameCube feasibility study. Do
- * WebGPU and WebGL 2 work in a worker on this device, and are they fast
- * enough for as much drawing as Melee does? (gpu-scene.ts) What doesn't work
- * in a worker is tried on the page itself.
+ * webgpu.html: do WebGPU and WebGL 2 work in a worker on this device, and are
+ * they fast enough for as much drawing as Melee does? (gpu-scene.ts) What
+ * doesn't work in a worker is tried on the page itself.
+ *
+ * The app uses WebGL 2, in a worker. WebGPU is the newer interface, but fewer
+ * browsers have it, and many small draw commands slow it down more.
  */
 
 import { glBench } from "./gl-bench";
@@ -22,13 +24,13 @@ const line = (text: string): void => void (report.textContent += `${text}\n`);
  *  a new one. */
 function newCanvas(): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
-  canvas.width = 640;
+  canvas.width = 640; // as big as the memory that a GameCube draws into
   canvas.height = 528;
   find("picture").replaceChildren(canvas);
   return canvas;
 }
 
-/** Returns what went wrong, or null. */
+/** Try it in a worker (gpu-worker.ts). Returns what went wrong, or null. */
 function inWorker(kind: Kind): Promise<string | null> {
   return new Promise((resolve) => {
     const worker = new Worker(new URL("./gpu-worker.ts", import.meta.url), { type: "module" });
@@ -54,6 +56,7 @@ start.onclick = async () => {
   report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, screen ${screen.width} x ${screen.height} x ${devicePixelRatio}\n\n`;
   const awake = new KeepAwake();
   void awake.start();
+  // Browsers slow down pages that nobody sees, which spoils the result.
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
@@ -78,7 +81,7 @@ start.onclick = async () => {
 // Browsers have WebGPU only for secure pages. "localhost" counts as one, an
 // address in the local network doesn't.
 if (!isSecureContext) {
-  now.textContent = "This page isn't secure, so only WebGL 2 can be tested. For WebGPU too, open it as http://localhost:… (see docs/GAMECUBE-POC.md).";
+  now.textContent = "This page isn't secure, so only WebGL 2 can be tested. For WebGPU too, open it as http://localhost:… (through a USB cable: adb reverse tcp:4173 tcp:4173).";
 }
 
 copy.onclick = () => {

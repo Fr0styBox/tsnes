@@ -46,7 +46,8 @@ export const REGION_RESULTS: readonly ValType[] = [I32, I32];
 /** Its number among the types of every module. */
 export const REGION_TYPE = 0;
 
-/** Size of the table. */
+/** Size of the table. Each region takes a place, and so does each address that
+ *  compiled code calls directly. */
 export const SLOTS = 1 << 16;
 
 interface Contents {
@@ -60,11 +61,21 @@ interface Contents {
   readonly hints?: boolean;
 }
 
+/**
+ * Put functions together to a module, the bytes that a browser compiles.
+ *
+ * A module is a row of sections, each with a number and its size. Those used
+ * here: 1 types, 2 imports, 3 which type each function has, 4 tables, 7
+ * exports, 10 the code, and 0 for anything else. Sizes and counts are numbers of
+ * variable length, written by u(): seven bits per byte, and the eighth says that
+ * more follow. s() is for those that can be negative.
+ */
 export function buildModule({ imports, funcs, memory, makeTable, hints }: Contents): Uint8Array<ArrayBuffer> {
   const out = new Code([], []);
   const names = Object.keys(funcs);
   const defs = Object.values(funcs);
   const bodies = defs.map((d) => d.encode());
+  /** A name: its length and its letters. */
   const name = (f: Code, s: string): Code => {
     const b = new TextEncoder().encode(s);
     return f.u(b.length).op(...b);
@@ -74,15 +85,21 @@ export function buildModule({ imports, funcs, memory, makeTable, hints }: Conten
     fill(f);
     out.byte(id).u(f.size).append(f.content);
   };
-  // (ref $region), then: has a maximum, minimum, maximum.
+  // The type of the table: (ref $region), which is 0x64 and the number of a
+  // type; then a 1 for "has a maximum", the minimum and the maximum. They are the
+  // same, as the size is fixed.
   const tableType = (f: Code): Code => f.op(0x64).s(REGION_TYPE).byte(0x01).u(SLOTS).u(SLOTS);
 
   out.op(0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00); // "\0asm", version 1
+  // A type is 0x60, parameters, results. Regions have number 0 in all modules, and
+  // after that each function brings its own.
   const types = [{ params: REGION_PARAMS, results: REGION_RESULTS }, ...imports, ...defs];
   section(1, (f) => {
     f.u(types.length);
     for (const t of types) f.byte(0x60).u(t.params.length).op(...t.params).u(t.results.length).op(...t.results);
   });
+  // Imports have a name in two parts and a kind: 0 function, 1 table, 2 memory.
+  // A memory that threads share has a 3 where others have a 1.
   section(2, (f) => {
     f.u(imports.length + (makeTable ? 1 : 2));
     name(name(f, "env"), "memory").op(0x02, memory.shared ? 0x03 : 0x01).u(memory.pages).u(memory.pages);
@@ -94,7 +111,8 @@ export function buildModule({ imports, funcs, memory, makeTable, hints }: Conten
     defs.forEach((_, i) => f.u(1 + imports.length + i));
   });
   if (makeTable) {
-    // One table, with a first value for all places: ref.func, end.
+    // One table (0x40 0x00: with a first value), and the code that calculates
+    // this value: ref.func (0xd2) with the number of the function, end (0x0b).
     section(4, (f) => tableType(f.u(1).op(0x40, 0x00)).byte(0xd2).u(imports.length + names.indexOf(makeTable)).byte(0x0b));
   }
   section(7, (f) => {

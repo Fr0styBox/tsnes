@@ -1,19 +1,20 @@
 # Notes for agents
 
-tsnes emulates the NES, SNES and N64 in the browser. TypeScript, Preact, Vite
+tsnes emulates the NES, SNES, N64 and GameCube in the browser. TypeScript, Preact, Vite
 and Tailwind v4; the cores have no dependencies. The code doubles as a guide
 to how these consoles work, so being readable counts as much as being correct.
 
 ## Where things are
 
-- `src/cores/{nes,snes,n64}/`: one folder per console, each with a README on
+- `src/cores/{nes,snes,n64,gamecube}/`: one folder per console, each with a README on
   scope, design, tests and known gaps. **Read the core's README before
   changing it.**
 - `src/cores/machine.ts`: the interface all cores implement. Savestates, TAS,
   cheats, plugins and the page only know this.
 - `src/cores/shared/`: serialization, movies, the cheat engine.
 - `src/web/`: the page, the phone layout, audio, video, input, and the N64's
-  worker.
+  worker. `src/web/gamecube/`: the GameCube's workers, its renderer, and pages
+  for measuring it.
 - `public/plugins/`: the example plugins. `docs/PLUGINS.md` is their API.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.
   `docs/WEBASSEMBLY.md`: how the N64's compilers work.
@@ -31,7 +32,7 @@ npx vitest run tests/n64     # only the files whose path contains this
 
 The tests need downloads: `npm run download-roms` (NES), `download-65816`,
 `download-spc700` and `download-snes-tests` (SNES), `download-n64-tests`
-(N64). **Tests skip themselves if their files are missing**, so a green run
+(N64). The GameCube's need none. **Tests skip themselves if their files are missing**, so a green run
 with skipped suites proves nothing about those.
 
 Tools for debugging:
@@ -44,6 +45,9 @@ BENCH=1 npx vitest run tests/bench.spec.ts
 # AccuracyCoin: every page on a fresh console, or single pages by name
 npx vite-node scripts/accuracycoin-all.ts
 npx vite-node scripts/accuracycoin-page.ts -- <suite>
+# GameCube: draw the same graphics commands here and in Dolphin, and compare.
+# Needs Dolphin and a disc; the head of the file has the arguments.
+npx vite-node scripts/compare-gx.ts
 ```
 
 ## Rules for the cores
@@ -56,13 +60,15 @@ npx vite-node scripts/accuracycoin-page.ts -- <suite>
   has to be in `saveState()` and `loadState()`, in the same order. Then raise
   the version: `NES_STATE_FORMAT` in `nes.ts`, `N64_STATE_FORMAT` in `n64.ts`,
   or `STATE_VERSION` in `shared/serialize.ts` for the SNES and shared parts
-  (this one invalidates the states of all consoles).
+  (this one invalidates the states of all consoles). The GameCube has no
+  savestates yet.
 - **`peek()` has no side effects.** Plugins and debuggers call it all the
   time.
 - **No allocation in hot loops**: CPU step, PPU dot, pixel, sound sample.
 - **No per-game hacks.** If a game misbehaves, find out what the hardware does.
-  The one list by game is `n64/library.ts`: which chips a cartridge has can't
-  be read from its ROM.
+  There are two lists by game. `n64/library.ts`: which chips a cartridge has
+  can't be read from its ROM. `IDLE_JUMPS` in `gamecube/cpu/idle.ts`: loops
+  that only wait, but are too complicated to be recognized.
 
 How time works is different in each core:
 
@@ -75,6 +81,10 @@ How time works is different in each core:
   between blocks of code (`cpu/blocks.ts`). For everything that is compiled
   there is an interpreter or reference renderer that defines what is right.
   Change both, and let the `n64-*-jit` tests compare them.
+- **GameCube**: as on the N64, with an interpreter (`cpu/gekko.ts`) that
+  defines what the compiled code has to do. The graphics chip only receives
+  commands, and the game never sees the picture. Nothing that the page or the
+  renderer does may change what the game sees.
 
 ## Accuracy
 
@@ -86,6 +96,8 @@ How time works is different in each core:
   the ROM explains the failure codes.
 - `UPDATE_GOLDEN=1` records new reference pictures for the RDP. Only use it if
   you know why they changed.
+- Reference results for the GameCube come from Dolphin
+  (`scripts/record-{gekko,ax}-golden.ts`), not from our own core.
 - Report what you ran and what came out. If something is untested or was
   skipped, say so.
 

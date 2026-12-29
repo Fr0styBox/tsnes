@@ -40,10 +40,10 @@
  *
  * What happens to a WebAssembly function is up to the browser. V8 (Chrome)
  * waits until it's called for the first time, and only then translates it to
- * the processor's language. So code compiled ahead of time was only half
- * ready, and in the first fight, when hundreds of functions were called for
- * the first time, the game stood still for a tenth of a second on a fast PC.
- * That's why each is called once when it's made ahead: wake().
+ * the processor's language. So code compiled ahead of time is only half ready.
+ * If hundreds of functions are called for the first time at once, as at the
+ * beginning of a fight, the game stands still for a tenth of a second, even on
+ * a fast PC. That's why each is called once when it's made ahead: wake().
  */
 
 import { CODE, FPR, GQR0, LEFT, MSR, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, TOUCHED, XER_SO, type GameCubeMemory } from "../memory";
@@ -57,6 +57,7 @@ import { Code } from "./ops";
 
 /** How far back to look for the start of a function, in instructions. */
 const LOOK_BACK = 1024;
+/** The instruction that returns from a function. */
 const BLR = 0x4e800020;
 /** Side exits an instruction may take before it is compiled differently. */
 const MOST_EXITS = 3;
@@ -72,7 +73,9 @@ interface Made {
 }
 /** ... and one that is in use. */
 interface Compiled extends Made {
+  /** Its place in the table of functions. */
   readonly slot: number;
+  /** The words of CODE that lead to it. */
   readonly links: { at: number; value: number }[];
   /** The instructions it was made from, by RAM word. */
   readonly words: Uint32Array;
@@ -110,7 +113,10 @@ export class CpuJit {
   };
   clock: (() => number) | null = null;
 
+  /** All compiled functions. Calls go through it, so putting another function
+   *  in a slot changes where they lead. */
   private readonly table: WebAssembly.Table;
+  /** What is in the slots that have none: a function that returns NOWHERE. */
   private readonly nowhere: () => number;
   /** Slots by address, and what is in them. 0 isn't used. */
   private readonly slots = new Map<number, number>();
@@ -118,6 +124,8 @@ export class CpuJit {
   /** Regions for other number formats than the current ones. */
   private readonly shelf = new Map<string, Made>();
   private readonly imports: WebAssembly.ModuleImports;
+  /** Run compiled code from `pc` on, for as long as there is any. Returns where
+   *  to go on, with flags. */
   private readonly dispatch: (pc: number) => number;
 
   /** Per RAM word: times a jump led here. */
@@ -128,10 +136,14 @@ export class CpuJit {
    *  be entered everywhere, but rarely need to be: only a place that gets
    *  hot all over again is given a region of its own. */
   private readonly inside = new Uint8Array(RAM_SIZE / 4);
+  /** Regions by the 4 KB pages (1024 words) that they have code in. When code
+   *  changes, only those of one page have to be looked at. */
   private readonly byPage = new Map<number, Set<Compiled>>();
+  /** Addresses that got hot, and wait to be compiled. */
   private queue: number[] = [];
 
   constructor(private readonly cpu: Gekko, private readonly mem: GameCubeMemory) {
+    // What compiled code can call. The names are those of IMPORTS.
     this.imports = {
       memory: mem.memory,
       read: (addr: number, size: number) =>
@@ -171,7 +183,14 @@ export class CpuJit {
     }
   }
 
-  /** Run until `cycles` have passed, and on to the next checkpoint. */
+  /**
+   * Run until `cycles` have passed, and on to the next checkpoint.
+   *
+   * Compiled code and the interpreter take turns. dispatch() returns for one of
+   * three reasons: the time is up (STOP); there is an instruction that the
+   * interpreter has to do (INTERPRET); or nothing is compiled at that address. In
+   * the last case the interpreter goes on to the next jump, and warm() counts.
+   */
   run(cycles: number): void {
     const { cpu } = this;
     const { i32, u32 } = this.mem;
@@ -237,6 +256,7 @@ export class CpuJit {
   // ---- ahead of time ---------------------------------------------------------------
 
   private readonly places = new Set<number>();
+  /** What to keep for the next run. The browser's side stores it. */
   get learned(): Learned {
     return { places: [...this.places], careful: [...this.careful], formats: [...this.formats] };
   }
@@ -294,7 +314,8 @@ export class CpuJit {
     }
   }
 
-  /** Have the browser finish it now. */
+  /** Have the browser finish it now, by calling it with the entry that does
+   *  nothing. */
   private wake({ run }: Made): void {
     (run as (entry: number, depth: number, left: number) => unknown)(ASLEEP, 0, 0);
   }
@@ -323,6 +344,7 @@ export class CpuJit {
   private readonly fetch = (at: number): number =>
     ((at ^ RAM_BASE) & (RAM_TEST | 3)) === 0 && (at & RAM_MASK) < RAM_SIZE ? this.mem.u32[(RAM + (at & RAM_MASK)) >> 2] : -1;
 
+  /** compileRegion(), with what it needs to know from here. */
   private translate(from: readonly number[], formats: ArrayLike<number>): Region | null {
     return compileRegion(
       from, this.fetch, (n) => formats[n], this.options, (at) => this.careful.has(at), (at) => this.slotOf(at), this.cpu.idleJumps,
@@ -345,6 +367,7 @@ export class CpuJit {
     });
   }
 
+  /** Do it, and add the time to the statistics. */
   private timed(work: () => void): void {
     const start = this.clock?.() ?? 0;
     work();
@@ -353,6 +376,7 @@ export class CpuJit {
     this.stats.longest = Math.max(this.stats.longest, time);
   }
 
+  /** One module with the next few places in the queue. */
   private compileQueue(): void {
     this.timed(() => {
       if (this.slots.size > SLOTS / 2) this.startOver();
@@ -430,6 +454,12 @@ export class CpuJit {
     this.owners.length = 0;
   }
 
+  /**
+   * Put a region to use: its function into the table, for direct calls, and its
+   * entries into CODE, for the dispatcher. `roots` are the addresses that
+   * something is being compiled for right now. Those may be taken over from
+   * another region that has them inside, others not.
+   */
   private install(made: Made, roots: ReadonlySet<number>): void {
     const { region, run } = made;
     const { u32 } = this.mem;
@@ -471,15 +501,23 @@ export class CpuJit {
    *
    * and callUntil(pc, back, depth, left), which does the same but also stops
    * when it gets to `back`: the rest of a guest call, RegionCompiler.call().
+   *
+   * It is WebAssembly, too, because a call from there to a compiled function is
+   * cheaper than one from JavaScript, which would also get the two results
+   * as a new array each time. The third function is `nowhere`, the first thing
+   * in every slot.
    */
   private makeRuntime(): {
     dispatch: (pc: number) => number; callUntil: () => number; nowhere: () => number; table: WebAssembly.Table;
   } {
+    /** The loop. `left` and `back` are locals, and `depth` pushes the depth. */
     const follow = (f: Code, left: number, depth: () => void, back: number | null): void => {
       const pc = 0;
       const found = f.local(I32);
       const done = f.block();
       const again = f.loop();
+      // A flag in the lowest two bits looks like an address that isn't aligned, so
+      // one test finds both.
       f.get(pc).i32(RAM_BASE).op(Op.i32_xor).tee(found).i32(RAM_TEST | 3).op(Op.i32_and).brIf(done);
       f.get(found).mem(Mem.i32_load, CODE).tee(found).op(Op.i32_eqz).brIf(done);
       f.get(found).i32((1 << ENTRY_BITS) - 1).op(Op.i32_and);
@@ -521,6 +559,9 @@ export class CpuJit {
 
   /** The number formats that regions in use were made for. */
   private readonly formats = new Uint32Array(8);
+  /** Have they changed? Then exchange those regions that rely on them. To be
+   *  called whenever the interpreter has done something, as only that can change
+   *  a GQR. */
   private checkGqrs(): void {
     const at = (SPR >> 2) + GQR0;
     let changed = false;
@@ -547,12 +588,14 @@ export class CpuJit {
     }
   }
 
+  /** Keep a region that isn't in use, by its address and formats. */
   private setAside({ region, from, run, formats }: Made): void {
     if (this.shelf.size >= SHELF) this.shelf.clear();
     // Of two for the same formats, the newer one is as good.
     this.shelf.set([region.root, ...Array.from(region.gqrs, (n) => formats[n])].join(), { region, from, run, formats });
   }
 
+  /** Use one of those again. */
   private putBack(made: Made): void {
     // Nobody has told the shelf if code has changed since.
     for (const [pc, op] of made.region.code) if (this.fetch(pc) !== op) return;
@@ -561,6 +604,7 @@ export class CpuJit {
     this.stats.returned++;
   }
 
+  /** Take a region out of use. All its instructions can get hot again. */
   private drop(c: Compiled): void {
     if (this.owners[c.slot] !== c) return; // done already
     const { u32 } = this.mem;

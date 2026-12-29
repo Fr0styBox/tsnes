@@ -1,6 +1,9 @@
 /**
  * How long one PowerPC instruction takes, in nanoseconds. No DOM and no
  * clock of its own, so that the page and node can both use it.
+ *
+ * This is the processor alone, with the programs in programs.ts: no graphics,
+ * no sound, no interrupts. game.ts measures a whole console.
  */
 
 import { Gekko } from "../cpu/gekko";
@@ -17,6 +20,8 @@ const SLICE = 400_000;
  *  more than that. */
 const STRETCH = 5;
 
+/** A processor with one of the programs in its memory. `options`: what to
+ *  change in the compiler (jit/cpu-code.ts). */
 export class Bench {
   readonly cpu: Gekko;
   readonly jit: CpuJit;
@@ -47,6 +52,8 @@ export class Bench {
     while (now - start < ms) {
       jit.flush(); // as at the start of each frame
       jit.run(SLICE);
+      // LEFT counts down by one for each instruction. It may end up below 0:
+      // running only stops at certain places.
       const done = SLICE - i32[LEFT >> 2];
       instructions += done;
       since += done;

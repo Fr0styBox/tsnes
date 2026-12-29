@@ -1,4 +1,6 @@
-/** Runs a graphics test in a worker, where the emulator would draw. */
+/** Runs a graphics test in a worker, as the emulator draws in one as well. The
+ *  page (gpu-page.ts) says which, and gets lines of text back. The scene is in
+ *  gpu-scene.ts. */
 
 import { glBench } from "./gl-bench";
 import { gpuBench } from "./gpu-bench";
@@ -8,6 +10,7 @@ import { optimizerWarning } from "./optimized";
 export type Kind = "WebGPU" | "WebGL 2";
 const BENCHES: Readonly<Record<Kind, typeof gpuBench>> = { "WebGPU": gpuBench, "WebGL 2": glBench };
 
+/** "now": what it's doing. "line": for the report. */
 export type Message = { type: "now" | "line" | "failed"; text: string } | { type: "done" };
 
 const send = (m: Message): void => postMessage(m);

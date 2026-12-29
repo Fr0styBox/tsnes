@@ -4,11 +4,13 @@
 import { type CardFile, files, isCard, isGci, putFile } from "../../cores/gamecube/card-files";
 
 export const count = (n: number, what: string): string => `${n} ${what}${n === 1 ? "" : "s"}`;
-/** As Dolphin names them: publisher, game, name. */
+/** As Dolphin names them: publisher, game, name ("01-GALE-...gci"). What not
+ *  every system allows in a name becomes "_". */
 export const fileName = ({ game, name }: CardFile): string => `${game.slice(4)}-${game.slice(0, 4)}-${name}.gci`.replace(/[^\w.-]/g, "_");
 
 /** What a file from outside would make of the card, and what to tell the
- *  player about it. Throws if it's of no use. */
+ *  player about it. Throws if it's of no use. The card itself stays as it is:
+ *  the player may still say no. */
 export function withImport(card: Uint8Array, bytes: Uint8Array, game: string): { card: Uint8Array; text: string } {
   const before = files(card);
   if (isCard(bytes)) {

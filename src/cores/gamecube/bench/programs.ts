@@ -19,8 +19,13 @@
  * fields, a condition every few instructions, short loops, some vector
  * math, and calls to smaller functions, some through a table.
  *
- * It is still not a game. The mix of instructions is my estimate, and stage 2
- * of the plan replaces it by the real thing.
+ * It is still not a game: the mix of instructions is an estimate. For the real
+ * thing, see game.ts.
+ *
+ * "medium" is the same with fewer functions: small enough to be compiled as a
+ * whole within seconds, and still too big for the fastest cache.
+ *
+ * asm.ts has the functions that make the instructions.
  */
 
 import { GPR, GQR0, LR, RAM, RAM_MASK, SPR, FPR } from "../memory";
@@ -31,8 +36,10 @@ import {
   stw, stwu, subf, xor,
 } from "./asm";
 
+// Where things are in the 24 MB of memory, which programs see at 0x80000000.
 const CODE = 0x80010000;
 const DATA = 0x80800000;
+/** It grows towards lower addresses. */
 const STACK = 0x80780000;
 
 export interface Program {
@@ -43,9 +50,10 @@ export interface Program {
   load(cpu: Gekko): void;
 }
 
-/** Repeatable numbers. */
+/** Repeatable numbers: every device has to run the same program. */
 class Random {
   constructor(private s: number) {}
+  /** From 0 to n - 1. */
   below(n: number): number {
     this.s = (Math.imul(this.s, 1664525) + 1013904223) >>> 0;
     return (this.s >>> 8) % n;
@@ -55,6 +63,8 @@ class Random {
   }
 }
 
+/** Put a program into empty memory, and set the registers so that it begins
+ *  with instruction number `entry`. */
 function start(cpu: Gekko, code: readonly number[], entry = 0): void {
   cpu.powerOn();
   const { u32, i32 } = cpu.mem;
@@ -64,7 +74,7 @@ function start(cpu: Gekko, code: readonly number[], entry = 0): void {
   i32[(GPR >> 2) + 1] = STACK;
   i32[LR >> 2] = CODE;
   cpu.pc = CODE + 4 * entry;
-  cpu.onCodeChange(0x80000000, 24 << 20);
+  cpu.onCodeChange(0x80000000, 24 << 20); // forget what was compiled before
 }
 
 /** 3x4 matrices times points, as in the SDK's math library: all paired
@@ -89,6 +99,7 @@ const matrix: Program = {
       psq_st(12, 8, 5, 1), stfs(10, 0, 5), stfs(11, 4, 5),
       addi(5, 5, 12),
     ];
+    // ps_merge00 f10 = f10 f11: x and y of the result side by side.
     loop[11] = ((4 << 26) | (10 << 21) | (10 << 16) | (11 << 11) | (528 << 1)) >>> 0;
     const code = [lis(4, DATA >>> 16), lis(5, (DATA >>> 16) + 1), li(6, 1000), mtctr(6), ...loop, bdnz(-loop.length)];
     start(cpu, [...code, b(-code.length)]);
@@ -121,12 +132,13 @@ const branches: Program = {
       cmpwi(7, 0), bt(EQ, 5),
       rlwinm(8, 7, 0, 31, 31), cmplwi(8, 0), bt(EQ, 2),
       add(3, 3, 7),
-      cmpw(3, 9), bf(GT, 3),
+      cmpw(3, 9), bf(GT, 3), //  too big? Make it smaller.
       srawi(3, 3, 3), xor(3, 3, 7),
       mullw(10, 7, 3), addi(3, 10, 13), stw(3, 0x1000, 4),
     ];
     const code = [lis(4, DATA >>> 16), lis(9, 0x1000), li(6, 1000), mtctr(6), ...loop, bdnz(-loop.length)];
     start(cpu, [...code, b(-code.length)]);
+    // One in four is 0, so where the jumps go can't be guessed well.
     const r = new Random(5);
     for (let i = 0; i < 1024; i++) cpu.mem.i32[((RAM + (DATA & RAM_MASK)) >> 2) + i] = r.below(4) ? r.below(100000) : 0;
   },
@@ -150,6 +162,7 @@ const small: Program = {
       scale: [lfs(0, 12, 3), fmuls(1, 1, 0), stfs(1, 12, 3), BLR],
     };
     const code: number[] = [];
+    // The functions first. `at` has the place of each.
     const at = Object.fromEntries(Object.entries(functions).map(([name, body]) => {
       const from = code.length;
       code.push(...body);
@@ -179,6 +192,7 @@ const small: Program = {
 
 // ---- the wide program ----------------------------------------------------------------
 
+/** Things in the game's world, so to speak: 1 MB of them. */
 const OBJECTS = 4096;
 const OBJECT = 256; // bytes
 /** Offsets in an object: pointers to others, floats, integers, bytes. */
@@ -189,9 +203,17 @@ const field = {
   half: (r: Random): number => 0xc0 + 2 * r.below(16),
   byte: (r: Random): number => 0xe0 + r.below(32),
 };
+/** Behind them: numbers to look up, and the main loop's list of functions. */
 const TABLES = DATA + OBJECTS * OBJECT;
 
-/** One function. r31 is its object, r30 another one. */
+/**
+ * One function, for the place `at`, of `size` instructions or a few more. r31
+ * is its object, r30 another one. If there are `callees`, it calls some of
+ * them, and so has to save on its stack what they would overwrite: where to
+ * return to, and the registers that belong to its caller. A function that
+ * calls nothing (a "leaf") does without all that, and leaves its object in r3,
+ * where the caller has put it.
+ */
 function makeFunction(r: Random, at: number, callees: readonly number[], size: number): number[] {
   const code: number[] = [];
   const leaf = callees.length === 0;
@@ -201,9 +223,11 @@ function makeFunction(r: Random, at: number, callees: readonly number[], size: n
     code.push(stwu(1, -32, 1), mflr(0), stw(0, 36, 1), stw(31, 28, 1), stw(30, 24, 1), stw(29, 20, 1), mr(31, 3));
   }
   code.push(lwz(other, field.pointer(r), self));
+  // Registers for numbers in between, r5-r10 and f0-f7.
   const temp = (): number => 5 + r.below(6);
   const f = (): number => r.below(8);
 
+  // What would be a line or two in C. `deep`: inside so many conditions.
   const statement = (deep: number): void => {
     switch (r.below(leaf ? 9 : 12)) {
       case 0: case 1: { // self.a = other.b + self.c
@@ -233,6 +257,8 @@ function makeFunction(r: Random, at: number, callees: readonly number[], size: n
         if (r.below(2)) {
           code.push(lfs(x, field.float(r), self), lfs(y, field.float(r), other), fcmpo(x, y));
         } else code.push(lwz(12, field.int(r), self), cmpwi(12, r.below(64) - 32));
+        // How far to jump is only known when what is skipped is there. So
+        // leave a place for the jump, and fill it in later.
         const from = code.length;
         code.push(0);
         statement(deep + 1);
@@ -286,6 +312,7 @@ function wide(name: string, functions: number): Program {
     load(cpu) {
       const r = new Random(functions);
       const code: number[] = [];
+      // Places of the functions, by layer. The first has the leaves.
       const layers: number[][] = [[], [], [], []];
       const share = [0.4, 0.3, 0.2, 0.1];
       layers.forEach((layer, n) => {
@@ -307,11 +334,13 @@ function wide(name: string, functions: number): Program {
       const top = code.length;
       code.push(rlwinm(5, 27, 2, 0, 29), lwzx(12, 28, 5), rlwinm(3, 26, 8, 12, 23), lis(4, DATA >>> 16), add(3, 3, 4));
       code.push(mtctr(12), BCTRL, addi(26, 26, 7), addi(27, 27, 1), cmpw(27, 25), bc(12, LT, top - (code.length + 4) - 0));
+      // That was only to get the length right: now the jump's own place is known.
       code[code.length - 1] = bt(LT, top - (code.length - 1));
       code.push(li(27, 0), b(top - (code.length + 1)));
       start(cpu, code, entry);
       const { u32, f32, u8, f64 } = cpu.mem;
       const data = RAM + (DATA & RAM_MASK);
+      // Fill the objects, as laid out in `field`.
       for (let i = 0; i < OBJECTS; i++) {
         const o = data + i * OBJECT;
         for (let k = 0; k < 8; k++) u32[(o >> 2) + k] = DATA + r.below(OBJECTS) * OBJECT;

@@ -2,6 +2,12 @@
  * Which buses a voice goes to. AX has a routine for each combination, and a
  * voice's block has the number of the one to use: so no time is lost on
  * buses that a voice doesn't need.
+ *
+ * The number is made of bits, though not all combinations exist:
+ *
+ *   1  aux A as well        4  the surround channel as well
+ *   2  aux B as well        8  volumes that change with every sample
+ *   16 aux B is something else: see `matrix`
  */
 
 /** One bus that gets the voice's samples. */
@@ -18,6 +24,7 @@ export interface Mix {
   ramp: boolean;
 }
 
+/** Left, right and surround: of main, aux A and aux B. */
 const enum Bus { L, R, S, AL, AR, AS, BL, BR, BS }
 /** Volumes and last values are both in orders of their own. */
 const VOLUME = [0, 2, 14, 4, 6, 16, 8, 10, 12];
@@ -34,10 +41,12 @@ const bs = to(Bus.BS, 2);
 /** Aux B as something else than an effect, for Dolby Pro Logic II. */
 const matrix = [to(Bus.BL, 2), to(Bus.BR, 2)];
 
+/** 0 to 7. */
 const steady: Mix[][] = [
   main, [...main, ...a], [...main, ...b], [...main, ...a, ...b],
   [...main, s], [...main, ...a, s, as], [...main, ...b, bs, s], [...main, ...a, ...b, s, as, bs],
 ];
+/** 16 and 17. */
 const special: Mix[][] = [[...main, ...matrix], [...main, ...matrix, ...a, as]];
 const ramped = (mixes: Mix[]): Mix[] => mixes.map((m) => ({ ...m, ramp: true }));
 

@@ -8,6 +8,9 @@
  * 4 bytes at a time, or any number by DMA. The line has only one direction at
  * a time as far as programs are concerned, so a device knows by counting what
  * the next byte means.
+ *
+ * This file has the channels, which know nothing about what is said on them.
+ * card.ts and settings.ts are the devices.
  */
 
 import { MemoryCard } from "./card";
@@ -25,11 +28,12 @@ export interface SerialDevice {
   get(): number;
 }
 
+/** Registers, 5 words for each channel. */
 const STATUS = 0;
-const ADDRESS = 1;
+const ADDRESS = 1; // for DMA: where in RAM, and how many bytes
 const LENGTH = 2;
-const CONTROL = 3;
-const DATA = 4;
+const CONTROL = 3; // 1: start; 2: DMA; 4: write; bits 4 and 5: bytes - 1
+const DATA = 4; //    without DMA: up to 4 bytes, the first one on top
 
 /** Status has "allowed" and, one bit higher, "has happened" for three
  *  interrupts: the device wants something, a transfer is done, a card was
@@ -81,6 +85,7 @@ export class ExternalInterface implements Device {
     if (i % 5 === STATUS) {
       const before = regs[i];
       const last = this.selected(channel);
+      // 27F5: all that can be written. "Has happened" is taken back by ones.
       regs[i] = (v & 0x27f5) | (before & HAPPENED & ~v);
       if ((before ^ v) & SELECT) {
         last?.deselect();
@@ -93,12 +98,15 @@ export class ExternalInterface implements Device {
     }
   }
 
+  /** Who is listening on this channel? */
   private selected(channel: number): SerialDevice | null {
     const which = (this.regs[5 * channel + STATUS] & SELECT) >> 7;
     if (which === 1 && channel < 2) return this.cards[channel];
     return which === 2 && channel === 0 ? this.settings : null;
   }
 
+  /** Bytes go one way or the other. With DMA, that takes as long as on the real
+   *  line. Without, it's up to 4 bytes, which are done right away. */
   private start(channel: number): void {
     const at = 5 * channel;
     const { regs } = this;
@@ -130,10 +138,12 @@ export class ExternalInterface implements Device {
     this.end(channel);
   }
 
+  /** All channels and cards share one event: for whatever is done first. */
   private schedule(): void {
     this.m.events.at(Event.Exi, Math.min(...this.transfers, ...this.works));
   }
 
+  /** Something is done, or several things at the same time. */
   private finish(): void {
     const { now } = this.m;
     this.transfers.forEach((time, channel) => {
@@ -150,12 +160,14 @@ export class ExternalInterface implements Device {
     this.schedule();
   }
 
+  /** A transfer is over. */
   private end(channel: number): void {
     this.regs[5 * channel + CONTROL] &= ~1;
     this.regs[5 * channel + STATUS] |= DONE;
     this.update();
   }
 
+  /** All three channels share an interrupt. */
   private update(): void {
     let on = false;
     for (let c = 0; c < 3; c++) {

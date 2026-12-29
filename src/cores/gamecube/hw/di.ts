@@ -2,20 +2,32 @@
  * DI, the disc interface. A command is three words; the drive answers with
  * one word, or by writing the data it read into RAM by itself (DMA) and
  * interrupting when it's done.
+ *
+ * To read, a program writes
+ *
+ *   COMMAND       A8000000
+ *   + 4           where on the disc, in words of 4 bytes
+ *   + 8           how many bytes
+ *   ADDRESS       where to put them in RAM
+ *   LENGTH        how many bytes, again
+ *   CONTROL       3: start (1), with DMA (2)
+ *
+ * and does something else until the interrupt.
  */
 
 import type { Disc } from "../disc";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 const STATUS = 0x00;
-const COVER = 0x04;
-const COMMAND = 0x08;
+const COVER = 0x04; //   the lid: 0 is closed; 4: it has been opened or closed
+const COMMAND = 0x08; // three words
 const ADDRESS = 0x14;
 const LENGTH = 0x18;
 const CONTROL = 0x1c;
 const ANSWER = 0x20;
 
-/** Status: pairs of "allowed" and "has happened", for three interrupts. */
+/** Status: pairs of "allowed" and "has happened", for three interrupts: an
+ *  error, "done", and "interrupted as you wanted". Only the second comes here. */
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
@@ -70,6 +82,8 @@ export class DiscInterface implements Device {
     }
   }
 
+  /** A command begins. What it does is all done at its end, in finish(): a
+   *  program can't look at the data before that. */
   private start(): void {
     const { regs } = this;
     const reads = regs[COMMAND >> 2] >>> 24 === 0xa8;
@@ -91,6 +105,7 @@ export class DiscInterface implements Device {
     return this.regs[COMMAND >> 2] & 0x40 ? 0 : 4 * this.regs[(COMMAND >> 2) + 1];
   }
 
+  /** The time is up: carry out the command, and say so. */
   private finish(): void {
     const { regs } = this;
     const { mem } = this.m;
@@ -113,8 +128,8 @@ export class DiscInterface implements Device {
       // is always at its end here.
       default: regs[ANSWER >> 2] = 0;
     }
-    regs[LENGTH >> 2] = 0;
-    regs[CONTROL >> 2] &= ~1;
+    regs[LENGTH >> 2] = 0; // it counts down to nothing
+    regs[CONTROL >> 2] &= ~1; // not busy any more
     regs[STATUS >> 2] |= DONE;
     this.update();
   }

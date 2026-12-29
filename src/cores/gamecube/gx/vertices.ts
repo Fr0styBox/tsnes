@@ -1,11 +1,14 @@
 /**
- * Taking vertices apart.
+ * Taking vertices apart: from the many formats that the GameCube has for them
+ * to a single one (VERTEX_WORDS), which web/gamecube/renderer.ts gives to WebGL.
+ * picture.ts calls this for each command that draws.
  *
  * A game chooses for each part of a vertex, position, normal, colours and
  * texture coordinates, how it's written: directly, or as a number of 8 or 16
  * bits that says where in an array in RAM it is; as floats, or as whole
- * numbers with so many bits behind the point. Today's graphics chips want
- * something simpler (VERTEX_WORDS).
+ * numbers with so many bits behind the point. Both save memory. A corner of a
+ * model belongs to several triangles, and with an index, its position is there
+ * only once. The registers for all this are at vertexSize() in parser.ts.
  *
  * == Generated code ==
  *
@@ -15,7 +18,7 @@
  * time, in WebAssembly, with all questions already answered: the N64's
  * drawing processor does the same with pixels (n64/rdp). decodeSlowly() is
  * the version in TypeScript that says what the result has to be. Tests let
- * both do the same.
+ * both do the same. docs/WEBASSEMBLY.md explains how such code is written.
  */
 
 import { buildModule, I32, type ImportedFunc, Mem, Op, Simd } from "../../n64/jit/wasm";
@@ -27,29 +30,35 @@ import { COLOUR, NUMBER } from "./parser";
  * A vertex has 12 words:
  *
  *   0..2   position, floats, before any matrix
- *   3, 4   normal, three numbers of 16 bits; only its direction counts
+ *   3, 4   normal, three numbers of 16 bits with 14 behind the point
  *   5, 6   two colours, red in the lowest byte; white if there is none
- *   7      numbers of its matrix (16 bits) and of its colours in the
- *          picture's tables
+ *   7      number of its matrix (lower 16 bits) and of its colours (upper 16)
+ *          in the picture's tables
  *   8..11  two pairs of texture coordinates
+ *
+ * Matrices and light aren't applied here. The graphics chip does that, in the
+ * vertex program (shader.ts).
  */
 export const VERTEX_WORDS = 12;
 const VERTEX_BYTES = 4 * VERTEX_WORDS;
 
-// Where things are in the part of memory that is ours.
+// Where things are in the part of memory that is ours (GRAPHICS in memory.ts).
+// Generated code can only reach what is in that one block of memory.
 
 /** For each row of matrix memory: where the matrix that starts there is in
- *  the picture's table, or -1 if it isn't yet. 64 words. */
+ *  the picture's table, or -1 if it isn't yet. 64 words. The upper halves
+ *  are numbers of colours: see `slots` in picture.ts. */
 export const SLOTS = GRAPHICS;
 /** Arrays of vertex parts: address (from the start of RAM) and distance of
  *  the entries. Position, normal, two colours, two texture coordinates. */
 export const ARRAYS = GRAPHICS + 0x100;
 /** Commands from the ring buffer that still have to be executed, and the
- *  current display list. In the GameCube's byte order, unlike RAM. */
+ *  current display list, see feed() and list() in parser.ts. In the GameCube's
+ *  byte order, unlike RAM. */
 export const COMMANDS = GRAPHICS + 0x1000;
 export const COMMANDS_SIZE = 0x80000;
 export const LIST = COMMANDS + COMMANDS_SIZE;
-/** The vertices of the picture. */
+/** The vertices of the picture, in our format. */
 export const VERTICES = LIST + COMMANDS_SIZE;
 export const MOST_VERTICES = 200_000;
 
@@ -62,11 +71,12 @@ export interface VertexFormat {
   b: number;
 }
 
-/** One part of a vertex. */
+/** One part of a vertex: how to read it. */
 interface Part {
   /** 1: it's here; 2, 3: a number with 1 or 2 bytes is here. */
   kind: number;
-  /** Kind of numbers, and how many bits are behind the point. */
+  /** Kind of numbers (NUMBER in parser.ts; for colours COLOUR), and how many
+   *  bits are behind the point. */
   type: number;
   shift: number;
   /** How many numbers. */
@@ -75,10 +85,12 @@ interface Part {
   at: number;
 }
 
-/** Where everything is. Parts that aren't there have kind 0. */
+/** Where everything is in a vertex of this format, from its registers: the parts
+ *  follow each other without gaps, in a fixed order. Those that aren't there
+ *  have kind 0. The same walk as Parser.vertexSize(), but it remembers. */
 function layout({ parts, textures, a, b }: VertexFormat): { position: Part; normal: Part; colours: Part[]; coordinates: Part[] } {
   let at = 0;
-  for (let i = 0; i < 9; i++) at += (parts >> i) & 1;
+  for (let i = 0; i < 9; i++) at += (parts >> i) & 1; // numbers of matrices come first
   const part = (kind: number, type: number, shift: number, count: number, bytes: number, indices = 1): Part => {
     const p = { kind, type, shift, count, at };
     at += kind === 1 ? bytes : kind ? (kind - 1) * indices : 0;
@@ -114,9 +126,11 @@ export function decodeSlowly(
       const at = from + p.at;
       if (p.kind === 1) return u8[at + n];
       const index = p.kind === 2 ? u8[at] : view.getUint16(at);
+      // In RAM, a byte is at its address ^ 3 (see memory.ts).
       const [base, step] = [u32[(ARRAYS >> 2) + 2 * array], u32[(ARRAYS >> 2) + 2 * array + 1]];
       return u8[(RAM + ((base + index * step) & RAM_MASK) + n) ^ 3];
     };
+    /** Number `n` of a part, before the point is moved. 0 if it isn't there. */
     const number = (p: Part, array: number, n: number): number => {
       if (!p.kind || n >= p.count) return 0;
       const bytes = NUMBER[p.type];
@@ -131,6 +145,8 @@ export function decodeSlowly(
     };
     const w = to >> 2;
     for (let k = 0; k < 3; k++) f32[w + k] = number(position, 0, k) * (position.type < 4 ? 2 ** -position.shift : 1);
+    // Normals have no setting for the point: s8 has 6 bits behind it, s16 14. All
+    // become the latter. The fourth is always 0; it fills up the word.
     for (let k = 0; k < 4; k++) {
       const v = number(normal, 1, k);
       out16[2 * w + 6 + k] = normal.type === 1 ? v * 256 : normal.type === 3 ? v : normal.type >= 4 ? whole(Math.fround(v * 16383)) : 0;
@@ -167,19 +183,30 @@ function colour(type: number, v: number): number {
   }
 }
 
-/** (from, to, count, matrix) */
+/** (from, to, count, matrix), like the parameters of decodeSlowly(). */
 export type Decoder = (from: number, to: number, count: number, matrix: number) => void;
 
+// Numbers of these parameters, which are the first local variables.
 const FROM = 0;
 const TO = 1;
 const COUNT = 2;
 const MATRIX = 3;
 
+/**
+ * The loop for one format. It has the same steps as decodeSlowly(), in the same
+ * order, but every `if` about the format is one in TypeScript, here: it decides
+ * which instructions are written, and isn't in the result.
+ *
+ * WebAssembly is a stack machine: `f.get(a).get(b).op(Op.i32_add)` puts a and b
+ * on the stack, and the addition replaces them by the sum. A store takes the
+ * address first and then the value, which is why so many lines begin with
+ * f.get(TO), long before the value is there.
+ */
 function compile(format: VertexFormat, size: number): Code {
   const { position, normal, colours, coordinates } = layout(format);
   const f = new Code([I32, I32, I32, I32], []);
-  const x = f.local(I32);
-  const p = f.local(I32);
+  const x = f.local(I32); // for something in between
+  const p = f.local(I32); // where in RAM the current part is
 
   // Addresses of arrays stay the same for the whole loop: get them once.
   const arrays = new Map<number, { base: number; step: number }>();
@@ -191,7 +218,8 @@ function compile(format: VertexFormat, size: number): Code {
     arrays.set(i, array);
   });
 
-  /** 16 bits at FROM + at. There, the high byte is first: exchange them. */
+  /** 16 bits at FROM + at. There, the high byte is first: exchange them. (The
+   *  0 beside the instruction says that the address may be an odd one.) */
   const half = (at: number): void => {
     f.get(FROM).mem([Mem.i32_load16_u[0], 0], at).tee(x).i32(8).op(Op.i32_shl).i32(0xff00).op(Op.i32_and);
     f.get(x).i32(8).op(Op.i32_shr_u).op(Op.i32_or);
@@ -274,7 +302,7 @@ function compile(format: VertexFormat, size: number): Code {
       if (normal.type === 1) f.i32(8).op(Op.i32_shl);
       else if (normal.type >= 4) f.op(Op.f32_reinterpret_i32).float(16383).op(Op.f32_mul).truncToI32(false);
     }
-    // The last one with zeros after it.
+    // The last one with zeros after it: a store of 32 bits.
     if (n < 2) f.mem(Mem.i32_store16, 12 + 2 * n);
     else f.i32(0xffff).op(Op.i32_and).mem(Mem.i32_store, 16);
   }
@@ -303,6 +331,8 @@ function compile(format: VertexFormat, size: number): Code {
         } else f.i32(0xff000000);
         f.op(Op.i32_or);
       } else {
+        // Colours of 4 to 6 bits per part: all bytes into x, then one part after
+        // the other out of it.
         byte(0);
         for (let n = 1; n < bytes; n++) {
           f.i32(8).op(Op.i32_shl);
@@ -327,7 +357,7 @@ function compile(format: VertexFormat, size: number): Code {
         });
         if (fields.length === 3) f.i32(0xff000000).op(Op.i32_or);
       }
-    } else f.i32(-1);
+    } else f.i32(-1); // white
     f.mem(Mem.i32_store, 20 + 4 * k);
   });
 
@@ -343,6 +373,7 @@ function compile(format: VertexFormat, size: number): Code {
 
   coordinates.forEach((part, k) => numbers(part, 4 + k, 2, 32 + 8 * k));
 
+  // On to the next vertex, and back to the top if there is one.
   f.get(FROM).i32(size).op(Op.i32_add).set(FROM);
   f.get(TO).i32(VERTEX_BYTES).op(Op.i32_add).set(TO);
   f.get(COUNT).i32(1).op(Op.i32_sub).tee(COUNT).brIf(loop).end();
@@ -350,7 +381,9 @@ function compile(format: VertexFormat, size: number): Code {
 }
 
 /** Commands from RAM into the order in which the GameCube sees them: (from,
- *  to, bytes). 16 bytes at a time; `bytes` is a multiple of 32. */
+ *  to, bytes). In RAM, the four bytes of each word are the other way around.
+ *  This is a vector instruction's work: it loads 16 bytes at a time, and
+ *  "shuffle" puts them into the order of its list. `bytes` is a multiple of 32. */
 function copier(): Code {
   const f = new Code([I32, I32, I32], []);
   const loop = f.loop();
@@ -361,18 +394,22 @@ function copier(): Code {
   return f;
 }
 
+/** copier() as something that can be called. */
 export function makeCopier(mem: GameCubeMemory): (from: number, to: number, bytes: number) => void {
   const bytes = buildModule([], { copy: copier() }, mem);
   return new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: { memory: mem.memory } }).exports.copy as never;
 }
 
-/** A generated decoder for each format. */
+/** A generated decoder for each format. `find` is called for a matrix that isn't
+ *  in the picture's table yet. It's the only thing that the generated code can't
+ *  do itself. */
 export class Decoders {
   private readonly known = new Map<string, Decoder>();
   private static readonly IMPORTS: readonly ImportedFunc[] = [{ name: "find", params: [I32], results: [I32] }];
 
   constructor(private readonly mem: GameCubeMemory, private readonly find: (row: number) => number) {}
 
+  /** `size`: bytes per vertex in this format, see Parser.vertexSize(). */
   get(format: VertexFormat, size: number): Decoder {
     const { parts, textures, a, b } = format;
     const name = `${parts},${textures},${a},${b}`;

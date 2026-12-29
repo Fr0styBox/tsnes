@@ -22,15 +22,22 @@ export interface Options {
 
 // r20-r27 point at data, r28 and r29 at code; r19 is a cache line of code,
 // r18 a small index, and r16 an instruction to write there.
+// Results only go to r0-r15, so that these keep pointing at something useful.
 const pointer = (r: Rng): number => 20 + r.below(8);
 const any = (r: Rng): number => (r.below(10) ? r.below(19) : r.below(32));
 const dest = (r: Rng): number => r.below(16);
 
+// Second opcodes of group 31: with the result in D (from 522 on, those that also
+// report overflow, which aren't compiled), and in A.
 const XO_D = [8, 10, 136, 138, 200, 202, 232, 234, 40, 266, 104, 75, 11, 235, 491, 459, 522, 520, 650, 778, 552, 616, 747, 1003, 971];
 const XO_A = [24, 536, 792, 824, 26, 28, 60, 124, 284, 316, 412, 444, 476, 922, 954];
+// Major opcodes: lwz, lbz, lhz, lha, each with update as well, and lmw; then stw,
+// stb, sth, stmw.
 const LOADS = [32, 33, 34, 35, 40, 41, 42, 43, 46];
 const STORES = [36, 37, 38, 39, 44, 45, 47];
 
+/** A load or store near one of the data pointers. Sometimes not aligned, and
+ *  sometimes with any register as its base: then it's rarely in RAM. */
 function memory(r: Rng, op: number, d: number): number {
   const update = (op & 1) === 1 && op !== 47;
   // Not r19, r28 or r29: overwriting code without icbi has no defined result.
@@ -39,6 +46,7 @@ function memory(r: Rng, op: number, d: number): number {
   return A.dform(op, d, base, offset);
 }
 
+/** An instruction that works on general registers or condition bits. */
 export function integer(r: Rng): number {
   const rc = r.below(4) ? 0 : 1;
   switch (r.below(12)) {
@@ -64,6 +72,8 @@ export function integer(r: Rng): number {
   }
 }
 
+/** One that works on floating point registers. There are only eight in use, so
+ *  that results are used again, in all formats that the compiler knows. */
 export function float(r: Rng): number {
   const f = (): number => r.below(8);
   switch (r.below(11)) {
@@ -166,6 +176,8 @@ export function randomProgram(cpu: Gekko, r: Rng, options: Options): number[] {
   return starts.map((n) => ENTRY + 4 * n);
 }
 
+/** Limits of the integers that psq_st makes, ties, numbers that are too small or
+ *  too large for a single, or that a single rounds. */
 const FLOATS = [0, -0, 1, -1, 0.5, 1.5, 2.5, 255, 256, 32767.5, -32769, 1e10, -1e10, 2 ** 31, -(2 ** 31), 1e-40, 1e300, 3e38,
   Infinity, -Infinity, NaN, 1.0000001, 16777217];
 

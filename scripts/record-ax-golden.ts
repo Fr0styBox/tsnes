@@ -12,7 +12,8 @@
  *
  * What runs on it is a small program for the main processor, which does what
  * a game does: put samples into ARAM, start the DSP, hand it the AX program,
- * and send one list after the other.
+ * and send one list after the other. The DSP's side of that conversation, and
+ * its registers, are explained in src/cores/gamecube/hw/dsp.ts.
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,6 +23,8 @@ import { axGolden, CASE, CASES_AT, listAt, LISTS_PER_CASE, playCases, soundOf, s
 import { toDol } from "../tests/gekko_golden";
 import { runOnDolphin } from "./dolphin";
 
+/** Where things are in RAM: this program, where it writes DONE at the end, the AX
+ *  program, and the samples. */
 const CODE = 0x80004000;
 const FLAG = 0x80003f00;
 const DONE = 0x600d600d;
@@ -34,9 +37,11 @@ const [app, folder, axFile, output] = process.argv.slice(2);
 const golden = axGolden();
 const ax = readFileSync(axFile);
 
-/** The program. r30: the DSP's registers. */
+/** The program, in the assembler of bench/asm.ts: each A.something() is one
+ *  instruction. r30: the DSP's registers. */
 function program(): Uint8Array {
   const code: number[] = [];
+  /** A number of 32 bits into a register, in two halves. */
   const load = (r: number, v: number): void => void code.push(A.lis(r, v >>> 16), A.ori(r, r, v & 0xffff));
   const [arg, tmp, dsp, list, count] = [3, 4, 30, 29, 28];
   const andi = (a: number, s: number, v: number): number => A.dform(28, s, a, v);
@@ -46,11 +51,13 @@ function program(): Uint8Array {
     code.push(A.lhz(tmp, reg, dsp), andi(tmp, tmp, bit));
     code.push((set ? A.bt : A.bf)(A.EQ, top - code.length));
   };
+  /** Write 16 bits to a register of the DSP. */
   const set = (reg: number, v: number): void => {
     load(tmp, v);
     code.push(A.sth(tmp, reg, dsp));
   };
-  /** Mail to the DSP: what is in `arg`. */
+  /** Mail to the DSP: what is in `arg`, once it has read the last one. The upper
+   *  half first; the lower one sends it. */
   const send = (): void => {
     wait(0x00, 0x8000, false);
     code.push(A.rlwinm(tmp, arg, 16, 16, 31), A.sth(tmp, 0x00, dsp), A.sth(arg, 0x02, dsp));
@@ -59,13 +66,15 @@ function program(): Uint8Array {
     load(arg, v);
     send();
   };
+  /** Wait for mail from the DSP, and read it. What it says doesn't matter. */
   const hear = (): void => {
     wait(0x04, 0x8000, true);
     code.push(A.lhz(tmp, 0x06, dsp));
   };
 
   load(dsp, 0xcc005000);
-  // Sounds to ARAM.
+  // Sounds to ARAM: from where in RAM, to where, how many bytes. The last one
+  // starts it, and bit 9 of 0a says that it's still going on.
   const copy = (reg: number, v: number): void => {
     set(reg, v >>> 16);
     set(reg + 2, v & 0xffff);
@@ -74,7 +83,9 @@ function program(): Uint8Array {
   copy(0x24, 0);
   copy(0x28, golden.aram.length);
   wait(0x0a, 0x0200, false);
-  // Start the DSP with its ROM. It asks for a program.
+  // Start the DSP with its ROM. It asks for a program. The mails say, in pairs:
+  // where it is in RAM, where to put it, how long it is, that there are no data
+  // to load, and at which of its instructions to begin.
   set(0x0a, 0x0801);
   wait(0x0a, 0x0001, false);
   set(0x0a, 0x0800);
@@ -85,7 +96,7 @@ function program(): Uint8Array {
     mail(v);
   }
   hear();
-  // All lists.
+  // All lists: say that one comes and where, wait until it's done, say to go on.
   load(list, LISTS - 4);
   load(count, golden.cases.length * LISTS_PER_CASE);
   code.push(A.mtctr(count));
@@ -101,6 +112,7 @@ function program(): Uint8Array {
   code.push(A.stw(tmp, 0, arg), A.b(0));
   return bytes(code);
 }
+/** Words as bytes, in the console's order. */
 const bytes = (words: number[]): Uint8Array => {
   const out = Buffer.alloc(4 * words.length);
   words.forEach((w, i) => out.writeUInt32BE(w >>> 0, 4 * i));
@@ -115,6 +127,8 @@ const dol = toDol({
   entry: CODE,
 } as Parameters<typeof toDol>[0]);
 
+// The DSP's instructions one by one (no "HLE", no compiler), in step with the
+// processor.
 const settings: [string, string][] = [["Core", "CPUCore = 1"], ["Core", "DSPHLE = False"], ["DSP", "EnableJIT = False"], ["DSP", "DSPThread = False"]];
 const started = Date.now();
 const results = await runOnDolphin({ app, folder, program: dol, settings, flag: FLAG, done: DONE }, (gdb) => gdb.read(CASES_AT, all.length));

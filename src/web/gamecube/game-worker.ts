@@ -11,6 +11,7 @@ import { GameCube } from "../../cores/gamecube/gamecube";
 import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
 import { CLOCK } from "../../cores/gamecube/hw/machine";
 import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
+import { discSpeed } from "./disc-speed";
 import { optimizerWarning } from "./optimized";
 import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
@@ -332,7 +333,12 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
       `${stats.longest.toFixed(1)} ms; ${(late / 1000).toFixed(1)} s behind in total; waited ${waits} times for the disc, ${(waited / 1000).toFixed(1)} s; ` +
       `its file took ${part(0.5)} ms per piece, slowest 5% from ${part(0.95)}`,
   });
-  send({ type: "done", slow: s?.slow ?? NaN, minutes: (performance.now() - start) / 60_000 });
+  const ran = (performance.now() - start) / 60_000;
+  if (typeof source !== "string") {
+    send({ type: "now", text: "Now a few seconds for the speed of the disc's file…" });
+    send({ type: "line", text: await discSpeed(source) });
+  }
+  send({ type: "done", slow: s?.slow ?? NaN, minutes: ran });
 }
 
 onmessage = (e: MessageEvent<StartGame | "stop">) => {

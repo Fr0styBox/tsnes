@@ -1,0 +1,97 @@
+/**
+ * How fast can a disc be read, from the file the player picked and from a copy
+ * in the browser's own storage? The app offers to make such a copy ("keep on
+ * this device"), and this says if that is only for convenience, or also makes
+ * games load faster.
+ *
+ * A page never gets a file's path, only an object that stands for it. On
+ * Android, each read through it goes to another process and from there to
+ * whichever app has the file, which takes much longer than the reading itself.
+ *
+ * The browser's own storage for files is the "origin private file system",
+ * OPFS: folders and files that only this site can see. Workers can read those
+ * in two ways: as a File, like one that was picked, or through an "access
+ * handle", which works like files in other programs, without any waiting for
+ * promises.
+ *
+ * What was just written or read is still in memory, and reading it again says
+ * nothing about the disk. So the picked file is read twice as well: its second
+ * time compares with the copy's.
+ */
+
+const PIECE = 0x40000;
+const PIECES = 200; // 50 MB
+const NAME = "speed-test";
+
+/** Not in TypeScript's description of pages, as only workers have it. */
+interface AccessHandle {
+  read(into: Uint8Array, options: { at: number }): number;
+  write(from: Uint8Array, options: { at: number }): number;
+  flush(): void;
+  close(): void;
+}
+
+const median = (times: number[]): string => {
+  times.sort((a, b) => a - b);
+  return `${times[times.length >> 1].toFixed(1)} ms (slowest 5% from ${times[Math.floor(times.length * 0.95)].toFixed(1)})`;
+};
+
+async function timed(read: (piece: number) => unknown): Promise<string> {
+  const times: number[] = [];
+  // Not in order, or the system would guess what comes next. 77 has no
+  // divisor in common with 200, so this gets to each piece once.
+  for (let i = 0; i < PIECES; i++) {
+    const start = performance.now();
+    await read((i * 77) % PIECES);
+    times.push(performance.now() - start);
+  }
+  return median(times);
+}
+
+export async function discSpeed(file: File): Promise<string> {
+  // From the middle, where the game hasn't been.
+  const start = Math.floor(file.size / PIECE / 2) * PIECE;
+  const part = (of: File, first: number) => (piece: number) =>
+    of.slice(first + piece * PIECE, first + (piece + 1) * PIECE).arrayBuffer();
+  const lines = [
+    `reading 256 KB of the disc's file: ${await timed(part(file, start))}`,
+    `the same again: ${await timed(part(file, start))}`,
+  ];
+  try {
+    const folder = await navigator.storage.getDirectory();
+    const handle = await folder.getFileHandle(NAME, { create: true });
+    try {
+      const open = async (): Promise<AccessHandle> =>
+        (handle as unknown as { createSyncAccessHandle(): Promise<AccessHandle> }).createSyncAccessHandle();
+      let access = await open();
+      try {
+        const began = performance.now();
+        // In larger parts, as a real copy would be made.
+        const PART = 16 * PIECE;
+        for (let at = 0; at < PIECES * PIECE; at += PART) {
+          const bytes = await file.slice(start + at, start + Math.min(at + PART, PIECES * PIECE)).arrayBuffer();
+          access.write(new Uint8Array(bytes), { at });
+        }
+        access.flush();
+        lines.push(`copying: ${((PIECES * PIECE) / 1e6 / ((performance.now() - began) / 1000)).toFixed(0)} MB/s`);
+      } finally {
+        access.close();
+      }
+      lines.push(`the copy, as a file: ${await timed(part(await handle.getFile(), 0))}`);
+      access = await open();
+      try {
+        const into = new Uint8Array(PIECE);
+        lines.push(`the copy, directly: ${await timed((piece) => access.read(into, { at: piece * PIECE }))}`);
+      } finally {
+        access.close();
+      }
+    } finally {
+      await folder.removeEntry(NAME);
+    }
+    const { quota = 0, usage = 0 } = await navigator.storage.estimate();
+    lines.push(`this site may store ${((quota - usage) / 1e9).toFixed(0)} GB`);
+  } catch (error) {
+    lines.push(`no copy: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  return `Disc: ${lines.join("; ")}`;
+}

@@ -11,7 +11,7 @@ import { join, resolve } from "node:path";
 import { allScenes } from "./gx/all-scenes";
 import { drawOurs, playInDolphin } from "./gx/draw";
 import { type Pixels, sideBySide, writePng } from "./gx/pictures";
-import { ACROSS, NUMBER_FIELDS, NUMBER_HEIGHT, type Rules, TILE_HEIGHT, TILE_WIDTH } from "./gx/scenes";
+import { ACROSS, NUMBER_FIELDS, NUMBER_HEIGHT, peekPlace, PEEKS, type Rules, TILE_HEIGHT, TILE_WIDTH } from "./gx/scenes";
 
 const [dolphin, browser, folder, only = ""] = process.argv.slice(2);
 /** METAL=0: without Dolphin's renderer for the graphics card, which takes long if
@@ -83,6 +83,32 @@ function differ(a: Pixels, b: Pixels, tile: number, { close = 3, edges = false }
   return { most, pixels: edges && pixels <= STRAY ? 0 : pixels };
 }
 
+/** The core's own answers for single pixels (gx/peek.ts). They count as right if one of the
+ *  three pictures has that colour there, or next to it. */
+function peeks(i: number): void {
+  const { tiles, close = 3 } = scenes.list[i];
+  const pictures = [software[i], ...(chip ? [chip[i]] : []), ours[i]];
+  const wrong = tiles.flatMap((tile, k) => {
+    const all: string[] = [];
+    for (let n = k * PEEKS; n < (k + 1) * PEEKS; n++) {
+      const [x, y] = peekPlace(n);
+      const v = scenes.peeks[i][n];
+      const colour = [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+      const near = ({ width, rgb }: Pixels): number => Math.min(...[-1, 0, 1].flatMap((dy) => [-1, 0, 1].map((dx) => {
+        const at = 3 * ((y + dy) * width + x + dx);
+        return Math.max(...colour.map((c, j) => Math.abs(c - rgb[at + j])));
+      })));
+      if (Math.min(...pictures.map(near)) > close + 1) {
+        const at = 3 * (y * pictures[0].width + x);
+        all.push(`${x % TILE_WIDTH},${y % TILE_HEIGHT}: ${colour.join(" ")} | ${[...pictures[0].rgb.subarray(at, at + 3)].join(" ")}`);
+      }
+    }
+    return all.length ? [`  ${k} ${tile}: ${all.length} of ${PEEKS}; ${all[0]}`] : [];
+  });
+  console.log(`   single pixels: ${wrong.length ? `different in ${wrong.length} tiles` : "all the same"}`);
+  if (wrong.length) console.log(wrong.join("\n"));
+}
+
 scenes.list.forEach((scene, i) => {
   const { name, tiles } = scene;
   const at = `${i + 1}`.padStart(2, "0");
@@ -103,4 +129,5 @@ scenes.list.forEach((scene, i) => {
   });
   console.log(`${at} ${name}: ${tiles.length} tiles, ${same.both} the same${chip ? `; only as in software ${same.software}, only as with Metal ${same.metal}, between them ${same.between}` : ""}; different ${same.neither}`);
   if (lines.length) console.log(lines.join("\n"));
+  peeks(i);
 });

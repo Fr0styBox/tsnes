@@ -138,9 +138,12 @@ export interface Drawing {
    *  いる。`kind`: 0 四角形、2 三角形、3 三角形のストリップ、4 ファン、5 線、6
    *  線のストリップ、7 点。`format`: 8 つある頂点フォーマットのどれか。 */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
-  /** The processor reads the depth of a pixel, 24 bits.
-   *  プロセッサが、あるピクセルの深度（24 ビット）を読む。 */
+  /** The processor reads the depth of a pixel, 24 bits, or its colour: alpha, red,
+   *  green, blue.
+   *  プロセッサが、あるピクセルの深度（24 ビット）または色を読む。色は順にアルファ、
+   *  赤、緑、青。 */
   depthAt(x: number, y: number): number;
+  colourAt(x: number, y: number): number;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean

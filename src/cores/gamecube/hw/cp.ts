@@ -169,6 +169,12 @@ const PE_TOKEN = 0x0e;
  *  はずなので、すぐには起こさない。 */
 const DELAY = 500;
 
+/** What a processor that reads a pixel gets as its alpha: 0 always 0, 1 always 255, 2 what
+ *  is there.
+ *  プロセッサがピクセルを読んだときの、アルファの値。0 なら常に 0、1 なら常に 255、2
+ *  なら実際の値。 */
+const PE_ALPHA_READ = 0x08;
+
 /** Most of its other registers say how pixels are written, for a processor that
  *  draws some by itself. They only keep what they are given.
  *  ほかのレジスタの大半は、プロセッサが自分でピクセルを描くときのためのもので、
@@ -202,6 +208,12 @@ export class PixelEngine implements Device {
       this.regs[i] = (v & 3) | (this.regs[i] & 12 & ~v);
       this.update();
     } else if (reg !== PE_TOKEN) this.regs[i] = v;
+  }
+
+  /** The colour of a pixel as the processor sees it. / プロセッサから見た、ピクセルの色。 */
+  seenAlpha(colour: number): number {
+    const how = this.regs[PE_ALPHA_READ >> 1] & 3;
+    return (how & 2 ? colour : (colour & 0xffffff) | (how ? 0xff000000 : 0)) >>> 0;
   }
 
   /** From the parser: a pixel register was written. These aren't those above:

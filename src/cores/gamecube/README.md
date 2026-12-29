@@ -48,7 +48,7 @@ nobody here has ever seen.
 | [hw/](hw/) | Interrupts, video timing, disc drive, controllers, memory cards, clock |
 | [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
 | [dsp/](dsp/) | The sound processor, for all other sound programs. Start with [state.ts](dsp/state.ts) and [interpreter.ts](dsp/interpreter.ts). Its compiler is [code.ts](dsp/code.ts). |
-| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [depth.ts](gx/depth.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
+| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [peek.ts](gx/peek.ts), [pixel.ts](gx/pixel.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
 
@@ -170,7 +170,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   picture is, for example whether something hides the sun. The graphics card
   can't answer that, or games would run differently on each one. So the core
   calculates it from the triangles, leaving out those with holes
-  ([depth.ts](gx/depth.ts)).
+  ([peek.ts](gx/peek.ts)).
 - **Copies of the screen** stay on the graphics card. A game that looks at them
   with the processor would find something old in memory.
 

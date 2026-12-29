@@ -495,9 +495,21 @@ describe("the depth of a pixel, for the processor", () => {
     const gc = new GameCube(new Disc((at, n) => head.slice(at, at + n)));
     expect(gc.read(0xc8400000 | (5 << 12) | (3 << 2), 4)).toBe(FAR); // nobody draws / 描画する側がない
     const asked: number[][] = [];
-    gc.parser.drawing = { cp() {}, xf() {}, bp() {}, primitive() {}, depthAt: (x, y) => (asked.push([x, y]), 0x1234) };
+    gc.parser.drawing = {
+      cp() {}, xf() {}, bp() {}, primitive() {},
+      depthAt: (x, y) => (asked.push([x, y]), 0x1234), colourAt: (x, y) => (asked.push([x, y, 1]), 0x12345678),
+    };
     expect(gc.read(0xc8400000 | (479 << 12) | (639 << 2), 4)).toBe(0x1234);
-    expect(asked).toEqual([[639, 479]]);
+    // Without bit 22, it's the colour, and register 8 of the pixel engine says what to do
+    // with its alpha.
+    // ビット 22 がなければ色になる。アルファをどうするかは、ピクセルエンジンの
+    // レジスタ 8 で決まる。
+    const colours = [4, 5, 6].map((how) => {
+      gc.write(0xcc001008, 2, how);
+      return gc.read(0xc8000000 | (2 << 12) | (1 << 2), 4);
+    });
+    expect(colours).toEqual([0x345678, 0xff345678, 0x12345678]);
+    expect(asked).toEqual([[639, 479], [1, 2, 1], [1, 2, 1], [1, 2, 1]]);
   });
 });
 

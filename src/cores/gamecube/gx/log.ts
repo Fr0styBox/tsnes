@@ -72,7 +72,7 @@
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK, RAM_SIZE } from "../memory";
-import { FARTHEST } from "./depth";
+import { FARTHEST } from "./peek";
 import type { Drawing, Parser } from "./parser";
 
 const MAGIC = 0x0d01f1f0; // how to recognize such a file / この形式のファイルを見分けるための値
@@ -160,6 +160,7 @@ export class LogWriter {
       xf: (from, count) => drawing?.xf(from, count),
       primitive: (kind, format, count, at, size) => drawing?.primitive(kind, format, count, at, size),
       depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
+      colourAt: (x, y) => drawing?.colourAt(x, y) ?? 0,
       bp: (reg, before) => {
         drawing?.bp(reg, before);
         const v = parser.bp[reg];

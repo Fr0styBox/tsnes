@@ -64,6 +64,8 @@
  * んでいる。
  */
 
+import { type GameCubeMemory, RAM, RAM_MASK } from "../memory";
+
 export const CI4 = 8;
 export const CI8 = 9;
 export const CI14 = 10;
@@ -167,6 +169,51 @@ export function decodeTexture(
     }
   }
   return out;
+}
+
+/** A single texel of a texture at address `at` in RAM, `width` texels wide. For
+ *  pixel.ts, which only needs a few of them. `palette`: where in the graphics chip's
+ *  memory for palettes the first colour is.
+ *  RAM のアドレス `at` にある、幅 `width` テクセルのテクスチャから、1 つのテクセルだけ
+ *  を読む。少しのテクセルしか要らない pixel.ts のためのもの。`palette`: パレットの最初
+ *  の色が、グラフィックスチップのパレット用メモリのどこにあるか。 */
+export function texelAt(
+  mem: GameCubeMemory, format: number, at: number, width: number, x: number, y: number,
+  colours: Uint16Array, palette: number, paletteFormat: number,
+): number {
+  const byte = (i: number): number => mem.u8[(RAM + (i & RAM_MASK)) ^ 3];
+  const [w, h, bits] = [TILE_WIDTH[format], TILE_HEIGHT[format], BITS[format]];
+  if (!w) return 0;
+  const tile = at + ((Math.floor(y / h) * Math.ceil(width / w) + Math.floor(x / w)) * w * h * bits) / 8;
+  const i = (y % h) * w + (x % w); // number of the texel in its tile / タイルの中で何番目のテクセルか
+  const chosen = (n: number): number => (PALETTE[paletteFormat] ?? ia8)(colours[palette + n]);
+  if (format === CMPR) {
+    const block = new Uint8Array(8);
+    const from = tile + 8 * (((y & 4) >> 1) | ((x & 4) >> 2));
+    for (let k = 0; k < 8; k++) block[k] = byte(from + k);
+    let texel = 0;
+    compressed(block, 0, 0, 0, (u, v, c) => {
+      if (u === (x & 3) && v === (y & 3)) texel = c;
+    });
+    return texel;
+  }
+  if (bits === 4) {
+    const v = (byte(tile + (i >> 1)) >> (i & 1 ? 0 : 4)) & 15;
+    return format === CI4 ? chosen(v) : rgba(from4(v), from4(v), from4(v), from4(v));
+  }
+  if (bits === 8) {
+    const v = byte(tile + i);
+    const light = from4(v & 15);
+    return format === CI8 ? chosen(v) : format === 1 ? rgba(v, v, v, v) : rgba(light, light, light, from4(v >> 4));
+  }
+  const v = (byte(tile + 2 * i) << 8) | byte(tile + 2 * i + 1);
+  switch (format) {
+    case 3: return ia8(v);
+    case 4: return rgb565(v);
+    case 5: return rgb5a3(v);
+    case 6: return rgba(v & 255, byte(tile + 32 + 2 * i), byte(tile + 33 + 2 * i), v >> 8);
+  }
+  return chosen(v & 0x3fff);
 }
 
 /** One block of 4 x 4 texels: two colours in 565, then a byte for each row, with

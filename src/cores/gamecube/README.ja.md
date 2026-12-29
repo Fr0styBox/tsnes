@@ -32,7 +32,7 @@ N64 のコアは、ソフトウェアで 1 ピクセルずつ描画します。�
 | [hw/](hw/) | 割り込み、映像のタイミング、ディスクドライブ、コントローラー、メモリーカード、時計 |
 | [sound/](sound/) | 音のプログラムがすること。[ax.ts](sound/ax.ts)、または [zelda.ts](sound/zelda.ts) と [zelda-mixer.ts](sound/zelda-mixer.ts) から読み始めてください。 |
 | [dsp/](dsp/) | サウンドプロセッサ。ほかのすべての音のプログラムに使います。[state.ts](dsp/state.ts) と [interpreter.ts](dsp/interpreter.ts) から読み始めてください。コンパイラは [code.ts](dsp/code.ts) です。 |
-| [gx/](gx/) | グラフィックスコマンドから、何を描くかの一覧を作るまで: [parser.ts](gx/parser.ts)、[picture.ts](gx/picture.ts)、[records.ts](gx/records.ts)、[depth.ts](gx/depth.ts)、[vertices.ts](gx/vertices.ts)、[texture.ts](gx/texture.ts)、[shader.ts](gx/shader.ts) |
+| [gx/](gx/) | グラフィックスコマンドから、何を描くかの一覧を作るまで: [parser.ts](gx/parser.ts)、[picture.ts](gx/picture.ts)、[records.ts](gx/records.ts)、[peek.ts](gx/peek.ts)、[pixel.ts](gx/pixel.ts)、[vertices.ts](gx/vertices.ts)、[texture.ts](gx/texture.ts)、[shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | メモリーカードの中のファイル |
 | [bench/](bench/) | 速さを測るためのプログラムと、ゲームを動かして測るプレイヤー |
 
@@ -104,7 +104,7 @@ WebAssembly そのものと、コードを生成する方法は、[docs/WEBASSEM
 - **タイミング。** どの命令も 1 サイクルと数えます。実機のプロセッサは、2 つの命令を同時に実行することも、メモリを待つこともあります。ディスクドライブには、実機とほぼ同じ時間がかかります。メモリーカードは実機より速く動きます。
 - **待つだけのループは飛ばします。** ほとんどは共通の規則で見つかりますが、スマブラ DX のループは複雑で見つけられないので、アドレスを一覧に登録しています（[idle.ts](cpu/idle.ts)）。
 - **AX のピッチ用のフィルタ**は、本体の ROM にある表を使いますが、その表はここに含められません。代わりに [filters.ts](sound/filters.ts) が独自の表を計算します。
-- **深度の読み出し。** ゲームは、描きかけの画像のピクセルがどれだけ遠いかを尋ねることができます。たとえば、太陽が何かに隠れているかどうかを調べるためです。これをグラフィックスカードに答えさせると、ゲームの動きが端末によって変わってしまいます。そこでコアが、三角形から自分で計算します。穴のある三角形は計算に入れません（[depth.ts](gx/depth.ts)）。
+- **深度の読み出し。** ゲームは、描きかけの画像のピクセルがどれだけ遠いかを尋ねることができます。たとえば、太陽が何かに隠れているかどうかを調べるためです。これをグラフィックスカードに答えさせると、ゲームの動きが端末によって変わってしまいます。そこでコアが、三角形から自分で計算します。穴のある三角形は計算に入れません（[peek.ts](gx/peek.ts)）。
 - **画面のコピー**は、グラフィックスカードの中に置いたままです。ゲームがプロセッサでそれを読もうとすると、メモリには古いデータしかありません。
 
 ## まだないもの

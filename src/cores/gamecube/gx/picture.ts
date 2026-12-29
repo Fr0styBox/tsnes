@@ -83,8 +83,9 @@
  */
 
 import { type GameCubeMemory, RAM_MASK } from "../memory";
-import { Depths, type Drawn, FARTHEST } from "./depth";
 import type { Drawing, Parser } from "./parser";
+import { FARTHEST, Peek } from "./peek";
+import type { Drawn, Source } from "./pixel";
 import {
   BLOCK, type Buffers, C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT,
   type ProgramKey, R, readsExtras, RECORD, SHOW, type TextureData,
@@ -252,8 +253,8 @@ export class PictureMaker implements Drawing, Drawn {
   /** Number of this picture. / この画像の番号。 */
   private n = 0;
 
-  // What the picture consists of so far. Some of it is also for depth.ts.
-  // ここまでの画像の内容。一部は depth.ts でも使う。
+  // What the picture consists of so far. Some of it is also for peek.ts.
+  // ここまでの画像の内容。一部は peek.ts でも使う。
   private vertices!: Float32Array;
   private vertexCount = 0;
   private extraWords!: Int32Array;
@@ -261,12 +262,12 @@ export class PictureMaker implements Drawing, Drawn {
   private indexCount = 0;
   matrices!: Float32Array;
   private matrixCount = 0;
-  private colours!: Int32Array;
+  colours!: Int32Array;
   private colourCount = 0;
   /** The same memory twice, as blocks have floats and whole numbers.
    *  ブロックには float と整数の両方が入るので、同じメモリを 2 通りに見る。 */
   blocks!: Float32Array;
-  private blockBits!: Int32Array;
+  blockBits!: Int32Array;
   private blockBytes = 0;
   records!: Int32Array;
   recordCount = 0;
@@ -314,7 +315,8 @@ export class PictureMaker implements Drawing, Drawn {
     this.recoloured = true;
     this.current = -1;
     this.latest.fill(-1);
-    this.depths.begin(this.cleared);
+    this.depths.begin(this.cleared, 0);
+    this.pixels.begin(this.cleared, this.clearedColour);
     this.n++;
   }
 
@@ -323,10 +325,31 @@ export class PictureMaker implements Drawing, Drawn {
   depthAt(x: number, y: number): number {
     return this.depths.at(x, y, this);
   }
-  private readonly depths = new Depths();
+  private readonly depths = new Peek(false);
+  /** The same for its colour: alpha, red, green, blue from the highest bits down. The
+   *  screen may have fewer bits than we use, so take away what it wouldn't have kept (for
+   *  its formats, see blending()).
+   *  色についての同じ問い合わせ。上位から順にアルファ、赤、緑、青。画面のビット数がここ
+   *  で使っているものより少ないこともあるので、残らないはずのビットは落とす（形式に
+   *  ついては blending()を参照）。 */
+  colourAt(x: number, y: number): number {
+    const v = this.pixels.at(x, y, this);
+    const format = this.parser.bp[0x43] & 7;
+    const fewer = (shift: number, bits: number): number => {
+      const part = ((v >>> shift) & 255) >> (8 - bits);
+      return ((part << (8 - bits)) | (part >> (2 * bits - 8))) << shift;
+    };
+    if (format === 1) return (fewer(24, 6) | fewer(16, 6) | fewer(8, 6) | fewer(0, 6)) >>> 0;
+    if (format === 2) return (0xff000000 | fewer(16, 5) | fewer(8, 6) | fewer(0, 5)) >>> 0;
+    return (0xff000000 | v) >>> 0;
+  }
+  private readonly pixels = new Peek(true);
   /** What the last picture left behind when it was copied to the screen.
    *  前の画像を画面に出したときに、後に残った値。 */
   private cleared = FARTHEST;
+  private clearedColour = 0;
+  /** By program: its settings. / プログラムごとの設定。 */
+  readonly keys: ProgramKey[] = [];
   /** By program: it leaves every pixel, with the depth of its triangle.
    *  プログラムごとに、すべてのピクセルを、三角形の深度のまま残すかどうか。 */
   readonly solid: boolean[] = [];
@@ -833,6 +856,7 @@ export class PictureMaker implements Drawing, Drawn {
     if (settings[at + 5]) key.logic = settings[at + 5];
     if (settings[at + 6]) key.indirect = Array.from(settings.subarray(at + 7, at + 7 + settings[at + 6]));
     this.programs.push({ id, key });
+    this.keys[id] = key;
     this.solid[id] = passesAlways(key.alphaTest) && !key.depth;
     return id;
   }
@@ -1057,13 +1081,16 @@ export class PictureMaker implements Drawing, Drawn {
    *  パレットは、まずグラフィックスチップ自身のメモリに読み込まれる。テクスチャ
    *  用に 1 MB（TMEM）あり、パレットはその上位半分に入る。残りはテクスチャの
    *  キャッシュで、ここでは必要ない。 */
-  private readonly paletteMemory = new Uint16Array(0x40000);
+  readonly paletteMemory = new Uint16Array(0x40000);
   /** Check numbers of what was loaded, by place.
    *  読み込んだ内容のチェック用の数。場所ごとに持つ。 */
   private readonly paletteHashes = new Int32Array(0x400);
   /** Textures from RAM, by address, format, size and palette.
    *  RAM にあるテクスチャ。アドレス、形式、サイズ、パレットで引く。 */
   private readonly found = new Map<string, Known>();
+  /** By id: where the texture is, for pixel.ts.
+   *  ID ごとの、テクスチャの場所。pixel.ts が使う。 */
+  readonly sources = new Map<number, Source | null>();
   /** By address: pictures that the graphics chip put there itself.
    *  アドレスで引く。グラフィックスチップが自分でそこに置いた画像。 */
   private readonly copies = new Map<number, Copied>();
@@ -1194,6 +1221,7 @@ export class PictureMaker implements Drawing, Drawn {
     }
     const id = this.nextId++;
     this.found.set(name, { id, hash, picture: this.n });
+    this.sources.set(id, { at, width, height, levels, format, palette: start << 8, paletteFormat: (palette >> 10) & 3 });
     this.textures.push({
       id, width, height, levels, format, bytes: this.mem.load(at, bytes) as Uint8Array<ArrayBuffer>,
       palette: colours ? this.paletteMemory.slice(start << 8, (start << 8) + colours) : null, paletteFormat: (palette >> 10) & 3,
@@ -1313,6 +1341,7 @@ export class PictureMaker implements Drawing, Drawn {
       id = old && old.width === w && old.height === h ? old.id : this.nextId++;
       if (old && old.id !== id) this.gone.push(old.id);
       this.copies.set(at, { id, width: w, height: h, bytes, hash: this.hash(at, bytes), picture: this.n });
+      this.sources.set(id, null);
     }
     const at = this.newRecord(show ? SHOW : COPY);
     const r = this.records;
@@ -1336,6 +1365,7 @@ export class PictureMaker implements Drawing, Drawn {
     this.changed |= TEXTURES;
     if (show) {
       this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that) / （消去しない場合。そうするゲームは知られていない）
+      this.clearedColour = v & 0x800 && bp[0x41] & 8 ? r[at + C.colour] : 0;
       this.finish();
     }
   }
@@ -1369,6 +1399,7 @@ export class PictureMaker implements Drawing, Drawn {
       records: this.records.buffer as ArrayBuffer, recordCount: this.recordCount,
       programs: this.programs, textures: this.textures, gone: this.gone,
     });
+    for (const id of this.gone) this.sources.delete(id);
     this.begin();
   }
 

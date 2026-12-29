@@ -6,6 +6,7 @@
 
 import { LogWriter } from "../../src/cores/gamecube/gx/log";
 import { Parser } from "../../src/cores/gamecube/gx/parser";
+import { PictureMaker } from "../../src/cores/gamecube/gx/picture";
 import { textureBytes } from "../../src/cores/gamecube/gx/texture";
 import { GameCubeMemory } from "../../src/cores/gamecube/memory";
 
@@ -361,6 +362,13 @@ export interface Scene extends Rules {
   tiles: string[];
 }
 
+/** So many pixels of each tile are looked at one by one, and where they are. */
+export const PEEKS = 12;
+export function peekPlace(i: number): [x: number, y: number] {
+  const [tile, k] = [Math.floor(i / PEEKS), i % PEEKS];
+  return [(tile % ACROSS) * TILE_WIDTH + 7 + 16 * (k % 4), Math.floor(tile / ACROSS) * TILE_HEIGHT + 6 + 13 * Math.floor(k / 4)];
+}
+
 export class Scenes {
   readonly mem = new GameCubeMemory();
   private readonly parser = new Parser(this.mem, { pixel() {} });
@@ -372,7 +380,13 @@ export class Scenes {
   private palettes = 0;
   readonly list: Scene[] = [];
 
+  /** By scene: what the core itself says about some pixels, as the processor would see
+   *  them (gx/peek.ts), PEEKS for each tile. */
+  readonly peeks: Uint32Array[] = [];
+  private readonly maker = new PictureMaker(this.mem, this.parser);
+
   constructor() {
+    this.parser.drawing = this.maker;
     this.log = new LogWriter(this.mem, this.parser, Infinity);
     this.log.begin = true;
     this.toScreen(0x800); // recording begins behind the first picture
@@ -456,6 +470,8 @@ export class Scenes {
    * its green and its blue in shades of grey. For that, it's copied to a texture.
    */
   private showChannels(): void {
+    this.flush();
+    this.peeks.push(Uint32Array.from({ length: PEEKS * this.list[this.list.length - 1].tiles.length }, (_, i) => this.maker.colourAt(...peekPlace(i))));
     const s = new Tile(0, this);
     s.bp[0x43] = 0;
     s.scissor(0, 0, WIDTH, HEIGHT);

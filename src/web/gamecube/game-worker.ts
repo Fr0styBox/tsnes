@@ -5,13 +5,14 @@
  */
 
 import { describe, GameBench } from "../../cores/gamecube/bench/game";
+import type { DiscSource } from "./disc-file";
 import { discSpeed } from "./disc-speed";
 import { optimizerWarning } from "./optimized";
 import { Session } from "./session";
 import { SoundOut } from "./sound-out";
 
 export interface StartGame {
-  source: File | string;
+  source: DiscSource;
   minutes: number;
   /** Where to send pictures; null: don't draw. */
   pictures: MessagePort | null;
@@ -144,7 +145,7 @@ async function test({ source, minutes, pictures, sound, skip, slow }: StartGame)
       `its file took ${part(0.5)} ms per piece, slowest 5% from ${part(0.95)}`,
   });
   const ran = (performance.now() - start) / 60_000;
-  if (typeof source !== "string") {
+  if (source instanceof File) {
     send({ type: "now", text: "Now a few seconds for the speed of the disc's file…" });
     send({ type: "line", text: await discSpeed(source) });
   }

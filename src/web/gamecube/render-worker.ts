@@ -57,6 +57,8 @@ export interface Sent {
    *  start counting at the same time. NaN if there is no sound to go by. 0:
    *  nobody cares about a rhythm, as in fast-forward; show it at once. */
   began: number;
+  /** Its arrays are copies: they aren't needed back. */
+  small: boolean;
 }
 /** "drawing": how it goes now. "minute": a line for the report. */
 export type RenderMessage = { type: "drawing" | "minute" | "failed"; text: string };
@@ -69,6 +71,11 @@ const below = (values: number[], part: number): number => {
   return sorted[Math.min(Math.floor(sorted.length * part), sorted.length - 1)] ?? NaN;
 };
 const FIELD = 1000 / 59.94;
+/** Most pictures that the graphics chip has to do at a time. With more, one
+ *  would see them later, */
+const AT_ONCE = 2;
+/** but it's the way to get through many. */
+const HURRY = 4;
 /** Draws in a picture that make it count for the report. Melee's fights have
  *  500 or more, title and loading screens a few dozen. */
 const BUSY = 200;
@@ -157,7 +164,7 @@ onmessage = (e: MessageEvent<Start>) => {
     void remember(list, renderer.learned);
   };
 
-  const draw = (p: Picture, delay: number): void => {
+  const draw = (p: Picture, delay: number, small: boolean): void => {
     const start = performance.now();
     try {
       renderer.draw(p);
@@ -165,8 +172,11 @@ onmessage = (e: MessageEvent<Start>) => {
     } catch (error) {
       renderer.problems.add(error instanceof Error ? error.message : String(error));
     }
-    const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, blocks: p.blocks, records: p.records };
-    pictures.postMessage(back, buffersOf(back));
+    if (small) pictures.postMessage("drawn");
+    else {
+      const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, blocks: p.blocks, records: p.records };
+      pictures.postMessage(back, buffersOf(back));
+    }
     const work = performance.now() - start;
     const { stats, problems } = renderer;
     for (const pace of [second, minute, all]) {
@@ -200,16 +210,18 @@ onmessage = (e: MessageEvent<Start>) => {
       refresh = Math.min(below(refreshes, 0.5), FIELD);
       refreshes = [];
     }
-    // Sometimes two are due, after a delay. Both have to be drawn, as the
-    // second may use textures from the first, but the first isn't seen.
-    for (let i = 0; i < 2 && waiting.length && renderer.keepsUp(); i++) {
-      const { picture, field, began } = waiting[0];
+    // Sometimes two are due, after a delay, or many (see Backlog in
+    // session.ts), or in fast-forward. All have to be drawn, as each may use
+    // textures from the one before, but only the last is seen.
+    const most = waiting.length > HURRY || waiting[0]?.began === 0 ? HURRY : AT_ONCE;
+    while (waiting.length && renderer.keepsUp(most)) {
+      const { picture, field, began, small } = waiting[0];
       const delay = now - (zero + field * FIELD);
       if (delay < -0.5) break;
       waiting.shift();
       for (const pace of [minute, all]) pace.gap(now - last.at - (field - last.field - 1) * FIELD);
       last = { at: now, field };
-      draw(picture, delay);
+      draw(picture, delay, small);
       if (delay > refresh + FIELD / 4) {
         lates++;
         least = Math.min(least, delay);

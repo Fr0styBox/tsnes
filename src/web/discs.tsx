@@ -117,7 +117,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
       {!kept && (
         <div class="text-ink-dim max-w-md">
           {fits
-            ? "Without this, you pick the file again each time."
+            ? "Recommended: games read from the copy much faster than from the file, so there are fewer pauses. And you don't have to pick the file again each time."
             : "There isn't enough space to keep it, but it can be played from its file."}
         </div>
       )}

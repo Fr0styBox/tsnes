@@ -8,7 +8,7 @@
 import { boot } from "../../cores/gamecube/boot";
 import { Disc } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
-import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
+import { buffersOf, type Buffers, PictureMaker, trimmed } from "../../cores/gamecube/gx/picture";
 import { CLOCK } from "../../cores/gamecube/hw/machine";
 import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
 import { DiscFile, type DiscSource } from "./disc-file";
@@ -16,8 +16,17 @@ import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
 
 const FIELD_CYCLES = CLOCK / 59.94;
-/** Pictures that may be on their way or being drawn at the same time. */
+/** Pictures that may be on their way or being drawn at the same time... */
 const AHEAD = 2;
+/** ... and for a moment, if drawing is held up: 0.75 seconds. One takes 2.6 MB
+ *  in Melee's fights, so this is much for a phone, but it's soon free again. */
+const BURST = 45;
+/** By so many fewer pictures, the pile has shrunk. One or two are chance. */
+const SHRUNK = 4;
+/** Milliseconds without that, after which it isn't just a moment, */
+const PATIENCE = 1200;
+/** and for how long drawing then counts as too slow. */
+const STRICT = 10_000;
 /** Milliseconds between two looks at whether there is something to remember. */
 const REMEMBER = 10_000;
 
@@ -89,6 +98,59 @@ export class Session {
   }
 }
 
+/**
+ * How many pictures may wait to be drawn?
+ *
+ * If drawing is always too slow, few: they'd only be seen later and later. But
+ * some browsers can't compile a shader without everything else in that thread
+ * waiting for it, half a second on a phone. The game isn't to blame for that,
+ * and if it had to wait as well, the sound would break off. So then it may go
+ * on, and drawing catches up afterwards.
+ *
+ * The difference: after being held up, drawing is faster than the game, and the
+ * pile shrinks. When it's too slow, the pile only grows. How long there has been
+ * a pile says nothing: catching up can take longer than the shader did.
+ */
+export class Backlog {
+  waiting = 0;
+  /** When the pile last shrank, or began. */
+  private since = NaN;
+  /** The most pictures waiting since then. */
+  private most = 0;
+  /** The game waits until half of a full pile is drawn. */
+  private full = false;
+  /** How often this pile was full. */
+  private fills = 0;
+  private strictUntil = -Infinity;
+
+  /** May the game make another picture? */
+  hasRoom(now: number): boolean {
+    if (this.waiting <= AHEAD) {
+      this.since = NaN;
+      this.full = false;
+      this.fills = 0;
+      return true;
+    }
+    if (this.full) {
+      // It shrinks now because the game waits. That doesn't count.
+      if (this.waiting > BURST / 2) return false;
+      this.full = false;
+      this.since = NaN;
+    }
+    if (Number.isNaN(this.since) || this.waiting <= this.most - SHRUNK) {
+      this.since = now;
+      this.most = this.waiting;
+    }
+    this.most = Math.max(this.most, this.waiting);
+    if (this.waiting > BURST) {
+      this.full = true;
+      // Again, without having caught up in between: too slow.
+      if (++this.fills > 1) this.strictUntil = now + STRICT;
+    } else if (now - this.since > PATIENCE) this.strictUntil = now + STRICT;
+    return !this.full && now >= this.strictUntil;
+  }
+}
+
 /** The game's end of the channel to who draws. */
 export class Drawing {
   readonly maker: PictureMaker;
@@ -98,23 +160,26 @@ export class Drawing {
   began = NaN;
   /** Shaders from the last time are compiled. */
   readonly prepared: Promise<void>;
-  private ahead = 0;
+  private readonly backlog = new Backlog();
   private wake = (): void => {};
 
   constructor(gc: GameCube, port: MessagePort) {
     this.maker = new PictureMaker(gc.mem, gc.parser);
     this.maker.onPicture = (picture) => {
-      this.ahead++;
       // Not copied, but handed over: afterwards, we don't have the arrays any
-      // more. They come back when the picture is drawn.
-      const message: Sent = { picture, field: this.field, began: this.began };
-      port.postMessage(message, [...buffersOf(picture), ...picture.textures.map((t) => t.bytes.buffer)]);
+      // more. They come back when the picture is drawn. They have room for big
+      // pictures, though, so when many are waiting, better copy what's in them.
+      const small = this.backlog.waiting++ > AHEAD;
+      const { vertices, indices, matrices, blocks, records } = picture;
+      if (small) this.maker.spare.push({ vertices, indices, matrices, blocks, records });
+      const message: Sent = { picture: small ? trimmed(picture) : picture, field: this.field, began: this.began, small };
+      port.postMessage(message, [...buffersOf(message.picture), ...picture.textures.map((t) => t.bytes.buffer)]);
     };
     this.prepared = new Promise((prepared) => {
-      port.onmessage = (e: MessageEvent<Buffers | "ready">) => {
+      port.onmessage = (e: MessageEvent<Buffers | "drawn" | "ready">) => {
         if (e.data === "ready") return prepared();
-        this.ahead--;
-        this.maker.spare.push(e.data);
+        this.backlog.waiting--;
+        if (e.data !== "drawn") this.maker.spare.push(e.data);
         this.wake();
       };
     });
@@ -124,6 +189,6 @@ export class Drawing {
   }
 
   async keepsUp(): Promise<void> {
-    while (this.ahead > AHEAD) await new Promise<void>((resolve) => (this.wake = resolve));
+    while (!this.backlog.hasRoom(performance.now())) await new Promise<void>((resolve) => (this.wake = resolve));
   }
 }

@@ -10,6 +10,8 @@
 
 import { AudioPlayer } from "../audio";
 import { ensureIsolation } from "../isolation";
+import type { DiscSource } from "./disc-file";
+import { keptDiscs } from "./discs";
 import type { Message, StartGame } from "./game-worker";
 import { KeepAwake } from "./keep-awake";
 import type { RenderMessage, Start } from "./render-worker";
@@ -21,6 +23,7 @@ const copy = find<HTMLButtonElement>("copy");
 const choose = find("choose");
 const file = find<HTMLInputElement>("file");
 const served = find<HTMLButtonElement>("served");
+const kept = find("kept");
 const stop = find<HTMLButtonElement>("stop");
 const draw = find<HTMLInputElement>("draw");
 const loud = find<HTMLInputElement>("loud");
@@ -80,10 +83,11 @@ function startDrawing(): { worker: Worker; pictures: MessagePort } {
   return { worker, pictures: port2 };
 }
 
-async function start(source: File | string): Promise<void> {
-  choose.hidden = served.hidden = copy.hidden = options.hidden = true;
+async function start(source: DiscSource): Promise<void> {
+  choose.hidden = served.hidden = kept.hidden = copy.hidden = options.hidden = true;
   stop.hidden = report.hidden = false;
-  report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, ${navigator.hardwareConcurrency} cores\n\n`;
+  report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, ${navigator.hardwareConcurrency} cores\n`;
+  report.textContent += `disc: ${source instanceof File ? "a file" : typeof source === "string" ? "from the computer" : "the copy on this device"}\n\n`;
   const sound = startSound();
   const awake = new KeepAwake();
   void awake.start().then((method) => {
@@ -100,7 +104,7 @@ async function start(source: File | string): Promise<void> {
     drawing?.worker.terminate();
     report.textContent += `\n${text}\n`;
     if (hidden) report.textContent += "The page was in the background for a while: please repeat.\n";
-    choose.hidden = copy.hidden = options.hidden = false;
+    choose.hidden = kept.hidden = copy.hidden = options.hidden = false;
     served.hidden = !hasServed;
     stop.hidden = true;
     document.removeEventListener("visibilitychange", watch);
@@ -125,6 +129,15 @@ file.onchange = () => file.files?.[0] && void start(file.files[0]);
 served.onclick = () => void start(new URL(DISC, location.href).href);
 void fetch(DISC, { headers: { Range: "bytes=0-3" } }).then((r) => {
   served.hidden = !(hasServed = r.status === 206);
+}, () => {});
+// Copies made in the app are there for this page as well: same site, same storage.
+void keptDiscs().then((discs) => {
+  for (const disc of discs) {
+    const button = document.createElement("button");
+    button.textContent = `Use the copy on this device: ${disc.title}`;
+    button.onclick = () => void start({ kept: disc.key });
+    kept.append(button);
+  }
 }, () => {});
 void ensureIsolation();
 copy.onclick = () => {

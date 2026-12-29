@@ -1,36 +1,9 @@
-/** The audio thread's program, run here with the few things that a browser
- *  would provide for it. */
+/** The audio thread's program, see audio_worklet.ts. Its sample rate is 1000 Hz
+ *  here, so that 40 pairs have to be waiting before it starts. */
 
-import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { AudioRing } from "../src/web/audio-ring";
-
-interface Processor {
-  process(inputs: unknown, outputs: Float32Array[][]): boolean;
-  port: { onmessage: (e: { data: unknown }) => void; postMessage: (m: unknown) => void };
-}
-
-function start(sab?: SharedArrayBuffer): { play: () => [number[], number[]]; post: (data: unknown) => void; posted: unknown[] } {
-  const posted: unknown[] = [];
-  let made: (new (o: object) => Processor) | null = null;
-  class Base {
-    port = { onmessage: () => {}, postMessage: (m: unknown) => void posted.push(m) };
-  }
-  const code = readFileSync(new URL("../public/audio-worklet.js", import.meta.url), "utf8");
-  new Function("AudioWorkletProcessor", "registerProcessor", "sampleRate", code)(
-    Base, (_: string, c: typeof made) => (made = c), 1000, // Hz: 40 pairs have to be waiting
-  );
-  const processor = new made!({ processorOptions: { sab } });
-  return {
-    posted,
-    post: (data) => processor.port.onmessage({ data }),
-    play: () => {
-      const out = [new Float32Array(8), new Float32Array(8)];
-      expect(processor.process([], [out])).toBe(true);
-      return [[...out[0]], [...out[1]]];
-    },
-  };
-}
+import { startWorklet as start } from "./audio_worklet";
 
 /** Left counts up, right counts down. */
 const pairs = (from: number, n: number): Float32Array =>

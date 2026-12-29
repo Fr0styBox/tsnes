@@ -107,6 +107,17 @@ export interface Picture {
 export type Buffers = Pick<Picture, "vertices" | "indices" | "matrices" | "blocks" | "records">;
 export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, p.matrices, p.blocks, p.records];
 
+/** The same picture in arrays that are just big enough: a third of the memory,
+ *  but they have to be copied. */
+export const trimmed = (p: Picture): Picture => ({
+  ...p,
+  vertices: p.vertices.slice(0, 4 * VERTEX_WORDS * p.vertexCount),
+  indices: p.indices.slice(0, 4 * p.indexCount),
+  matrices: p.matrices.slice(0, 4 * MATRIX_FLOATS * p.matrixCount),
+  blocks: p.blocks.slice(0, p.blockBytes),
+  records: p.records.slice(0, 4 * RECORD * p.recordCount),
+});
+
 // ---- making one ----------------------------------------------------------------------
 
 /** Groups of settings that have changed. */

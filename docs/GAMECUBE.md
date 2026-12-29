@@ -5,8 +5,8 @@ about making a complete system of it, in this order:
 
 | Step | | State |
 |---|---|---|
-| 1 | Sound in Melee | **built**, equal to the original program; to be heard on a phone |
-| 2 | In the app: disc, controls, touch, rumble | **built**; to be played on a phone |
+| 1 | Sound in Melee | **built**, equal to the original program; the measured run on a phone has to be repeated (see "On a phone") |
+| 2 | In the app: disc, controls, touch, rumble | **built**; a match was played on a phone, with sound |
 | 3 | Memory cards, missing graphics, a smooth first minute; then live | memory cards, mipmaps, shorter pauses **built** |
 | 4 | Wind Waker | |
 | 5 | Save states, movies, cheats | |
@@ -53,6 +53,14 @@ The speaker sets the pace (`web/gamecube/sound-out.ts`): a field starts when 50
 ms of sound are left. Pictures follow the same clock, but are shown earlier
 than their sound, so that the controls feel quick.
 
+If nothing is played for 300 ms although enough is waiting, the sound is off,
+as during a phone call, and the computer's clock takes over. "Although enough is
+waiting" is the important part: after a gap, the audio thread waits for 40 ms of
+sound before it starts again. The first version took that for "off", threw away
+what was waiting before every field, and so there were never 40 ms again. One
+gap at a bad moment, and the test page stayed silent. (The app has a clock of
+its own, which didn't do this.)
+
 ### Not built
 
 - The filter for old "Dolby Surround" receivers (AX command 8). Such sound is
@@ -90,6 +98,23 @@ Each order says when its field should have begun. The drawing worker shows the
 picture 1.8 fields after that, whether it was quick or slow to make, so they
 come evenly.
 
+### When drawing is held up
+
+Some browsers can't compile a shader in the background. Vanadium on the Pixel
+7a is one, and there the drawing worker stood still for up to 670 ms each time.
+The game used to wait as well, as no more than two pictures may be on their
+way, and so the sound broke off.
+
+Now the game may go on for up to 45 pictures (0.75 s) if drawing is only held
+up, and drawing catches up afterwards. `Backlog` in `session.ts` tells that from
+drawing that is always too slow: after being held up, the pile shrinks. If it
+doesn't for 1.2 s, or gets full twice, the old limit is back for 10 seconds.
+Pictures that pile up are copied into arrays of the right size first, 2.6 MB
+instead of 7.4 in Melee's fights.
+
+On an M4, with a pause of 680 ms put into every 300th picture on purpose: five
+gaps in the sound in 30 s before, one now, and that one is at the start.
+
 ### Discs
 
 A disc has up to 1.4 GB, too much to load and store like a cartridge. It's
@@ -97,6 +122,11 @@ played straight from the file, which has to be picked again after the page was
 closed. Or, if the player ticks "keep on this device", from a copy in the
 browser's private file storage (`discs.ts`). Only games with a copy can be
 continued from the start page.
+
+The app recommends the copy, as it's also much faster. On the Pixel 7a, 256 KB
+take 67 ms from the file, and while a game runs 122 ms (slowest 5%: 1.3 s). From
+the copy they take 0.1 ms. Making it runs at 39 MB per second, about 37 seconds
+for Melee.
 
 ### Controls
 
@@ -121,8 +151,9 @@ Zero means untouched.
 buttons for it. For the GameCube: save states, movies, cheats, picture filters,
 and the tools that measure a game's speed. Also:
 
-- Fast-forward reaches 120 fields per second at most, on a screen with 60
-  refreshes, as the drawing worker doesn't draw more than two pictures in each.
+- Fast-forward reaches 240 fields per second at most, on a screen with 60
+  refreshes, as the drawing worker doesn't draw more than four pictures in each.
+  Melee's opening got to 176 on an M4.
 - European games with 50 fields per second would be shown at the wrong times:
   `FIELD` in `render-worker.ts` and `FIELD_CYCLES` in `session.ts` assume 59.94.
 
@@ -207,7 +238,28 @@ The first 3,000 fields of a second start, on an M4 in node:
 What is left are the first pictures of the opening movie (fields 326 to 350),
 until V8 has optimized what they need. The very first start of a game has
 nothing to go by, and still has 47 fields above 16 ms, up to 82 ms after the
-first one. How it is on a phone hasn't been measured yet.
+first one.
+
+## On a phone
+
+Pixel 7a, Vanadium, three minutes of the test page from a file, 2026-12-29, not
+the first start:
+
+| Minute | Median | Slowest 5% from | Pictures late |
+|---|---|---|---|
+| 1 | 12.3 ms | 20.5 ms | 20.5% |
+| 2 | 11.9 ms | 15.6 ms | 17.4% |
+| 3 | 12.0 ms | 15.4 ms | 11.1% |
+
+62 pauses of more than 50 ms came from the disc's file (1.6 s in total),
+drawing (2.2 s, mostly 70 new shaders), the game itself (1.9 s), and code to
+compile (0.3 s).
+
+This run doesn't count for step 1: the sound was gone after the first demo fight
+began (see "The clock"). The goal is no gap in the sound after the first minute,
+and 19 of 20 fields below 15 ms. What was changed since: the clock, the game
+goes on while a shader is compiled, and the test page can use the copy of the
+disc that the app made. The time per field is still slightly above the goal.
 
 ## Tools
 

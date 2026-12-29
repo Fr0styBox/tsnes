@@ -20,9 +20,11 @@ import { AudioRing } from "../audio-ring";
 
 /** Milliseconds of sound that are waiting when a field starts. */
 const TARGET = 50;
-/** So long without anything being played: the sound is off, as during a
- *  phone call. Then the computer's clock has to do. */
+/** So long without anything being played, although there is enough: the sound
+ *  is off, as during a phone call. Then the computer's clock has to do. */
 const SILENT = 300;
+/** What is kept meanwhile, for when it's on again. */
+const MOST = 2 * TARGET;
 
 export class SoundOut {
   /** Null if this page may not share memory with the audio thread. Then the
@@ -35,6 +37,8 @@ export class SoundOut {
   private pushed = 0;
   private played = 0;
   private playedAt = -Infinity;
+  /** Nobody is playing it. */
+  private off = false;
   private gapsBefore = 0;
 
   constructor(gc: GameCube, buffer: SharedArrayBuffer | null, private readonly rate: number) {
@@ -77,17 +81,24 @@ export class SoundOut {
     if (!ring) return NaN;
     const waiting = ring.waiting;
     const played = this.pushed - waiting;
+    const ms = (1000 * waiting) / this.rate;
     if (played !== this.played) {
       this.played = played;
       this.playedAt = now;
+      this.off = false;
     }
-    // (At the very start, nothing is played until some has collected.)
-    if (this.pushed > this.rate && now - this.playedAt > SILENT) {
+    // After a gap, and at the start, the audio thread waits until enough has
+    // collected. That isn't silence, but our turn. This used to throw away
+    // what there was if the game had been late as well: so there was never
+    // enough again, and no sound for the rest of the game.
+    if (ms < TARGET) this.playedAt = now;
+    if (now - this.playedAt > SILENT) this.off = true;
+    if (!this.off) return now + ms - TARGET;
+    if (ms > MOST) {
       ring.flush();
       this.played = this.pushed;
-      return NaN;
     }
-    return now + (1000 * waiting) / this.rate - TARGET;
+    return NaN;
   }
 
   /** Times the sound broke off, from the start. */

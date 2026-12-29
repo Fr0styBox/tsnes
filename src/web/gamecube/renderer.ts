@@ -360,12 +360,13 @@ export class Renderer {
     this.fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!);
     gl.flush();
   }
-  /** Is the graphics chip done with all but the last one? Results only change
-   *  between tasks, so don't ask in a loop without `await`. */
-  keepsUp(): boolean {
+  /** Does the graphics chip have fewer than `most` pictures to do? It gets
+   *  through with some only between two tasks of this thread, so `most` is
+   *  also how many can be drawn in one. */
+  keepsUp(most: number): boolean {
     const { gl, fences } = this;
     while (fences.length && gl.getSyncParameter(fences[0], gl.SYNC_STATUS) === gl.SIGNALED) gl.deleteSync(fences.shift()!);
-    return fences.length < 2;
+    return fences.length < most;
   }
 
   /** What was last set, so as not to set it again. */

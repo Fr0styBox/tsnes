@@ -231,8 +231,10 @@ export function MobileUI(props: {
             ☰
           </button>
         )}
-        {playing && !menu && (host.notice || host.speed !== 1) && (
-          <div class="phone-notice">{host.notice || `${host.speed}x speed`}</div>
+        {playing && !menu && (host.measuring || host.notice || host.speed !== 1) && (
+          <div class="phone-notice">
+            {host.measuring ? "measuring speed, the game waits…" : host.notice || `${host.speed}x speed`}
+          </div>
         )}
 
         {/* ---- start screen: continue, or open a game ---- */}
@@ -413,6 +415,7 @@ export function MobileUI(props: {
               <span class="text-ink-dim self-center">
                 {controller ? "Controller connected" : "No controller"} · {host.fps} fps
                 · {host.frameMs.toFixed(1)} ms/frame · {host.soundGaps} sound gaps
+                in {Math.round(host.soundSeconds)} s
               </span>
             </div>
             <div class="phone-row">

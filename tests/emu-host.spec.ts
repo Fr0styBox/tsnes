@@ -21,10 +21,18 @@ vi.mock("../src/web/storage", () => ({
     saveState: async (hash: string, slot: number, s: Uint8Array) => void states.set(`${hash}:${slot}`, s),
   },
 }));
+const sound = { running: false, gaps: 0 };
 vi.mock("../src/web/audio", () => ({
   AudioPlayer: class {
     ready = false;
-    running = false;
+    get running(): boolean {
+      return sound.running;
+    }
+    get gaps(): number {
+      return sound.gaps;
+    }
+    bufferedSeconds = (): number => 0.06;
+    push(): void {}
     async init(): Promise<void> {}
     flush(): void {}
   },
@@ -50,6 +58,7 @@ function batteryRom(number = 0): Uint8Array {
 }
 
 let hide: () => void;
+let refresh: (timeMs: number) => void;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -58,7 +67,8 @@ beforeEach(() => {
   const document = { hidden: false, addEventListener: (_: string, f: () => void) => (hide = f) };
   vi.stubGlobal("document", document);
   vi.stubGlobal("location", { search: "" });
-  vi.stubGlobal("requestAnimationFrame", () => 1);
+  vi.stubGlobal("requestAnimationFrame", (f: typeof refresh) => ((refresh = f), 1));
+  sound.running = false;
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -134,4 +144,92 @@ it("a file that isn't a ROM changes nothing", async () => {
   await expect(host.loadRom(new Uint8Array(100), "x.txt")).rejects.toThrow();
   expect(host.romName).toBe("game.nes");
   expect(host.machine!.batteryRam()![0]).toBe(5);
+});
+
+it("counts sound gaps while playing, across pauses, and says for how long", async () => {
+  const host = await playing();
+  sound.running = true;
+  const play = (seconds: number): void => {
+    for (let t = 0; t < seconds * 50; t++) {
+      vi.advanceTimersByTime(20);
+      refresh(performance.now());
+    }
+  };
+  play(0.5);
+  sound.gaps++; // right at the start: heard like any other
+  play(2.5);
+  host.togglePause();
+  expect([host.soundGaps, Math.round(host.soundSeconds)]).toEqual([1, 3]);
+  vi.advanceTimersByTime(60_000);
+  host.togglePause();
+  play(0.4);
+  sound.gaps++;
+  host.togglePause(); // before the once-a-second update
+  expect(host.soundGaps).toBe(2);
+  expect(host.soundSeconds).toBeCloseTo(3.4);
+
+  host.togglePause();
+  host.setSpeed(3); // fast-forward cuts sound up anyway
+  sound.gaps += 10;
+  play(2);
+  host.setSpeed(1);
+  (document as unknown as { hidden: boolean }).hidden = true;
+  hide();
+  sound.gaps++; // the page is hidden, and nothing runs
+  vi.advanceTimersByTime(60_000);
+  (document as unknown as { hidden: boolean }).hidden = false;
+  (host.audio as unknown as { resume: () => void }).resume = () => {};
+  hide();
+  play(1.2);
+  host.togglePause();
+  expect(host.soundGaps).toBe(2);
+  expect(host.soundSeconds).toBeCloseTo(4.6);
+
+  await host.loadRom(batteryRom(), "game.nes");
+  expect([host.soundGaps, host.soundSeconds]).toEqual([0, 0]);
+});
+
+it("waits while its speed is measured, and then goes on by itself", async () => {
+  const host = await playing();
+  sound.running = true;
+  const tick = (): void => {
+    vi.advanceTimersByTime(20);
+    refresh(performance.now());
+  };
+  const frames = (): number => host.machine!.frameCount();
+  tick();
+  host.togglePause(); // the phone's menu
+  const before = frames();
+  const seconds = host.soundSeconds;
+  const measuring = host.measureSpeed();
+  host.togglePause(); // closed again before the result is there
+  expect([host.state, host.measuring]).toEqual(["running", true]);
+  for (let i = 0; i < 5; i++) tick();
+  sound.gaps++; // silence that isn't the game's fault
+  expect(frames()).toBe(before);
+  await vi.runOnlyPendingTimersAsync();
+  while (host.measuring) await vi.advanceTimersByTimeAsync(20);
+  await measuring;
+  expect(host.speedReport).toContain("ms/frame");
+  expect(host.soundSeconds).toBe(seconds);
+  tick();
+  expect(frames()).toBeGreaterThan(before);
+  host.togglePause();
+  expect(host.soundGaps).toBe(0);
+});
+
+it("opening another game doesn't wait for the measurement", async () => {
+  const host = await playing();
+  const measuring = host.measureSpeed();
+  await host.loadRom(batteryRom(2), "other.nes");
+  expect([host.measuring, host.speedReport]).toEqual([false, ""]);
+  const before = host.machine!.frameCount();
+  for (let i = 0; i < 3; i++) {
+    vi.advanceTimersByTime(20);
+    refresh(performance.now());
+  }
+  expect(host.machine!.frameCount()).toBeGreaterThan(before);
+  for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(20);
+  await measuring;
+  expect(host.speedReport).toBe(""); // those figures were the old game's
 });

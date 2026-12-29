@@ -143,12 +143,16 @@ export class EmuHost {
   private unshown = 0;
   /** Frames still on order when the game was paused: not to be heard. */
   private stragglers = 0;
-  /** Times the sound broke off since the game was last resumed. */
+  /** Times the sound broke off since the game was opened, and how many
+   *  seconds of playing (at normal speed) that covers. */
   soundGaps = 0;
-  private gapsBefore = -1;
+  soundSeconds = 0;
+  private gapsSeen = 0;
+  private gapsSeenAt = 0;
   /** Result of the last measureSpeed(), or its progress. */
   speedReport = "";
-  private measuring = false;
+  /** The machine being measured. It waits meanwhile. */
+  private measured: Machine | RemoteN64 | null = null;
 
   private drainBuf = new Float32Array(16384);
 
@@ -163,6 +167,8 @@ export class EmuHost {
     this.loop = this.loop.bind(this);
     // Don't lose battery saves to a closed tab.
     document.addEventListener("visibilitychange", () => {
+      // Nothing runs while the page is hidden, so that time doesn't count.
+      this.countGaps(document.hidden);
       if (document.hidden) {
         void this.flushBattery();
         void this.snapshotSession();
@@ -276,6 +282,10 @@ export class EmuHost {
   private install(machine: Machine | RemoteN64): void {
     this.remote?.stop();
     this.remote = this.local = null;
+    // A worker that was stopped while measuring never answers. The new
+    // machine must not wait for that.
+    this.measured = null;
+    this.speedReport = "";
     if (machine instanceof RemoteN64) {
       this.remote = machine;
       machine.onFrame = (frame) => this.frameDone(frame);
@@ -320,6 +330,8 @@ export class EmuHost {
     this.state = "running";
     this.restartPacing();
     this.frameAllowance = 0;
+    this.countGaps(false);
+    this.soundGaps = this.soundSeconds = 0;
     this.notice = "";
     this.movieSession.stop();
     this.tasSlots.clear();
@@ -494,19 +506,30 @@ export class EmuHost {
 
   togglePause(): void {
     if (!this.machine) return;
+    this.countGaps();
     this.state = this.state === "paused" ? "running" : "paused";
     this.restartPacing();
-    if (this.state === "running") {
-      this.gapsBefore = -1;
-      this.soundGaps = 0;
-    }
     this.onChange();
   }
 
   setSpeed(s: number): void {
+    this.countGaps();
     this.speed = s;
     this.restartPacing();
     this.onChange();
+  }
+
+  /** Bring soundGaps up to date. Call it before anything that changes
+   *  whether gaps count; `count` false leaves out the time since then. */
+  private countGaps(count = true): void {
+    const { gaps } = this.audio;
+    const now = performance.now();
+    if (count && this.state === "running" && !this.measuring && this.audioPaced) {
+      this.soundGaps += gaps - this.gapsSeen;
+      this.soundSeconds += (now - this.gapsSeenAt) / 1000;
+    }
+    this.gapsSeen = gaps;
+    this.gapsSeenAt = now;
   }
 
   /** The game stops, starts or jumps: forget what was due and what was
@@ -516,7 +539,7 @@ export class EmuHost {
     this.lastTime = 0;
     this.due = 0;
     this.unshown = 0;
-    this.stragglers = this.state === "paused" ? (this.remote?.inFlight ?? 0) : 0;
+    this.stragglers = this.state === "paused" || this.measuring ? (this.remote?.inFlight ?? 0) : 0;
     this.audio.flush();
   }
 
@@ -529,41 +552,55 @@ export class EmuHost {
     this.machine.reset();
   }
 
+  /** Is a measurement running? The game then waits, even if it isn't paused:
+   *  the two would slow each other down, which spoils the figures, and the
+   *  sound would only stutter. */
+  get measuring(): boolean {
+    return this.measured !== null;
+  }
+
   /** Time the game from this point on, on a copy of the machine; the
    *  real one waits and then continues as if nothing happened. */
   async measureSpeed(): Promise<void> {
-    if (!this.machine || !this.romBytes || this.measuring) return;
-    this.measuring = true;
-    const wasRunning = this.state === "running";
-    if (wasRunning) this.togglePause();
+    const machine = this.remote ?? this.local;
+    if (!machine || !this.romBytes || this.measuring) return;
+    this.countGaps();
+    this.measured = machine;
+    this.restartPacing();
     this.speedReport = "measuring…";
     this.onChange();
+    let result: string;
     try {
       // Fast mode only leaves out pictures when it has to. To show what that
       // is worth, measure as if it had to all the time.
       const skip = this.fastMode ? 1 : 0;
-      if (this.remote) {
-        this.speedReport = await this.remote.measureSpeed(skip);
+      if (machine instanceof RemoteN64) {
+        result = await machine.measureSpeed(skip);
       } else {
         const copy = createMachine(this.romBytes, this.romName);
-        copy.loadState(this.local!.saveState());
+        copy.loadState(machine.saveState());
         if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
         copy.skipPictures?.(skip);
+        // The pauses let the page react to the player.
         const report = await measureSpeed(copy, 300, () => new Promise((done) => setTimeout(done)));
-        this.speedReport = describeSpeed(report, copy.nominalFps());
+        result = describeSpeed(report, copy.nominalFps());
       }
-      if (skip && this.machine.system === "n64") this.speedReport += " · fast mode, every other picture left out";
+      if (skip && machine.system === "n64") result += " · fast mode, every other picture left out";
     } catch (e) {
-      this.speedReport = `could not measure: ${e instanceof Error ? e.message : String(e)}`;
+      result = `could not measure: ${e instanceof Error ? e.message : String(e)}`;
     }
-    this.measuring = false;
-    if (wasRunning && this.state === "paused") this.togglePause();
+    if (this.measured !== machine) return; // another game was opened meanwhile
+    this.speedReport = result;
+    this.countGaps();
+    this.measured = null;
+    this.restartPacing();
     this.onChange();
   }
 
   /** Single-step one frame while paused (the TAS workhorse). */
   frameAdvance(): void {
-    if (!this.machine) return;
+    if (!this.machine || this.measuring) return;
+    this.countGaps();
     this.state = "paused";
     this.due = 0;
     if (this.remote) {
@@ -678,7 +715,8 @@ export class EmuHost {
       this.audio.flush();
     }
     this.onPluginFrame();
-    if (this.state !== "running") {
+    // (A frame ordered during a measurement would come after it, seconds late.)
+    if (this.state !== "running" || this.measuring) {
       this.present();
       return;
     }
@@ -826,7 +864,7 @@ export class EmuHost {
     this.lastTick = performance.now();
     // Gamepads are polled, not evented — refresh once per display tick.
     this.input.pollGamepads();
-    if (!this.machine || this.state !== "running") {
+    if (!this.machine || this.state !== "running" || this.measuring) {
       // Paused time must not dilute the next reading.
       this.fpsWindowStart = timeMs;
       this.frameCounter = 0;
@@ -858,11 +896,7 @@ export class EmuHost {
       this.frameCounter = 0;
       this.workMs = 0;
       this.fpsWindowStart = timeMs;
-      // Filling the buffer at the start may stutter, and fast-forward does
-      // anyway: count from after that.
-      if (!this.audioPaced) this.gapsBefore = -1;
-      else if (this.gapsBefore < 0) this.gapsBefore = this.audio.gaps;
-      else this.soundGaps = this.audio.gaps - this.gapsBefore;
+      this.countGaps();
       this.onChange();
     }
   }

@@ -588,7 +588,7 @@ export function App() {
             <span class={host.fps >= 59 ? "text-ok" : "text-warn"}>
               {host.fps} fps
             </span>
-            <span>{host.state}</span>
+            <span>{host.measuring ? "measuring" : host.state}</span>
             {host.speed !== 1 && <span class="text-accent-2">{host.speed}x</span>}
             {host.notice && <span class="text-ok">{host.notice}</span>}
           </>

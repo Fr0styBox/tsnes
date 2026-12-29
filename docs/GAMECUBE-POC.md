@@ -406,7 +406,8 @@ have. So we write one ourselves while it runs, and another one of the places in
 its code that got hot, and keep both in the browser (`web/gamecube/remember.ts`).
 The next time, everything on them is compiled before the game starts. WebGL
 can't hand out compiled shaders, so keeping those is up to the browser. The
-first minute on the M4, with other programs running:
+first minute on the M4 (probably in Low Power Mode, which makes it about 1.5
+times slower):
 
 | | First time | Second time |
 |---|---|---|
@@ -417,6 +418,20 @@ first minute on the M4, with other programs running:
 
 The game does exactly the same: over 2,400 fields, all of RAM was identical
 every 300 fields, with and without.
+
+**The third run**, 3 minutes, was much slower: 21.6 ms per field, 19 of 20 under
+37.9 ms, and 3.4 to 4.1 ns per instruction instead of about 2.4 in minutes 2 and
+3. The battery was at 22% at the start and 18% at the end. It wasn't the new
+version: on the M4, both need the same number of processor instructions for
+the same 3,000 fields (231 billion), and the browser as a whole the same
+processor time (47 and 49 s in 40 s). So the phone was slower, perhaps to save
+its battery; that isn't confirmed. What can be seen nevertheless:
+
+- Pauses for the disc: 0.8 s in 3 minutes, after 7.8 s in the first 3 minutes
+  of the second run, although a piece of the file took 124 ms.
+- Vanadium doesn't offer KHR_parallel_shader_compile. So new shaders are made
+  one per picture, and some things were missing for up to 3.8 s. There,
+  compiling ahead matters most. It hasn't been measured on the phone yet.
 
 Two runs of 12 minutes showed no slowdown from heat, so the page now stops
 after 3 minutes, unless told otherwise.

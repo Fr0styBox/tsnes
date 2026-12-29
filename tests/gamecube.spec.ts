@@ -178,10 +178,10 @@ describe("the disc drive", () => {
       while (gc.di.total === before) gc.run(CLOCK / 10000);
       return ((gc.now - start) / CLOCK) * 1000;
     };
-    expect(read(0x40000)).toBeGreaterThan(30);
+    expect(read(0x40000)).toBeGreaterThan(100);
     expect(read(0x40000 + PIECE)).toBeLessThan(6);
     expect(read(0x40000 + 2 * PIECE)).toBeLessThan(6);
-    expect(read(0x40000)).toBeGreaterThan(30); // back
+    expect(read(0x40000)).toBeGreaterThan(100); // back
   });
 });
 

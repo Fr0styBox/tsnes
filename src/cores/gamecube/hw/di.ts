@@ -28,10 +28,13 @@ const HAPPENED = 0x54;
  *
  *  We could be faster, but the time for a move is useful: the file with the
  *  disc's contents may be slow as well, and we ask it at the start of the
- *  command (Disc.prepare). It has to be longer than a field, as whoever runs
- *  the machine can only wait for the file between two fields. */
+ *  command (Disc.prepare). A phone needs 90 ms for a piece of a file. Games
+ *  know that drives are slow, and do something else meanwhile, so while the
+ *  emulated drive moves its head, nobody has to wait for the real file. It has
+ *  to be longer than a field, as whoever runs the machine can only wait for
+ *  the file between two fields. */
 const BYTES_PER_SECOND = 3_000_000;
-const MOVE = CLOCK * 0.03;
+const MOVE = CLOCK * 0.1;
 /** Commands that don't read. */
 const SHORT = CLOCK * 0.0002;
 
@@ -42,6 +45,8 @@ export class DiscInterface implements Device {
   total = 0;
   /** Where the drive's head is: behind what it read last. */
   private head = -1;
+  /** When the current read ends, and needs its data. */
+  due = Infinity;
 
   constructor(private readonly m: Machine, private readonly disc: Disc) {
     m.events.handle(Event.Disc, () => this.finish());
@@ -75,6 +80,7 @@ export class DiscInterface implements Device {
       this.disc.prepare(offset, bytes);
       time = (offset === this.head ? 0 : MOVE) + (bytes / BYTES_PER_SECOND) * CLOCK;
       this.head = offset + bytes;
+      this.due = this.m.now + time;
     }
     this.m.events.at(Event.Disc, this.m.now + time);
   }
@@ -100,6 +106,7 @@ export class DiscInterface implements Device {
         const length = regs[LENGTH >> 2];
         mem.store(regs[ADDRESS >> 2], this.disc.read(this.offset(), length));
         this.total += length;
+        this.due = Infinity;
         break;
       }
       // Seek, error (none), and playing music straight from the disc, which

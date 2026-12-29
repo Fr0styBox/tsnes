@@ -9,6 +9,7 @@ import { boot } from "../../cores/gamecube/boot";
 import { Disc, type ReadFile } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
 import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
+import { CLOCK } from "../../cores/gamecube/hw/machine";
 import { CpuJit } from "../../cores/gamecube/jit/cpu";
 import { optimizerWarning } from "./optimized";
 import type { Sent } from "./render-worker";
@@ -21,6 +22,9 @@ export interface StartGame {
   /** Fields to run as fast as possible, without drawing, before anything
    *  else. For looking at something late in the game. */
   skip: number;
+  /** Milliseconds by which reading the file is slowed down, to see on a fast
+   *  computer what a phone does. */
+  slow: number;
 }
 
 export type Message =
@@ -35,12 +39,15 @@ declare class FileReaderSync {
 }
 
 const FIELD = 1000 / 59.94;
+const FIELD_CYCLES = CLOCK / 59.94;
 const send = (m: Message): void => postMessage(m);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Milliseconds spent waiting for the disc, and how often. */
 let waited = 0;
 let waits = 0;
+/** How long each piece of the file took. */
+const times: number[] = [];
 let stopped = false;
 
 /**
@@ -52,12 +59,12 @@ let stopped = false;
  * read files and URLs synchronously, which pages may not, but then everything
  * stands still, for a tenth of a second if it comes through a network. That
  * is only the last resort: `ahead` is called when the drive gets the command,
- * and fetches the piece, and some after it, in the background. `ready` waits
- * for what may be needed in the next field. (Emulated time doesn't pass then,
- * so the game doesn't notice.) That is enough because the emulated drive needs
- * longer than a field to get to another place, see hw/di.ts.
+ * and fetches the piece, and some after it, in the background. The drive
+ * takes its time (hw/di.ts), and usually the piece is there before it's done.
+ * If not, `ready` waits for it. Call that before a field in which the drive
+ * will be done. (Emulated time doesn't pass then, so the game doesn't notice.)
  */
-function reader(source: File | string): {
+function reader(source: File | string, slow: number): {
   read: ReadFile; ahead: (offset: number, length: number) => void; ready: () => Promise<void>;
 } {
   const PIECE = 0x40000;
@@ -65,9 +72,11 @@ function reader(source: File | string): {
   const pieces = new Map<number, Uint8Array>();
   /** Pieces per command to fetch before the game asks for them: 1 MB. */
   const MORE = 4;
+  /** What the emulated drive reads in a field, at most. */
+  const PER_FIELD = 60_000;
   const coming = new Map<number, Promise<void>>();
-  /** The last piece of the last command. */
-  let wanted = -1;
+  /** Pieces for commands that aren't done. */
+  const wanted = new Set<number>();
   const files = new FileReaderSync();
   const keep = (at: number, piece: Uint8Array): Uint8Array => {
     if (pieces.size >= MOST) pieces.delete(pieces.keys().next().value!);
@@ -93,7 +102,9 @@ function reader(source: File | string): {
     return new Uint8Array(result);
   };
   const later = async (at: number): Promise<void> => {
+    const start = performance.now();
     try {
+      if (slow) await sleep(slow);
       let result: ArrayBuffer;
       if (typeof source !== "string") result = await source.slice(at * PIECE, (at + 1) * PIECE).arrayBuffer();
       else {
@@ -105,6 +116,7 @@ function reader(source: File | string): {
     } catch { // then `read` tries again, and says what is wrong
     } finally {
       coming.delete(at);
+      times.push(performance.now() - start);
     }
   };
   return {
@@ -122,12 +134,16 @@ function reader(source: File | string): {
       return out;
     },
     ahead(offset, length) {
-      wanted = Math.floor((offset + length - 1) / PIECE);
-      for (let at = Math.floor(offset / PIECE); at <= wanted + MORE; at++) if (!pieces.has(at) && !coming.has(at)) coming.set(at, later(at));
+      const first = Math.floor(offset / PIECE);
+      const last = Math.floor((offset + length - 1) / PIECE);
+      // What comes next on the disc can be read in the same field.
+      const next = Math.floor((offset + length + PER_FIELD) / PIECE);
+      for (let at = first; at <= next; at++) wanted.add(at);
+      for (let at = first; at <= last + MORE; at++) if (!pieces.has(at) && !coming.has(at)) coming.set(at, later(at));
     },
     async ready() {
-      // The one after it as well: the game may be there within a field.
-      const needed = [...coming].filter(([at]) => at <= wanted + 1).map(([, piece]) => piece);
+      const needed = [...wanted].flatMap((at) => coming.get(at) ?? []);
+      wanted.clear();
       if (!needed.length) return;
       const start = performance.now();
       await Promise.all(needed);
@@ -188,8 +204,8 @@ class Pauses {
   }
 }
 
-async function test({ source, minutes, pictures, skip }: StartGame): Promise<void> {
-  const file = reader(source);
+async function test({ source, minutes, pictures, skip, slow }: StartGame): Promise<void> {
+  const file = reader(source, slow);
   const gc = new GameCube(new Disc(file.read, file.ahead));
   const jit = new CpuJit(gc.cpu, gc.mem);
   gc.runner = jit;
@@ -218,7 +234,9 @@ async function test({ source, minutes, pictures, skip }: StartGame): Promise<voi
     const [began, compiling, disc] = [performance.now(), jit.stats.time, waited];
     if (drawing) await drawing.ready();
     const free = performance.now();
-    await file.ready();
+    // Will the drive be done in this field? With a little more, as fields
+    // don't end at the exact cycle.
+    if (gc.di.due < gc.now + 1.1 * FIELD_CYCLES) await file.ready();
     bench.run();
     due += FIELD;
     const now = performance.now();
@@ -248,12 +266,15 @@ async function test({ source, minutes, pictures, skip }: StartGame): Promise<voi
   if (drawing?.maker.missing.size) send({ type: "line", text: `not drawn: ${[...drawing.maker.missing].join(", ")}` });
   const s = bench.all.summary;
   const { stats } = jit;
+  times.sort((a, b) => a - b);
+  const part = (x: number): string => times[Math.floor(x * times.length)]?.toFixed(0) ?? "-";
   send({ type: "line", text: `in total: ${pauses.text}` });
   if (s) send({ type: "line", text: `all ${s.fields} fields: ${describe(s)}` });
   send({
     type: "line",
     text: `compiled ${(stats.instructions / 256).toFixed(0)} KB of code in ${stats.time.toFixed(0)} ms, longest pause ` +
-      `${stats.longest.toFixed(1)} ms; ${(late / 1000).toFixed(1)} s behind in total; waited ${waits} times for the disc, ${(waited / 1000).toFixed(1)} s`,
+      `${stats.longest.toFixed(1)} ms; ${(late / 1000).toFixed(1)} s behind in total; waited ${waits} times for the disc, ${(waited / 1000).toFixed(1)} s; ` +
+      `its file took ${part(0.5)} ms per piece, slowest 5% from ${part(0.95)}`,
   });
   send({ type: "done", slow: s?.slow ?? NaN, minutes: (performance.now() - start) / 60_000 });
 }

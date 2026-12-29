@@ -4,7 +4,8 @@
  * drawing it? Two workers do that, and the page only shows what they report;
  * like gekko.html, it isn't linked from the app.
  *
- * For development: #skip=1000 goes to that field as fast as possible.
+ * For development: #skip=1000 goes to that field as fast as possible, and
+ * #slow=90 makes reading the disc's file take 90 ms longer.
  */
 
 import type { Message, StartGame } from "./game-worker";
@@ -93,7 +94,8 @@ function start(source: File | string): void {
   worker.onerror = (e) => finish(`Failed: ${e.message}`);
   stop.onclick = () => worker.postMessage("stop");
   const pictures = drawing?.pictures ?? null;
-  const message: StartGame = { source, minutes: MINUTES, pictures, skip: Number(/skip=(\d+)/.exec(location.hash)?.[1] ?? 0) };
+  const option = (name: string): number => Number(new RegExp(`${name}=(\\d+)`).exec(location.hash)?.[1] ?? 0);
+  const message: StartGame = { source, minutes: MINUTES, pictures, skip: option("skip"), slow: option("slow") };
   worker.postMessage(message, pictures ? [pictures] : []);
 }
 

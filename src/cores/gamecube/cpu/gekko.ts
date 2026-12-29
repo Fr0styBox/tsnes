@@ -35,6 +35,8 @@
  *    "non-IEEE mode" (FPSCR bit NI), which games switch on, results like
  *    that are zero on hardware; psq_st stores zero for them in any mode.
  *  - Addresses are translated the fixed way games set up; no page tables.
+ *    0x80000000 and 0xC0000000 are RAM, and so is 0: with translation off,
+ *    as in exception handlers, programs use the real addresses.
  *
  * == Time ==
  *
@@ -47,8 +49,8 @@
  */
 
 import {
-  CR, CTR, FPR, FPSCR, GPR, GQR0, LEFT, LOCKED_CACHE, LOCKED_CACHE_ADDRESS, LOCKED_CACHE_SIZE, LR, MSR, PC,
-  RAM, RAM_BASE, RAM_MASK, RAM_TEST, RESERVED, SPR, XER_CA, XER_COUNT, XER_OV, XER_SO, type GameCubeMemory,
+  CR, CTR, FPR, FPSCR, GPR, GQR0, LEFT, LOCKED_CACHE, LOCKED_CACHE_ADDRESS, LOCKED_CACHE_SIZE, LR, MSR, PC, PENDING,
+  RAM, RAM_BASE, RAM_MASK, RAM_TEST, RESERVED, SEGMENTS, SPR, XER_CA, XER_COUNT, XER_OV, XER_SO, type GameCubeMemory,
 } from "../memory";
 import { decode, encodeHigh, encodeLow, EQ, GT, LT, SO } from "./cr";
 import { fres, frsqrte } from "./estimate";
@@ -58,6 +60,12 @@ import { singleBits } from "./single";
 export interface Hardware {
   read(addr: number, size: number): number;
   write(addr: number, size: number, value: number): void;
+  /** Special registers that are connected to something: the clocks and the
+   *  locked cache's DMA. `undefined`: just a register. */
+  readSpr?(n: number): number | undefined;
+  writeSpr?(n: number, value: number): void;
+  /** Interrupts have been allowed, and one is waiting. */
+  interruptible?(): void;
 }
 
 const NOTHING_THERE: Hardware = {
@@ -65,10 +73,44 @@ const NOTHING_THERE: Hardware = {
   write: () => {},
 };
 
-/** MSR bits. */
+/**
+ * MSR, the machine state register, has the processor's modes. Of interest:
+ * EE, interrupts are allowed; FP, floating point instructions are allowed;
+ * IR and DR, addresses of instructions and of data are translated.
+ */
+export const MSR_EE = 0x8000;
 export const MSR_FP = 0x2000;
+const MSR_ME = 0x1000;
+/** What an exception remembers of MSR. */
+const MSR_SAVED = 0x87c0ffff;
+
+/**
+ * == Exceptions ==
+ *
+ * Something happened that the operating system has to deal with: an
+ * instruction asked for it, can't be executed, or hardware wants attention.
+ * The processor saves where it was in SRR0 and its mode in SRR1, turns
+ * interrupts and address translation off, and goes on at a fixed address,
+ * one per reason. `rfi` puts both registers back.
+ */
+export const enum Vector { External = 0x500, Program = 0x700, NoFloat = 0x800, Decrementer = 0x900, SystemCall = 0xc00 }
+const SRR0 = 26;
+const SRR1 = 27;
+
+/** Does an instruction use floating point registers? */
+function usesFloats(op: number): boolean {
+  const major = op >>> 26;
+  if (major === 4) return ((op >>> 1) & 0x3ff) !== 1014; // all but dcbz_l
+  if (major >= 48) return major !== 58 && major !== 62;
+  if (major !== 31) return false;
+  const x = (op >>> 1) & 0x3ff;
+  return x === 983 || ((x & 31) === 23 && x >> 5 >= 16 && x >> 5 < 24);
+}
 
 const fround = Math.fround;
+
+/** The bytes in reverse order. */
+const swap = (v: number): number => (v << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24);
 
 /** Scale factors for quantized numbers: a signed 6-bit power of two. */
 const power = (scale: number): number => 2 ** ((scale << 26) >> 26);
@@ -149,7 +191,7 @@ export class Gekko {
       case 8: return i32[LR >> 2];
       case 9: return i32[CTR >> 2];
     }
-    return i32[(SPR >> 2) + n];
+    return this.hardware.readSpr?.(n) ?? i32[(SPR >> 2) + n];
   }
   setSpr(n: number, v: number): void {
     const { i32 } = this.mem;
@@ -164,6 +206,7 @@ export class Gekko {
       case 9: i32[CTR >> 2] = v; return;
     }
     i32[(SPR >> 2) + n] = v;
+    this.hardware.writeSpr?.(n, v);
   }
 
   // ---- memory --------------------------------------------------------------------
@@ -171,7 +214,7 @@ export class Gekko {
   /** Where a RAM or locked cache address is in linear memory, or -1. */
   private locate(addr: number): number {
     // Cached or not makes no difference here.
-    if (((addr ^ RAM_BASE) & RAM_TEST & ~0x40000000) === 0) return RAM + (addr & RAM_MASK);
+    if (((addr ^ RAM_BASE) & RAM_TEST & ~0x40000000) === 0 || addr >>> 25 === 0) return RAM + (addr & RAM_MASK);
     const locked = (addr >>> 0) - LOCKED_CACHE_ADDRESS;
     return locked >= 0 && locked < LOCKED_CACHE_SIZE ? LOCKED_CACHE + locked : -1;
   }
@@ -313,6 +356,30 @@ export class Gekko {
   private next = 0;
   private checkpoint = false;
 
+  /** Go to an exception handler. `resume`: where to go on afterwards. */
+  exception(vector: Vector, resume: number, reason = 0): void {
+    const { i32 } = this.mem;
+    const msr = i32[MSR >> 2];
+    i32[(SPR >> 2) + SRR0] = resume;
+    i32[(SPR >> 2) + SRR1] = (msr & MSR_SAVED) | reason;
+    i32[MSR >> 2] = msr & MSR_ME;
+    // The real address is `vector`. This is the same place, and one where
+    // compiled code can be.
+    this.next = RAM_BASE | vector;
+    this.pc = this.next; // for calls from outside; step() will do it again
+    this.checkpoint = true;
+  }
+  /** An interrupt, between two instructions. */
+  interrupt(vector: Vector): void {
+    this.exception(vector, this.pc);
+  }
+
+  private setMsr(v: number): void {
+    const { i32 } = this.mem;
+    i32[MSR >> 2] = v;
+    if (v & MSR_EE && i32[PENDING >> 2]) this.hardware.interruptible?.();
+  }
+
   private branch(target: number, op: number, pc: number): void {
     this.next = target;
     if (op & 1) this.mem.i32[LR >> 2] = pc + 4;
@@ -339,7 +406,17 @@ export class Gekko {
     const imm = (op << 16) >> 16;
     const base = a ? gpr[a] : 0;
     const major = op >>> 26;
+    if (!(i32[MSR >> 2] & MSR_FP) && usesFloats(op)) {
+      // Operating systems turn floats off when they switch to another
+      // thread, and load its 64 numbers only if it really uses them.
+      this.exception(Vector.NoFloat, pc);
+      return;
+    }
     switch (major) {
+      case 3: // twi
+        if (this.trap(d, gpr[a], imm)) this.exception(Vector.Program, pc, 0x20000);
+        return;
+      case 17: this.exception(Vector.SystemCall, pc + 4); return; // sc
       case 4: this.paired(op); return;
       case 7: gpr[d] = Math.imul(gpr[a], imm); return; // mulli
       case 8: // subfic
@@ -443,6 +520,12 @@ export class Gekko {
     throw new Error(`gekko: unknown instruction ${(op >>> 0).toString(16)} at ${(pc >>> 0).toString(16)}`);
   }
 
+  /** tw and twi: compare, and make an exception if a chosen result is true. */
+  private trap(to: number, a: number, b: number): boolean {
+    return ((to & 16) !== 0 && a < b) || ((to & 8) !== 0 && a > b) || ((to & 4) !== 0 && a === b) ||
+      ((to & 2) !== 0 && a >>> 0 < b >>> 0) || ((to & 1) !== 0 && a >>> 0 > b >>> 0);
+  }
+
   /** Jumps through registers, and logic on condition bits. */
   private group19(op: number, pc: number): void {
     const { i32 } = this.mem;
@@ -462,6 +545,13 @@ export class Gekko {
       }
       case 0: this.setCr(d >> 2, this.getCr(a >> 2)); return; // mcrf
       case 150: return; // isync
+      case 50: { // rfi
+        const old = i32[MSR >> 2];
+        this.next = i32[(SPR >> 2) + SRR0] & ~3;
+        this.checkpoint = true;
+        this.setMsr((old & ~MSR_SAVED) | (i32[(SPR >> 2) + SRR1] & MSR_SAVED));
+        return;
+      }
     }
     const p = this.crBit(a);
     const q = this.crBit(b);
@@ -514,10 +604,22 @@ export class Gekko {
         for (let i = 0; i < 8; i++) if (op & (0x80000 >> i)) this.setCr(i, (gpr[d] >>> (28 - 4 * i)) & 15);
         return;
       case 83: gpr[d] = i32[MSR >> 2]; return; // mfmsr
-      case 146: i32[MSR >> 2] = gpr[d]; return; // mtmsr
+      case 146: this.setMsr(gpr[d]); return; // mtmsr
+      case 4: // tw
+        if (this.trap(d, gpr[a], gpr[b])) this.exception(Vector.Program, this.pc, 0x20000);
+        return;
+      case 512: // mcrxr
+        this.setCr(d >> 2, this.getSpr(1) >>> 28);
+        this.setSpr(1, this.getSpr(1) & 0x0fffffff);
+        return;
+      case 210: i32[(SEGMENTS >> 2) + (a & 15)] = gpr[d]; return; // mtsr
+      case 242: i32[(SEGMENTS >> 2) + (gpr[b] >>> 28)] = gpr[d]; return; // mtsrin
+      case 595: gpr[d] = i32[(SEGMENTS >> 2) + (a & 15)]; return; // mfsr
+      case 659: gpr[d] = i32[(SEGMENTS >> 2) + (gpr[b] >>> 28)]; return; // mfsrin
+      case 306: case 566: return; // tlbie, tlbsync: there are no page tables
       case 339: gpr[d] = this.getSpr((b << 5) | a); return; // mfspr
       case 467: this.setSpr((b << 5) | a, gpr[d]); return; // mtspr
-      case 371: gpr[d] = 0; return; // mftb: stage 2
+      case 371: gpr[d] = this.getSpr((b << 5) | a); return; // mftb
       case 20: { // lwarx
         const at = (a ? gpr[a] : 0) + gpr[b];
         gpr[d] = this.read32(at);
@@ -531,9 +633,15 @@ export class Gekko {
         return;
       case 534: { // lwbrx: byte-reversed, for data from PCs
         const v = this.read32((a ? gpr[a] : 0) + gpr[b]);
-        gpr[d] = (v << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24);
+        gpr[d] = swap(v);
         return;
       }
+      case 662: this.write32((a ? gpr[a] : 0) + gpr[b], swap(gpr[d])); return; // stwbrx
+      case 790: gpr[d] = swap(this.read16((a ? gpr[a] : 0) + gpr[b])) >>> 16; return; // lhbrx
+      case 918: this.write16((a ? gpr[a] : 0) + gpr[b], swap(gpr[d]) >>> 16); return; // sthbrx
+      case 597: this.string(op, a ? gpr[a] : 0, b || 32); return; // lswi
+      case 725: this.string(op, a ? gpr[a] : 0, b || 32); return; // stswi
+      case 533: case 661: this.string(op, (a ? gpr[a] : 0) + gpr[b], i32[XER_COUNT >> 2] & 0x7f); return; // lswx, stswx
       case 982: this.onCodeChange((((a ? gpr[a] : 0) + gpr[b]) & ~31) >>> 0, 32); return; // icbi
       case 1014: { // dcbz: clear a cache line
         const at = ((a ? gpr[a] : 0) + gpr[b]) & ~31;
@@ -593,6 +701,19 @@ export class Gekko {
       default: this.logic(op, x, d, a, b); return;
     }
     if (op & 1) this.compare(0, gpr[d], 0);
+  }
+
+  /** lsw and stsw: up to 128 bytes, four per register. */
+  private string(op: number, addr: number, count: number): void {
+    const { gpr } = this;
+    const load = !((op >>> 1) & 128);
+    let r = (op >>> 21) & 31;
+    for (let i = 0; i < count; i++) {
+      const shift = 24 - 8 * (i & 3);
+      if (load) gpr[r] = (i & 3 ? gpr[r] : 0) | (this.read8(addr + i) << shift);
+      else this.write8(addr + i, gpr[r] >>> shift);
+      if ((i & 3) === 3) r = (r + 1) & 31;
+    }
   }
 
   /** The rest of group 31, which writes to A. */
@@ -717,6 +838,15 @@ export class Gekko {
       case 264: this.copy(d, ib); i32[high] &= 0x7fffffff; return; // fabs
       case 583: i32[high - 1] = i32[FPSCR >> 2]; i32[high] = 0xfff80000 | 0; return; // mffs
       case 711: i32[FPSCR >> 2] = i32[(FPR >> 2) + 2 * ib]; return; // mtfsf, all of it
+      case 134: { // mtfsfi: four bits
+        const shift = 28 - 4 * ((op >>> 23) & 7);
+        i32[FPSCR >> 2] = (i32[FPSCR >> 2] & ~(15 << shift)) | (((op >>> 12) & 15) << shift);
+        return;
+      }
+      case 64: { // mcrfs
+        this.setCr((op >>> 23) & 7, (i32[FPSCR >> 2] >>> (28 - 4 * ((op >>> 18) & 7))) & 15);
+        return;
+      }
       case 38: i32[FPSCR >> 2] |= 0x80000000 >>> (d >> 1); return; // mtfsb1
       case 70: i32[FPSCR >> 2] &= ~(0x80000000 >>> (d >> 1)); return; // mtfsb0
     }

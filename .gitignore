@@ -12,6 +12,7 @@ roms/
 *.n64
 *.v64
 *.iso
+*.ciso
 *.gcm
 *.rvz
 

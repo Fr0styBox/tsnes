@@ -77,6 +77,12 @@ export const LEFT = STATE + 0x364;
 export const VALUE = STATE + 0x368;
 /** Reservation of lwarx/stwcx. */
 export const RESERVED = STATE + 0x370;
+/** Not 0 while something wants to interrupt the processor. */
+export const PENDING = STATE + 0x374;
+/** Bytes waiting in PIPE. */
+export const PIPE_COUNT = STATE + 0x378;
+/** The 16 segment registers. Kept, but not used: see cpu/gekko.ts. */
+export const SEGMENTS = STATE + 0x380;
 /** The other special registers, by number. */
 export const SPR = STATE + 0x1000;
 /** Graphics quantization registers: formats for psq_l and psq_st. */
@@ -89,6 +95,15 @@ export const RAM = 0x10000;
 export const LOCKED_CACHE = RAM + RAM_WINDOW;
 export const LOCKED_CACHE_SIZE = 0x4000;
 export const LOCKED_CACHE_ADDRESS = 0xe0000000;
+
+/**
+ * Graphics commands on their way: games write them to one address, a few
+ * bytes at a time and tens of thousands of times per picture. They collect
+ * here, and the hardware (hw/pi.ts) takes them when there are enough. Bytes
+ * are in the order in which they were written, big-endian, unlike in RAM.
+ */
+export const PIPE = LOCKED_CACHE + LOCKED_CACHE_SIZE;
+export const PIPE_SIZE = 0x8000;
 
 /**
  * Where compiled code is: one word per instruction of the RAM window, 0 or
@@ -118,5 +133,24 @@ export class GameCubeMemory {
     this.i32 = new Int32Array(b);
     this.f32 = new Float32Array(b);
     this.f64 = new Float64Array(b);
+  }
+
+  // For hardware, which uses real addresses: 0 is the start of RAM.
+
+  /** The word at an address that is a multiple of 4. */
+  readPhysical(at: number): number {
+    return this.u32[(RAM + (at & RAM_MASK)) >> 2];
+  }
+  writePhysical(at: number, v: number): void {
+    this.u32[(RAM + (at & RAM_MASK)) >> 2] = v;
+  }
+  /** Copy bytes into RAM, which has them in another order. */
+  store(at: number, bytes: Uint8Array): void {
+    for (let i = 0; i < bytes.length; i++) this.u8[(RAM + ((at + i) & RAM_MASK)) ^ 3] = bytes[i];
+  }
+  load(at: number, length: number): Uint8Array {
+    const out = new Uint8Array(length);
+    for (let i = 0; i < length; i++) out[i] = this.u8[(RAM + ((at + i) & RAM_MASK)) ^ 3];
+    return out;
   }
 }

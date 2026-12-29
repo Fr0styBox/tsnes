@@ -89,15 +89,13 @@ function call(gc: GameCube, address: number, ...args: number[]): number {
   return i32[(GPR >> 2) + 3];
 }
 
-/** Load the game from the disc, and set the processor to its first
- *  instruction. The machine has to be new.
- *  ディスクからゲームを読み込み、プロセッサをその最初の命令に合わせる。本体は
- *  作ったばかりの状態でなければならない。 */
-export function boot(gc: GameCube): void {
+/** What the boot ROM leaves in memory for every program: what kind of console this
+ *  is, and what time it is. The machine has to be new.
+ *  ブート ROM が、どのプログラムのためにもメモリに残すもの。どういう本体か、今は
+ *  何時か。本体は、作ったばかりの状態でなければならない。 */
+function prepare(gc: GameCube): void {
   const { mem, disc } = gc;
   const word = (at: number, v: number): void => mem.writePhysical(at, v);
-  const read = (at: number): number => mem.readPhysical(at);
-
   mem.store(0, disc.read(0, 0x20)); // which game this is / どのゲームか
   word(0x20, 0x0d15ea5e); // "disease": started the normal way / "disease"と読める値: 通常の起動
   word(0x24, 1); // the version of this table / この表の版
@@ -119,6 +117,20 @@ export function boot(gc: GameCube): void {
   gc.writeSpr(TIME_LOW, Number(BigInt.asIntN(32, ticks)));
   gc.writeSpr(TIME_HIGH, Number(BigInt.asIntN(32, ticks >> 32n)));
   mem.i32[MSR >> 2] = 0x3032; // floats allowed, addresses translated / 浮動小数点を許可、アドレス変換を有効に
+  // Exceptions, until the game has handlers: just go back. System calls are
+  // used as a way to wait for the data cache.
+  // ゲームがハンドラを用意するまでの例外処理。元の場所に戻るだけ。
+  // システムコールは、データキャッシュを待つ手段として使われる。
+  for (let vector = 0x100; vector < 0x1800; vector += 0x100) word(vector, 0x4c000064); // rfi
+}
+
+/** Load the game from the disc, and set the processor to its first instruction.
+ *  ディスクからゲームを読み込み、プロセッサをその最初の命令に合わせる。 */
+export function boot(gc: GameCube): void {
+  const { mem, disc } = gc;
+  const word = (at: number, v: number): void => mem.writePhysical(at, v);
+  const read = (at: number): number => mem.readPhysical(at);
+  prepare(gc);
 
   // The apploader. Its header says where its first function is, and the length
   // of its two parts, which are loaded in one piece.
@@ -127,11 +139,6 @@ export function boot(gc: GameCube): void {
   const head = new DataView(disc.read(APPLOADER, 0x20).slice().buffer);
   const [entry, size, trailer] = [0x10, 0x14, 0x18].map((at) => head.getUint32(at));
   mem.store(LOAD_ADDRESS, disc.read(APPLOADER + 0x20, size + trailer));
-  // Exceptions, until the game has handlers: just go back. System calls are
-  // used as a way to wait for the data cache.
-  // ゲームがハンドラを用意するまでの例外処理。元の場所に戻るだけ。
-  // システムコールは、データキャッシュを待つ手段として使われる。
-  for (let vector = 0x100; vector < 0x1800; vector += 0x100) word(vector, 0x4c000064); // rfi
   word(RETURN & RAM_MASK, 0x48000000); // b .
   word((RETURN & RAM_MASK) + 8, 0x4e800020); // blr: the function that prints / blr: 文字を表示する関数
   // The first function writes the addresses of the three others.
@@ -150,5 +157,39 @@ export function boot(gc: GameCube): void {
   // There is a new program everywhere: the compiler has to forget what it knows.
   // メモリ全体に新しいプログラムが入ったので、コンパイラは今までの情報を捨てな
   // ければならない。
+  gc.cpu.onCodeChange(0x80000000, 24 * 1024 * 1024);
+}
+
+/** The parts of a program file: up to 7 with code and 11 with data. The header has
+ *  three tables: where they are in the file, their addresses, and their lengths.
+ *  プログラムファイルの部分。コードが 7 つまで、データが 11 個まで。ヘッダには 3
+ *  つの表があり、ファイル内での位置、アドレス、長さが並んでいる。 */
+const PARTS = 18;
+const ADDRESSES = 0x48;
+const LENGTHS = 0x90;
+/** Memory that shall be zero (address and length), and the first instruction.
+ *  0 にしておくメモリ（アドレスと長さ）と、最初の命令。 */
+const ZEROS = 0xd8;
+const ENTRY = 0xe0;
+
+/** Start a program from a file (.dol). Every disc has one of these too, and the
+ *  apploader loads it. Programs that people make for the console at home usually
+ *  come as such a file, without a disc.
+ *  ファイル（.dol）からプログラムを起動する。どのディスクにもこの形式のファイルが 1
+ *  つあり、apploader がそれを読み込む。個人が作ったプログラムは、たいてい、ディスク
+ *  ではなくこのファイルの形で配られる。 */
+export function bootProgram(gc: GameCube, file: Uint8Array): void {
+  const { mem } = gc;
+  const head = new DataView(file.buffer, file.byteOffset);
+  prepare(gc);
+  mem.store(head.getUint32(ZEROS) & RAM_MASK, new Uint8Array(head.getUint32(ZEROS + 4)));
+  for (let at = 0; at < 4 * PARTS; at += 4) {
+    const length = head.getUint32(LENGTHS + at);
+    if (length === 0) continue;
+    const from = head.getUint32(at);
+    mem.store(head.getUint32(ADDRESSES + at) & RAM_MASK, file.subarray(from, from + length));
+  }
+  mem.i32[(GPR >> 2) + 1] = STACK;
+  gc.cpu.pc = head.getUint32(ENTRY);
   gc.cpu.onCodeChange(0x80000000, 24 * 1024 * 1024);
 }

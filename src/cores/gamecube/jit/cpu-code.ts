@@ -248,7 +248,7 @@
 
 import { rotateMask } from "../cpu/gekko";
 import { encodeHigh, encodeLow } from "../cpu/cr";
-import { MSR_EE, MSR_FP, usesFloats } from "../cpu/gekko";
+import { MSR_EE, MSR_FP, MSR_POW, usesFloats } from "../cpu/gekko";
 import { IDLE_LENGTH, isIdleLoop } from "../cpu/idle";
 import {
   CODE, CR, CTR, FPR, GPR, LEFT, LR, MSR, PENDING, PIPE, PIPE_COUNT, PIPE_SIZE, RAM, RAM_BASE, RAM_MASK, RAM_TEST, SKIPPED, TOUCHED,
@@ -2239,6 +2239,11 @@ class RegionCompiler {
       case 83: f.i32(0).mem(Mem.i32_load, MSR); this.set(d); return; // mfmsr
       case 146: // mtmsr: like Gekko.setMsr(). Interrupts on, and one is waiting?
                 // mtmsr: Gekko.setMsr()と同じ。割り込みが許可され、保留中のものがあるか。
+        // Going to sleep is left to the interpreter: that ends the turn.
+        // スリープに入る場合は、インタプリタに任せる。そこで持ち時間が終わるため。
+        this.get(d);
+        f.i32(MSR_POW).op(Op.i32_and);
+        this.exitIf();
         this.get(d);
         f.set(this.t).i32(0).get(this.t).mem(Mem.i32_store, MSR);
         this.bases.delete(FLOATS_ON);

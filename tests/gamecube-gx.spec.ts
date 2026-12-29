@@ -652,6 +652,7 @@ describe("a pixel, for the processor: its depth", () => {
     gc.parser.drawing = {
       cp() {}, xf() {}, bp() {}, primitive() {},
       depthAt: (x, y) => (asked.push([x, y]), 0x1234), colourAt: (x, y) => (asked.push([x, y, 1]), 0x12345678),
+      field() {},
     };
     expect(gc.read(0xc8400000 | (479 << 12) | (639 << 2), 4)).toBe(0x1234);
     // Without bit 22, it's the colour, and register 8 of the pixel engine says what to do

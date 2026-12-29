@@ -82,6 +82,7 @@
  *   pixels     テクスチャのサイズ、フォグ（霧）、アルファと比べる値
  */
 
+import type { ShownPicture } from "../hw/vi";
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import type { Drawing, Parser } from "./parser";
 import { FARTHEST, Peek } from "./peek";
@@ -90,7 +91,7 @@ import {
   BLOCK, type Buffers, C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT,
   type ProgramKey, R, readsExtras, RECORD, SHOW, type TextureData,
 } from "./records";
-import { levelsBytes, paletteSize, textureBytes } from "./texture";
+import { levelsBytes, paletteSize, textureBytes, VIDEO } from "./texture";
 import {
   ARRAYS, Decoders, DEFAULTS, EXTRA_WORDS, EXTRAS, type FormatDecoders, MOST_EXTRAS, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES,
 } from "./vertices";
@@ -1364,10 +1365,74 @@ export class PictureMaker implements Drawing, Drawn {
     r[at + C.sum] = sum || 64; // 0: never set / 0 なら、まだ設定されていない
     this.changed |= TEXTURES;
     if (show) {
+      this.remember((bp[0x4b] << 5) & RAM_MASK, (bp[0x4d] & 0x3ff) * 32 * height);
       this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that) / （消去しない場合。そうするゲームは知られていない）
       this.clearedColour = v & 0x800 && bp[0x41] & 8 ? r[at + C.colour] : 0;
       this.finish();
     }
+  }
+
+  /** Pictures for the TV that the graphics chip has made: where they are in RAM (or
+   *  would be, as we don't write them there), and what was there at the time.
+   *  グラフィックスチップが作ったテレビ用の画像。RAM のどこにあるか（実際には書き込ま
+   *  ないので、あるはずの場所）と、そのときそこに何があったか。 */
+  private made: { at: number; bytes: number; hash: number }[] = [];
+  private remember(at: number, bytes: number): void {
+    this.made = this.made.filter((m) => m.at >= at + bytes || m.at + m.bytes <= at);
+    this.made.push({ at, bytes, hash: this.hash(at, bytes) });
+  }
+
+  /** Of the last picture that the processor has written: a check number of all of it.
+   *  プロセッサが書いた最後の画像について、全体から求めた確認用の数。 */
+  private written = 0;
+
+  /**
+   * A program can also write into the picture for the TV with the processor, without
+   * the graphics chip. Games do that at most when they start, to make it black. But small
+   * programs write text in this way, and nearly all homebrew does when it crashes.
+   *
+   * So at the end of each field, we look at the place that the TV's picture comes from.
+   * If the graphics chip has put a picture there, and nothing has been written to it
+   * since, all is well: it was shown when it was made. Otherwise what is in RAM is the
+   * picture, and it's sent, if it's different from the last time.
+   *
+   * プログラムは、グラフィックスチップを使わずに、プロセッサでテレビ用の画像に書き込
+   * むこともできる。市販のゲームでは、せいぜい起動時に真っ黒にするときくらいだが、小
+   * さなプログラムはこの方法で文字を表示する。個人が作ったプログラムのほとんどは、異
+   * 常終了したときの表示にもこれを使う。
+   *
+   * そこで、フィールドが終わるたびに、テレビの画像が置かれている場所を調べる。グラ
+   * フィックスチップがそこに画像を置き、その後に何も書き込まれていなければ、することは
+   * ない。その画像は、できたときに表示してある。そうでなければ、RAM の内容が画像なの
+   * で、前回と違っていれば送る。
+   */
+  field(shown: ShownPicture | null): void {
+    if (!shown) return;
+    const { even, odd, pitch, width, height } = shown;
+    const made = this.made.find(({ at, bytes }) => even >= at && even < at + bytes);
+    if (made && this.hash(made.at, made.bytes) === made.hash) {
+      this.written = 0;
+      return;
+    }
+    const { mem } = this;
+    const row = (y: number): number => odd === even ? even + y * pitch : (y & 1 ? odd : even) + (y >> 1) * pitch;
+    let hash = even;
+    for (let y = 0; y < height; y++) {
+      const at = row(y);
+      for (let i = 0; i < 2 * width; i += 4) hash = Math.imul(hash ^ mem.readPhysical(at + i), 0x01000193) ^ (hash >>> 15);
+    }
+    if (hash === this.written) return;
+    this.written = hash;
+    const bytes = new Uint8Array(2 * width * height);
+    for (let y = 0; y < height; y++) bytes.set(mem.load(row(y), 2 * width), 2 * width * y);
+    this.interrupt();
+    const id = this.nextId++;
+    this.textures.push({ id, width, height, levels: 1, format: VIDEO, bytes, palette: null, paletteFormat: 0 });
+    this.gone.push(id); // after it has been shown / 表示した後で消える
+    const at = this.newRecord(SHOW);
+    this.records.fill(0, at + 1, at + RECORD);
+    this.records[at + C.texture] = id;
+    this.finish();
   }
 
   /** A copy: vertices are in the machine's memory, where generated code has put

@@ -101,9 +101,16 @@ import { ASLEEP, compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, NOWHER
 import { buildModule, REGION_PARAMS, REGION_RESULTS, REGION_TYPE, SLOTS } from "./module";
 import { Code } from "./ops";
 
+/** A small program may never have enough hot places to fill a module. After this many
+ *  times of interpreting one of them, those that there are get compiled.
+ *  小さなプログラムでは、hot な場所がモジュール 1 つ分に届かないことがある。その場合
+ *  は、hot な場所をこの回数だけインタプリタで実行したら、ある分だけをコンパイルする。 */
+const PATIENCE = 10_000;
 /** How far back to look for the start of a function, in instructions.
  *  関数の先頭を探すとき、どこまでさかのぼるか（命令数）。 */
 const LOOK_BACK = 1024;
+/** The instruction that writes MSR, without its register. / MSR に書き込む命令（レジスタ番号を除く）。 */
+const MTMSR = 0x7c000124;
 /** The instruction that returns from a function. / 関数から戻る命令。 */
 const BLR = 0x4e800020;
 /** Side exits an instruction may take before it is compiled differently.
@@ -216,6 +223,9 @@ export class CpuJit {
   /** Addresses that got hot, and wait to be compiled.
    *  hot になり、コンパイルを待っているアドレス。 */
   private queue: number[] = [];
+  /** How often hot code had to be interpreted since then.
+   *  その後、hot なコードをインタプリタで実行することになった回数。 */
+  private waited = 0;
 
   constructor(private readonly cpu: Gekko, private readonly mem: GameCubeMemory) {
     // What compiled code can call. The names are those of IMPORTS.
@@ -340,6 +350,7 @@ export class CpuJit {
     // Or floating point is switched off, which is not this instruction's fault.
     // または、浮動小数点が無効になっている。それはこの命令のせいではない。
     if (usesFloats(op) && !(this.mem.u32[MSR >> 2] & MSR_FP)) return true;
+    if ((op & 0xfc0007fe) === MTMSR) return true; // or the processor goes to sleep / または、スリープに入るところ
     const n = (this.exits.get(pc) ?? 0) + 1;
     this.exits.set(pc, n);
     if (n === MOST_EXITS) {
@@ -445,10 +456,12 @@ export class CpuJit {
   private warm(pc: number): boolean {
     if (((pc ^ RAM_BASE) & RAM_TEST) !== 0 || (pc & RAM_MASK) >= RAM_SIZE) return false;
     const w = (pc & RAM_MASK) >> 2;
-    if (this.heat[w] >= this.hot) return false;
-    if (++this.heat[w] < this.hot) return false;
-    this.queue.push(pc);
-    if (this.queue.length < this.batch) return false;
+    if (this.heat[w] < this.hot) {
+      if (++this.heat[w] < this.hot) return false;
+      this.queue.push(pc);
+      if (this.queue.length < this.batch) return false;
+    } else if (this.queue.length === 0 || ++this.waited < PATIENCE) return false;
+    this.waited = 0;
     this.compileQueue();
     return this.mem.u32[(CODE >> 2) + w] !== 0;
   }

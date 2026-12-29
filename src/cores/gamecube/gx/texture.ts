@@ -70,6 +70,11 @@ export const CI4 = 8;
 export const CI8 = 9;
 export const CI14 = 10;
 const CMPR = 14;
+/** Not a texture format, but that of the picture for the TV, for pictures that the
+ *  processor has drawn: two pixels in 4 bytes, row by row. See fromVideo().
+ *  テクスチャの形式ではなく、テレビ用の画像の形式。プロセッサが描いた画像に使う。
+ *  2 ピクセルが 4 バイトで、行の順に並ぶ。fromVideo()を参照。 */
+export const VIDEO = 15;
 
 /** Bits per texel, and texels in a tile, by format. 0: there is no such format.
  *  形式ごとの、1 テクセルのビット数と、タイルの縦横のテクセル数。0: その形式は
@@ -129,6 +134,7 @@ const PALETTE = [ia8, rgb565, rgb5a3];
 export function decodeTexture(
   format: number, width: number, height: number, bytes: Uint8Array, palette: Uint16Array | null, paletteFormat: number,
 ): Uint32Array<ArrayBuffer> {
+  if (format === VIDEO) return fromVideo(bytes, width * height);
   const out = new Uint32Array(width * height);
   const colours = palette && Uint32Array.from(palette, PALETTE[paletteFormat] ?? ia8);
   const [w, h] = [TILE_WIDTH[format], TILE_HEIGHT[format]];
@@ -169,6 +175,34 @@ export function decodeTexture(
     }
   }
   return out;
+}
+
+/**
+ * What the TV gets isn't red, green and blue. As in television signals, and in most
+ * video files today, there is a brightness Y for each pixel, but for every two pixels
+ * only one colour. That is said with two numbers: how much bluer (Cb) and how much
+ * redder (Cr) than grey. The eye doesn't notice, as it sees colours less sharply than
+ * brightness. The 4 bytes are Y, Cb, Y, Cr. Black is Y = 16, white 235, and 128 means
+ * no colour.
+ *
+ * テレビに送るのは、赤、緑、青ではない。テレビの信号や、今のほとんどの動画ファイル
+ * と同じく、明るさ Y はピクセルごとにあるが、色は 2 ピクセルに 1 つしかない。色は、
+ * 灰色と比べてどれだけ青いか（Cb）、どれだけ赤いか（Cr）という 2 つの数で表す。人の
+ * 目は、明るさほど細かくは色を見分けられないので、気づかない。4 バイトの順は Y、Cb、
+ * Y、Cr。Y は 16 が黒、235 が白。Cb と Cr は 128 が色なし。
+ */
+function fromVideo(bytes: Uint8Array, pixels: number): Uint32Array<ArrayBuffer> {
+  const out = new Uint8ClampedArray(4 * pixels);
+  for (let i = 0; i < pixels; i++) {
+    const pair = 4 * (i >> 1);
+    const y = 1.164 * (bytes[2 * i] - 16);
+    const [cb, cr] = [bytes[pair + 1] - 128, bytes[pair + 3] - 128];
+    out[4 * i] = y + 1.596 * cr;
+    out[4 * i + 1] = y - 0.392 * cb - 0.813 * cr;
+    out[4 * i + 2] = y + 2.017 * cb;
+    out[4 * i + 3] = 255;
+  }
+  return new Uint32Array(out.buffer);
 }
 
 /** A single texel of a texture at address `at` in RAM, `width` texels wide. For

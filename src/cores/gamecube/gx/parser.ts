@@ -106,6 +106,7 @@
  * まで待つ。
  */
 
+import type { ShownPicture } from "../hw/vi";
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import { COMMANDS, COMMANDS_SIZE, LIST, makeCopier } from "./vertices";
 
@@ -144,6 +145,9 @@ export interface Drawing {
    *  赤、緑、青。 */
   depthAt(x: number, y: number): number;
   colourAt(x: number, y: number): number;
+  /** A field has ended. This is what the TV shows (hw/vi.ts).
+   *  フィールドが終わった。テレビに映っているのはこの画像（hw/vi.ts）。 */
+  field(shown: ShownPicture | null): void;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean

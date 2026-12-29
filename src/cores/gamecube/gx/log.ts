@@ -131,6 +131,7 @@ export class LogWriter {
   /** RAM as it was when we last looked. / 前回調べたときの RAM の内容。 */
   private readonly seen = new Uint8Array(RAM_SIZE);
   private readonly seenWords = new Uint32Array(this.seen.buffer);
+  private first = true;
   private shown = false;
   /** Registers e0 to e7 have two values each: see picture.ts. The last of
    *  both kinds. The file only has room for one.
@@ -161,6 +162,7 @@ export class LogWriter {
       primitive: (kind, format, count, at, size) => drawing?.primitive(kind, format, count, at, size),
       depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
       colourAt: (x, y) => drawing?.colourAt(x, y) ?? 0,
+      field: (shown) => drawing?.field(shown),
       bp: (reg, before) => {
         drawing?.bp(reg, before);
         const v = parser.bp[reg];
@@ -253,10 +255,18 @@ export class LogWriter {
     this.add(line.slice().fill(0, 0, end));
   }
 
-  /** Lines of RAM that have changed; the first time, all that aren't empty.
-   *  RAM のうち変わったライン。初回は、空でないものすべて。 */
+  /** Lines of RAM that have changed; the first time, all of them. (Also those with
+   *  nothing but zeros: Dolphin's memory isn't empty when it begins to play.)
+   *  RAM のうち変わったライン。初回はすべて。（0 だけのラインも含める。Dolphin が再
+   *  生を始めるとき、メモリは空ではない。） */
   private addChanges(): void {
     const { mem, seen } = this;
+    if (this.first) {
+      this.first = false;
+      seen.set(mem.u8.subarray(RAM, RAM + RAM_SIZE));
+      this.frame.updates.push({ position: this.position, address: 0, bytes: mem.load(0, RAM_SIZE) });
+      return;
+    }
     let from = -1; // where the current run of changed lines begins / 変わったラインが続く範囲の先頭
     /** The run ends before `at`. / 範囲は `at` の手前で終わる。 */
     const end = (at: number): void => {

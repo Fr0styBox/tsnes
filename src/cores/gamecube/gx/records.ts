@@ -94,13 +94,15 @@ export const R = {
  *  `depthValue`; and `depth` and `blend` are registers 40 and 41 again, because
  *  their bits "write depth" and "write colour" count for clearing, too. `gamma`
  *  and `sum` make it brighter or darker, see copy() as well; without change, they
- *  are 0 and 64.
+ *  are 0 and 64. `texture`: which one is made; for SHOW -1, or a picture to show
+ *  instead of the screen, see field().
  *  COPY（画面からテクスチャへのコピー）と、SHOW（画像の終わり）の各ワード。
  *  `format` については picture.ts の copy()を参照。`half`: 縦横を半分にする。`clear`: コピー
  *  の後、画面のその部分を `colour` と `depthValue` で消去する。`depth` と
  *  `blend` はここでもレジスタ 40 と 41。「深度を書く」「色を書く」のビットが
  *  消去にも効くため、必要になる。`gamma` と `sum` は絵を明るくしたり暗くしたり
- *  する。これも copy()を参照。変えない場合の値は 0 と 64。 */
+ *  する。これも copy()を参照。変えない場合の値は 0 と 64。`texture`: できるテクス
+ *  チャ。SHOW では -1 か、画面の代わりに表示する画像（field()を参照）。 */
 export const C = {
   texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12, gamma: 13, sum: 14,
 } as const;

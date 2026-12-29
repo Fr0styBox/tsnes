@@ -73,11 +73,11 @@ import { CommandProcessor, PixelEngine } from "./hw/cp";
 import { DiscInterface } from "./hw/di";
 import { Dsp } from "./hw/dsp";
 import { ExternalInterface } from "./hw/exi";
-import { type Device, Event, type Irq, type Machine, Scheduler } from "./hw/machine";
+import { type Device, Event, Irq, type Machine, Scheduler } from "./hw/machine";
 import { ProcessorInterface } from "./hw/pi";
 import { SerialInterface } from "./hw/si";
 import { VideoInterface } from "./hw/vi";
-import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PIPE_COUNT, RAM, RAM_MASK, SPR } from "./memory";
+import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PIPE_COUNT, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, SPR } from "./memory";
 
 /** What executes instructions: the interpreter (cpu/gekko.ts), or the compiler
  *  (jit/cpu.ts). It runs for so many cycles, and on to the next checkpoint.
@@ -110,6 +110,10 @@ const DMA_HIGH = 922; //     DMAU, DMAL: see lockedCacheDma() / DMAU、DMAL: loc
 const DMA_LOW = 923;
 const L2_CONTROL = 1017; //  L2CR: the second cache, which isn't emulated
                          //  L2CR: 2 次キャッシュ。エミュレートしていない
+const THERMOMETER_1 = 1020; // THRM1 and THRM2, see thermometer()
+const THERMOMETER_2 = 1021; // THRM1 と THRM2。thermometer() を参照
+/** Always the same, in degrees Celsius. / いつも同じ温度（℃）。 */
+const TEMPERATURE = 45;
 
 /** MI, the memory interface: protects parts of memory from being written, which
  *  finds mistakes in programs. That isn't built, so its registers only keep
@@ -181,6 +185,7 @@ export class GameCube implements Machine, Hardware {
       // 実機は 1 フィールドの間に数回コントローラーに問い合わせるが、ページから
       // 新しい入力が届くのは 1 フィールドに 1 回だけ。
       this.si.poll();
+      this.parser.drawing?.field(this.vi.picture);
       if (this.resetFields && --this.resetFields === 0) this.pi.resetButton(false);
     };
   }
@@ -227,6 +232,11 @@ export class GameCube implements Machine, Hardware {
       // たとえば、音声 1 サンプルの長さがサイクルの整数倍でない場合。
       this.turn = Math.ceil(Math.min(end, this.events.next) - this.turnStart);
       if (this.turn > 0) {
+        // A program starts with the address translation off, at the real addresses.
+        // Only the other names of the same places can have compiled code.
+        // プログラムの最初の部分は、アドレス変換が無効の状態で、物理アドレスで動く。
+        // コンパイル済みコードを置けるのは、同じ場所を指すもう一方のアドレスだけ。
+        if (this.cpu.pc >>> 0 < RAM_SIZE) this.cpu.pc |= RAM_BASE;
         this.running = true;
         this.runner.run(this.turn);
         this.running = false;
@@ -340,8 +350,22 @@ export class GameCube implements Machine, Hardware {
       case WRITE_PIPE: return this.mem.i32[(SPR >> 2) + n] & ~1; // nothing is waiting
                                                                  // 待っているデータはない
       case L2_CONTROL: return this.mem.i32[(SPR >> 2) + n] & ~1; // not busy / 処理中ではない
+      case THERMOMETER_1: case THERMOMETER_2: return this.thermometer(this.mem.i32[(SPR >> 2) + n]);
     }
     return undefined;
+  }
+
+  /** The processor's thermometer can only compare. A program writes a temperature
+   *  (bits 23-29, in degrees Celsius) and which way to compare (bit 2, set: is it
+   *  colder?), and then waits for bit 30, "the answer is there". Bit 31 is the answer.
+   *  To get a number, it has to try several.
+   *  プロセッサの温度計は、比較しかできない。プログラムは、温度（ビット 23〜29、単位
+   *  は℃）と比較の向き（ビット 2 が 1 なら「それより低いか」）を書き込み、「答えが出
+   *  た」を表すビット 30 を待つ。答えはビット 31。温度の数値を知るには、何度か試す。 */
+  private thermometer(v: number): number {
+    const limit = (v >>> 23) & 0x7f;
+    const yes = v & 4 ? TEMPERATURE < limit : TEMPERATURE > limit;
+    return (v & 0x3fffffff) | 0x40000000 | (yes ? 0x80000000 : 0);
   }
 
   /** From the processor: a special register was written.
@@ -451,7 +475,15 @@ export class GameCube implements Machine, Hardware {
         const [x, y] = [(addr >> 2) & 0x3ff, (addr >> 12) & 0x3ff];
         return addr & 0x400000 ? drawing?.depthAt(x, y) ?? FARTHEST : this.pe.seenAlpha(drawing?.colourAt(x, y) ?? 0);
       }
+      // Without address translation, 0c003000 is what is cc003000 otherwise.
+      // アドレス変換がなければ、いつもの cc003000 は 0c003000 になる。
+      if (addr >>> 27 === 1) return this.read((addr | 0xc0000000) >>> 0, size);
       this.onUnknown("read", addr);
+      // Nobody answers there. The chip reports that, and some programs find out in
+      // this way that they aren't on a Wii, which has memory there.
+      // そこには何もない。チップはそれをエラーとして知らせる。これを利用して、同じ
+      // アドレスにメモリがある Wii ではないことを確かめるプログラムもある。
+      this.pi.irq(Irq.Error, true);
       return 0;
     }
     // Graphics commands that were written earlier must have arrived by now, as
@@ -477,7 +509,12 @@ export class GameCube implements Machine, Hardware {
     }
     const device = this.deviceAt(addr);
     if (!device) {
+      if (addr >>> 27 === 1) {
+        this.write((addr | 0xc0000000) >>> 0, size, v);
+        return;
+      }
       this.onUnknown("write", addr);
+      this.pi.irq(Irq.Error, true);
       return;
     }
     if (this.mem.u32[PIPE_COUNT >> 2]) this.drain();

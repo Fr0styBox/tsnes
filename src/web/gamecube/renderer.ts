@@ -849,6 +849,7 @@ export class Renderer {
    *  切っておく。 */
   private show(r: Int32Array, at: number): void {
     const { gl, scale, canvas } = this;
+    if (r[at + C.texture] >= 0) return this.showImage(r[at + C.texture]);
     if (r[at + C.sum] !== 64 || r[at + C.gamma]) { // not as it is: format 6 is all colours
                                                    // 明るさが変わる場合。形式 6 はすべての色
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -863,6 +864,21 @@ export class Renderer {
       x, y, x + r[at + C.width] * scale, y + r[at + C.height] * scale, 0, canvas.height, canvas.width, 0,
       gl.COLOR_BUFFER_BIT, gl.LINEAR,
     );
+  }
+
+  /** The same with a texture: a picture that the processor has written. To be read by
+   *  a blit, it has to belong to a framebuffer.
+   *  テクスチャを同じように表示する。プロセッサが書いた画像の場合。ブリットで読むに
+   *  は、フレームバッファに取り付ける必要がある。 */
+  private showImage(id: number): void {
+    const { gl, canvas } = this;
+    const image = this.images.get(id)!;
+    image.target ??= gl.createFramebuffer();
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, image.target);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.texture, 0);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, image.width, image.height, 0, canvas.height, canvas.width, 0, gl.COLOR_BUFFER_BIT, gl.LINEAR);
   }
 
   /** After a copy, the part of the screen that was copied can be cleared for the

@@ -1,50 +1,89 @@
 /**
- * The W65C816 — the SNES's CPU (inside the Ricoh 5A22).
+ * The W65C816, the SNES's CPU (inside the Ricoh 5A22).
  *
- * It's the 6502's ambitious child: the same programming model stretched
- * to 16 bits and 24-bit addressing, switchable at runtime.
+ * It extends the 6502 to 16 bits and 24-bit addresses, and can switch between
+ * the old and the new behavior at runtime.
  *
- *  - The M and X flags choose whether the accumulator and the index
- *    registers are 8 or 16 bits wide *right now*; REP/SEP flip them
- *    mid-program, so every load/store/ALU op has two widths.
- *  - The E (emulation) flag makes the chip impersonate a 6502: M/X
- *    forced to 1, the stack pinned to page 1, plus a couple of
- *    page-wrap quirks in direct-page pointer fetches.
- *  - New address spaces: D (direct page register — the zero page can
- *    live anywhere in bank 0), DBR (data bank), PBR (program bank),
- *    and "long" 24-bit addressing modes that cross banks.
- *  - Unlike the NES's 2A03, DECIMAL MODE WORKS — in both widths.
+ * - The M and X flags choose whether the accumulator and the index registers
+ *   are currently 8 or 16 bits wide. REP/SEP change them in the middle of a
+ *   program, so every load, store and ALU operation has two widths.
+ * - The E (emulation) flag makes the chip behave like a 6502: M and X are
+ *   forced to 1 and the stack stays in page 1, plus a couple of page-wrap
+ *   quirks in direct-page pointer fetches.
+ * - There are new address spaces: D (the direct page register, which lets the
+ *   zero page be anywhere in bank 0), DBR (data bank), PBR (program bank), and
+ *   "long" 24-bit addressing modes that cross banks.
+ * - Unlike on the NES's 2A03, decimal mode works, in both widths.
  *
  * == Cycle model ==
  *
- * Exactly like our 6502: the instruction is a sequence of bus events —
- * read(), write(), or idle() (internal operation) — each one CPU cycle.
- * How many MASTER clocks a cycle costs (6/8/12, by address region) is
- * the bus's business, not ours; that separation is what lets this core
- * be verified standalone against the SingleStepTests vectors, which
- * specify every instruction's bus activity cycle by cycle. Wrap rules
- * are half the difficulty and all documented at the helpers:
- * program/stack/direct-page accesses live in bank 0 with 16-bit (or
- * E-mode 8-bit) wraps; data accesses through DBR cross banks linearly.
+ * As in our 6502, an instruction is a sequence of bus events: read(), write()
+ * or idle() (an internal operation), each of them one CPU cycle. How many
+ * master clocks a cycle costs (6/8/12, depending on the address region) is
+ * decided by the bus. Because of that separation, this core can be verified on
+ * its own against the SingleStepTests vectors, which specify the bus activity
+ * of every instruction cycle by cycle. The wrap rules are half the difficulty,
+ * and they are documented at the helpers: program accesses stay in the bank
+ * PBR, and stack and direct-page accesses in bank 0, with 16-bit wraps (partly
+ * 8-bit in E mode); data accesses through DBR run on into the next bank.
  *
- * Interrupt lines (NMI/IRQ/ABORT) are wired by the S-bus in milestone
- * S2; this file implements the service sequences.
+ * The S-bus drives the interrupt lines (NMI and IRQ). This file has the
+ * sequences that service them.
+ *
+ * W65C816。SNES（スーパーファミコン）の CPU で、リコーの 5A22 の中に入って
+ * いる。
+ *
+ * 6502 を 16 ビットと 24 ビットアドレスに拡張したもので、以前の動作と新しい動作
+ * を実行中に切り替えられる。
+ *
+ * - M と X のフラグで、アキュムレータとインデックスレジスタを今 8 ビットで使う
+ *   か 16 ビットで使うかを決める。REP/SEP でプログラムの途中でも切り替わる
+ *   ので、ロード、ストア、ALU 演算にはどれも 2 種類の幅がある。
+ * - E（エミュレーション）フラグを立てると、6502 のように動く。M と X は 1 に
+ *   固定され、スタックはページ 1 から出ない。ダイレクトページのポインタを読む
+ *   ときのページの折り返しにも、いくつか癖がある。
+ * - 新しいアドレス空間がある。D（ダイレクトページレジスタ。ゼロページをバンク 0
+ *   のどこにでも置ける）、DBR（データバンク）、PBR（プログラムバンク）、それに
+ *   バンクをまたげる「ロング」の 24 ビットアドレッシングモード。
+ * - NES の 2A03 と違い、10 進モードが使える。どちらの幅でも動く。
+ *
+ * == サイクルのモデル ==
+ *
+ * このエミュレーターの 6502 と同じく、命令は read()、write()、idle()（内部
+ * 動作）というバス動作の列で、それぞれが 1 CPU サイクルにあたる。1 サイクルが何
+ * マスタークロックになるか（アドレスの領域により 6/8/12）は、バスが決める。
+ * このように分けてあるので、コアだけを SingleStepTests のテストベクタで検証
+ * できる。このテストベクタは、すべての命令のバス動作をサイクル単位で定めて
+ * いる。難しさの半分は折り返しの規則にあり、それぞれの補助関数のところで説明し
+ * ている。プログラムへのアクセスは PBR のバンクから、スタックとダイレクトページ
+ * へのアクセスはバンク 0 から出ず、16 ビットで折り返す（E モードでは一部が 8
+ * ビット）。DBR を使うデータアクセスは、そのまま次のバンクへ続く。
+ *
+ * 割り込み線（NMI と IRQ）を動かすのは S-bus。このファイルには、割り込みを
+ * 受け付ける手順がある。
  */
 
 export interface Bus65816 {
-  /** One read cycle at a 24-bit address. */
+  /** One read cycle at a 24-bit address. / 24 ビットアドレスの読み込み。1 サイクル。 */
   read(addr: number): number;
-  /** One write cycle. */
+  /** One write cycle. / 書き込み。1 サイクル。 */
   write(addr: number, value: number): void;
-  /** One internal-operation cycle (no bus transfer). */
+  /** One internal-operation cycle (no bus transfer).
+   *  内部動作。1 サイクル（バスでの転送はない）。 */
   idle(): void;
 }
 
 // P register bits. In native mode bits 4/5 are the X and M width flags;
 // in emulation mode bit 5 reads 1 and bit 4 is BRK's B on pushes.
+// P レジスタのビット。ネイティブモードでは、ビット 4 と 5 が X と M の幅の
+// フラグになる。エミュレーションモードでは、ビット 5 は 1 と読め、ビット 4 は
+// スタックに積むときの BRK の B になる。
 /**
  * Carry, zero, interrupt disable, decimal, index width, accumulator width,
  * overflow, negative.
+ *
+ * キャリー、ゼロ、割り込み禁止、10 進、インデックスの幅、アキュムレータの幅、
+ * オーバーフロー、負。
  */
 export const enum P {
   C = 0x01,
@@ -58,28 +97,36 @@ export const enum P {
 }
 
 export class W65816 {
-  /** Accumulator C (B:A). 8-bit ops preserve the high byte. */
+  /** Accumulator C (B:A). 8-bit ops preserve the high byte.
+   *  アキュムレータ C（B:A）。8 ビットの演算では上位バイトが変わらない。 */
   a = 0;
   x = 0;
   y = 0;
-  /** Stack pointer (16-bit; emulation mode pins the high byte to $01). */
+  /** Stack pointer (16-bit; emulation mode pins the high byte to $01).
+   *  スタックポインタ（16 ビット。エミュレーションモードでは上位バイトが $01 に
+   *  固定される）。 */
   s = 0x01ff;
-  /** Direct page base. */
+  /** Direct page base. / ダイレクトページの先頭。 */
   d = 0;
-  /** Data bank (high 8 of 24-bit data addresses). */
+  /** Data bank (high 8 of 24-bit data addresses).
+   *  データバンク（24 ビットのデータアドレスの上位 8 ビット）。 */
   dbr = 0;
-  /** Program bank. */
+  /** Program bank. / プログラムバンク。 */
   pbr = 0;
   pc = 0;
   p = P.M | P.X | P.I;
-  /** Emulation mode flag (the hidden E bit, swapped with carry by XCE). */
+  /** Emulation mode flag (the hidden E bit, swapped with carry by XCE).
+   *  エミュレーションモードのフラグ（表には出ない E ビット。XCE でキャリーと
+   *  入れ替わる）。 */
   e = true;
 
-  /** WAI/STP latches (cleared by interrupts / reset respectively). */
+  /** WAI/STP latches (cleared by interrupts / reset respectively).
+   *  WAI/STP のラッチ（それぞれ割り込み、リセットで解除される）。 */
   waiting = false;
   stopped = false;
 
-  // Interrupt lines, driven by the system bus (S2).
+  // Interrupt lines, driven by the system bus.
+  // 割り込み線。システムバスが動かす。
   nmiPending = false;
   irqLine = false;
 
@@ -87,6 +134,7 @@ export class W65816 {
 
   // ==========================================================================
   // Width & flag plumbing
+  // 幅とフラグの処理
   // ==========================================================================
 
   /**
@@ -95,17 +143,25 @@ export class W65816 {
    * Accumulator/memory width, consulted at run time: the same opcode bytes
    * mean different things depending on these flags. (That is also why a 65816
    * disassembler has to follow REP and SEP.)
+   *
+   * アキュムレータとメモリの演算は 8 ビットか？
+   *
+   * 実行時に調べる。同じオペコードのバイト列でも、これらのフラグで意味が変わる
+   * からである（65816 の逆アセンブラが REP と SEP を追わなければならないのも、
+   * このため）。
    */
   private m8(): boolean {
     return this.e || (this.p & P.M) !== 0;
   }
 
-  /** Index ops are 8-bit? */
+  /** Index ops are 8-bit? / インデックスの演算は 8 ビットか？ */
   private x8(): boolean {
     return this.e || (this.p & P.X) !== 0;
   }
 
-  /** Set N from the sign bit and Z for zero, as nearly every instruction does. */
+  /** Set N from the sign bit and Z for zero, as nearly every instruction does.
+   *  ほぼすべての命令と同じように、符号ビットから N を、ゼロかどうかから Z を
+   *  決める。 */
   private setNZ8(v: number): number {
     this.p = (this.p & ~(P.N | P.Z)) | (v & 0x80) | (v === 0 ? P.Z : 0);
     return v;
@@ -117,7 +173,8 @@ export class W65816 {
     return v;
   }
 
-  /** Enforce the architectural invariants after P or E changes. */
+  /** Enforce the architectural invariants after P or E changes.
+   *  P や E が変わったあとに、必ず成り立つべき条件を整える。 */
   private applyWidthConstraints(): void {
     if (this.e) {
       this.p |= P.M | P.X;
@@ -125,6 +182,8 @@ export class W65816 {
     }
     // Narrow index registers really lose their high bytes. The accumulator
     // keeps its own; it is just hidden.
+    // インデックスレジスタを 8 ビットにすると、上位バイトは本当に失われる。
+    // アキュムレータの上位バイトは残っていて、見えなくなるだけ。
     if ((this.p & P.X) !== 0) {
       this.x &= 0xff;
       this.y &= 0xff;
@@ -132,10 +191,12 @@ export class W65816 {
   }
 
   // ==========================================================================
-  // Bus access helpers — every call is one CPU cycle
+  // Bus access helpers: every call is one CPU cycle
+  // バスアクセスの補助関数（呼び出し 1 回 = 1 CPU サイクル）
   // ==========================================================================
 
-  /** Next instruction byte. The program counter wraps within its bank. */
+  /** Next instruction byte. The program counter wraps within its bank.
+   *  次の命令バイト。プログラムカウンタはバンクの中で折り返す。 */
   private fetch(): number {
     const v = this.bus.read((this.pbr << 16) | this.pc);
     this.pc = (this.pc + 1) & 0xffff;
@@ -148,13 +209,15 @@ export class W65816 {
   }
 
   /** Data read confined to bank 0 with 16-bit wrap (direct page,
-   *  stack-relative data, indirect pointers, vectors). */
+   *  stack-relative data, indirect pointers, vectors).
+   *  バンク 0 の中だけの 16 ビット折り返しのデータ読み込み（ダイレクトページ、
+   *  スタック相対のデータ、間接ポインタ、ベクタ）。 */
   private readBank0_16(addr: number): number {
     const lo = this.bus.read(addr & 0xffff);
     return lo | (this.bus.read((addr + 1) & 0xffff) << 8);
   }
 
-  // ---- stack ----------------------------------------------------------------
+  // ---- stack / スタック -----------------------------------------------------
 
   private push8(v: number): void {
     this.bus.write(this.s, v & 0xff);
@@ -177,12 +240,20 @@ export class W65816 {
   }
 
   /**
-   * The 65816's NEW stack instructions (PEA/PEI/PER/PHD/PLD/JSL/RTL)
-   * ignore emulation mode's page-1 confinement WHILE executing: S
-   * moves linearly through bank 0 (a push at S=$0100 really writes
-   * $00FF next), and the high byte snaps back to $01 only when the
-   * instruction finishes. The "old" 6502 instructions wrap. The
-   * SingleStepTests boundary cases encode exactly this split.
+   * The stack instructions that are new on the 65816
+   * (PEA/PEI/PER/PHD/PLD/JSL/RTL) ignore the page-1 limit of emulation mode
+   * while they execute. S moves linearly through bank 0 (after a push at
+   * S=$0100, the next one writes to $00FF), and its high byte goes back to $01
+   * only when the instruction finishes. The instructions from the 6502 wrap
+   * within the page. The boundary cases in SingleStepTests cover this
+   * difference.
+   *
+   * 65816 で新しく加わったスタック命令（PEA/PEI/PER/PHD/PLD/JSL/RTL）は、実行
+   * 中、エミュレーションモードの「スタックはページ 1 の中」という制限を無視
+   * する。S はバンク 0 の中をページで折り返さずに動き（S=$0100 で積んだ次は
+   * $00FF に書く）、命令が終わったときに初めて上位バイトが $01 に戻る。6502
+   * からある命令はページ内で折り返す。SingleStepTests の境界のケースは、この
+   * 違いを調べている。
    */
   private push8Linear(v: number): void {
     this.bus.write(this.s, v & 0xff);
@@ -204,23 +275,30 @@ export class W65816 {
     return lo | (this.pull8Linear() << 8);
   }
 
-  /** End-of-instruction stack repin for the linear ops. */
+  /** End-of-instruction stack repin for the linear ops.
+   *  スタックが折り返さない命令の終わりに、スタックポインタをページ 1 に戻す。 */
   private repinStack(): void {
     if (this.e) this.s = 0x0100 | (this.s & 0xff);
   }
 
   // ==========================================================================
-  // Addressing modes — each returns a 24-bit effective address, paying
-  // its exact bus-cycle cost on the way. `WrapKind` tells data accessors
-  // how a 16-bit value's second byte wraps at this address.
+  // Addressing modes: each returns a 24-bit effective address and spends the
+  // bus cycles it costs. The `wrap` parameter tells data accessors how a 16-bit
+  // value's second byte wraps at this address.
+  // アドレッシングモード。それぞれ 24 ビットの実効アドレスを返し、かかる
+  // バスサイクルを消費する。`wrap` という引数は、このアドレスで 16 ビットの値の
+  // 2 バイト目がどう折り返すかを、データを読み書きする側に伝える。
   // ==========================================================================
 
-  /** Extra cycle all direct-page modes pay when DL != 0. */
+  /** Extra cycle all direct-page modes pay when DL != 0.
+   *  DL が 0 でないとき、すべてのダイレクトページモードで 1 サイクル余分に
+   *  かかる。 */
   private dpExtra(): void {
     if ((this.d & 0xff) !== 0) this.bus.idle();
   }
 
-  /** d — direct page (bank 0, 16-bit wrap). */
+  /** d: direct page (bank 0, 16-bit wrap).
+   *  d: ダイレクトページ（バンク 0、16 ビットで折り返す）。 */
   private amDirect(): number {
     const off = this.fetch();
     this.dpExtra();
@@ -228,11 +306,13 @@ export class W65816 {
   }
 
   /** d,x / d,y. In emulation mode with DL==0 the index add wraps within
-   *  the page (the 6502 zero-page behavior games depend on). */
+   *  the page (the 6502 zero-page behavior games depend on).
+   *  d,x / d,y。エミュレーションモードで DL==0 なら、インデックスの加算はページ
+   *  内で折り返す（ゲームが頼りにしている、6502 のゼロページの動作）。 */
   private amDirectIndexed(reg: number): number {
     const off = this.fetch();
     this.dpExtra();
-    this.bus.idle(); // index add
+    this.bus.idle(); // index add / インデックスの加算
     if (this.e && (this.d & 0xff) === 0) {
       return (this.d & 0xff00) | ((off + reg) & 0xff);
     }
@@ -240,18 +320,25 @@ export class W65816 {
   }
 
   /**
-   * Direct-page pointer fetch. Note what does NOT happen here: the
-   * E-mode/DL==0 page wrap applies to the INDEX ADDITION (see
-   * amDirectIndexed) but pointer bytes are fetched with plain 16-bit
-   * bank-0 arithmetic — a pointer at $xxFF reads its high byte from
-   * $xx+1:00. The SingleStepTests edge cases (e.g. "e1 e 8669",
-   * "d4 e 232") pin this down against the folklore.
+   * Direct-page pointer fetch. The page wrap for E mode with DL==0 applies only
+   * to the index addition (see amDirectIndexed). The pointer bytes themselves
+   * are read with plain 16-bit bank-0 arithmetic: a pointer at $xxFF reads its
+   * high byte from $xx+1:00. Some descriptions say otherwise, but the edge
+   * cases in SingleStepTests (e.g. "e1 e 8669", "d4 e 232") confirm this.
+   *
+   * ダイレクトページのポインタの読み込み。E モードで DL==0 のときのページ内の
+   * 折り返しは、インデックスの加算だけに適用される（amDirectIndexed を参照）。
+   * ポインタのバイトは、バンク 0 の中の普通の 16 ビット計算で読む。$xxFF にある
+   * ポインタの上位バイトは、$xx+1:00 から読まれる。これと違う説明も見かけるが、
+   * SingleStepTests の境界のケース（例: "e1 e 8669"、"d4 e 232"）で確かめ
+   * られる。
    */
   private dpPointer16(base: number): number {
     return this.readBank0_16(base);
   }
 
-  /** (d) — pointer in direct page, data through DBR. */
+  /** (d): pointer in the direct page, data through DBR.
+   *  (d): ポインタはダイレクトページにあり、データは DBR のバンクにある。 */
   private amIndirect(): number {
     const off = this.fetch();
     this.dpExtra();
@@ -263,7 +350,7 @@ export class W65816 {
   private amIndexedIndirect(): number {
     const off = this.fetch();
     this.dpExtra();
-    this.bus.idle(); // index add
+    this.bus.idle(); // index add / インデックスの加算
     let base: number;
     if (this.e && (this.d & 0xff) === 0) {
       base = (this.d & 0xff00) | ((off + this.x) & 0xff);
@@ -274,8 +361,10 @@ export class W65816 {
     return ((this.dbr << 16) + ptr) & 0xffffff;
   }
 
-  /** (d),y — the page-cross/index-width penalty applies on reads;
-   *  writes always pay it. */
+  /** (d),y: reads pay a cycle for a page crossing or 16-bit index registers,
+   *  writes always pay it.
+   *  (d),y: 読み込みでは、ページをまたぐか、インデックスが 16 ビットのときに 1
+   *  サイクル余分にかかる。書き込みでは常にかかる。 */
   private amIndirectY(write: boolean): number {
     const off = this.fetch();
     this.dpExtra();
@@ -288,7 +377,9 @@ export class W65816 {
     return ea;
   }
 
-  /** [d] — 24-bit pointer in direct page (no E-mode wrap quirk). */
+  /** [d]: 24-bit pointer in the direct page (without the E-mode wrap quirk).
+   *  [d]: ダイレクトページにある 24 ビットのポインタ（E モードの折り返しの癖は
+   *  ない）。 */
   private amIndirectLong(): number {
     const off = this.fetch();
     this.dpExtra();
@@ -304,7 +395,7 @@ export class W65816 {
     return (this.amIndirectLong() + this.y) & 0xffffff;
   }
 
-  /** a — absolute through DBR. */
+  /** a: absolute through DBR. / a: DBR を使う絶対アドレス。 */
   private amAbsolute(): number {
     return ((this.dbr << 16) | this.fetch16()) & 0xffffff;
   }
@@ -319,7 +410,7 @@ export class W65816 {
     return ea;
   }
 
-  /** al — absolute long. */
+  /** al: absolute long. / al: ロングの絶対アドレス。 */
   private amLong(): number {
     const lo = this.fetch16();
     return ((this.fetch() << 16) | lo) & 0xffffff;
@@ -330,7 +421,7 @@ export class W65816 {
     return (this.amLong() + this.x) & 0xffffff;
   }
 
-  /** d,s — stack relative (bank 0). */
+  /** d,s: stack relative (bank 0). / d,s: スタック相対（バンク 0）。 */
   private amStackRel(): number {
     const off = this.fetch();
     this.bus.idle();
@@ -348,9 +439,11 @@ export class W65816 {
 
   // ==========================================================================
   // Generic memory operations in the current width
+  // 現在の幅での一般的なメモリ操作
   // ==========================================================================
 
-  /** Wrap style for a 16-bit access's second byte. */
+  /** Wrap style for a 16-bit access's second byte.
+   *  16 ビットのアクセスで、2 バイト目がどう折り返すか。 */
   private static linear(addr: number): number {
     return (addr + 1) & 0xffffff;
   }
@@ -359,7 +452,9 @@ export class W65816 {
   }
 
   /** Read in M width. `wrap` chooses the +1 rule (bank-crossing for DBR
-   *  data, bank 0 wrap for direct/stack addresses). */
+   *  data, bank 0 wrap for direct/stack addresses).
+   *  M の幅で読む。`wrap` は次のアドレスの決め方を選ぶ（DBR のデータならバンク
+   *  をまたぎ、ダイレクトページとスタックならバンク 0 の中で折り返す）。 */
   private readM(addr: number, wrap: (a: number) => number): number {
     const lo = this.bus.read(addr);
     if (this.m8()) return lo;
@@ -384,9 +479,10 @@ export class W65816 {
 
   // ==========================================================================
   // ALU in both widths
+  // 両方の幅での ALU
   // ==========================================================================
 
-  /** Store into A in the current width. */
+  /** Store into A in the current width. / 現在の幅で A に入れる。 */
   private setA_M(v: number): void {
     if (this.m8()) this.a = (this.a & 0xff00) | (v & 0xff);
     else this.a = v & 0xffff;
@@ -405,8 +501,12 @@ export class W65816 {
   }
 
   /**
-   * ADC with working decimal mode (per-nibble correction, V computed on
-   * the pre-final-correction sum — the measured 65C816 behavior).
+   * ADC, with a decimal mode that works: each digit is corrected, and V is
+   * computed from the sum before the last correction, as measured on the
+   * 65C816.
+   *
+   * ADC。10 進モードも使える。1 桁ごとに補正し、V は最後の補正をする前の合計
+   * から求める。これは 65C816 で測定された動作である。
    */
   private adc(data: number): void {
     const d = (this.p & P.D) !== 0;
@@ -420,6 +520,8 @@ export class W65816 {
         r = (a & 0x0f) + (data & 0x0f) + c;
         // BCD: each half byte holds a digit 0-9, so a digit past 9 needs 6
         // more to skip the codes A-F and carry into the next.
+        // BCD では 4 ビットごとに 0〜9 の 1 桁が入る。桁が 9 を超えたら、使わ
+        // ない A〜F を飛ばして次の桁に繰り上げるため、さらに 6 を足す。
         if (r > 0x09) r += 0x06;
         const ch = r > 0x0f ? 1 : 0;
         r = (a & 0xf0) + (data & 0xf0) + (ch << 4) + (r & 0x0f);
@@ -453,7 +555,8 @@ export class W65816 {
     }
   }
 
-  /** SBC = ADC of the complement, with per-nibble borrow correction. */
+  /** SBC = ADC of the complement, with per-nibble borrow correction.
+   *  SBC は補数の ADC。桁ごとに借りを補正する。 */
   private sbc(dataIn: number): void {
     const d = (this.p & P.D) !== 0;
     const c = this.p & P.C;
@@ -498,7 +601,8 @@ export class W65816 {
     }
   }
 
-  /** A subtraction that only sets flags. Carry set means reg >= data. */
+  /** A subtraction that only sets flags. Carry set means reg >= data.
+   *  フラグだけを変える減算。キャリーが立っていれば reg >= data を表す。 */
   private compare(reg: number, data: number, eight: boolean): void {
     const mask = eight ? 0xff : 0xffff;
     const r = (reg & mask) - (data & mask);
@@ -508,6 +612,7 @@ export class W65816 {
   }
 
   // Shifts/rotates in M width, used by both accumulator and memory forms.
+  // M の幅でのシフトとローテート。アキュムレータ形式とメモリ形式の両方で使う。
   private aslV(v: number): number {
     const top = this.m8() ? 0x80 : 0x8000;
     this.p = (this.p & ~P.C) | (v & top ? P.C : 0);
@@ -532,8 +637,10 @@ export class W65816 {
     return this.nzM((v >> 1) | c);
   }
 
-  /** Read-modify-write: read, internal cycle, write back high-to-low
-   *  (the 65C816's CMOS pattern — no NMOS double-write). */
+  /** Read-modify-write: read, internal cycle, then write back, high byte first
+   *  (the CMOS 65C816 doesn't have the double write of the NMOS 6502).
+   *  リードモディファイライト: 読み、内部サイクル、それから上位バイトを先に書き
+   *  戻す（CMOS の 65C816 には、NMOS の 6502 にある二重の書き込みがない）。 */
   private rmw(
     addr: number,
     wrap: (a: number) => number,
@@ -553,6 +660,10 @@ export class W65816 {
   /**
    * BIT: Z says whether A and memory share any set bit; N and V copy the top
    * two bits of memory, so a flag there can be tested without loading it.
+   *
+   * BIT: Z は A とメモリに共通で立っているビットがあるかを示し、N と V はメモリ
+   * の上位 2 ビットをそのまま受け取る。これでメモリにあるフラグを、読み込まずに
+   * 調べられる。
    */
   private bitOp(v: number): void {
     const a = this.getA_M();
@@ -569,49 +680,60 @@ export class W65816 {
     }
   }
 
-  /** Conditional jumps within -128..127 bytes. */
+  /** Conditional jumps within -128..127 bytes. / 条件分岐。-128〜127 バイトの範囲。 */
   private branch(taken: boolean): void {
     const off = this.fetch();
     if (!taken) return;
     this.bus.idle();
     const target = (this.pc + ((off << 24) >> 24)) & 0xffff;
-    // Only the 6502-impersonator pays for page crossings.
+    // Crossing a page costs a cycle only in emulation mode.
+    // ページをまたぐと 1 サイクルかかるのは、エミュレーションモードのときだけ。
     if (this.e && (target & 0xff00) !== (this.pc & 0xff00)) this.bus.idle();
     this.pc = target;
   }
 
   // ==========================================================================
-  // Interrupts (sequences here; the lines are wired by the S-bus in S2)
+  // Interrupts (the sequences are here; the S-bus drives the lines)
+  // 割り込み（受け付けの手順はここにある。線を動かすのは S-bus）
   // ==========================================================================
 
-  /** Shared BRK/COP/IRQ/NMI entry. */
+  /** Shared BRK/COP/IRQ/NMI entry. / BRK/COP/IRQ/NMI に共通の入り口。 */
   private interrupt(vector: number, software: boolean, brkBit: boolean): void {
     if (!software) {
-      this.bus.read((this.pbr << 16) | this.pc); // dummy opcode fetch
+      this.bus.read((this.pbr << 16) | this.pc); // dummy opcode fetch / オペコードのダミーリード
       this.bus.idle();
     }
     // Native mode has a whole address to come back to, so it saves the bank
     // as well.
+    // ネイティブモードでは戻り先のアドレスがバンクまで含むので、バンクも保存
+    // する。
     if (!this.e) this.push8(this.pbr);
     this.push16(this.pc);
     let flags = this.p;
     if (this.e) {
       // Bit 5 reads 1; bit 4 is B: set for BRK/COP, clear for hardware.
+      // ビット 5 は 1 と読める。ビット 4 は B で、BRK/COP なら立ち、
+      // ハードウェアの割り込みならクリア。
       flags = (flags & ~0x30) | 0x20 | (brkBit ? 0x10 : 0);
     }
     this.push8(flags);
-    this.p = (this.p | P.I) & ~P.D; // the 65C816 clears D on interrupts
+    this.p = (this.p | P.I) & ~P.D; // the 65C816 clears D on interrupts / 65C816 は割り込みで D をクリアする
     this.pbr = 0;
     this.pc = this.readBank0_16(vector);
   }
 
-  /** Hardware interrupt service (called between instructions by step()). */
+  /** Hardware interrupt service (called between instructions by
+   *  Snes.runFrame()).
+   *  ハードウェア割り込みの受け付け（Snes.runFrame()が命令と命令の間に呼ぶ）。 */
   serviceInterrupts(): boolean {
     if (this.stopped) return false;
     if (this.nmiPending) {
       // NMI is an edge: each v-blank triggers it once, and it can't be
       // disabled in the CPU. IRQ is a level: it stays active until the game
       // acknowledges the timer.
+      // NMI はエッジで動作する。VBlank ごとに 1 回だけ発生し、CPU 側では禁止
+      // できない。IRQ はレベルで動作し、ゲームがタイマーを確認するまでアサート
+      // されたままになる。
       this.nmiPending = false;
       this.waiting = false;
       this.interrupt(this.e ? 0xfffa : 0xffea, false, false);
@@ -627,7 +749,8 @@ export class W65816 {
     return false;
   }
 
-  /** RESET: enters emulation mode with the documented register state. */
+  /** RESET: enters emulation mode with the documented register state.
+   *  RESET: 資料にあるとおりのレジスタの値で、エミュレーションモードに入る。 */
   reset(): void {
     this.e = true;
     this.p = P.M | P.X | P.I;
@@ -644,21 +767,28 @@ export class W65816 {
 
   // ==========================================================================
   // The dispatch
+  // 命令の振り分け
   // ==========================================================================
 
-  /** Execute one instruction. */
+  /** Execute one instruction. / 1 命令を実行する。 */
   step(): void {
-    // The E-mode invariants are pinned in silicon, not merely set on
-    // transitions: S's high byte reads $01 and M/X read 1 no matter how
-    // state was poked (the SingleStepTests vectors check exactly this).
+    // In emulation mode the high byte of S always reads $01 and M/X always read
+    // 1, no matter how the state was set, so this is enforced at every step and
+    // not only when E changes. The SingleStepTests vectors check it.
+    // エミュレーションモードでは、状態がどう設定されていても、S の上位バイトは
+    // 常に $01、M と X は常に 1 と読める。そこで、E が変わったときだけでなく、
+    // 毎ステップこれを強制する。SingleStepTests のテストベクタもこの点を調べて
+    // いる。
     this.applyWidthConstraints();
     if (this.stopped) {
       this.bus.idle();
       return;
     }
     if (this.waiting) {
-      // WAI parks until an interrupt line asserts (even with I set —
-      // that's WAI's documented escape hatch; step resumes after).
+      // WAI waits until an interrupt line is asserted. This works even with I
+      // set; the program then continues with the next instruction.
+      // WAI は割り込み線がアサートされるまで待つ。I が立っていても解除され、
+      // そのときは次の命令から続く。
       this.bus.idle();
       return;
     }
@@ -670,6 +800,10 @@ export class W65816 {
    * All 256 opcodes. A line reads from the inside out: compute the address,
    * read there, operate. The last argument says what follows the last
    * address: `L` runs on into the next bank, `B0` wraps around within bank 0.
+   *
+   * 256 個すべてのオペコード。各行は内側から外側へ読む。アドレスを求め、そこを
+   * 読み、演算する。最後の引数は、最後のアドレスの次がどこになるかを示す。`L`
+   * は次のバンクへ続き、`B0` はバンク 0 の中で折り返す。
    */
   private execute(op: number): void {
     const L = W65816.linear;
@@ -791,6 +925,7 @@ export class W65816 {
       case 0x3c: this.bitOp(this.readM(this.amAbsoluteIndexed(this.x, false), L)); break;
       case 0x89: {
         // BIT #imm only touches Z.
+        // BIT #imm は Z だけを変える。
         const v = this.immM();
         const z = (this.getA_M() & v) === 0;
         this.p = (this.p & ~P.Z) | (z ? P.Z : 0);
@@ -801,7 +936,7 @@ export class W65816 {
       case 0x14: this.rmw(this.amDirect(), B0, (v) => this.trb(v)); break;
       case 0x1c: this.rmw(this.amAbsolute(), L, (v) => this.trb(v)); break;
 
-      // ---- loads ---------------------------------------------------------------
+      // ---- loads / ロード ------------------------------------------------------
       case 0xa1: this.lda(this.readM(this.amIndexedIndirect(), L)); break;
       case 0xa3: this.lda(this.readM(this.amStackRel(), B0)); break;
       case 0xa5: this.lda(this.readM(this.amDirect(), B0)); break;
@@ -830,7 +965,7 @@ export class W65816 {
       case 0xac: this.y = this.nzX(this.readX(this.amAbsolute(), L)); break;
       case 0xbc: this.y = this.nzX(this.readX(this.amAbsoluteIndexed(this.x, false), L)); break;
 
-      // ---- stores ----------------------------------------------------------------
+      // ---- stores / ストア -------------------------------------------------------
       case 0x81: this.writeM(this.amIndexedIndirect(), this.getA_M(), L); break;
       case 0x83: this.writeM(this.amStackRel(), this.getA_M(), B0); break;
       case 0x85: this.writeM(this.amDirect(), this.getA_M(), B0); break;
@@ -858,7 +993,7 @@ export class W65816 {
       case 0x9c: this.writeM(this.amAbsolute(), 0, L); break;
       case 0x9e: this.writeM(this.amAbsoluteIndexed(this.x, true), 0, L); break;
 
-      // ---- RMW shifts/inc/dec ------------------------------------------------------
+      // ---- RMW shifts/inc/dec / RMW: シフトと増減 ----------------------------------
       case 0x06: this.rmw(this.amDirect(), B0, (v) => this.aslV(v)); break;
       case 0x0e: this.rmw(this.amAbsolute(), L, (v) => this.aslV(v)); break;
       case 0x16: this.rmw(this.amDirectIndexed(this.x), B0, (v) => this.aslV(v)); break;
@@ -900,7 +1035,7 @@ export class W65816 {
       case 0xca: this.bus.idle(); this.x = this.nzX(this.x - 1); break; // DEX
       case 0x88: this.bus.idle(); this.y = this.nzX(this.y - 1); break; // DEY
 
-      // ---- flag ops -------------------------------------------------------------------
+      // ---- flag ops / フラグの操作 ----------------------------------------------------
       case 0x18: this.bus.idle(); this.p &= ~P.C; break; // CLC
       case 0x38: this.bus.idle(); this.p |= P.C; break; // SEC
       case 0x58: this.bus.idle(); this.p &= ~P.I; break; // CLI
@@ -912,6 +1047,9 @@ export class W65816 {
       // REP and SEP clear and set any flags, but are mostly used to change M
       // and X: REP #$30 makes everything 16 bits wide, SEP #$20 only the
       // accumulator 8.
+      // REP と SEP はどのフラグでもクリアやセットができるが、主に M と X を
+      // 変えるために使う。REP #$30 ですべてが 16 ビットになり、SEP #$20 で
+      // アキュムレータだけが 8 ビットになる。
       case 0xc2: { // REP
         const m = this.fetch();
         this.bus.idle();
@@ -928,7 +1066,9 @@ export class W65816 {
       }
       // The E flag has no instruction of its own. Games start with CLC, XCE:
       // the chip wakes up as a 6502 and this switches it to native mode.
-      case 0xfb: { // XCE — swap carry and emulation
+      // E フラグだけを変える命令はない。ゲームは CLC、XCE で始まる。電源投入時
+      // のチップは 6502 として動き、これでネイティブモードに切り替わる。
+      case 0xfb: { // XCE: swap carry and emulation / XCE: キャリーと E を入れ替える
         this.bus.idle();
         const c = (this.p & P.C) !== 0;
         this.p = (this.p & ~P.C) | (this.e ? P.C : 0);
@@ -937,7 +1077,7 @@ export class W65816 {
         break;
       }
 
-      // ---- transfers --------------------------------------------------------------------
+      // ---- transfers / レジスタ間の転送 -------------------------------------------------
       case 0xaa: this.bus.idle(); this.x = this.nzX(this.a); break; // TAX
       case 0xa8: this.bus.idle(); this.y = this.nzX(this.a); break; // TAY
       case 0x8a: this.bus.idle(); this.setA_M(this.nzM(this.x)); break; // TXA
@@ -948,18 +1088,20 @@ export class W65816 {
         this.bus.idle();
         this.x = this.nzX(this.s);
         break;
-      case 0x9a: // TXS — no flags; E pins the high byte
+      case 0x9a: // TXS: no flags; E pins the high byte
+                 // TXS: フラグは変わらない。E モードでは上位バイトを固定
         this.bus.idle();
         this.s = this.e ? 0x0100 | (this.x & 0xff) : this.x;
         break;
       case 0x5b: this.bus.idle(); this.d = this.setNZ16(this.a); break; // TCD
       case 0x7b: this.bus.idle(); this.a = this.setNZ16(this.d); break; // TDC
-      case 0x1b: // TCS — no flags
+      case 0x1b: // TCS: no flags / TCS: フラグは変わらない
         this.bus.idle();
         this.s = this.e ? 0x0100 | (this.a & 0xff) : this.a;
         break;
       case 0x3b: this.bus.idle(); this.a = this.setNZ16(this.s); break; // TSC
-      case 0xeb: { // XBA — swap accumulator bytes; NZ from the new low
+      case 0xeb: { // XBA: swap accumulator bytes; NZ from the new low
+                   // XBA: アキュムレータの上下のバイトを入れ替える。NZ は新しい下位で決まる
         this.bus.idle();
         this.bus.idle();
         this.a = ((this.a & 0xff) << 8) | (this.a >> 8);
@@ -967,7 +1109,7 @@ export class W65816 {
         break;
       }
 
-      // ---- stack ops ----------------------------------------------------------------------
+      // ---- stack ops / スタックの操作 -----------------------------------------------------
       case 0x48: this.bus.idle(); this.pushM(this.getA_M()); break; // PHA
       case 0xda: this.bus.idle(); this.pushX(this.x); break; // PHX
       case 0x5a: this.bus.idle(); this.pushX(this.y); break; // PHY
@@ -995,26 +1137,27 @@ export class W65816 {
         this.p = this.pull8();
         this.applyWidthConstraints();
         break;
-      case 0xab: // PLB (linear stack even in E mode)
+      case 0xab: // PLB (linear stack even in E mode) / PLB（E モードでもスタックはページ内で折り返さない）
         this.bus.idle();
         this.bus.idle();
         this.dbr = this.setNZ8(this.pull8Linear());
         this.repinStack();
         break;
-      case 0x2b: // PLD (linear stack even in E mode)
+      case 0x2b: // PLD (linear stack even in E mode) / PLD（E モードでもスタックはページ内で折り返さない）
         this.bus.idle();
         this.bus.idle();
         this.d = this.setNZ16(this.pull16Linear());
         this.repinStack();
         break;
 
-      case 0xf4: { // PEA — push an immediate 16-bit value
+      case 0xf4: { // PEA: push an immediate 16-bit value / PEA: 16 ビットの即値を積む
         const v = this.fetch16();
         this.push16Linear(v);
         this.repinStack();
         break;
       }
-      case 0xd4: { // PEI — push a 16-bit value from the direct page
+      case 0xd4: { // PEI: push a 16-bit value from the direct page
+                   // PEI: ダイレクトページの 16 ビットの値を積む
         const off = this.fetch();
         this.dpExtra();
         const v = this.dpPointer16((this.d + off) & 0xffff);
@@ -1022,7 +1165,7 @@ export class W65816 {
         this.repinStack();
         break;
       }
-      case 0x62: { // PER — push PC-relative address
+      case 0x62: { // PER: push PC-relative address / PER: PC 相対のアドレスを積む
         const disp = this.fetch16();
         this.bus.idle();
         this.push16Linear((this.pc + disp) & 0xffff);
@@ -1030,7 +1173,7 @@ export class W65816 {
         break;
       }
 
-      // ---- jumps & calls ---------------------------------------------------------------------
+      // ---- jumps & calls / ジャンプと呼び出し ------------------------------------------------
       case 0x4c: this.pc = this.fetch16(); break; // JMP abs
       case 0x5c: { // JMP long
         const target = this.fetch16();
@@ -1038,12 +1181,13 @@ export class W65816 {
         this.pc = target;
         break;
       }
-      case 0x6c: { // JMP (abs) — pointer in bank 0, no NMOS page bug
+      case 0x6c: { // JMP (abs): pointer in bank 0, no NMOS page bug
+                   // JMP (abs): ポインタはバンク 0。NMOS のページ境界のバグはない
         const ptr = this.fetch16();
         this.pc = this.readBank0_16(ptr);
         break;
       }
-      case 0x7c: { // JMP (abs,X) — pointer in the PROGRAM bank
+      case 0x7c: { // JMP (abs,X): pointer in the program bank / JMP (abs,X): ポインタはプログラムバンクにある
         const base = this.fetch16();
         this.bus.idle();
         const ptr = (base + this.x) & 0xffff;
@@ -1052,7 +1196,7 @@ export class W65816 {
         this.pc = lo | (hi << 8);
         break;
       }
-      case 0xdc: { // JMP [abs] — 24-bit pointer in bank 0
+      case 0xdc: { // JMP [abs]: 24-bit pointer in bank 0 / JMP [abs]: バンク 0 にある 24 ビットのポインタ
         const ptr = this.fetch16();
         const lo = this.bus.read(ptr);
         const mid = this.bus.read((ptr + 1) & 0xffff);
@@ -1061,16 +1205,18 @@ export class W65816 {
         this.pbr = hi;
         break;
       }
-      case 0x20: { // JSR abs — pushes the address of its own last byte
+      case 0x20: { // JSR abs: pushes the address of its own last byte
+                   // JSR abs: 自分自身の最後のバイトのアドレスを積む
         const target = this.fetch16();
         this.bus.idle();
         this.push16((this.pc - 1) & 0xffff);
         this.pc = target;
         break;
       }
-      case 0xfc: { // JSR (abs,X) — the odd one: pushes between fetches
+      case 0xfc: { // JSR (abs,X): unusual, it pushes between its operand fetches
+                   // JSR (abs,X): 変わった命令で、オペランドを読む途中で積む
         const lo = this.fetch();
-        this.push16(this.pc); // return address = last operand byte
+        this.push16(this.pc); // return address = last operand byte / 戻りアドレス = オペランドの最後のバイト
         const hi = this.bus.read((this.pbr << 16) | this.pc);
         this.bus.idle();
         const ptr = ((lo | (hi << 8)) + this.x) & 0xffff;
@@ -1079,7 +1225,8 @@ export class W65816 {
         this.pc = tLo | (tHi << 8);
         break;
       }
-      case 0x22: { // JSL — long call (linear stack even in E mode)
+      case 0x22: { // JSL: long call (linear stack even in E mode)
+                   // JSL: ロング呼び出し（E モードでもスタックはページ内で折り返さない）
         const lo = this.fetch();
         const hi = this.fetch();
         this.push8Linear(this.pbr);
@@ -1098,7 +1245,7 @@ export class W65816 {
         this.bus.idle();
         break;
       }
-      case 0x6b: { // RTL (linear stack even in E mode)
+      case 0x6b: { // RTL (linear stack even in E mode) / RTL（E モードでもスタックはページ内で折り返さない）
         this.bus.idle();
         this.bus.idle();
         this.pc = (this.pull16Linear() + 1) & 0xffff;
@@ -1116,7 +1263,7 @@ export class W65816 {
         break;
       }
 
-      // ---- branches ------------------------------------------------------------------------------
+      // ---- branches / 分岐 -----------------------------------------------------------------------
       case 0x10: this.branch((this.p & P.N) === 0); break; // BPL
       case 0x30: this.branch((this.p & P.N) !== 0); break; // BMI
       case 0x50: this.branch((this.p & P.V) === 0); break; // BVC
@@ -1126,18 +1273,22 @@ export class W65816 {
       case 0xd0: this.branch((this.p & P.Z) === 0); break; // BNE
       case 0xf0: this.branch((this.p & P.Z) !== 0); break; // BEQ
       case 0x80: this.branch(true); break; // BRA
-      case 0x82: { // BRL — 16-bit relative, never pays a cross penalty
+      case 0x82: { // BRL: 16-bit relative, never pays a cross penalty
+                   // BRL: 16 ビット相対。ページをまたいでも余分なサイクルはない
         const disp = this.fetch16();
         this.bus.idle();
         this.pc = (this.pc + ((disp << 16) >> 16)) & 0xffff;
         break;
       }
 
-      // ---- block moves ----------------------------------------------------------------------------
-      // MVP/MVN move one byte per execution and rewind PC to repeat
-      // until A (always 16-bit here) wraps from 0 — interruptible by
-      // design, exactly like hardware.
-      case 0x54: { // MVN — ascending
+      // ---- block moves / ブロック転送 -------------------------------------------------------------
+      // MVP/MVN move one byte per execution and set PC back to repeat, until A
+      // (always 16-bit here) wraps from 0. So they can be interrupted between
+      // bytes, as on hardware.
+      // MVP/MVN は、1 回の実行で 1 バイトを移し、PC を戻して自分を繰り返す。A
+      // （ここでは常に 16 ビット）が 0 から折り返すと終わる。そのため、
+      // ハードウェアと同じようにバイトとバイトの間で割り込みを受け付けられる。
+      case 0x54: { // MVN: ascending / MVN: アドレスが増える向き
         const dstBank = this.fetch();
         const srcBank = this.fetch();
         this.dbr = dstBank;
@@ -1151,7 +1302,7 @@ export class W65816 {
         if (this.a !== 0xffff) this.pc = (this.pc - 3) & 0xffff;
         break;
       }
-      case 0x44: { // MVP — descending
+      case 0x44: { // MVP: descending / MVP: アドレスが減る向き
         const dstBank = this.fetch();
         const srcBank = this.fetch();
         this.dbr = dstBank;
@@ -1166,9 +1317,9 @@ export class W65816 {
         break;
       }
 
-      // ---- software interrupts & misc ----------------------------------------------------------------
+      // ---- software interrupts & misc / ソフトウェア割り込みとその他 ---------------------------------
       case 0x00: { // BRK
-        this.fetch(); // signature byte
+        this.fetch(); // signature byte / 識別用のバイト
         this.interrupt(this.e ? 0xfffe : 0xffe6, true, true);
         break;
       }
@@ -1178,18 +1329,21 @@ export class W65816 {
         break;
       }
       case 0xea: this.bus.idle(); break; // NOP
-      case 0x42: // WDM — reserved 2-byte NOP; the operand byte is
-        // skipped with an INTERNAL cycle (the bus pins stay idle).
+      case 0x42: // WDM: reserved, a NOP of 2 bytes / WDM: 予約済み。2 バイトの NOP
+        // The operand byte is skipped in an internal cycle, without a read on
+        // the bus.
+        // オペランドのバイトは内部サイクルで読み飛ばされ、バスでは読み込みが起
+        // きない。
         this.bus.idle();
         this.pc = (this.pc + 1) & 0xffff;
         break;
-      case 0xcb: // WAI — 4 cycles, then parked until an interrupt line
+      case 0xcb: // WAI: 4 cycles, then waits for an interrupt line / WAI: 4 サイクルのあと、割り込み線を待つ
         this.bus.idle();
         this.bus.idle();
         this.bus.idle();
         this.waiting = true;
         break;
-      case 0xdb: // STP — 4 cycles, then dead until RESET
+      case 0xdb: // STP: 4 cycles, then stopped until RESET / STP: 4 サイクルのあと、RESET まで止まる
         this.bus.idle();
         this.bus.idle();
         this.bus.idle();
@@ -1198,11 +1352,13 @@ export class W65816 {
 
       default:
         // All 256 opcodes are defined on the 65816; getting here is a bug.
+        // 65816 では 256 個のオペコードがすべて定義されている。ここに来たら
+        // バグ。
         throw new Error(`unimplemented 65816 opcode ${op.toString(16)}`);
     }
   }
 
-  // ---- tiny op helpers (kept after execute for readability) ------------------
+  // ---- tiny op helpers (kept after execute for readability) / 演算の補助関数（読みやすさのため後ろに置く） ---
 
   private immM(): number {
     const lo = this.fetch();
@@ -1233,6 +1389,9 @@ export class W65816 {
   /**
    * Test and set / test and reset bits: change the bits in A's pattern and
    * report through Z whether any were set before.
+   *
+   * ビットを調べてセットする、または調べてクリアする命令。A のパターンにあたる
+   * ビットを変え、その前に 1 つでも立っていたかを Z で知らせる。
    */
   private tsb(v: number): number {
     const a = this.getA_M();

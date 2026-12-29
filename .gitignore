@@ -1,9 +1,12 @@
 # Dependencies / build output
+# 依存パッケージとビルド結果
 node_modules/
 dist/
 
 # Test ROMs and golden logs are downloaded by scripts/download-test-roms.sh,
 # not vendored. Game ROMs never belong in the repo.
+# テスト ROM と基準ログは scripts/download-test-roms.sh がダウンロードするので、
+# リポジトリには入れない。ゲームの ROM は絶対に入れない。
 roms/
 *.nes
 *.sfc
@@ -19,13 +22,16 @@ roms/
 *.agb
 
 # Editor/OS noise
+# エディタや OS が作るファイル
 .DS_Store
 *.local
 
 # Local work
+# 手元だけの作業
 research
 
 # Tests that need a commercial game ROM: local only
+# 市販のゲームの ROM が必要なテスト。手元でだけ使う
 tests/smb1_*
 tests/zelda_*
 tests/alttp-rom.spec.ts

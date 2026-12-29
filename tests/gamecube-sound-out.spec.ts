@@ -2,6 +2,10 @@
  * The GameCube's sound on its way to the speaker, and the clock that it is
  * for the game (src/web/gamecube/sound-out.ts), with the real program of the
  * audio thread. Time is made up, so that it can stand still when we like.
+ *
+ * ゲームキューブの音がスピーカーに届くまでと、その音がゲームにとっての時計に
+ * なる仕組み（src/web/gamecube/sound-out.ts）のテスト。オーディオスレッドでは
+ * 本物のプログラムを動かす。時間は作り物なので、好きなときに止められる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -11,36 +15,42 @@ import { SoundOut } from "../src/web/gamecube/sound-out";
 import { startWorklet } from "./audio_worklet";
 
 const RATE = 48000;
-/** Pairs of samples that an audio thread has to deliver at a time. */
+/** Pairs of samples that an audio thread has to deliver at a time.
+ *  オーディオスレッドが 1 回に渡すサンプルの組（左右）の数。 */
 const QUANTUM = 128;
-/** Milliseconds. */
+/** Milliseconds. / ミリ秒。 */
 const FIELD = 1000 / 59.94;
 
-/** A game that makes a loud tone all the time, a speaker, and a clock. */
+/** A game that makes a loud tone all the time, a speaker, and a clock.
+ *  大きな音をずっと鳴らし続けるゲーム、スピーカー、時計。 */
 class Room {
-  /** Milliseconds. */
+  /** Milliseconds. / ミリ秒。 */
   now = 0;
-  /** The phone rings: nobody asks for samples. */
+  /** True while nobody asks for samples, as when the phone rings.
+   *  サンプルを要求するものがない間は true。電話がかかってきたときなどに
+   *  起きる。 */
   silent = false;
-  /** When the speaker last made a sound. */
+  /** When the speaker last made a sound. / スピーカーから最後に音が出た時刻。 */
   heardAt = -Infinity;
   fields = 0;
   readonly ring = AudioRing.withRoomFor(16384);
   readonly out: SoundOut;
   private readonly worklet = startWorklet(this.ring.buffer, RATE, QUANTUM);
   private readonly dsp: { onSound: ((samples: Int16Array, count: number, from: number) => void) | null } = { onSound: null };
-  /** When the next field should start. */
+  /** When the next field should start. / 次のフィールドを始めるべき時刻。 */
   private due = 0;
-  /** Up to when the speaker has asked for samples. */
+  /** Up to when the speaker has asked for samples.
+   *  スピーカーがどの時刻の分までサンプルを要求したか。 */
   private asked = 0;
-  /** Pieces of sound that the game has made. */
+  /** Pieces of sound that the game has made. / ゲームが作った音の断片の数。 */
   private pieces = 0;
 
   constructor() {
     this.out = new SoundOut({ dsp: this.dsp } as unknown as GameCube, this.ring.buffer, RATE);
   }
 
-  /** Let time pass. The speaker asks for samples every 2.7 ms. */
+  /** Let time pass. The speaker asks for samples every 2.7 ms.
+   *  時間を進める。スピーカーは 2.7 ms ごとにサンプルを要求する。 */
   pass(ms: number): void {
     this.now += ms;
     for (; this.asked < this.now; this.asked += (1000 * QUANTUM) / RATE) {
@@ -48,10 +58,13 @@ class Room {
       if (this.worklet.play()[0].some((x) => Math.abs(x) > 0.1)) this.heardAt = this.asked;
     }
   }
-  /** Emulate a field, which takes `ms`, and wait as game-worker.ts does. */
+  /** Emulate a field, which takes `ms`, and wait as game-worker.ts does.
+   *  1 フィールドをエミュレートし（`ms` かかる）、game-worker.ts と同じように
+   *  待つ。 */
   field(ms = 8): void {
     this.pass(ms);
     // 5 ms of sound at a time: 160 pairs at 32 kHz.
+    // 音は 5 ms 分ずつ作る。32 kHz で 160 組になる。
     for (this.fields++; this.pieces * 5 < this.fields * FIELD; this.pieces++) this.dsp.onSound!(new Int16Array(320).fill(16000), 160, 32000);
     const next = this.out.next(this.now);
     this.due += FIELD;
@@ -81,6 +94,8 @@ describe("sound as the game's clock", () => {
   it("comes back after a delay, whenever that happens", () => {
     // After the first delay the audio thread waits until enough has
     // collected. The second one comes 0, 1, 2... fields into that.
+    // 1 回目の遅れの後、オーディオスレッドは十分な量がたまるまで待つ。2 回目の
+    // 遅れは、その 0、1、2…フィールド後に来る。
     for (const first of [60, 200, 2800]) for (const second of [100, 310, 2800]) for (let between = 0; between < 8; between++) {
       const room = new Room();
       room.play(100);
@@ -112,6 +127,7 @@ describe("sound as the game's clock", () => {
     room.play(300);
     expect(room.ring.gaps).toBe(gaps);
     // And what is seen and heard fit together again.
+    // 見えるものと聞こえるものも、またそろっている。
     expect((1000 * room.ring.waiting) / RATE).toBeLessThan(70);
   });
 });

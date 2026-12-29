@@ -1,26 +1,51 @@
 /**
- * AccuracyCoin — 100thCoin's single-ROM NES accuracy suite (147 tests).
+ * AccuracyCoin: 147 tests of NES accuracy in a single ROM, by 100thCoin.
  * https://github.com/100thCoin/AccuracyCoin
  *
- * The ROM was written for an RP2A03G CPU + RP2C02G PPU NTSC front-loader,
- * which is exactly the machine this emulator models.
+ * The ROM was written for an NTSC front-loading console with an RP2A03G CPU and
+ * an RP2C02G PPU, which is the machine this emulator models.
  *
- * Headless protocol (derived from AccuracyCoin.asm):
- *   - At boot the menu cursor sits on the page header (menuCursorYPos=$FF);
- *     pressing Start there runs every test in the ROM back-to-back
- *     (AutomaticallyRunEveryTestInROM).
- *   - $35 (RunningAllTests) is 1 while the batch runs, 0 when finished. But
- *     "Implied Dummy Reads" borrows all of zero page and blanks it for about
- *     36 frames, so the batch is only over once this has stayed 0 for longer.
- *   - Each test owns one result byte in $400-$4FF: bits 0-1 are the verdict
- *     (0=not run, 1=PASS, 2=FAIL, 3=running), bits 2-7 the failure code
- *     that the on-screen "FAIL x" would print. The README on GitHub
- *     documents what every failure code means, per test.
+ * How to run it without a screen (from AccuracyCoin.asm):
+ * - At boot the menu cursor is on the page header (menuCursorYPos=$FF).
+ *   Pressing Start there runs every test in the ROM, one after the other
+ *   (AutomaticallyRunEveryTestInROM).
+ * - $35 (RunningAllTests) is 1 while the tests run, 0 when they are finished.
+ *   But "Implied Dummy Reads" borrows all of zero page and blanks it for about
+ *   36 frames, so the run is only over once this has stayed 0 for longer.
+ * - Each test has one result byte in $400-$4FF. Bits 0-1 are the verdict (0=not
+ *   run, 1=PASS, 2=FAIL, 3=running), bits 2-7 the failure code that "FAIL x" on
+ *   the screen would show. The README on GitHub explains every failure code of
+ *   every test.
  *
- * The TESTS table below is extracted from the `table "name", $FF,
- * result_addr, entry` records in AccuracyCoin.asm. The five "Power On
- * State" entries are informational DRAW tests (results in page 3) that the
- * ROM itself skips in run-all mode, so they are not listed.
+ * The TESTS table (accuracycoin_table.ts) comes from the `table "name", $FF,
+ * result_addr, entry` records in AccuracyCoin.asm. The five "Power On State"
+ * entries aren't listed: they only display information (DRAW tests, with
+ * results in page 3), and the ROM itself skips them when it runs all tests.
+ *
+ * AccuracyCoin: 100thCoin が作った、NES（ファミコン）の正確さを調べるテスト集。
+ * 1 つの ROM に 147 個のテストが入っている。
+ * https://github.com/100thCoin/AccuracyCoin
+ *
+ * ROM が想定しているのは、RP2A03G の CPU と RP2C02G の PPU を積んだ NTSC の
+ * フロントローディング式の本体で、このエミュレーターが再現しているのも同じ
+ * もの。
+ *
+ * 画面なしで実行する方法（AccuracyCoin.asm による）:
+ * - 起動時、メニューのカーソルはページの見出しにある（menuCursorYPos=$FF）。
+ *   そこで Start を押すと、ROM の全テストが続けて実行される
+ *   （AutomaticallyRunEveryTestInROM）。
+ * - $35（RunningAllTests）は、実行中は 1、終わると 0 になる。ただし"Implied
+ *   Dummy Reads"がゼロページ全体を借り、約 36 フレームの間 0 で埋める。
+ *   そのため、それより長く 0 が続いたときに初めて、全体が終わったと判断できる。
+ * - テストごとに、$400-$4FF に結果のバイトが 1 つある。ビット 0〜1 が判定（0=未
+ *   実行、1=PASS、2=FAIL、3=実行中）、ビット 2〜7 が失敗コードで、画面の「FAIL
+ *   x」に出るものと同じ。各テストの失敗コードの意味は、GitHub の README に
+ *   すべて書かれている。
+ *
+ * TESTS の表（accuracycoin_table.ts）は、AccuracyCoin.asm にある `table "name",
+ * $FF, result_addr, entry` の記述から作った。"Power On State"の 5 項目は載せ
+ * ていない。情報を表示するだけの DRAW テスト（結果はページ 3）で、全テスト実行
+ * では ROM 自身も飛ばす。
  */
 
 import { beforeAll, describe, expect, it } from "vitest";
@@ -32,10 +57,13 @@ import { TESTS } from "./accuracycoin_table";
 const ROM = "AccuracyCoin.nes";
 
 // RAM addresses from AccuracyCoin.asm.
-const RUNNING_ALL_TESTS = 0x35; // 1 while the run-all batch is in flight
+// AccuracyCoin.asm にある RAM のアドレス。
+const RUNNING_ALL_TESTS = 0x35; // 1 while the run-all batch is in flight / 全テストの実行中は 1
 const POST_ALL_TEST_TALLY = 0x37; // tests completed so far, for diagnostics
+                                  // これまでに終わったテストの数（原因調査用）
 
-/** Snapshot of $400-$4FF after the run-all batch finishes. */
+/** Snapshot of $400-$4FF after the run-all batch finishes.
+ *  全テストの実行が終わったあとの、$400-$4FF の内容。 */
 let results: Uint8Array | null = null;
 let runDiagnostic = "";
 
@@ -43,11 +71,16 @@ function runAllTests(): void {
   const nes = loadNes(ROM);
 
   // Let the menu finish booting (power-on probes, table drawing).
+  // メニューの起動が終わるまで待つ（電源投入時の状態の調査、表の描画）。
   for (let f = 0; f < 60; f++) nes.runFrame();
 
-  // The boot code parks the cursor on the page header; Start there =
-  // "run every test in the ROM". Hold it a few frames so the NMI's
-  // controller poll can't miss it (controller_New edge-triggers anyway).
+  // At boot the cursor is on the page header, where Start means "run every test
+  // in the ROM". Hold it for a few frames so that the controller poll in the
+  // NMI can't miss it (controller_New only reacts to the press itself anyway).
+  // 起動直後のカーソルはページの見出しにあり、そこでの Start は「ROM の全テスト
+  // を実行」を意味する。NMI の中のコントローラー読み取りが見逃さないように、数
+  // フレーム押し続ける（controller_New は押した瞬間だけに反応するので、長く
+  // 押しても問題ない）。
   nes.setButtons(0, Button.Start);
   for (let f = 0; f < 5; f++) nes.runFrame();
   nes.setButtons(0, 0);
@@ -56,6 +89,10 @@ function runAllTests(): void {
   // disabled; RunningAllTests ($35) drops back to 0 when it's done. A
   // full run is several minutes of emulated time (the DMA sweeps are
   // slow); cap at 20 to catch hangs.
+  // テストはすべて NMI ハンドラの中で続けて実行され、その間 NMI は無効になって
+  // いる。終わると RunningAllTests（$35）が 0 に戻る。全部で、エミュレーション
+  // 内の時間で数分かかる（DMA のタイミングを少しずつずらすテストが遅い）。止ま
+  // らなくなった場合に備え、20 分を上限にする。
   let sawRunning = false;
   let idleFrames = 0;
   const maxFrames = 20 * 60 * 60;

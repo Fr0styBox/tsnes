@@ -1,5 +1,7 @@
 # Notes for agents
 
+English | [日本語](AGENTS.ja.md)
+
 tsnes emulates the NES, SNES, N64 and GameCube in the browser. TypeScript, Preact, Vite
 and Tailwind v4; the cores have no dependencies. The code doubles as a guide
 to how these consoles work, so being readable counts as much as being correct.
@@ -112,13 +114,34 @@ it.
 Describe how things are, not how they came about. Milestones and status
 reports don't belong in comments.
 
+## Two languages
+
+**Every comment and every document is in English and Japanese**, so that people
+who read only one of them can learn from this code. Whoever adds or changes a
+text does both, in the same change.
+
+- In a comment, the English comes first and the Japanese right after it, in the
+  same comment: below it, or after ` / ` if both fit on the line. Comments
+  without words to translate (`// bit 7`) stay as they are.
+- A document `NAME.md` has its Japanese version next to it, as `NAME.ja.md`.
+  Each links to the other below the title.
+- The Japanese says the same as the English, but is written as a Japanese
+  engineer would put it, not translated word by word. Comments are in plain
+  style (だ・である), documents in polite style (です・ます). Punctuation and
+  parentheses are full-width. There is a space between Japanese and Latin
+  letters or digits. Register names, code and test ROM names stay as they are.
+- Look at how neighbouring files translate a term, and use the same word.
+
 ## Writing style
 
 **Never write em dashes (U+2014).** That goes for all text: comments, docs, the
 app's interface, commit messages, pull requests, and replies to the human. Use
 a comma, a colon, parentheses, or two sentences. Don't put an en dash or a
-double hyphen in its place. Older files still have em dashes. Don't take them
-as an example.
+double hyphen in its place. Japanese text has no dashes (U+2015, U+2500) either.
+
+Write plainly, like an engineer explaining something to a colleague. Say what
+happens instead of finding a metaphor for it. Leave out drama ("the infamous
+part"), slogans, and words that only add weight.
 
 ## What doesn't go into the repository
 
@@ -138,4 +161,5 @@ as an example.
   into `main` publishes the site.**
 - No `Co-Authored-By` or "Generated with" lines in commits and pull requests.
   The README says how the project is made.
-- If a change makes a README or a doc wrong, fix it in the same change.
+- If a change makes a README or a doc wrong, fix it in the same change, in both
+  languages.

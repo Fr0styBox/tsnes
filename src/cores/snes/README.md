@@ -1,5 +1,7 @@
 # SNES core
 
+English | [日本語](README.ja.md)
+
 A SNES (NTSC) with two exact CPUs and a picture that is drawn one line at a
 time. It runs games on plain LoROM and HiROM cartridges. The game it has been
 tried with most is A Link to the Past.

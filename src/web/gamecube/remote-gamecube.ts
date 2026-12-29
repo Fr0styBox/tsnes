@@ -15,6 +15,24 @@
  *
  * Who decides when a field is ordered? emu-host.ts, for all consoles. Read on
  * in gamecube-server.ts to see what happens to an order.
+ *
+ * ゲームキューブのうち、ページ側の半分。本体の代わりをするもので、実際の中身は
+ * 2 つのワーカーにある。
+ *
+ *   ページ ---- フィールドの依頼 ------>  gamecube-worker.ts   エミュレートする
+ *     ^    <---- "done"、振動など -----        |
+ *     |                                        | 画像。ページを通らない
+ *     |                                        v チャンネルで送る
+ *     '------- キャンバス --------------  render-worker.ts     描画する
+ *
+ * remote-n64.ts は N64 用の同じもので、依頼の仕組みはそちらで説明している。違う
+ * のは、画像がページに来ないこと。ゲームを始めるときに、ページは自分の
+ * キャンバスを描画用のワーカーに渡す（「オフスクリーンキャンバス」、offscreen
+ * canvas）。そのあとは、ページがどれだけ忙しくても、ワーカーがキャンバスに直接
+ * 描く。
+ *
+ * フィールドをいつ依頼するかを決めるのは、すべてのゲーム機に共通の
+ * emu-host.ts。依頼がどう処理されるかは、gamecube-server.ts を参照。
  */
 
 import type { Feature, GfxView, MachineHandle } from "../../cores/machine";
@@ -26,7 +44,9 @@ import type { DiscSource } from "./disc-file";
 import type { Condition, FieldReply, Reply, Request } from "./gamecube-server";
 import type { RenderMessage, Start } from "./render-worker";
 
-/** Pixels of the canvas: what a TV showed. The page stretches it. */
+/** Pixels of the canvas: what a TV showed. The page stretches it.
+ *  キャンバスのピクセル数。テレビに映っていた範囲にあたる。ページがこれを
+ *  引き伸ばす。 */
 const WIDTH = 640;
 const HEIGHT = 480;
 
@@ -37,43 +57,55 @@ export class RemoteGameCube implements MachineHandle {
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
   readonly framebuffer = null;
-  /** Stays empty (see `lacks`), but every console has one. */
+  /** Stays empty (see `lacks`), but every console has one.
+   *  ずっと空のまま（`lacks` を参照）だが、どのゲーム機にも必要。 */
   readonly cheats = new CheatEngine();
   /** Fields are ordered one by one, each at the moment when it should start.
    *  (The N64's are ordered when the display ticks. Its pictures come to the
-   *  page and are shown at the next tick, so that is early enough.) */
+   *  page and are shown at the next tick, so that is early enough.)
+   *  フィールドは 1 つずつ、始まるべき時刻に依頼する。（N64 では、画面の更新に
+   *  合わせて依頼する。画像はページに届いて次の更新で表示されるので、それで
+   *  間に合う。） */
   readonly punctual = true;
 
-  /** A field is done. */
+  /** A field is done. / フィールドが終わった。 */
   onFrame: (frame: FieldReply & { busy: number }) => void = () => {};
-  /** The game has saved: batteryRam() is new. */
+  /** The game has saved: batteryRam() is new.
+   *  ゲームがセーブし、batteryRam()の内容が新しくなった。 */
   onSaved: () => void = () => {};
-  /** A field or a whole worker failed. */
+  /** A field or a whole worker failed. / フィールドの処理か、ワーカー全体が失敗した。 */
   onCrash: (message: string) => void = () => {};
 
-  /** Which controllers are shaking, a bit each. */
+  /** Which controllers are shaking, a bit each.
+   *  振動しているコントローラー。1 台につき 1 ビット。 */
   rumble = 0;
-  /** How drawing goes, as text: updated every second. */
+  /** How drawing goes, as text: updated every second.
+   *  描画の様子を表す文字列。毎秒更新される。 */
   drawingReport = "";
   /** The console as it was when the game started. start() sets it before
-   *  anybody else gets this object. */
+   *  anybody else gets this object.
+   *  ゲームが始まったときの本体の情報。start()が、このオブジェクトをほかに渡す
+   *  前に設定する。 */
   private condition!: Condition;
 
-  /** The console's settings, if a game has changed them. */
+  /** The console's settings, if a game has changed them.
+   *  ゲームが変更した場合の、本体の設定。 */
   settings: Uint8Array | null = null;
-  /** Has the game saved since it was started? */
+  /** Has the game saved since it was started? / 開始してから、ゲームがセーブしたか。 */
   private saved = false;
 
-  /** For the next order: two numbers for each controller (setButtons). */
+  /** For the next order: two numbers for each controller (setButtons).
+   *  次の依頼で送る値。コントローラーごとに 2 つの数（setButtons）。 */
   private readonly pads = [0, 0, UNPLUGGED, 0, UNPLUGGED, 0, UNPLUGGED, 0];
-  /** As of the last field that is done. */
+  /** As of the last field that is done. / 最後に終わったフィールドの時点での値。 */
   private count = 0;
   private fps = 60;
-  /** When each field that isn't done yet was ordered. */
+  /** When each field that isn't done yet was ordered.
+   *  まだ終わっていない各フィールドを依頼した時刻。 */
   private readonly ordered: number[] = [];
-  /** When the last answer came. */
+  /** When the last answer came. / 最後の返事が来た時刻。 */
   private lastDone = 0;
-  /** Requests that wait for an answer, by id. */
+  /** Requests that wait for an answer, by id. / 返事を待っている依頼。id で引く。 */
   private readonly waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   private nextId = 1;
 
@@ -91,11 +123,16 @@ export class RemoteGameCube implements MachineHandle {
    * Switch on a GameCube, with a canvas that nobody has drawn on yet.
    * `progress` is told what it's doing: the first seconds go into getting
    * ready. `started` gets a function that stops that.
+   *
+   * まだ何も描かれていないキャンバスを使って、ゲームキューブの電源を入れる。
+   * 最初の数秒は準備にかかるので、いま何をしているかを `progress` に知らせる。
+   * `started` には、それを中止する関数を渡す。
    */
   static async start(
     source: DiscSource, canvas: HTMLCanvasElement, progress: (text: string) => void, started: (stop: () => void) => void = () => {},
   ): Promise<RemoteGameCube> {
     // Vite recognizes this exact form and bundles the workers' code.
+    // Vite はこの形をそのまま認識し、ワーカーのコードをまとめる。
     const game = new Worker(new URL("./gamecube-worker.ts", import.meta.url), { type: "module" });
     const render = new Worker(new URL("./render-worker.ts", import.meta.url), { type: "module" });
     const gc = new RemoteGameCube(game, render, progress);
@@ -109,6 +146,8 @@ export class RemoteGameCube implements MachineHandle {
       // A channel has two ends, and what goes in at one comes out at the
       // other. Each worker gets an end, and from then on they talk to each
       // other without the page.
+      // チャンネルには端が 2 つあり、片方から入れたものがもう片方から出てくる。
+      // ワーカーが 1 つずつ持ち、そのあとはページを通さずに直接やり取りする。
       const { port1, port2 } = new MessageChannel();
       const offscreen = canvas.transferControlToOffscreen();
       const start: Start = { canvas: offscreen, pictures: port1, scale: 1 };
@@ -128,7 +167,9 @@ export class RemoteGameCube implements MachineHandle {
   }
 
   /** Switch off. A worker doesn't have to be asked: whatever it's doing, it
-   *  ends, and all of its memory is free again. */
+   *  ends, and all of its memory is free again.
+   *  電源を切る。ワーカーの了解は要らない。何をしていてもそこで終わり、使ってい
+   *  たメモリもすべて解放される。 */
   stop(): void {
     this.onFrame = this.onCrash = this.onSaved = () => {};
     this.game.terminate();
@@ -138,11 +179,12 @@ export class RemoteGameCube implements MachineHandle {
   get hash(): string {
     return this.condition.hash;
   }
-  /** Which game this is, "GALE01". */
+  /** Which game this is, "GALE01". / ゲームの種類（"GALE01"）。 */
   get gameId(): string {
     return this.condition.id;
   }
-  /** The memory card as it was after the last change. */
+  /** The memory card as it was after the last change.
+   *  最後に変更されたあとのメモリーカード。 */
   get card(): Uint8Array {
     return this.condition.card;
   }
@@ -153,9 +195,9 @@ export class RemoteGameCube implements MachineHandle {
     return this.condition.warning;
   }
 
-  // ---- fields ------------------------------------------------------------------------
+  // ---- fields / フィールド -----------------------------------------------------------
 
-  /** Fields ordered but not done yet. */
+  /** Fields ordered but not done yet. / 依頼して、まだ終わっていないフィールドの数。 */
   get inFlight(): number {
     return this.ordered.length;
   }
@@ -164,7 +206,12 @@ export class RemoteGameCube implements MachineHandle {
    *  should start, in this page's time, or null if its picture should be
    *  shown as soon as there is one. (Each thread's performance.now() counts
    *  from when that thread began, so to be understood by others, the time is
-   *  sent as milliseconds since 1970.) */
+   *  sent as milliseconds since 1970.)
+   *  いまのボタンの状態で、1 フィールドをエミュレートさせる。`began` は、始まる
+   *  はずの時刻をこのページの時計で表したもの。画像ができしだい表示してよければ
+   *  null。（performance.now()はスレッドごとに、そのスレッドが始まったときから
+   *  数える。ほかのスレッドにも通じるように、1970 年からのミリ秒に直して
+   *  送る。） */
   order(what: { sound: boolean; began: number | null }): void {
     this.ordered.push(performance.now());
     const began = what.began === null ? 0 : performance.timeOrigin + what.began;
@@ -180,6 +227,8 @@ export class RemoteGameCube implements MachineHandle {
       case "frame": {
         const now = performance.now();
         // How long the worker had it, if it started right after the last one.
+        // ワーカーが処理にかけた時間。前のフィールドのすぐあとに始めたと
+        // みなす。
         const busy = now - Math.max(this.ordered.shift() ?? now, this.lastDone);
         this.lastDone = now;
         this.count = reply.count;
@@ -209,14 +258,17 @@ export class RemoteGameCube implements MachineHandle {
     }
   }
 
-  /** The request with this id is answered: who was waiting for it? */
+  /** The request with this id is answered: who was waiting for it?
+   *  この id の依頼に返事が来た。待っていた相手を返す。 */
   private settle(id: number): { resolve: (v: never) => void; reject: (e: Error) => void } | undefined {
     const waiting = this.waiting.get(id);
     this.waiting.delete(id);
     return waiting;
   }
 
-  /** A worker is gone: whoever is waiting for it must not wait forever. */
+  /** A worker is gone: whoever is waiting for it must not wait forever.
+   *  ワーカーが動かなくなった。返事を待っている側を、いつまでも待たせないように
+   *  する。 */
   private fail(message: string): void {
     for (const { reject } of this.waiting.values()) reject(new WorkerFailure(message));
     this.waiting.clear();
@@ -224,7 +276,7 @@ export class RemoteGameCube implements MachineHandle {
     this.onCrash(message);
   }
 
-  // ---- what every console can do -------------------------------------------------------
+  // ---- what every console can do / どのゲーム機にもある機能 ----------------------------
 
   nominalFps(): number {
     return this.fps;
@@ -249,7 +301,8 @@ export class RemoteGameCube implements MachineHandle {
     this.post({ type: "audio", ring: ring?.buffer ?? null, sampleRate });
   }
 
-  /** Memory is in the worker, and too big to be sent for each field. */
+  /** Memory is in the worker, and too big to be sent for each field.
+   *  メモリはワーカーの側にあり、フィールドごとに送るには大きすぎる。 */
   peek(): number {
     return 0;
   }
@@ -257,13 +310,16 @@ export class RemoteGameCube implements MachineHandle {
   gfxView(): GfxView | null {
     return null;
   }
-  /** Null until the game saves: before that, there's nothing to store. */
+  /** Null until the game saves: before that, there's nothing to store.
+   *  ゲームがセーブするまでは null。それまでは保存するものがない。 */
   batteryRam(): Uint8Array | null {
     return this.saved ? this.condition.card : null;
   }
 
   // Those that are missing (see `lacks`). The page doesn't offer them, but
   // plugins may try.
+  // まだない機能（`lacks` を参照）。ページには出てこないが、プラグインが呼ぶ
+  // ことはある。
   saveState(): Promise<Uint8Array> {
     return Promise.reject(new Error("the GameCube has no save states yet"));
   }

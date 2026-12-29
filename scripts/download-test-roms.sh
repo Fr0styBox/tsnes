@@ -1,14 +1,24 @@
 #!/usr/bin/env bash
-# Downloads the NES accuracy test ROMs the automated test suite runs against.
-# Everything lands in roms/ which is gitignored — test ROMs are freely
-# distributed but we don't vendor them into the repo.
+# Downloads the test ROMs for the NES that `npm test` uses. They go to roms/,
+# which is gitignored: they may be passed on freely, but we don't keep copies in
+# this repository.
 #
 # Sources:
-#   - https://github.com/christopherpow/nes-test-roms — canonical collection
-#     of blargg's (and others') test suites, incl. nestest.nes.
-#   - https://www.qmtpro.com/~nes/misc/nestest.log — the canonical "golden
-#     log" of nestest executing on a known-good emulator; our CPU trace is
-#     diffed against it line by line.
+#   - https://github.com/christopherpow/nes-test-roms
+#     The usual collection of tests by blargg and others, with nestest.nes.
+#   - https://www.qmtpro.com/~nes/misc/nestest.log
+#     The "golden log" of nestest, from an emulator known to be right. The trace
+#     of our CPU is compared with it line by line.
+#
+# `npm test` で使う、NES のテスト ROM をダウンロードする。保存先の roms/ は
+# gitignore の対象。自由に配布されているものだが、このリポジトリには入れない。
+#
+# 入手元:
+#   - https://github.com/christopherpow/nes-test-roms
+#     blargg 氏らのテストを集めたもの。nestest.nes も入っている。
+#   - https://www.qmtpro.com/~nes/misc/nestest.log
+#     正しいとわかっているエミュレーターで記録した、nestest の基準ログ。この
+#     エミュレーターの CPU のトレースを、これと 1 行ずつ比較する。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -36,7 +46,8 @@ else
   echo "roms/nestest.log already present, skipping."
 fi
 
-# Sanity-check the layout the tests expect.
+# Check that the files are where the tests look for them.
+# テストが探す場所にファイルがあるかを確かめる。
 missing=0
 for p in \
   roms/nes-test-roms/other/nestest.nes \
@@ -52,6 +63,6 @@ done
 if [ "$missing" -eq 0 ]; then
   echo "All test ROMs in place."
 else
-  echo "Some expected paths are missing — tests that need them will be skipped." >&2
+  echo "Some files are missing. Tests that need them will be skipped." >&2
   exit 1
 fi

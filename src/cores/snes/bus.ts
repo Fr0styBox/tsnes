@@ -1,35 +1,67 @@
 /**
- * The S-CPU bus — the 5A22's whole world outside the 65816 core.
+ * The S-CPU bus: everything in the 5A22 chip apart from the 65816 core.
  *
- * == Geography (banks $00-$FF, 64 KiB each) ==
+ * == Memory map (banks $00-$FF, 64 KiB each) ==
  *
  *   $00-$3F  "system" banks: WRAM mirror ($0000-1FFF), PPU/APU registers
  *            ($2100-21FF), CPU/DMA registers ($4000-43FF), and cartridge
  *            ROM in the upper half ($8000-FFFF)
- *   $40-$7D  cartridge space (HiROM lives here whole-bank)
+ *   $40-$7D  cartridge space (HiROM fills whole banks here)
  *   $7E-$7F  the 128 KiB of work RAM
- *   $80-$FF  a mirror of the lot — except ROM here can run FAST (below)
+ *   $80-$FD  a mirror of $00-$7D, but ROM here can run faster (see below)
+ *   $FE-$FF  more cartridge space, where $7E-$7F have RAM
  *
  * == Time ==
  *
- * Every CPU bus event costs master clocks by region: 6 ("fast": most
- * registers + FastROM-enabled cartridge in the top banks), 8 ("slow":
- * WRAM and normal ROM — 2.68 MHz), or 12 ("extra slow": the manual
- * joypad ports). Internal cycles are 6. On top of that the DRAM
- * refresh circuit freezes the CPU 40 clocks every scanline, and the
- * DMA controller steals whole stretches. The H/V counters tick in
- * master clocks too (1 dot = 4), which is what the IRQ timers, HDMA
- * trigger and NMI compare against — so "the raster" and "CPU time" are
- * the same clock here, exactly like the real board.
+ * Every CPU bus event costs a number of master clocks that depends on the
+ * region: 6 ("fast": most registers, and cartridge ROM in the top banks if
+ * FastROM is enabled), 8 ("slow": WRAM and normal ROM, 2.68 MHz), or 12 ("extra
+ * slow": the manual joypad ports). Internal cycles cost 6. On top of that, the
+ * DRAM refresh freezes the CPU for 40 clocks on every scanline, and the DMA
+ * controller stops it for longer stretches. The H/V counters tick in master
+ * clocks too (1 dot = 4), and the IRQ timers, the HDMA trigger and the NMI are
+ * compared against them. The beam position and CPU time are therefore measured
+ * on the same clock, as on the real board.
  *
- * == What lives here ==
+ * == What is in this file ==
  *
- * The 5A22 is a 65816 plus a good deal of support circuitry, and that
- * circuitry is this file: the DMA/HDMA engines, H/V IRQ timers, NMI and
- * $4210, automatic joypad reading, the multiplier/divider, the WRAM port,
- * LoROM/HiROM mapping and open bus. The PPU ($2100-$213F) and the APU's
- * mailboxes ($2140-$217F) are separate modules; the Snes class connects
- * them through the callbacks below.
+ * The 5A22 is a 65816 plus a good deal of support circuitry, and that circuitry
+ * is this file: the DMA/HDMA engines, H/V IRQ timers, NMI and $4210, automatic
+ * joypad reading, the multiplier/divider, the WRAM port, LoROM/HiROM mapping
+ * and open bus. The PPU ($2100-$213F) and the APU's mailboxes ($2140-$217F) are
+ * separate modules; the Snes class connects them through the callbacks below.
+ *
+ * S-CPU のバス。SNES（スーパーファミコン）の CPU チップ 5A22 のうち、65816 コア
+ * を除くすべて。
+ *
+ * == メモリマップ（バンク $00-$FF、それぞれ 64 KiB） ==
+ *
+ *   $00-$3F  「システム」バンク: WRAM のミラー ($0000-1FFF)、PPU/APU の
+ *            レジスタ ($2100-21FF)、CPU/DMA のレジスタ ($4000-43FF)、
+ *            上位半分 ($8000-FFFF) はカートリッジの ROM
+ *   $40-$7D  カートリッジの領域（HiROM はここでバンク全体を使う）
+ *   $7E-$7F  128 KiB のワーク RAM
+ *   $80-$FD  $00-$7D のミラー。ただしここの ROM は速く動かせる（後述）
+ *   $FE-$FF  これもカートリッジの領域（$7E-$7F では RAM がある場所）
+ *
+ * == 時間 ==
+ *
+ * CPU のバス動作にかかるマスタークロックの数は、領域によって違う。6（「高速」:
+ * ほとんどのレジスタと、FastROM を有効にしたときの上位バンクのカートリッジ
+ * ROM）、8（「低速」: WRAM と普通の ROM。2.68 MHz）、12（「超低速」: 手動で読む
+ * パッドのポート）の 3 種類で、内部サイクルは 6。そのほかに、DRAM の
+ * リフレッシュが走査線ごとに 40 クロック CPU を止め、DMA コントローラーはもっと
+ * 長い時間 CPU を止める。H/V カウンタもマスタークロックで進み（1 ドット = 4）、
+ * IRQ タイマー、HDMA の起動、NMI はこのカウンタとの比較で決まる。そのため、走査
+ * ビームの位置と CPU の時間は、実際の基板と同じく 1 つのクロックで測られる。
+ *
+ * == このファイルにあるもの ==
+ *
+ * 5A22 は、65816 にたくさんの周辺回路を加えたチップで、このファイルがその周辺
+ * 回路にあたる。DMA/HDMA、H/V IRQ タイマー、NMI と $4210、パッドの自動
+ * 読み取り、乗算器と除算器、WRAM ポート、LoROM/HiROM のマッピング、オープンバス
+ * がここにある。PPU（$2100-$213F）と APU の通信ポート（$2140-$217F）は別の
+ * モジュールで、Snes クラスが下のコールバックを通してつなぐ。
  */
 
 import type { SnesCart } from "./cart";
@@ -37,34 +69,43 @@ import type { W65816, Bus65816 } from "./cpu/cpu65816";
 import type { StateReader, StateWriter } from "../shared/serialize";
 
 // NTSC frame geometry, in master clocks.
+// NTSC の 1 フレームの構成（マスタークロック単位）。
 export const MASTERS_PER_LINE = 1364;
 export const LINES_PER_FRAME = 262;
-/** First V-blank line with overscan off (the common case). */
+/** First V-blank line with overscan off (the common case).
+ *  オーバースキャンなし（普通の場合）のとき、VBlank になる最初の走査線。 */
 export const VBLANK_LINE = 225;
-/** DRAM refresh position within a line (~dot 134). */
+/** DRAM refresh position within a line (~dot 134).
+ *  走査線の中で DRAM のリフレッシュが起きる位置（およそドット 134）。 */
 const REFRESH_AT = 538;
-/** HDMA transfer trigger position (~dot 276). */
+/** HDMA transfer trigger position (~dot 276).
+ *  HDMA の転送が始まる位置（およそドット 276）。 */
 const HDMA_AT = 1104;
 
 export class SBus implements Bus65816 {
   readonly wram = new Uint8Array(0x20000);
 
-  /** Master clock since power-on; hPos/vLine derive from it as we go. */
+  /** Master clock since power-on; hPos/vLine derive from it as we go.
+   *  電源投入からのマスタークロック。hPos と vLine は、これと一緒に進めていく。 */
   master = 0;
   hPos = 0;
   vLine = 0;
   frame = 0;
 
-  /** Memory Data Register — the open-bus byte. */
+  /** Memory Data Register: the last byte on the bus, which is what open bus
+   *  reads return.
+   *  メモリデータレジスタ（MDR）。バスに最後に現れたバイトで、オープンバスを
+   *  読むとこの値になる。 */
   mdr = 0;
 
   private cpu!: W65816;
 
   // $4200 NMITIMEN
   private nmiEnable = false;
-  private irqMode = 0; // 0 none, 1 H, 2 V, 3 H+V
+  private irqMode = 0; // 0 none, 1 H, 2 V, 3 H+V / 0 なし、1 H、2 V、3 H+V
   private autoJoyEnable = false;
   // $4210 RDNMI flag / $4211 TIMEUP flag
+  // $4210 RDNMI のフラグ / $4211 TIMEUP のフラグ
   private nmiFlag = false;
   private irqFlag = false;
   private htime = 0x1ff;
@@ -74,6 +115,8 @@ export class SBus implements Bus65816 {
 
   // Multiplier / divider ($4202-$4206 → $4214-$4217).
   // A small arithmetic unit, because the CPU can't multiply or divide.
+  // 乗算器と除算器（$4202-$4206 → $4214-$4217）。CPU には乗算も除算もないので、
+  // 小さな演算回路が付いている。
   private mulA = 0xff;
   private dividend = 0xffff;
   private rdMpy = 0;
@@ -81,16 +124,20 @@ export class SBus implements Bus65816 {
 
   // WRAM port address ($2181-83).
   // 17 bits: an address within the 128 KiB.
+  // WRAM ポートのアドレス（$2181-83）。17 ビットで、128 KiB の中の位置を表す。
   private wramAddr = 0;
 
   // Manual joypad serial ($4016/$4017) + auto-joypad results.
+  // 手動で読むパッドのシリアル入力（$4016/$4017）と、自動読み取りの結果。
   private joyStrobe = false;
   private joyShift = [0, 0];
-  /** Live pad state, 12-bit SNES layout (set by the machine). */
+  /** Live pad state, 12-bit SNES layout (set by the machine).
+   *  現在のパッドの状態。SNES の 12 ビットの配置（本体側が設定する）。 */
   readonly pads = [0, 0];
   private autoJoy = [0, 0];
 
   // DMA channel registers, raw ($4300-$437F).
+  // DMA チャンネルのレジスタの値をそのまま持つ（$4300-$437F）。
   private dmaRegs = new Uint8Array(0x80);
   private hdmaEnable = 0;
   // HDMA per-channel runtime state.
@@ -98,6 +145,9 @@ export class SBus implements Bus65816 {
   // still covers (bit 7: transfer on all of them), whether this line
   // transfers, whether the table has ended, and the data pointer in indirect
   // mode.
+  // HDMA のチャンネルごとの実行状態。表のどこまで進んだか、今の項目があと何
+  // ライン続くか（ビット 7: その全ラインで転送する）、このラインで転送するか、
+  // 表が終わったか、それに間接モードでのデータのポインタ。
   private hdmaTableAddr = new Int32Array(8);
   private hdmaLineCounter = new Uint8Array(8);
   private hdmaDoTransfer = new Uint8Array(8);
@@ -106,27 +156,37 @@ export class SBus implements Bus65816 {
 
   // Per-line one-shot latches.
   // Which of this line's events have happened already.
+  // 1 ラインに 1 回だけ起きる処理のラッチ。このラインで、どれがもう済んだかを
+  // 表す。
   private refreshDone = false;
   private hdmaDone = false;
   private irqHDone = false;
 
-  /** Game Genie / patch intercept (wired by Snes; null = zero cost). */
+  /** Game Genie / patch intercept (wired by Snes; null = zero cost).
+   *  Game Genie などのパッチが読み込みに割り込むところ（Snes がつなぐ。null
+   *  なら負荷はない）。 */
   cheats: import("../shared/cheats").CheatEngine | null = null;
 
-  /** PPU/APU register windows, connected by Snes; -1 means open bus. */
+  /** PPU/APU register windows, connected by Snes; -1 means open bus.
+   *  PPU と APU のレジスタの窓口。Snes がつなぐ。-1 はオープンバスを表す。 */
   ppuRead: (addr: number) => number = () => -1;
   ppuWrite: (addr: number, v: number) => void = () => {};
   apuRead: (addr: number) => number = () => -1;
   apuWrite: (addr: number, v: number) => void = () => {};
-  /** Called at the start of every scanline (the PPU draws, the APU syncs). */
+  /** Called at the start of every scanline (the PPU draws, the APU syncs).
+   *  各走査線の始まりで呼ばれる（PPU が描画し、APU が追いつく）。 */
   onScanline: (line: number) => void = () => {};
 
   /** hPos before which tick() has nothing to do but count. 0 means
-   *  "unknown": the next tick re-examines everything. */
+   *  "unknown": the next tick re-examines everything.
+   *  hPos がこの値になるまで、tick()は数えるだけでよい。0 は「不明」を表し、次
+   *  の tick ですべてを調べ直す。 */
   private nextEvent = 0;
 
   /** LoROM with a power-of-two image (nearly every cart): address mask
-   *  for the direct ROM path in read(). -1 = use the general decoder. */
+   *  for the direct ROM path in read(). -1 = use the general decoder.
+   *  サイズが 2 のべき乗の LoROM（ほとんどのカートリッジ）用。read()で ROM を
+   *  直接読むときのアドレスのマスク。-1 なら汎用のデコードを使う。 */
   private readonly loromMask: number;
 
   constructor(private cart: SnesCart) {
@@ -141,6 +201,7 @@ export class SBus implements Bus65816 {
 
   // ==========================================================================
   // The clock: advance master time, firing positional events in order.
+  // クロック: マスタークロックを進め、位置で決まるイベントを順に起こす。
   // ==========================================================================
 
   tick(masters: number): void {
@@ -148,15 +209,21 @@ export class SBus implements Bus65816 {
     this.master += masters;
     // This runs several times per instruction, while a line only has a
     // handful of events in its 1364 clocks.
+    // これは 1 命令の間に何度も呼ばれる。一方、1 ラインの 1364 クロックの間に
+    // 起きるイベントは数えるほどしかない。
     if (this.hPos >= this.nextEvent) this.runEvents();
   }
 
-  /** Handle whatever has become due, then work out when to look again. */
+  /** Handle whatever has become due, then work out when to look again.
+   *  時刻が来たものをすべて処理し、次にいつ調べるかを決める。 */
   private runEvents(): void {
     // Per-line positional events (order matters: refresh < hdma < eol).
+    // ラインの中の位置で決まるイベント（順序が重要: リフレッシュ < HDMA <
+    // ラインの終わり）。
     if (!this.refreshDone && this.hPos >= REFRESH_AT) {
       this.refreshDone = true;
       // The DRAM refresh stall: CPU frozen 40 master clocks.
+      // DRAM のリフレッシュ: CPU がマスタークロック 40 個分止まる。
       this.hPos += 40;
       this.master += 40;
     }
@@ -191,6 +258,8 @@ export class SBus implements Bus65816 {
       if (this.vLine === VBLANK_LINE) {
         // V-blank begins: the NMI flag sets unconditionally; the CPU
         // only hears about it through the $4200 enable gate.
+        // VBlank の始まり。NMI のフラグは必ず立つが、CPU に伝わるのは $4200 で
+        // 許可されているときだけ。
         this.nmiFlag = true;
         if (this.nmiEnable) this.cpu.nmiPending = true;
         if (this.autoJoyEnable) this.runAutoJoypad();
@@ -199,6 +268,7 @@ export class SBus implements Bus65816 {
       }
 
       // V-only IRQ fires at the start of the matching line.
+      // V だけの IRQ は、一致したラインの始まりで起きる。
       if (this.irqMode === 2 && this.vLine === this.vtime) {
         this.irqFlag = true;
         this.cpu.irqLine = true;
@@ -206,6 +276,7 @@ export class SBus implements Bus65816 {
     }
 
     // When is the next one? (Timer register writes reset this to 0.)
+    // 次のイベントはいつか（タイマーのレジスタに書くと 0 に戻る）。
     let next = MASTERS_PER_LINE;
     if (!this.hdmaDone) next = HDMA_AT;
     if (!this.refreshDone) next = REFRESH_AT;
@@ -220,11 +291,14 @@ export class SBus implements Bus65816 {
 
   // ==========================================================================
   // Bus65816: every event advances time by its region's cost
+  // Bus65816: バス動作のたびに、領域ごとのコストだけ時間を進める
   // ==========================================================================
 
   read(addr: number): number {
     // Straight to the two places nearly every access goes; the results
     // are those of speed() + dispatchRead() below.
+    // ほとんどのアクセスが向かう 2 か所は、ここで直接処理する。結果は、下の
+    // speed() + dispatchRead()と同じ。
     const bank = (addr >> 16) & 0xff;
     const off = addr & 0xffff;
     if (bank === 0x7e || bank === 0x7f) {
@@ -259,7 +333,9 @@ export class SBus implements Bus65816 {
   }
 
   /** Side-effect-free read (debugger/plugins): RAM and ROM are live,
-   *  register space returns the open bus rather than poking hardware. */
+   *  register space returns the open bus rather than poking hardware.
+   *  副作用のない読み込み（デバッガやプラグイン用）。RAM と ROM は実際の値を
+   *  返し、レジスタの領域ではハードウェアに触れずにオープンバスの値を返す。 */
   peek(addr: number): number {
     const bank = (addr >> 16) & 0xff;
     const off = addr & 0xffff;
@@ -269,55 +345,69 @@ export class SBus implements Bus65816 {
     const sys = bank < 0x40 || (bank >= 0x80 && bank < 0xc0);
     if (sys) {
       if (off < 0x2000) return this.wram[off];
-      if (off < 0x6000) return this.mdr; // live registers: hands off
+      if (off < 0x6000) return this.mdr; // reading live registers would have side effects
+                                         // 実際のレジスタは読むと副作用がある
     }
     const v = this.cartRead(bank, off);
     return v < 0 ? this.mdr : v;
   }
 
-  /** Master-clock cost of an access (the famous 6/8/12 map). */
+  /** Master-clock cost of an access: 6, 8 or 12.
+   *  アクセス 1 回にかかるマスタークロック: 6、8、12 のどれか。 */
   private speed(addr: number): number {
     const bank = (addr >> 16) & 0xff;
     const off = addr & 0xffff;
-    if (bank >= 0x40 && bank <= 0x7f) return 8; // cart + WRAM banks
+    if (bank >= 0x40 && bank <= 0x7f) return 8; // cart + WRAM banks / カートリッジと WRAM のバンク
     if (bank >= 0xc0) return this.fastRom ? 6 : 8;
     // Banks $00-3F / $80-BF:
-    if (off < 0x2000) return 8; // WRAM mirror
-    if (off < 0x4000) return 6; // PPU/APU registers
-    if (off < 0x4200) return 12; // manual joypad ($4016/$4017)
-    if (off < 0x6000) return 6; // CPU/DMA registers
-    if (off < 0x8000) return 8; // expansion
-    return bank >= 0x80 && this.fastRom ? 6 : 8; // ROM half
+    // バンク $00-3F / $80-BF:
+    if (off < 0x2000) return 8; // WRAM mirror / WRAM のミラー
+    if (off < 0x4000) return 6; // PPU/APU registers / PPU/APU のレジスタ
+    if (off < 0x4200) return 12; // manual joypad ($4016/$4017) / 手動で読むパッド（$4016/$4017）
+    if (off < 0x6000) return 6; // CPU/DMA registers / CPU/DMA のレジスタ
+    if (off < 0x8000) return 8; // expansion / 拡張用
+    return bank >= 0x80 && this.fastRom ? 6 : 8; // ROM half / ROM のある上位半分
   }
 
   // ==========================================================================
   // Address decoding
+  // アドレスのデコード
   // ==========================================================================
 
-  /** Cartridge read honoring the mapping mode. -1 = unmapped. */
+  /** Cartridge read honoring the mapping mode. -1 = unmapped.
+   *  マッピング方式に従ってカートリッジを読む。-1 = 何もつながっていない。 */
   private cartRead(bank: number, off: number): number {
     const cart = this.cart;
     if (cart.mapping === "lorom") {
       const b = bank & 0x7f;
-      // SRAM window first: banks $70-$7D (mirrored at $F0-$FD), lower
-      // halves. This must be decoded BEFORE the ROM mirror below —
-      // these banks also satisfy its "A15 ignored above $40" test, and
-      // a save chip whose reads land in ROM is exactly how a game's
-      // create-file checksum verification fails (ALTTP writes the save
-      // to $70:0000, reads it back, and deletes it when the sum is
-      // wrong).
+      // The SRAM window comes first: banks $70-$7D (mirrored at $F0-$FD), lower
+      // halves. It must be decoded before the ROM mirror below, because these
+      // banks also pass its "A15 ignored above $40" test. If reads of the save
+      // chip landed in ROM, a game could not verify its save file: ALTTP writes
+      // the save to $70:0000, reads it back, and deletes it when the checksum
+      // is wrong.
+      // SRAM の領域を先に調べる。バンク $70-$7D（$F0-$FD にミラー）の下位半分で
+      // ある。下の ROM のミラーより先にデコードしなければならない。これらの
+      // バンクは「$40 以上では A15 を無視する」という条件にも当てはまるからで
+      // ある。セーブ用チップの読み込みが ROM につながってしまうと、ゲームは
+      // セーブデータを確認できない。神々のトライフォース（ALTTP）は、
+      // セーブデータを $70:0000 に書いて読み返し、チェックサムが合わなければ
+      // 消してしまう。
       if (b >= 0x70 && b <= 0x7d && off < 0x8000) {
-        if (cart.sramSize === 0) return -1; // no chip wired: open bus
+        if (cart.sramSize === 0) return -1; // no chip wired: open bus / チップがない: オープンバス
         return cart.sram[(((b & 0x0f) << 15) | off) % cart.sramSize];
       }
       if (off >= 0x8000 || b >= 0x40) {
         // 32 KiB pages: bank picks the page, A15 ignored.
+        // 32 KiB 単位: バンクでページが決まり、A15 は無視される。
         return cart.rom[((b << 15) | (off & 0x7fff)) % cart.rom.length];
       }
       return -1;
     }
     // HiROM/ExHiROM: 64 KiB banks at $40-7D / $C0-FF; the $00-3F upper
     // halves mirror them.
+    // HiROM/ExHiROM: $40-7D / $C0-FF に 64 KiB のバンクがある。$00-3F の上位
+    // 半分はそのミラー。
     const hb = bank & 0x7f;
     if (hb >= 0x40 && hb <= 0x7d) {
       return cart.rom[(((hb - 0x40) << 16) | off) % cart.rom.length];
@@ -395,8 +485,10 @@ export class SBus implements Bus65816 {
   }
 
   // ==========================================================================
-  // WRAM data port ($2180-$2183) — B-bus window into work RAM; DMA's
-  // favorite way to blast WRAM.
+  // WRAM data port ($2180-$2183): a window from the B-bus into work RAM. DMA
+  // often fills WRAM through it.
+  // WRAM のデータポート（$2180-$2183）: B-bus からワーク RAM にアクセスするため
+  // の窓口。DMA で WRAM にデータを送るときによく使われる。
   // ==========================================================================
 
   private wramPortRead(off: number): number {
@@ -427,7 +519,8 @@ export class SBus implements Bus65816 {
   }
 
   // ==========================================================================
-  // Joypads: manual serial + the auto-read the OS-era games rely on
+  // Joypads: manual serial reads, and the automatic read that most games use
+  // パッド: 手動のシリアル読み取りと、多くのゲームが使う自動読み取り
   // ==========================================================================
 
   private joyStrobeWrite(v: number): void {
@@ -449,13 +542,20 @@ export class SBus implements Bus65816 {
       this.joyShift[i] = ((this.joyShift[i] << 1) | 1) & 0xffff;
     }
     // Bits 7-2 open bus, bit 1 = port's second data line (unused).
+    // ビット 7〜2 はオープンバス、ビット 1 はポートの 2 本目のデータ線（未
+    // 使用）。
     return (this.mdr & 0xfc) | bit;
   }
 
   private runAutoJoypad(): void {
-    // Hardware strobes and serially clocks both pads over ~4224 master
-    // clocks during early v-blank; we model the result, and $4212 bit 0
-    // reports "busy" for the duration via timestamps.
+    // The hardware strobes both pads and clocks them in serially, which takes
+    // about 4224 master clocks at the start of v-blank. Here the result is
+    // there at once, and $4212 bit 0 reports "busy" for that time by comparing
+    // timestamps.
+    // ハードウェアは VBlank の初めに、両方のパッドをストローブしてシリアルで
+    // 読み込む。これにはマスタークロックで約 4224 かかる。ここでは結果をすぐに
+    // 用意し、その間 $4212 のビット 0 が「読み取り中」を示すことだけを、時刻の
+    // 比較で再現する。
     this.autoJoy[0] = this.pads[0];
     this.autoJoy[1] = this.pads[1];
     this.joyShift[0] = this.pads[0];
@@ -467,19 +567,22 @@ export class SBus implements Bus65816 {
 
   // ==========================================================================
   // CPU registers ($4200-$437F)
+  // CPU のレジスタ（$4200-$437F）
   // ==========================================================================
 
-  /** Registers of the 5A22 itself. */
+  /** Registers of the 5A22 itself. / 5A22 自身のレジスタ。 */
   private cpuRegRead(off: number): number {
     switch (off) {
       case 0x4210: {
         // RDNMI: flag + CPU version; reading clears the flag.
+        // RDNMI: フラグと CPU のバージョン。読むとフラグがクリアされる。
         const v = (this.nmiFlag ? 0x80 : 0) | 0x02 | (this.mdr & 0x70);
         this.nmiFlag = false;
         return v;
       }
       case 0x4211: {
         // TIMEUP: IRQ flag, cleared on read (this is the IRQ ack).
+        // TIMEUP: IRQ のフラグ。読むとクリアされる（これが IRQ の確認になる）。
         const v = (this.irqFlag ? 0x80 : 0) | (this.mdr & 0x7f);
         this.irqFlag = false;
         this.cpu.irqLine = false;
@@ -504,7 +607,7 @@ export class SBus implements Bus65816 {
       case 0x421a: return this.autoJoy[1] & 0xff;
       case 0x421b: return (this.autoJoy[1] >> 8) & 0xff;
       case 0x421c: case 0x421d: case 0x421e: case 0x421f:
-        return 0; // pads 3/4 (multitap): absent
+        return 0; // pads 3/4 (multitap): absent / パッド 3/4（マルチタップ）: なし
       default:
         if (off >= 0x4300 && off < 0x4380) return this.dmaRegs[off & 0x7f];
         return -1;
@@ -521,6 +624,8 @@ export class SBus implements Bus65816 {
         this.autoJoyEnable = (v & 0x01) !== 0;
         // Enabling NMI while the flag is up fires immediately (games
         // enable it mid-vblank and expect the NMI right away).
+        // フラグが立っている間に NMI を許可すると、すぐに発生する（VBlank の
+        // 途中で許可し、すぐに NMI が来ることを期待するゲームがある）。
         if (!wasEnabled && this.nmiEnable && this.nmiFlag) {
           this.cpu.nmiPending = true;
         }
@@ -532,15 +637,20 @@ export class SBus implements Bus65816 {
       }
       case 0x4202: this.mulA = v; break;
       case 0x4203:
-        // 8x8 multiply. Hardware needs 8 CPU cycles; games that read
-        // early get shift-register garbage — modeled as instant (the
-        // known deviation is harmless for the v1 library).
+        // 8x8 multiply. The hardware needs 8 CPU cycles, and a game that reads
+        // the result too early gets a half-finished value from the shift
+        // register. Here the result is there at once, a known deviation.
+        // 8x8 の乗算。ハードウェアでは 8 CPU サイクルかかり、早く読みすぎると、
+        // シフトレジスタにある計算途中の値が返る。ここではすぐに結果が出る。
+        // この点が実機と違うことは分かっている。
         this.rdMpy = this.mulA * v;
         break;
       case 0x4204: this.dividend = (this.dividend & 0xff00) | v; break;
       case 0x4205: this.dividend = (this.dividend & 0x00ff) | (v << 8); break;
       case 0x4206:
         // 16/8 divide (16 cycles on hardware; instant here, same note).
+        // 16/8 の除算（ハードウェアでは 16 サイクル。ここではすぐに結果が出る。
+        // 乗算と同じ）。
         if (v === 0) {
           this.rdDiv = 0xffff;
           this.rdMpy = this.dividend;
@@ -563,10 +673,12 @@ export class SBus implements Bus65816 {
   }
 
   // ==========================================================================
-  // DMA — the general-purpose blaster ($420B) and the per-line HDMA
+  // DMA: general-purpose transfers ($420B) and the per-line HDMA
+  // DMA: 汎用の転送（$420B）と、ラインごとの HDMA
   // ==========================================================================
 
-  /** B-bus transfer-unit patterns by mode: offsets added to BBAD. */
+  /** B-bus transfer-unit patterns by mode: offsets added to BBAD.
+   *  モードごとの、B-bus 側の転送単位のパターン。BBAD に足す値を並べたもの。 */
   private static DMA_PATTERNS: readonly (readonly number[])[] = [
     [0], [0, 1], [0, 0], [0, 0, 1, 1],
     [0, 1, 2, 3], [0, 1, 0, 1], [0, 0], [0, 0, 1, 1],
@@ -581,6 +693,11 @@ export class SBus implements Bus65816 {
    * 24-bit one; the B-bus is a second 8-bit one that only reaches
    * $2100-$21FF, where the PPU and APU ports are. A byte travels directly
    * from one to the other, never through the CPU.
+   *
+   * DMA は 2 つのアドレスバスの間でデータを写す。A-bus は CPU が普段使う 24
+   * ビットのバス。B-bus はもう 1 つの 8 ビットのバスで、PPU や APU のポートが
+   * ある $2100-$21FF だけにつながる。バイトは一方からもう一方へ直接送られ、CPU
+   * を通らない。
    */
   private bRead(b: number): number {
     const off = 0x2100 | b;
@@ -600,7 +717,10 @@ export class SBus implements Bus65816 {
     this.ppuWrite(off, v);
   }
 
-  /** A-bus read for DMA (cannot see the B-bus or DMA registers). */
+  /** A-bus read for DMA. On the real chip it can't reach the B-bus or the DMA
+   *  registers. That isn't checked here.
+   *  DMA 用の A-bus の読み込み。実際のチップでは、B-bus と DMA のレジスタには届
+   *  かない。ここではそれを確かめていない。 */
   private aRead(addr: number): number {
     const v = this.dispatchRead(addr);
     return v < 0 ? this.mdr : v;
@@ -611,14 +731,18 @@ export class SBus implements Bus65816 {
   }
 
   /** $420B: run the enabled channels to completion, lowest first. The
-   *  CPU is frozen throughout (we just burn master clocks). */
+   *  CPU is frozen throughout (we just burn master clocks).
+   *  $420B: 有効なチャンネルを、番号の小さいほうから最後まで実行する。その間
+   *  CPU は止まっている（ここではマスタークロックを進めるだけ）。 */
   private runGpDma(mask: number): void {
     // 8 master clocks a byte, about 2.7 MB per second. A CPU loop takes
     // several times longer.
-    this.tick(8); // engine startup overhead
+    // 1 バイトに 8 マスタークロックで、毎秒約 2.7 MB。CPU のループでは数倍の
+    // 時間がかかる。
+    this.tick(8); // engine startup overhead / 起動にかかる時間
     for (let ch = 0; ch < 8; ch++) {
       if ((mask & (1 << ch)) === 0) continue;
-      this.tick(8); // per-channel overhead
+      this.tick(8); // per-channel overhead / チャンネルごとにかかる時間
 
       const param = this.dmaParam(ch, 0);
       const bbad = this.dmaParam(ch, 1);
@@ -633,6 +757,10 @@ export class SBus implements Bus65816 {
       // fixed, down), bits 2-0 the pattern. Pattern [0, 1] writes alternately
       // to two registers, as VRAM's 16-bit port needs. A fixed source fills
       // memory with one value.
+      // 制御バイト: ビット 7 は方向、ビット 4〜3 は A 側のアドレスの動き
+      // （増加、固定、減少）、ビット 2〜0 はパターン。パターン[0, 1]は 2 つの
+      // レジスタに交互に書くもので、VRAM の 16 ビットのポートに必要になる。転送
+      // 元を固定すると、メモリを 1 つの値で埋められる。
       const pattern = SBus.DMA_PATTERNS[param & 7];
       const toA = (param & 0x80) !== 0;
       const step = (param & 0x08) !== 0 ? 0 : (param & 0x10) !== 0 ? -1 : 1;
@@ -646,11 +774,14 @@ export class SBus implements Bus65816 {
         } else {
           this.bWrite(b, this.aRead(aAddr));
         }
-        aAddr = ((aAddr + step) & 0xffff) | (aAddr & 0xff0000); // bank fixed
+        aAddr = ((aAddr + step) & 0xffff) | (aAddr & 0xff0000); // bank fixed / バンクは変わらない
         this.tick(8);
       }
 
-      // Hardware leaves the registers updated — games re-trigger.
+      // The hardware leaves the updated values in the registers, and games
+      // start further transfers from there.
+      // ハードウェアは進んだあとの値をレジスタに残す。ゲームはその続きから次の
+      // 転送を始めることがある。
       this.dmaRegs[(ch << 4) | 2] = aAddr & 0xff;
       this.dmaRegs[(ch << 4) | 3] = (aAddr >> 8) & 0xff;
       this.dmaRegs[(ch << 4) | 5] = 0;
@@ -658,7 +789,8 @@ export class SBus implements Bus65816 {
     }
   }
 
-  /** Frame start: latch HDMA table addresses for active channels. */
+  /** Frame start: latch HDMA table addresses for active channels.
+   *  フレームの始まり: 有効なチャンネルの HDMA の表のアドレスを取り込む。 */
   private hdmaInitFrame(): void {
     for (let ch = 0; ch < 8; ch++) {
       this.hdmaTerminated[ch] = 0;
@@ -686,6 +818,19 @@ export class SBus implements Bus65816 {
    *   $81-$FF    write new data on each of the next (count - $80) lines
    *
    * Indirect mode stores a pointer to the data instead of the data itself.
+   *
+   * 1 ライン分の HDMA の処理（表示されるラインの HBlank 中）。
+   *
+   * HDMA は、CPU を使わずにラインとラインの間でレジスタを書き換える。
+   * スクロール、色、行列をラインごとに変えて、グラデーション、波の揺れ、モード
+   * 7 の遠近感を作れる。チャンネルごとにメモリ上の表に従って動く。各項目の先頭
+   * にはカウントのバイトがある。
+   *
+   *   $00        終わり。次のフレームまで何もしない
+   *   $01-$80    データを 1 回書き、その数のラインだけ待つ
+   *   $81-$FF    次の（カウント - $80）ラインで、毎回新しいデータを書く
+   *
+   * 間接モードでは、データそのものの代わりに、データへのポインタを表に置く。
    */
   private runHdmaLine(): void {
     for (let ch = 0; ch < 8; ch++) {
@@ -697,6 +842,7 @@ export class SBus implements Bus65816 {
 
       if (this.hdmaLineCounter[ch] === 0) {
         // Reload: next table entry.
+        // 再読み込み: 表の次の項目。
         const entry = this.aRead(this.hdmaTableAddr[ch]);
         this.hdmaTableAddr[ch] =
           ((this.hdmaTableAddr[ch] + 1) & 0xffff) |
@@ -744,16 +890,19 @@ export class SBus implements Bus65816 {
       }
 
       // Bit 7 survives the count, so it still says whether to transfer again.
+      // 数えてもビット 7 は変わらないので、次も転送するかどうかをそのまま表して
+      // いる。
       this.hdmaLineCounter[ch]--;
       this.hdmaDoTransfer[ch] = (this.hdmaLineCounter[ch] & 0x80) !== 0 ? 1 : 0;
       if ((this.hdmaLineCounter[ch] & 0x7f) === 0) {
-        this.hdmaLineCounter[ch] = 0; // reload next line
+        this.hdmaLineCounter[ch] = 0; // reload next line / 次のラインで再読み込みする
       }
     }
   }
 
   // ==========================================================================
   // Savestate
+  // ステートセーブ
   // ==========================================================================
 
   saveState(w: StateWriter): void {

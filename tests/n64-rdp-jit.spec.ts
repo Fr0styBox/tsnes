@@ -5,6 +5,14 @@
  * The reference is what gets compared with other emulators and test ROMs;
  * compiled code has to agree with it bit for bit, hidden bits included.
  * Random command lists reach corners no single game would.
+ *
+ * コンパイルした描画（src/cores/n64/jit/rdp.ts）とビデオフィルタ（jit/vi.ts）
+ * を、基準となる実装（rdp/render.ts、vi.ts）と比較する。
+ *
+ * ほかのエミュレーターやテスト ROM と比べるのは基準の実装のほうで、コンパイル
+ * 済みコードは、隠しビットも含めて 1 ビットも違わず基準と一致しなければなら
+ * ない。ランダムなコマンドリストを使うと、1 つのゲームだけでは現れない細かい
+ * 条件まで試せる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -16,7 +24,8 @@ import { Rdp } from "../src/cores/n64/rdp/rdp";
 import { VideoOutput } from "../src/cores/n64/vi";
 import { COLOR_IMAGE, DEPTH_IMAGE, makeCase, random, type RdpCase, TEXTURE } from "./n64_rdp_gen";
 
-/** An RDP with memory and nothing else, fed over the XBUS. */
+/** An RDP with memory and nothing else, fed over the XBUS.
+ *  メモリだけを持つ RDP。コマンドは XBUS から渡す。 */
 function rdpOn(mem: N64Memory): { rdp: Rdp; send: (words: number[]) => void } {
   mem.u8.fill(0, SPMEM_BASE, HIDDEN_BASE);
   const rdp = new Rdp({ mem, raise() {} } as unknown as N64Bus);
@@ -36,7 +45,7 @@ function draw(mem: N64Memory, c: RdpCase, compiled: boolean): RdpJit | null {
   const { rdp, send } = rdpOn(mem);
   if (compiled) {
     rdp.jit = new RdpJit(mem, rdp.modes);
-    rdp.jit.hot = 0; // compile right away
+    rdp.jit.hot = 0; // compile right away / すぐにコンパイルする
   }
   for (const [at, words] of [[COLOR_IMAGE, c.color], [DEPTH_IMAGE, c.depth], [TEXTURE, c.texture]] as const) {
     mem.u32.set(words, at >> 2);
@@ -56,6 +65,9 @@ describe("n64 compiled drawing", () => {
   // Besides the first few hundred cases, some that reach rare corners
   // (palettes with differing copies, textures wrapping past row 255). They
   // were found by breaking the compiler on purpose and seeing what noticed.
+  // 最初の数百ケースのほかに、めったにない条件になるものを加えてある（コピー
+  // ごとに内容が違うパレット、255 行を超えて折り返すテクスチャ）。コンパイラを
+  // わざと壊し、どのケースで分かるかを見て探した。
   it.each([
     ["1-cycle", 0, 400, [1051, 1070, 1525]],
     ["2-cycle", 1, 400, [401, 449, 500, 1496]],
@@ -75,6 +87,8 @@ describe("n64 compiled drawing", () => {
     }
     // Most of the random settings are odd ones; make sure enough of them
     // really were compiled.
+    // ランダムな設定のほとんどは変わったものになる。そのうち十分な数が、実際に
+    // コンパイルされたことを確かめる。
     expect(drawn).toBeGreaterThan(count / 10);
   });
 });
@@ -82,6 +96,8 @@ describe("n64 compiled drawing", () => {
 describe("n64 texture loads", () => {
   // Whole words are copied directly, but only if the source is aligned to
   // them. The same texels from an odd halfword take the general route.
+  // ワード全体は直接コピーするが、転送元の境界がワードに揃っているときに限る。
+  // 同じテクセルでも、奇数番目のハーフワードから始まる場合は汎用の処理になる。
   it("give the same result with and without the shortcut", () => {
     const mem = new N64Memory();
     const { send } = rdpOn(mem);
@@ -118,7 +134,9 @@ describe("n64 compiled video filters", () => {
     for (let seed = 1; seed <= 48; seed++) {
       const r = random(seed);
       const pick = (n: number): number => Math.floor(r() * n);
-      // Slowly varying colors, as dithering leaves them, or pure chaos.
+      // Slowly varying colors, as dithering leaves them, or completely random
+      // ones.
+      // ディザリングの後のようにゆっくり変わる色か、完全にランダムな色。
       const smooth = r() < 0.6;
       const solid = r() < 0.5 ? 0.95 : 0.4;
       let color = pick(0x10000);
@@ -130,6 +148,7 @@ describe("n64 compiled video filters", () => {
       const wide = pick(3) === 0;
       const width = [320, 319, 640, 33][pick(4)];
       vi[0] = (wide ? 3 : 2) | ((seed & 15) << 3 & 0x18) | (pick(4) << 8) | (pick(2) << 16); // gamma, divot; AA; dither filter
+                                                                                             // ガンマ、divot、AA、ディザフィルタ
       vi[1] = base + pick(8) * (wide ? 4 : 2);
       vi[2] = width + pick(3);
       vi[6] = 525;

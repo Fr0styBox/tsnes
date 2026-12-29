@@ -1,28 +1,44 @@
 /**
- * Nintendulator-format execution tracer.
+ * Writes execution traces in Nintendulator's format.
  *
- * Produces lines like:
+ * The lines look like this:
  *
  *   C72F  B0 04     BCS $C735     A:00 X:00 Y:00 P:26 SP:FB PPU:  0, 93 CYC:31
  *
- * which is the de-facto interchange format for CPU verification: the
- * canonical nestest.log "golden log" is exactly this, so diffing our
- * trace against it line-by-line validates opcodes, flags, AND cycle
- * timing (the CYC column) in one shot. The operand annotations (`= 00`,
- * `@ 0200`) replicate Nintendulator's debugger quirks where needed —
- * notably, its debug reads of I/O space ($2000-$401F) return $FF.
+ * This is the usual format for checking a CPU. The reference log for nestest,
+ * nestest.log, is written in it, so comparing our trace with that log line by
+ * line checks the opcodes, the flags and the cycle timing (the CYC column) at
+ * once. The notes behind the operands (`= 00`, `@ 0200`) copy the peculiarities
+ * of Nintendulator's debugger where needed. In particular, its debug reads of
+ * I/O space ($2000-$401F) return $FF.
  *
- * Everything here uses side-effect-free peeks: tracing must never
- * perturb emulation (a tracer that clocks the machine or clears $2002
- * would be a Heisenberg debugger).
+ * Everything here uses peeks without side effects. Tracing must not disturb the
+ * emulation: a tracer that advanced the machine or cleared $2002 would change
+ * what it is meant to observe.
+ *
+ * Nintendulator 形式で実行トレースを書き出す。
+ *
+ * 次のような行になる。
+ *
+ *   C72F  B0 04     BCS $C735     A:00 X:00 Y:00 P:26 SP:FB PPU:  0, 93 CYC:31
+ *
+ * CPU の検証で広く使われている形式で、nestest の基準ログ nestest.log もこの形で
+ * 書かれている。トレースをこのログと 1 行ずつ比べれば、オペコード、フラグ、
+ * サイクル数（CYC の列）を一度に確かめられる。オペランドの後ろの注釈（`= 00`、
+ * `@ 0200`）は、必要なところで Nintendulator のデバッガの癖もまねている。特に、
+ * I/O 空間（$2000〜$401F）のデバッグ用の読み込みは $FF を返す。
+ *
+ * ここでは、副作用のない peek だけを使う。トレースがエミュレーションに影響して
+ * はいけない。トレースのせいで時間が進んだり、$2002 がクリアされたりすると、
+ * 観察したい動作そのものが変わってしまう。
  */
 
 import type { Nes } from "../nes";
 import { DOTS_PER_LINE, POWER_ON_DOT } from "../ppu/ppu";
 
 const enum Mode {
-  Imp, // implied
-  Acc, // accumulator ("LSR A")
+  Imp, // implied / オペランドなし
+  Acc, // accumulator ("LSR A") / アキュムレータ
   Imm, // #$nn
   Zp,
   ZpX,
@@ -32,14 +48,15 @@ const enum Mode {
   AbsY,
   Izx, // ($nn,X)
   Izy, // ($nn),Y
-  Ind, // ($nnnn) — JMP only
-  Rel, // branch offset
+  Ind, // ($nnnn), only for JMP / JMP だけ
+  Rel, // branch offset / 分岐のオフセット
 }
 
 interface OpInfo {
   name: string;
   mode: Mode;
-  /** Unofficial opcodes are rendered with a '*' prefix. */
+  /** Unofficial opcodes are rendered with a '*' prefix.
+   *  非公式命令は、先頭に「*」を付けて表示する。 */
   illegal: boolean;
 }
 
@@ -47,7 +64,9 @@ function op(name: string, mode: Mode, illegal = false): OpInfo {
   return { name, mode, illegal };
 }
 
-/** All 256 opcodes. Mnemonics follow Nintendulator (ISC → "ISB"). */
+/** All 256 opcodes. Mnemonics follow Nintendulator (ISC → "ISB").
+ *  全 256 オペコード。ニーモニックは Nintendulator に合わせてある（ISC →
+ *  "ISB"）。 */
 // prettier-ignore
 export const OPCODE_TABLE: readonly OpInfo[] = [
   /* 00 */ op("BRK", Mode.Imp), op("ORA", Mode.Izx), op("JAM", Mode.Imp, true), op("SLO", Mode.Izx, true),
@@ -136,15 +155,22 @@ const hex2 = (v: number) => v.toString(16).toUpperCase().padStart(2, "0");
 const hex4 = (v: number) => v.toString(16).toUpperCase().padStart(4, "0");
 
 /**
- * Render the Nintendulator trace line for the instruction at the current
- * PC. Call BEFORE stepping the instruction.
+ * Returns the Nintendulator trace line for the instruction at the current PC.
+ * Call it before stepping the instruction.
+ *
+ * 今の PC にある命令の、Nintendulator 形式のトレース行を返す。命令を実行する前
+ * に呼ぶこと。
  */
 export function traceLine(nes: Nes): string {
   const { cpu, bus, ppu } = nes;
   const pc = cpu.pc;
 
-  // Nintendulator's debugger reads I/O space as $FF (its debug bus
-  // doesn't dispatch to live hardware). Mirror that for byte-exact diffs.
+  // Nintendulator's debugger reads I/O space as $FF (its debug bus doesn't
+  // reach the live hardware). We do the same, so that the logs match byte for
+  // byte.
+  // Nintendulator のデバッガは、I/O 空間を $FF として読む（デバッグ用のバスが、
+  // 動いているハードウェアにつながっていないため）。ログが 1 バイトも違わない
+  // ように、ここでも同じにする。
   const peek = (addr: number): number => {
     const a = addr & 0xffff;
     if (a >= 0x2000 && a < 0x4020) return 0xff;
@@ -157,12 +183,12 @@ export function traceLine(nes: Nes): string {
   const b1 = size > 1 ? peek(pc + 1) : 0;
   const b2 = size > 2 ? peek(pc + 2) : 0;
 
-  // -- raw byte column ("4C F5 C5", padded to 8) --
+  // -- raw byte column ("4C F5 C5", padded to 8) / 命令のバイト列（"4C F5 C5"。8 文字にそろえる） ---
   let bytes = hex2(opcode);
   if (size > 1) bytes += " " + hex2(b1);
   if (size > 2) bytes += " " + hex2(b2);
 
-  // -- operand disassembly with Nintendulator's value annotations --
+  // -- operands, with the values that Nintendulator adds / オペランド（Nintendulator 式の値の注釈付き） ---
   let operand = "";
   switch (info.mode) {
     case Mode.Imp:
@@ -189,6 +215,7 @@ export function traceLine(nes: Nes): string {
     case Mode.Abs: {
       const addr = (b2 << 8) | b1;
       // Jumps show only the target; data accesses also show the value.
+      // ジャンプでは飛び先だけを、データのアクセスでは値も表示する。
       operand =
         opcode === 0x4c || opcode === 0x20
           ? `$${hex4(addr)}`
@@ -222,6 +249,7 @@ export function traceLine(nes: Nes): string {
     case Mode.Ind: {
       const ptr = (b2 << 8) | b1;
       // Reproduce the 6502's page-wrap bug in the shown target too.
+      // 表示する飛び先でも、6502 のページ折り返しのバグを再現する。
       const target =
         peek(ptr) | (peek((ptr & 0xff00) | ((ptr + 1) & 0xff)) << 8);
       operand = `($${hex4(ptr)}) = ${hex4(target)}`;
@@ -237,6 +265,8 @@ export function traceLine(nes: Nes): string {
   const asm = `${info.illegal ? "*" : " "}${info.name}${operand ? " " + operand : ""}`;
 
   // The log counts dots from power-on, where our PPU is already ahead.
+  // ログは電源投入からのドットを数えるが、このコアの PPU は、その時点ですでに
+  // 先に進んでいる。
   const dots = ppu.scanline * DOTS_PER_LINE + ppu.dot - POWER_ON_DOT;
   const line = Math.floor(dots / DOTS_PER_LINE);
   const dot = dots - line * DOTS_PER_LINE;

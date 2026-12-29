@@ -9,6 +9,18 @@
 #
 # No game data is published: ROMs are gitignored, and the ALTTP tracker
 # decodes its icons and maps from the ROM the visitor loads.
+#
+# main にプッシュされるたびにビルドし、GitHub Pages に公開する。最初に 1 回だけ、
+# リポジトリの Settings → Pages → Source を "GitHub Actions" にしておく。
+#
+# 1 つのリポジトリが持てるサイトは 1 つだけで、公開のたびに全体が置き換わる。
+# そのため、ほかのブランチも見られるように main と一緒にビルドし、それぞれを
+# ブランチ名のフォルダに置く: <site>/gamecube-poc/gamecube.html
+# そのようなブランチにプッシュしても公開はされない。公開するには、このワーク
+# フローを手動で実行する（Actions → Deploy to GitHub Pages → Run workflow）。
+#
+# ゲームのデータは公開されない。ROM は gitignore の対象で、神々のトライフォースの
+# トラッカーは、訪れた人が読み込んだ ROM からアイコンと地図をデコードする。
 name: Deploy to GitHub Pages
 
 on:
@@ -27,6 +39,7 @@ concurrency:
 
 env:
   # Branches to publish besides main, separated by spaces.
+  # main のほかに公開するブランチ。空白で区切る。
   PREVIEWS: gamecube-poc
 
 jobs:
@@ -38,7 +51,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: main # also if it was started from another branch
+          ref: main # also if it was started from another branch / 別のブランチから実行した場合も main
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -48,6 +61,8 @@ jobs:
       # Each branch has its own dependencies, so it gets a folder of its own
       # to build in. If that fails, or the branch is gone, the rest is
       # published without it.
+      # ブランチごとに依存パッケージが違うので、専用のフォルダでビルドする。
+      # 失敗した場合や、ブランチがなくなっている場合は、それを除いて公開する。
       - name: Build the other branches
         run: |
           for branch in $PREVIEWS; do

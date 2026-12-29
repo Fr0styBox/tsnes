@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "A cycle-accurate NES emulator in TypeScript — written as a learning resource about NES hardware",
+  "description": "An emulator for the NES, SNES, N64 and GameCube in TypeScript, written as a way to learn how these consoles work",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.build.json && vite build",

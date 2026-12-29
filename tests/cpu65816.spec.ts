@@ -1,16 +1,29 @@
 /**
- * 65C816 verification against the SingleStepTests vectors (the
- * community successor to TomHarte's ProcessorTests): per-opcode JSON
- * files, 10,000 cases each, covering every M/X/E combination, decimal
- * mode, and the cycle-by-cycle bus activity. This is the SNES
- * equivalent of the NES core's nestest golden log — only ~570x bigger.
+ * Tests the 65C816 against the SingleStepTests vectors (the community successor
+ * to TomHarte's ProcessorTests). There is a JSON file per opcode with 10,000
+ * cases, which cover every combination of M, X and E, decimal mode, and what
+ * the bus does in each cycle. They do for the SNES what the nestest golden log
+ * does for the NES core, with about 570 times as many cases.
  *
- * Cycle states are strings like "dp-r-mx-": 'd' (VDA) and/or 'p' (VPA)
- * mark a real bus access, 'r'/'w' its direction. Cycles with neither
- * d nor p are internal — the address bus floats and we only require
- * our core to have an internal cycle there too.
+ * Cycle states are strings like "dp-r-mx-": 'd' (VDA) and/or 'p' (VPA) mark a
+ * real bus access, 'r'/'w' its direction. Cycles with neither d nor p are
+ * internal: the address on the bus means nothing, and we only require our core
+ * to have an internal cycle there too.
  *
- * Run subset while iterating:  OPCODES=a9,69 npx vitest run tests/cpu65816.spec.ts
+ * To run only some opcodes:  OPCODES=a9,69 npx vitest run tests/cpu65816.spec.ts
+ *
+ * 65C816 を、SingleStepTests のテストベクタ（TomHarte の ProcessorTests を
+ * コミュニティが引き継いだもの）で検証する。オペコードごとに JSON ファイルが 1
+ * つあり、それぞれ 10,000 件。M、X、E のすべての組み合わせ、10 進モード、
+ * サイクルごとのバスの動きまで調べる。SNES（スーパーファミコン）では、これが
+ * NES コアでの nestest の基準ログに当たる。件数は約 570 倍ある。
+ *
+ * サイクルの状態は"dp-r-mx-"のような文字列。'd'（VDA）と'p'（VPA）の一方または
+ * 両方があれば本当のバスアクセスで、'r'/'w'がその向き。どちらもないサイクルは
+ * 内部動作で、バスのアドレスに意味はない。そこでは、このコアも内部サイクルに
+ * なっていることだけを求める。
+ *
+ * 一部のオペコードだけを実行する:  OPCODES=a9,69 npx vitest run tests/cpu65816.spec.ts
  */
 
 import { describe, expect, it } from "vitest";
@@ -43,11 +56,14 @@ interface CpuState {
   ram: [number, number][];
 }
 
-/** Thrown by the bus when the per-test cycle budget is exhausted —
- *  the vectors truncate MVN/MVP mid-flight at 100 cycles. */
+/** Thrown by the bus when a test has used all its cycles. The vectors cut off
+ *  MVN/MVP in the middle, at 100 cycles.
+ *  テストのサイクル数を使い切ると、バスがこれを投げる。テストベクタの MVN/MVP
+ *  は、途中の 100 サイクルで打ち切られている。 */
 class BudgetStop extends Error {}
 
-/** Records each bus event for comparison with the vector's cycle list. */
+/** Records each bus event for comparison with the vector's cycle list.
+ *  バスの動きをすべて記録し、テストベクタのサイクルの一覧と比べる。 */
 class VectorBus implements Bus65816 {
   mem = new Map<number, number>();
   cycles: { addr: number; value: number; kind: "r" | "w" | "i" }[] = [];
@@ -185,9 +201,12 @@ describe.skipIf(selected.length === 0)("65816 SingleStepTests", () => {
       gunzipSync(readFileSync(join(DIR, file))).toString("utf8"),
     ) as TestCase[];
 
-    // Block moves repeat one instruction per byte; the vectors cap them
-    // at their recorded cycle count (possibly mid-iteration), so those
-    // run under a budget and stop exactly where the vector stopped.
+    // Block moves repeat one instruction per byte. The vectors end after the
+    // number of cycles they recorded, possibly in the middle of a repetition,
+    // so these tests get a limit and stop where the vector stopped.
+    // ブロック転送は、1 バイトごとに同じ命令を繰り返す。テストベクタは記録した
+    // サイクル数で終わり、それが繰り返しの途中のこともある。そこで、このテスト
+    // にはサイクル数の上限を設け、テストベクタと同じところで止める。
     const isBlockMove = /^(44|54)\./.test(file);
 
     let failures = 0;

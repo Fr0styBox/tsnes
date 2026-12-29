@@ -3,8 +3,16 @@
  * everything else behind one menu button. Best with a phone clipped to a
  * Bluetooth controller; without one, on-screen controls (touch.tsx).
  *
- * Only the chrome differs from the desktop: EmuHost, input and plugins
- * are the same objects, handed over by App.
+ * Only what surrounds the game differs from the desktop: EmuHost, input and
+ * plugins are the same objects, handed over by App.
+ *
+ * スマートフォン用の画面。左にゲーム、右にトラッカー（またはほかのプラグイン）
+ * を置き、それ以外はすべて 1 つのメニューボタンにまとめる。スマートフォンを
+ * Bluetooth コントローラーに取り付けて使うのが最も快適で、コントローラーがなけ
+ * れば画面上のボタン（touch.tsx）で操作する。
+ *
+ * デスクトップと違うのは、ゲームの周りの部分だけ。EmuHost、入力、プラグインは
+ * 同じオブジェクトで、App から渡される。
  */
 
 import type { ComponentChildren, RefObject } from "preact";
@@ -17,7 +25,10 @@ import type { PluginManager } from "./plugins/manager";
 import { TouchControls } from "./touch";
 
 /** Phones get this UI; tablets and desktops keep the full one. Decided
- *  once per load. `?ui=mobile` or `?ui=desktop` forces either. */
+ *  once per load. `?ui=mobile` or `?ui=desktop` forces either.
+ *  スマートフォンではこの画面を使い、タブレットとデスクトップでは通常の画面を
+ *  使う。どちらにするかは、読み込み時に 1 回だけ決める。`?ui=mobile` か
+ *  `?ui=desktop` を付けると、どちらかに固定できる。 */
 export function isPhone(): boolean {
   const forced = new URLSearchParams(location.search).get("ui");
   if (forced) return forced === "mobile";
@@ -29,7 +40,11 @@ export function isPhone(): boolean {
 
 /** Controller presses don't count as activity, so without a wake lock
  *  the phone dims and locks mid-game. Browsers drop the lock whenever
- *  the page is hidden; hence re-requesting on return and on touch. */
+ *  the page is hidden; hence re-requesting on return and on touch.
+ *  コントローラーのボタンを押しても操作とはみなされないので、ウェイクロックが
+ *  ないと、ゲーム中に画面が暗くなってロックされる。ページが隠れると、ブラウザは
+ *  必ずウェイクロックを解除する。そのため、ページに戻ったときと画面に触れたとき
+ *  に、もう一度要求する。 */
 function useWakeLock(active: boolean): void {
   useEffect(() => {
     if (!active || !("wakeLock" in navigator)) return;
@@ -43,6 +58,7 @@ function useWakeLock(active: boolean): void {
         if (over) void lock.release();
       } catch {
         // battery saver or no user gesture yet: the next touch retries
+        // 省電力モードか、まだユーザーの操作がない。次に触れたときにやり直す
       }
       pending = false;
     };
@@ -59,7 +75,9 @@ function useWakeLock(active: boolean): void {
 }
 
 /** Name of the connected controller, or "". Browsers reveal a pad only
- *  after a button press on it. */
+ *  after a button press on it.
+ *  接続されているコントローラーの名前。なければ""。ブラウザは、ボタンが 1 回押
+ *  されるまでゲームパッドの存在を教えない。 */
 function useController(): string {
   const read = () =>
     [...(navigator.getGamepads?.() ?? [])].find((p) => p)?.id ?? "";
@@ -77,15 +95,18 @@ function useController(): string {
 }
 
 /** Must be called from a tap. Does nothing where pages can't go full
- *  screen (iPhone: Add to Home Screen is the way there). */
+ *  screen (iPhone: Add to Home Screen is the way there).
+ *  タップの処理の中から呼ぶこと。全画面にできない環境では何もしない（iPhone
+ *  では「ホーム画面に追加」を使う）。 */
 async function goFullscreen(): Promise<void> {
   if (!document.fullscreenEnabled || document.fullscreenElement) return;
   try {
     await document.documentElement.requestFullscreen();
   } catch {
-    return; // refused: carry on with the address bar
+    return; // refused: carry on with the address bar / 拒否された。アドレスバーが出たまま続ける
   }
   // Not in TypeScript's DOM lib; Android only.
+  // TypeScript の DOM の型にはない。Android だけの機能。
   const o = screen.orientation as ScreenOrientation & {
     lock?: (o: string) => Promise<void>;
   };
@@ -95,10 +116,14 @@ async function goFullscreen(): Promise<void> {
 const PANEL_KEY = "tsnes-phone-panel";
 const TOUCH_KEY = "tsnes-phone-touch";
 /** When to show the on-screen controls. "auto": while no controller is
- *  connected. */
+ *  connected.
+ *  画面上のボタンをいつ表示するか。"auto"なら、コントローラーが接続されていない
+ *  間だけ。 */
 const TOUCH_MODES = ["auto", "on", "off"];
 /** "off" once the player leaves full screen with the menu button; until
- *  then Continue and Resume enter it. */
+ *  then Continue and Resume enter it.
+ *  プレイヤーがメニューのボタンで全画面を終了すると"off"になる。それまでは、
+ *  「Continue」と「Resume」を押すと全画面になる。 */
 const FULLSCREEN_KEY = "tsnes-phone-fullscreen";
 
 function autoFullscreen(): void {
@@ -115,6 +140,9 @@ function toggleFullscreen(): void {
 /**
  * The whole phone screen. App creates the long-lived objects and passes them
  * in; the state in here only concerns what is visible.
+ *
+ * スマートフォン用の画面全体。長く使うオブジェクトは App が作って渡す。ここに
+ * ある state は、何が表示されているかだけを扱う。
  */
 export function MobileUI(props: {
   canvasRef: RefObject<HTMLCanvasElement>;
@@ -124,17 +152,21 @@ export function MobileUI(props: {
   examples: string[];
   error: string;
   onError: (error: string) => void;
-  /** What there is to say about a GameCube disc; covers everything else. */
+  /** What there is to say about a GameCube disc; covers everything else.
+   *  ゲームキューブのディスクについての表示。ほかのすべてを覆う。 */
   discSheet: ComponentChildren;
-  /** Show the GameCube's memory card, in the same place. */
+  /** Show the GameCube's memory card, in the same place.
+   *  同じ場所に、ゲームキューブのメモリーカードを表示する。 */
   onCard: () => void;
-  /** Returns whether that went well. */
+  /** Returns whether that went well. / うまくいったかどうかを返す。 */
   onRom: (file: File) => Promise<boolean>;
   onPlugin: (name: string) => Promise<void>;
 }) {
   const { host, plugins } = props;
   // Is the menu open, has Reset been tapped once, which save slot, is the
   // side panel on, and the last game played.
+  // メニューが開いているか、「Reset」が 1 回タップされたか、どのセーブスロット
+  // か、サイドパネルが出ているか、最後に遊んだゲームは何か。
   const [menu, setMenu] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [slot, setSlot] = useState(1);
@@ -158,6 +190,7 @@ export function MobileUI(props: {
     host.rememberSession = true;
     void host.lastSession().then(setLast);
     // iOS may leave audio suspended after an interruption until a touch.
+    // iOS では、中断の後、画面に触れるまで音声が止まったままになることがある。
     const wake = () => host.audio.resume();
     window.addEventListener("pointerdown", wake);
     return () => window.removeEventListener("pointerdown", wake);
@@ -168,6 +201,9 @@ export function MobileUI(props: {
 
   // The panel opens under the finger that just tapped Continue. Ignore
   // touches for a moment, or a double tap marks an item in the tracker.
+  // 「Continue」をタップした指のすぐ下にパネルが開く。少しの間はタッチを無視
+  // する。そうしないと、ダブルタップしたときにトラッカーの項目に印が付いて
+  // しまう。
   const [panelReady, setPanelReady] = useState(false);
   useEffect(() => {
     setPanelReady(false);
@@ -181,6 +217,7 @@ export function MobileUI(props: {
     setPanel(on);
   };
   // There is only room for one plugin at a time.
+  // プラグインを表示する場所は、一度に 1 つ分しかない。
   const choosePlugin = async (name: string | null) => {
     if (!plugins) return;
     if (name) {
@@ -193,6 +230,7 @@ export function MobileUI(props: {
   };
 
   // The menu pauses the game, and closing it resumes.
+  // メニューを開くとゲームが一時停止し、閉じると再開する。
   const openMenu = () => {
     if (host?.state === "running") host.togglePause();
     setConfirmReset(false);
@@ -205,6 +243,8 @@ export function MobileUI(props: {
 
   // No `accept` here: iOS greys out extensions it doesn't know, which
   // includes every ROM type.
+  // ここでは `accept` を指定しない。iOS は知らない拡張子のファイルを灰色にして
+  // 選べなくする。ROM の拡張子はすべてこれに当てはまる。
   const romInput = (
     <input
       type="file"
@@ -215,7 +255,7 @@ export function MobileUI(props: {
         if (!f) return;
         const good = await props.onRom(f);
         input.value = "";
-        if (good) setMenu(false); // otherwise it says what is wrong
+        if (good) setMenu(false); // otherwise it says what is wrong / そうでなければ、何が問題かを表示する
       }}
     />
   );
@@ -240,7 +280,7 @@ export function MobileUI(props: {
           </div>
         )}
 
-        {/* ---- start screen: continue, or open a game ---- */}
+        {/* ---- start screen: continue, or open a game ---- / 開始画面: 続きから遊ぶか、ゲームを開く */}
         {!playing && (
           <div class="phone-sheet phone-start">
             <div class="text-accent text-2xl font-bold">tsnes</div>
@@ -275,7 +315,7 @@ export function MobileUI(props: {
           </div>
         )}
 
-        {/* ---- the menu, one row per topic ---- */}
+        {/* ---- the menu, one row per topic ---- / メニュー。項目ごとに 1 行 */}
         {playing && menu && (
           <div class="phone-sheet">
             <div class="phone-row">
@@ -447,7 +487,8 @@ export function MobileUI(props: {
         {props.discSheet}
       </div>
 
-      {/* Always mounted: PluginManager owns the DOM inside. */}
+      {/* Always mounted: PluginManager owns the DOM inside.
+          常に表示しておく。中の DOM は PluginManager が管理する。 */}
       <div
         class="phone-panel"
         style={{ pointerEvents: panelReady ? "auto" : "none" }}

@@ -6,8 +6,12 @@
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "types": ["vite/client", "@webgpu/types"],
 
-    /* The emulator core is hot-loop numeric code; strictness catches the
-     * kind of silent NaN/undefined bugs that are agony to debug in a CPU. */
+    /* The cores mostly calculate with numbers. If a NaN or undefined gets into
+     * that, nothing complains, and finding it in a CPU takes long. These
+     * settings catch many such mistakes.
+     * コアの処理はほとんどが数値計算で、NaN や undefined が紛れ込んでもエラーに
+     * ならない。CPU の中でその原因を探すのは大変なので、こうした間違いの多くを
+     * この設定で見つける。 */
     "strict": true,
     "noImplicitOverride": true,
     "noFallthroughCasesInSwitch": true,

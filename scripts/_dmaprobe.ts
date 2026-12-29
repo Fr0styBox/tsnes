@@ -1,5 +1,7 @@
 /* Temporary probe: log DMC DMA stall windows + $4015 writes while the
- * ROM's "Explicit DMA Abort" test runs. */
+ * ROM's "Explicit DMA Abort" test runs.
+ * 一時的な調査用。ROM の「Explicit DMA Abort」テストの実行中に、DMC の DMA が
+ * CPU を止めた期間と、$4015 への書き込みを記録する。 */
 import { writeFileSync } from "node:fs";
 import { Button } from "../src/cores/nes/controller";
 import { loadNes } from "../tests/helpers";
@@ -44,12 +46,12 @@ function press(b: number) {
 
 for (let f = 0; f < 60; f++) nes.runFrame();
 for (let t = 0; t < 60 && nes.bus.peek(0x14) !== 12; t++) press(Button.Right);
-for (let i = 0; i <= 8; i++) press(Button.Down); // Explicit DMA Abort row
+for (let i = 0; i <= 8; i++) press(Button.Down); // Explicit DMA Abort row / Explicit DMA Abort の行
 logOn = true;
 press(Button.A);
 for (let f = 0; f < 600; f++) {
   nes.runFrame();
-  const b = nes.bus.peek(0x479); // result_ExplicitDMAAbort
+  const b = nes.bus.peek(0x479); // result_ExplicitDMAAbort / result_ExplicitDMAAbort（結果のバイト）
   if ((b & 3) === 1 || (b & 3) === 2) break;
 }
 logOn = false;

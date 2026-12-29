@@ -13,6 +13,20 @@
  *
  * Moving down the screen, two of the three lines needed are already
  * unpacked.
+ *
+ * VI のフィルタ（../vi.ts）を、16 ピクセルずつまとめて処理する。
+ *
+ * 画面上のすべてのピクセルが、何か描かれたかどうかに関係なく、毎フレームここを
+ * 通る。しかも処理のほとんどは、ピクセルを隣と比べることなので、SIMD に向いて
+ * いる。色のチャンネルは 8 ビットに収まるため、R、G、B、カバレッジを別々の列
+ * （「プレーン」）に分けると、1 命令で 16 ピクセルを処理できる。
+ *
+ *   unpack    RDRAM にあるイメージの 1 ライン -> 4 つのプレーン
+ *   filter    3 ライン分のプレーン -> 4 つのプレーン
+ *             （アンチエイリアスとディザ除去をしたもの）
+ *             -> 完成したピクセル 1 ライン
+ *
+ * 画面を下へ進むとき、必要な 3 ラインのうち 2 ラインはすでに展開済み。
  */
 
 import { HIDDEN_BASE, type N64Memory, RDRAM_SIZE, VI_ROWS } from "../memory";
@@ -23,24 +37,30 @@ import {
 } from "./expr";
 import { buildModule, Simd } from "./wasm";
 
-/** Bytes per plane: the widest image, plus room for whole vectors. */
+/** Bytes per plane: the widest image, plus room for whole vectors.
+ *  プレーン 1 つのバイト数。最も幅の広いイメージに、ベクトル単位で処理するため
+ *  の余裕を足したもの。 */
 const PLANE = 1280 + 96;
-/** Three lines of planes in turn, then a filtered one, then the output. */
+/** Three lines of planes in turn, then a filtered one, then the output.
+ *  順番に使う 3 ライン分のプレーン、フィルタ後の 1 ライン、出力の順に並ぶ。 */
 const LINE = 4 * PLANE;
 const FILTERED = VI_ROWS + 3 * LINE;
 const OUTPUT = FILTERED + LINE;
 
 // Lanes of 8 bits, all unsigned...
+// 8 ビットのレーン。すべて符号なし...
 const add8 = vbinary(Simd.i8x16_add);
 const sub8 = vbinary(Simd.i8x16_sub);
 const eq8 = vbinary(Simd.i8x16_eq);
 const gt8 = vbinary(Simd.i8x16_gt_u);
 const min8 = vbinary(Simd.i8x16_min_u);
 const max8 = vbinary(Simd.i8x16_max_u);
-/** Two vectors of 16-bit lanes to one. */
+/** Two vectors of 16-bit lanes to one.
+ *  16 ビットレーンのベクトル 2 つを、1 つにまとめる。 */
 const narrow = vbinary(Simd.i8x16_narrow_i16x8_u);
 const all8 = (v: number): Vec => vec((v & 0xff) * 0x01010101);
 // ...and of 16.
+// ...こちらは 16 ビット。
 const low16 = vunary(Simd.i16x8_extend_low_i8x16_u);
 const high16 = vunary(Simd.i16x8_extend_high_i8x16_u);
 const add16 = vbinary(Simd.i16x8_add);
@@ -57,6 +77,9 @@ type Filter = (above: number, here: number, below: number, count: number) => voi
 /**
  * Compiles the two functions for each combination of filter settings, of
  * which a game uses one or two, and feeds them line by line.
+ *
+ * フィルタ設定の組み合わせごとに 2 つの関数をコンパイルし、1 ラインずつ処理
+ * させる。1 つのゲームが使う組み合わせは、1 つか 2 つ。
  */
 export class ViJit {
   private readonly compiled = new Map<number, { unpack: Unpack; filter: Filter }>();
@@ -64,7 +87,9 @@ export class ViJit {
   private modes!: RowModes;
   private stride = 0;
   /** Which image line (by index of its first pixel) each of the three
-   *  buffers holds. */
+   *  buffers holds.
+   *  3 つのバッファが、それぞれイメージのどのラインを持っているか（ラインの最初
+   *  のピクセルの添字で表す）。 */
   private readonly held = new Int32Array(3);
   private readonly output: Uint32Array;
 
@@ -72,7 +97,7 @@ export class ViJit {
     this.output = mem.u32.subarray(OUTPUT >> 2);
   }
 
-  /** Start on a new picture. */
+  /** Start on a new picture. / 新しい画像を始める。 */
   begin(modes: RowModes, stride: number): void {
     this.modes = modes;
     this.stride = stride;
@@ -88,7 +113,9 @@ export class ViJit {
   }
 
   /** Filter `count` pixels from index `at` of RDRAM into `pixels`. False if
-   *  that would run over either end of RDRAM. */
+   *  that would run over either end of RDRAM.
+   *  RDRAM の添字 `at` から `count` ピクセルをフィルタに通し、`pixels` に書く。
+   *  RDRAM のどちらかの端を越える場合は false。 */
   filterRow(at: number, count: number, pixels: Uint32Array, to: number): boolean {
     const { stride, modes } = this;
     const size = RDRAM_SIZE >> (modes.wide ? 2 : 1);
@@ -103,11 +130,17 @@ export class ViJit {
   }
 
   /** Where the pixel before index `at` is in the planes. Unpacks the line
-   *  unless that has been done, over one that isn't next to line `middle`. */
+   *  unless that has been done, over one that isn't next to line `middle`.
+   *  添字 `at` の 1 つ前のピクセルが、プレーンのどこにあるか。まだ展開してい
+   *  ないラインなら展開する。そのとき上書きするのは、ライン `middle` でもその隣
+   *  でもないもの。 */
   private line(at: number, count: number, middle: number): number {
     const { held, stride } = this;
     // Three more pixels on the left: one for the divot filter, which
     // itself needs two for antialiasing. Pairs of pixels share a word.
+    // 左側に 3 ピクセル余分に必要になる。1 つは divot フィルタ用で、その
+    // ピクセルのアンチエイリアスにさらに 2 つ要る。また、2 ピクセルが 1 ワード
+    // を共有している。
     const first = (at - 3) & ~1;
     let n = held.indexOf(at);
     if (n < 0) {
@@ -127,6 +160,14 @@ export class ViJit {
  * structures"), but it is much better for SIMD to have all the R next to each
  * other ("structure of arrays"), as then a whole vector gets the same
  * treatment. Most of this function is that conversion.
+ *
+ * unpack(from, end, to): 添字 `from` から `end` までのピクセルを、16 個ずつ
+ * `to` のプレーンに展開する。
+ *
+ * 色はピクセルごとに並んでいる（RGBA RGBA。「構造体の配列」、array of
+ * structures）。しかし SIMD では、すべての R が隣り合って並ぶ形（「配列の構造
+ * 体」、structure of arrays）のほうがずっと扱いやすい。ベクトル全体に同じ処理を
+ * すればよいため。この関数の大部分は、その並べ替え。
  */
 function unpack(wide: boolean) {
   const c = new Code(3);
@@ -136,6 +177,7 @@ function unpack(wide: boolean) {
     const planes: Vec[] = [];
     if (wide) {
       // Bytes in memory: coverage, B, G, R.
+      // メモリでのバイト順: カバレッジ、B、G、R。
       const four = [0, 16, 32, 48].map((n) => c.let(loadVec(address, n)));
       const pick = [0, 4, 8, 12, 16, 20, 24, 28];
       for (const byte of [3, 2, 1, 0]) {
@@ -143,8 +185,10 @@ function unpack(wide: boolean) {
         planes.push(vshuffle8(half(four[0], four[1]), half(four[2], four[3]), [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23]));
       }
       planes[3] = vand(shrU16(planes[3], 5), all8(7)); // neighbours' bits masked off
+                                                       // 隣のビットをマスクで消す
     } else {
       // Two pixels share a word, the first in its upper half.
+      // 2 ピクセルが 1 ワードを共有し、最初のピクセルが上位半分にある。
       const [a, b] = [0, 16].map((n) => {
         const v = c.let(loadVec(address, n));
         return c.let(vshuffle16(v, v, [1, 0, 3, 2, 5, 4, 7, 6]));
@@ -169,6 +213,11 @@ function unpack(wide: boolean) {
  * branches per pixel. Where the reference has an `if`, this computes both and
  * picks by mask, and only skips work that none of the 16 pixels needs
  * (`vany`).
+ *
+ * filter(above, here, below, count): ハードウェアの動作は ../vi.ts の
+ * filterPixel()を参照。ここでも同じ手順を同じ順番で実行する。ピクセルごとの分岐
+ * はない。基準の実装に `if` がある場所では、両方を計算してマスクで選ぶ。省くの
+ * は、16 ピクセルのどれにも必要のない処理だけ（`vany`）。
  */
 function filter(modes: RowModes) {
   const c = new Code(4);
@@ -176,6 +225,7 @@ function filter(modes: RowModes) {
   const full = all8(7);
 
   // First pass, including the pixel before and the one after the row.
+  // 1 回目の処理。行の 1 つ前と 1 つ後のピクセルも含む。
   const to = c.let(FILTERED);
   const left = c.let(add(count, 2));
   c.loop((again) => {
@@ -187,6 +237,10 @@ function filter(modes: RowModes) {
       // Dithering added up to 7 to a color before its low three bits were
       // dropped. So neighbours with a slightly different color are likely to
       // be the same color really, and each pulls this one a step its way.
+      // 隣のピクセルそれぞれに向かって、1 ずつ近づける。比較の結果は、真なら -1
+      // になる。ディザでは、色に最大 7 を足してから下位 3 ビットを捨てている。
+      // そのため、少しだけ色の違う隣のピクセルは、本来は同じ色である可能性が
+      // 高い。そこで、それぞれがこのピクセルを自分の側へ 1 ずつ引き寄せる。
       const five = (x: Vec): Vec => (modes.wide ? vand(x, all8(0xf8)) : x);
       const mine = modes.wide ? c.let(five(v)) : v;
       const sum = c.let(v);
@@ -218,6 +272,13 @@ function filter(modes: RowModes) {
             // value through them with min and max. This is a "sorting
             // network", the usual way to sort in SIMD, cut down to the
             // outputs needed.
+            // 完全に覆われていない隣は数に入れない。必ず比較に負ける値にして
+            // おく。最大 7 個の値から、2 番目に小さい値と 2 番目に大きい値を、
+            // 並べ替えずに求める。小さい側と大きい側で、それぞれ端の 2 つを
+            // 持っておき、すべての値を min と max でそこに通す。これは
+            // 「ソーティングネットワーク」（sorting network）といい、SIMD で並
+            // べ替えるときの普通の方法。ここでは、必要な出力の分だけに減らして
+            // ある。
             const high = c.let(vor(u, vxor(solid[k], all8(0xff))));
             const low = c.let(vand(u, solid[k]));
             c.set(second, min8(second, max8(high, least)));
@@ -243,6 +304,7 @@ function filter(modes: RowModes) {
   });
 
   // Second pass: median, gamma, and interleaving.
+  // 2 回目の処理: 中央値、ガンマ、インターリーブ。
   c.set(to, 0);
   const from = c.let(FILTERED);
   c.loop((again) => {
@@ -260,6 +322,8 @@ function filter(modes: RowModes) {
     const [r, g, b] = channels;
     // And back to one pixel after the other: zip R with G and B with A, then
     // zip those pairs.
+    // ピクセルごとの並びに戻す。R と G、B と A を交互に組み合わせ、できた組
+    // どうしをもう一度交互に組み合わせる。
     const pairs = (x: Vec, y: Vec, half: number): Vec =>
       vshuffle8(x, y, Array.from({ length: 16 }, (_, i) => (i >> 1) + 8 * half + (i & 1 ? 16 : 0)));
     for (let half = 0; half < 2; half++) {
@@ -277,7 +341,9 @@ function filter(modes: RowModes) {
 }
 
 /** floor(sqrt(64 v)) * 2, as GAMMA in ../vi.ts. Single precision is far
- *  more than enough to get the integer part right. */
+ *  more than enough to get the integer part right.
+ *  ../vi.ts の GAMMA と同じ、floor(sqrt(64 v)) * 2。整数部を正しく求めるだけ
+ *  なら、単精度で十分に足りる。 */
 function gamma(v: Vec): Vec {
   const toFloat = vunary(Simd.f32x4_convert_i32x4_s);
   const root = vunary(Simd.f32x4_sqrt);

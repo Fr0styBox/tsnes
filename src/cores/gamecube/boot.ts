@@ -17,9 +17,13 @@
 
 import { IDLE_JUMPS } from "./cpu/idle";
 import type { GameCube } from "./gamecube";
+import { CLOCK } from "./hw/machine";
 import { CTR, GPR, LR, MSR, RAM_MASK } from "./memory";
 
 const APPLOADER = 0x2440;
+/** Special registers for writing the time base. */
+const TIME_LOW = 284;
+const TIME_HIGH = 285;
 const LOAD_ADDRESS = 0x81200000;
 /** Functions called from here return to this place, where there's an endless
  *  loop. The boot ROM's memory is free now. */
@@ -58,8 +62,13 @@ export function boot(gc: GameCube): void {
   word(0xf0, 24 * 1024 * 1024);
   word(0xf8, 162_000_000); // the clocks of the bus and the processor
   word(0xfc, 486_000_000);
-  // A clock that is at 0 would be suspicious. Any other time will do.
-  gc.writeSpr(285, 0x00a00000);
+  // The processor's time base says what time it is, in ticks since 2000. It's
+  // off when the console is, so it's set from the clock with the battery.
+  const { settings } = gc.exi;
+  const seconds = settings.time + settings.timeOffset;
+  const ticks = BigInt(seconds) * BigInt(CLOCK / 12);
+  gc.writeSpr(TIME_LOW, Number(BigInt.asIntN(32, ticks)));
+  gc.writeSpr(TIME_HIGH, Number(BigInt.asIntN(32, ticks >> 32n)));
   mem.i32[MSR >> 2] = 0x3032; // floats allowed, addresses translated
 
   const head = new DataView(disc.read(APPLOADER, 0x20).slice().buffer);

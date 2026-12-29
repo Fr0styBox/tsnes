@@ -175,6 +175,17 @@ canvas.smooth,
   object-fit: contain;
   image-rendering: pixelated;
 }
+/* What plugins draw. It lies over the picture and lets clicks through.
+ * プラグインが描くもの。画像の上に重ね、クリックは下に通す。 */
+.plugin-overlay {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.plugin-overlay canvas {
+  position: absolute;
+}
 .phone-panel {
   display: none;
   overflow-y: auto;

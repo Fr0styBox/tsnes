@@ -17,7 +17,8 @@ to how these consoles work, so being readable counts as much as being correct.
 - `src/web/`: the page, the phone layout, audio, video, input, and the N64's
   worker. `src/web/gamecube/`: the GameCube's workers, its renderer, and pages
   for measuring it.
-- `public/plugins/`: the example plugins. `docs/PLUGINS.md` is their API.
+- `plugins/`: the example plugins, and `tsnes.ts`, the types of their API.
+  `docs/PLUGINS.md` explains it.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.
   `docs/WEBASSEMBLY.md`: how the N64's compilers work.
 - `tests/`: runs in node, without a browser.
@@ -27,7 +28,8 @@ to how these consoles work, so being readable counts as much as being correct.
 
 ```sh
 npm run dev                  # dev server, with the headers SharedArrayBuffer needs
-npm run build                # type-checks src/, then builds
+npm run build                # type-checks src/ and plugins/, then builds
+npm run build-plugin -- plugins/input-bot.ts   # one plugin as a .js file, into dist/plugins/
 npm test                     # everything, about two minutes
 npx vitest run tests/n64     # only the files whose path contains this
 ```

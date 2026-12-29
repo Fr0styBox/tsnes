@@ -20,51 +20,50 @@
  * 入力を試し、結果を測り、ステートを読み込み直す処理に置き換えればよい。
  */
 
+import type { Plugin, PluginApi } from "./tsnes";
+
+/** Which buttons to press in the next frame. / 次のフレームで押すボタン。 */
+function decide(api: PluginApi): number {
+  const B = api.input.BUTTON;
+  // Hold Right, and press A for 20 frames out of every 40. These long jumps
+  // come often enough to clear the early pipes. (A real bot would look at
+  // RAM.)
+  // 右を押し続け、40 フレームごとに 20 フレームの間 A を押す。大きなジャンプ
+  // がこの間隔で出れば、序盤の土管を越えられる。（本格的なボットなら RAM を
+  // 調べる。）
+  let buttons = B.Right;
+  if (api.frame() % 40 < 20) buttons |= B.A;
+  return buttons;
+}
+
 export default {
   name: "Input Bot",
   description: "Holds Right + taps A on player 1 while enabled",
 
-  onLoad(api) {
-    const ui = api.ui;
-    this.active = false;
+  setup(api) {
+    const { ui } = api;
+    let active = false;
 
-    const btn = ui.el("button", { className: "btn" }, "start bot");
-    btn.addEventListener("click", () => {
-      this.active = !this.active;
-      btn.textContent = this.active ? "stop bot" : "start bot";
-      ui.log(this.active ? "bot driving player 1" : "bot stopped");
+    const button = ui.el("button", { className: "btn" }, "start bot");
+    button.addEventListener("click", () => {
+      active = !active;
+      button.textContent = active ? "stop bot" : "start bot";
+      ui.log(active ? "bot driving player 1" : "bot stopped");
     });
-    ui.panel.append(btn);
+    const status = ui.el("span", { style: "margin-left:8px" });
+    ui.panel.append(button, status);
 
-    this.status = ui.el("span", { style: "margin-left:8px" }, "");
-    ui.panel.append(this.status);
+    return {
+      onFrame() {
+        if (!active) return;
+        api.input.setNext(0, decide(api));
+        if (api.frame() % 30 === 0) {
+          status.textContent =
+            api.tas.mode() === "recording"
+              ? `recording frame ${api.tas.movieFrame()}`
+              : "";
+        }
+      },
+    };
   },
-
-  decide(api) {
-    const B = api.input.BUTTON;
-    // Hold Right, and press A for 20 frames out of every 40. These long jumps
-    // come often enough to clear the early pipes. (A real bot would look at
-    // RAM.)
-    // 右を押し続け、40 フレームごとに 20 フレームの間 A を押す。大きなジャンプ
-    // がこの間隔で出れば、序盤の土管を越えられる。（本格的なボットなら RAM を
-    // 調べる。）
-    let buttons = B.Right;
-    if (api.frame() % 40 < 20) buttons |= B.A;
-    return buttons;
-  },
-
-  onFrame(api) {
-    if (!this.active) return;
-    api.input.setNext(0, this.decide(api));
-    if (api.frame() % 30 === 0) {
-      this.status.textContent =
-        api.tas.mode() === "recording"
-          ? `recording frame ${api.tas.movieFrame()}`
-          : "";
-    }
-  },
-
-  onUnload() {
-    this.active = false;
-  },
-};
+} satisfies Plugin;

@@ -76,9 +76,10 @@ only its in-game saves and the controllers.
 - **Controllers**: keyboard and gamepads, all remappable. Two players, four on
   the N64 and GameCube, with rumble.
 - **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
-- **Plugins**: JavaScript modules that read the game's memory, press buttons,
-  and draw a panel next to the screen. Four examples are included, among them
-  an auto-tracker for the A Link to the Past randomizer.
+- **Plugins**: small TypeScript programs that read the game's memory, press
+  buttons, draw over the game, and have a panel next to the screen. Four
+  examples are included, among them an auto-tracker for the A Link to the Past
+  randomizer.
   [How to write one](docs/PLUGINS.md).
 
 ## Controls

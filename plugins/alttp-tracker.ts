@@ -54,8 +54,121 @@
  * 表示する。
  */
 
+import type { Plugin, PluginApi } from "./tsnes";
+
 const SAVE = 0x7ef000;
 const SAVE_LEN = 0x500;
+
+/** Reads a byte, from the bus or from the save mirror.
+ *  1 バイト読む関数。バスから読むものと、セーブデータの写しから読むものがある。 */
+type Read = (addr: number) => number;
+
+/** Item, setting or key → how many of it there are, or its stage. Rules ask for
+ *  these names.
+ *  アイテム、設定、カギなど → その数、または段階。ルールの中ではこの名前を使う。 */
+type Counts = Record<string, number>;
+
+type DungeonId =
+  | "ep" | "dp" | "th" | "pd" | "sp" | "sw" | "tt" | "ip" | "mm" | "tr"
+  | "hc" | "ct" | "gt";
+
+/** An item location in a dungeon. Those that aren't chests have the ROM address
+ *  of their item.
+ *  ダンジョン内でアイテムがある場所。宝箱ではないものには、アイテムの ROM
+ *  アドレスも付く。 */
+type Spot = readonly [room: number, mask: number, item?: number];
+
+/** A bit in the save data, as an offset from $7EF000 and a mask.
+ *  セーブデータの中の 1 ビット。$7EF000 からの位置とマスクで表す。 */
+type Flag = readonly [offset: number, mask: number];
+
+/** The light world or the dark world. / 光の世界か、闇の世界か。 */
+type World = "lw" | "dw";
+
+/** What the randomizer's tables in the ROM say about this seed.
+ *  ランダマイザーが ROM に書いた表からわかる、このシードの内容。 */
+export interface AlttpRom {
+  valid: boolean;
+  prizes: Partial<Record<DungeonId, { crystal: boolean; mask: number; kind: number }>>;
+  medallions: [mire: string | null, turtleRock: string | null];
+  gtCrystals: number;
+  ganonCrystals: number;
+  /** Prizes are only shown once you have the dungeon's map.
+   *  賞品は、そのダンジョンのマップを手に入れてから表示する。 */
+  mapReveals: boolean;
+  swordless: boolean;
+  keysanity: boolean;
+  wildKeys: boolean;
+  wildBigKeys: boolean;
+  genericKeys: boolean;
+  /** The locations to count in each dungeon. / 各ダンジョンで数える場所。 */
+  spots: Partial<Record<DungeonId, Spot[]>>;
+}
+
+/** See freshUser. / freshUser を参照。 */
+export interface AlttpUser {
+  tiles: Record<string, { v: number; auto: number }>;
+  sections: Record<string, number>;
+  pins: string[];
+  seen: [mire: boolean, turtleRock: boolean];
+  advanced: boolean;
+}
+
+/** The colors of a square. / 四角の色を決める状態。 */
+export type Status = "ok" | "break" | "partial" | "inspect" | "none" | "cleared";
+
+/** What compute() finds out about a section of a location (see LOCATIONS).
+ *  compute() が求める、場所の中のセクション（LOCATIONS を参照）の状態。 */
+interface SectionState {
+  key: string;
+  name: string;
+  prize: string | null;
+  total: number;
+  left: number;
+  level: number;
+  /** For dungeons: closed chests, and how many of them are in logic.
+   *  ダンジョンの場合: 閉じている宝箱の数と、そのうちロジック内の数。 */
+  closed?: number;
+  inLogic?: number;
+}
+interface LocationState {
+  name: string;
+  sections: SectionState[];
+  status: Status;
+}
+
+export interface AlttpModel {
+  /** Values from the game, and the same after your clicks.
+   *  ゲームから読んだ値と、それにクリックを反映した値。 */
+  auto: Counts;
+  val: Counts;
+  has: Counts;
+  locations: LocationState[];
+}
+
+/** What a tile shows. / マスに表示するもの。 */
+interface View {
+  img?: string;
+  text?: string;
+  dim?: boolean;
+  /** The picture goes to the lower right, to make room for the tag.
+   *  タグの場所を空けるため、絵を右下に寄せる。 */
+  low?: boolean;
+  tag?: string | false;
+  badge?: number | string;
+  title?: string;
+  /** Changed by a click. / クリックで変えられている。 */
+  mine?: boolean;
+}
+
+interface Item {
+  id: string;
+  name: string;
+  max: number;
+  medallion?: boolean;
+  read(b: Read): number;
+  view(v: number, marks: number, done: (location: string) => boolean, rom: AlttpRom): View;
+}
 
 /** Game modules ($7E0010) during which the save mirror is live: not the
  *  title/file select ($00-$04), attract demo ($14), save-and-quit ($17),
@@ -63,14 +176,8 @@ const SAVE_LEN = 0x500;
  *  セーブデータの写しが有効なときのゲームモジュール（$7E0010）。タイトルと
  *  ファイル選択（$00〜$04）、デモ（$14）、セーブして終了（$17）、エンディング
  *  （$1A）、開始地点の選択（$1B）は含まない。 */
-export function moduleInGame(m) {
+export function moduleInGame(m: number): boolean {
   return (m >= 0x05 && m <= 0x13) || m === 0x15 || m === 0x16 || m === 0x18 || m === 0x19;
-}
-
-function popcount(v) {
-  let n = 0;
-  for (; v; v &= v - 1) n++;
-  return n;
 }
 
 // ===========================================================================
@@ -97,25 +204,25 @@ function popcount(v) {
  * スコップ、キノコと魔法の粉、青と赤のブーメラン）。そのため、ランダマイザーが
  * $7EF38C/$38E に持つ「一度でも手に入れたか」のビットも OR で合わせる。
  */
-const toggle = (id, name, img, off) => ({
+const toggle = (id: string, name: string, img: string, off: number): Item => ({
   id, name, max: 1,
   read: (b) => (b(off) ? 1 : 0),
   view: (v) => ({ img, dim: !v }),
 });
-const staged = (id, name, off, imgs) => ({
+const staged = (id: string, name: string, off: number, imgs: string[]): Item => ({
   id, name, max: imgs.length,
   read: (b) => Math.min(b(off), imgs.length),
   view: (v) => ({ img: imgs[Math.max(v, 1) - 1], dim: !v }),
 });
 /** `marks`: bit 0 = opens Misery Mire, bit 1 = opens Turtle Rock.
  *  `marks`: ビット 0 = 悪魔の沼を開ける、ビット 1 = カメイワを開ける。 */
-const medallion = (id, name, off) => ({
+const medallion = (id: string, name: string, off: number): Item => ({
   id, name, max: 1, medallion: true,
   read: (b) => (b(off) ? 1 : 0),
   view: (v, marks) => ({ img: id, dim: !v, tag: ["", "MM", "TR", "MM TR"][marks] }),
 });
 
-export const ITEMS = [
+export const ITEMS: readonly Item[] = [
   { id: "bow", name: "Bow", max: 2,
     read: (b) => {
       const bow = b(0x340) > 0 || (b(0x38e) & 0x80) !== 0;
@@ -211,7 +318,18 @@ export const ITEMS = [
  *   extra  [部屋, マスク, アイテムの ROM アドレス]。宝箱に入っていない
  *          もの。ボスが落とすもの、燭台、ヘラの塔の檻
  */
-export const DUNGEONS = [
+interface Dungeon {
+  id: DungeonId;
+  name: string;
+  items: number;
+  chests: readonly (readonly [room: number, count: number])[];
+  extra: readonly [room: number, mask: number, item: number][];
+}
+interface PrizeDungeon extends Dungeon {
+  prize: number;
+  bit: number;
+}
+export const DUNGEONS: readonly PrizeDungeon[] = [
   { id: "ep", name: "Eastern Palace", prize: 0, bit: 0x2000, items: 3,
     chests: [[0xa8, 1], [0xa9, 1], [0xaa, 1], [0xb8, 1], [0xb9, 1]],
     extra: [[0xc8, 0x800, 0x180150]] },
@@ -244,7 +362,7 @@ export const DUNGEONS = [
     extra: [[0xa4, 0x800, 0x180159]] },
 ];
 /** Dungeons with items to find but no prize. / アイテムはあるが賞品はないダンジョン。 */
-export const PRIZELESS = [
+export const PRIZELESS: readonly Dungeon[] = [
   { id: "hc", name: "Hyrule Castle & Sanctuary", items: 6, extra: [],
     chests: [[0x11, 3], [0x12, 1], [0x32, 1], [0x71, 1], [0x72, 1], [0x80, 1]] },
   // Nothing but its two keys, until those are shuffled out.
@@ -254,7 +372,7 @@ export const PRIZELESS = [
     chests: [[0x1c, 3], [0x3d, 3], [0x4d, 1], [0x7b, 4], [0x7c, 4], [0x7d, 1], [0x8b, 1],
       [0x8c, 4], [0x8d, 1], [0x9d, 4]] },
 ];
-const ALL_DUNGEONS = [...DUNGEONS, ...PRIZELESS];
+const ALL_DUNGEONS: readonly Dungeon[] = [...DUNGEONS, ...PRIZELESS];
 
 /**
  * Keys, for seeds that shuffle them out of their dungeons.
@@ -269,7 +387,15 @@ const ALL_DUNGEONS = [...DUNGEONS, ...PRIZELESS];
  *   small アイテム全体の中にある、このダンジョン用の小さなカギの数
  *   big   大きなカギを表す $7EF366 のビット（0 なら大きなカギはない）
  */
-export const KEYS = [
+interface DungeonKeys {
+  id: DungeonId;
+  label: string;
+  name: string;
+  slot: number;
+  small: number;
+  big: number;
+}
+export const KEYS: readonly DungeonKeys[] = [
   { id: "hc", label: "HC", name: "Hyrule Castle", slot: 1, small: 1, big: 0 },
   { id: "ct", label: "CT", name: "Castle Tower", slot: 4, small: 2, big: 0 },
   { id: "ep", label: "EP", name: "Eastern Palace", slot: 2, small: 0, big: 0x2000 },
@@ -299,7 +425,7 @@ export const GRID = [
  *  its own (prize, small keys, big key) beside this grid.
  *  同じくキーサニティ（keysanity）版の並び。ダンジョンごとの行（賞品、小さな
  *  カギ、大きなカギ）が、この一覧の横に付く。 */
-export const KEY_GRID = [
+export const KEY_GRID: readonly (string | null)[][] = [
   [...GRID[0].slice(0, 6), "gt_crystals"],
   [...GRID[1].slice(0, 6), "ganon_crystals"],
   [...GRID[2].slice(0, 6), null],
@@ -314,25 +440,25 @@ export const KEY_GRID = [
 
 /** LoROM: file offset → 24-bit bus address.
  *  LoROM: ファイル内の位置 → 24 ビットのバスアドレス。 */
-const lorom = (off) => ((off >> 15) << 16) | 0x8000 | (off & 0x7fff);
+const lorom = (off: number): number => ((off >> 15) << 16) | 0x8000 | (off & 0x7fff);
 
 /** Every item location in a dungeon as [room, mask, itemAddress?].
  *  ダンジョン内でアイテムがある場所をすべて、[room, mask, itemAddress?] の形で
  *  返す。 */
-function dungeonSpots(d) {
-  const out = [];
+function dungeonSpots(d: Dungeon): Spot[] {
+  const out: Spot[] = [];
   for (const [room, n] of d.chests) for (let i = 0; i < n; i++) out.push([room, 0x10 << i]);
   return [...out, ...d.extra];
 }
 
 /** Maps, compasses and keys: generic ids, or the per-dungeon $70-$AE.
  *  マップ、コンパス、カギの ID。共通のものと、ダンジョン別の $70〜$AE がある。 */
-const isDungeonItem = (id) =>
+const isDungeonItem = (id: number): boolean =>
   id === 0x24 || id === 0x25 || id === 0x32 || id === 0x33 || (id >= 0x70 && id <= 0xae);
 
 /** Before a ROM loads, or for one that isn't a randomizer seed.
  *  ROM を読み込む前、またはランダマイザーのシードではない ROM のときに使う。 */
-export const NO_ROM = {
+export const NO_ROM: AlttpRom = {
   valid: false, prizes: {}, medallions: [null, null], gtCrystals: 7, ganonCrystals: 7,
   mapReveals: false, swordless: false,
   keysanity: false, wildKeys: false, wildBigKeys: false, genericKeys: false, spots: {},
@@ -346,8 +472,8 @@ export const NO_ROM = {
  * は、ランダマイザーの生成プログラム（sporchia/alttp_vt_randomizer の
  * app/Rom.php）が書き込む場所。
  */
-export function decodeRom(read) {
-  const rom = (off) => read(lorom(off));
+export function decodeRom(read: Read): AlttpRom {
+  const rom = (off: number): number => read(lorom(off));
 
   // Prizes: award bitmask at 0x1209D+i, pendant ($00) / crystal ($40) at
   // 0x180052+i. A real seed is a permutation of 3 pendants + 7 crystals;
@@ -356,7 +482,8 @@ export function decodeRom(read) {
   // クリスタル（$40）かの区別がある。本物のシードなら、紋章 3 個とクリスタル 7
   // 個の並べ替えになっている。そうでなければシードではなく、表示しても意味の
   // ない値になる。
-  const prizes = {};
+  const prizes: AlttpRom["prizes"] = {};
+  const PENDANT_KIND: Counts = { 4: 3, 2: 2, 1: 4 };
   let pendants = 0, crystals = 0, count = 0;
   for (const d of DUNGEONS) {
     const mask = rom(0x1209d + d.prize);
@@ -368,7 +495,7 @@ export function decodeRom(read) {
       prizes[d.id] = { crystal: true, mask, kind: mask === 0x04 || mask === 0x01 ? 1 : 0 };
     } else {
       pendants |= mask;
-      prizes[d.id] = { crystal: false, mask, kind: { 4: 3, 2: 2, 1: 4 }[mask] };
+      prizes[d.id] = { crystal: false, mask, kind: PENDANT_KIND[mask] };
     }
   }
   if (count !== 7 || pendants !== 0x07 || crystals !== 0x7f) return NO_ROM;
@@ -377,7 +504,7 @@ export function decodeRom(read) {
   // is its nth chest, hence save bit $10 << n.
   // ゲームが持つ宝箱の表。（部屋番号のワード, アイテム）が 168 個並ぶ。同じ部屋
   // の n 番目の項目が n 番目の宝箱なので、セーブのビットは $10 << n になる。
-  const chestItem = new Map(), seen = new Map();
+  const chestItem = new Map<string, number>(), seen = new Map<number, number>();
   for (let i = 0; i < 168; i++) {
     const at = 0xe96c + i * 3;
     const room = (rom(at) | (rom(at + 1) << 8)) & 0x7fff; // bit 15 = big chest / ビット 15 = 大きな宝箱
@@ -396,12 +523,12 @@ export function decodeRom(read) {
   // ので、同じ数を自動で出せる。ダンジョン専用のアイテムが外に混ぜられている
   // 場合や、レース用 ROM のようにアイテムの表が暗号化されている場合は、合計が合
   // わない。そのときは全部の場所を数える。
-  const spots = {};
+  const spots: AlttpRom["spots"] = {};
   for (const d of ALL_DUNGEONS) {
     const all = dungeonSpots(d);
     const useful = all.filter(([room, mask, at]) =>
       !isDungeonItem(at ? rom(at) : chestItem.get(`${room}:${mask}`) ?? 0));
-    spots[d.id] = useful.length === d.items ? useful : null;
+    if (useful.length === d.items) spots[d.id] = useful;
   }
   const standard = ALL_DUNGEONS.every((d) => spots[d.id]);
   if (!standard) for (const d of ALL_DUNGEONS) spots[d.id] = dungeonSpots(d);
@@ -414,10 +541,10 @@ export function decodeRom(read) {
   const wild = rom(0x18016a), genericKeys = rom(0x180172) === 1;
   const wildKeys = (wild & 1) !== 0 && !genericKeys, wildBigKeys = (wild & 8) !== 0;
 
-  const med = (v) => (v <= 2 ? ["bombos", "ether", "quake"][v] : null);
+  const med = (v: number) => (v <= 2 ? ["bombos", "ether", "quake"][v] : null);
   // Older bases have no configurable crystal counts and always want 7.
   // 古い版の ROM では必要なクリスタルの数を変えられず、常に 7 個。
-  const need = (mode, v) => (mode && v <= 7 ? v : 7);
+  const need = (mode: boolean, v: number) => (mode && v <= 7 ? v : 7);
   return {
     valid: true, prizes, spots,
     medallions: [med(rom(0x180022)), med(rom(0x180023))], // Mire, Turtle Rock / 悪魔の沼、カメイワ
@@ -443,7 +570,7 @@ export function decodeRom(read) {
  * つの項目は背景のタイルマップ 4 ワード（左上、右上、左下、右下）。各ワードは
  * vhopppcc cccccccc、つまり反転、パレット、タイル番号でできている。
  */
-const ICONS = {
+const ICONS: Readonly<Record<string, number>> = {
   bow: 0x6f651, silverbow: 0x6f669, boomerangblue: 0x6f679, boomerangred: 0x6f681,
   hookshot: 0x6f691, bombs: 0x6f6a1, mushroom: 0x6f6b1, powder: 0x6f6b9,
   firerod: 0x6f6c9, icerod: 0x6f6d9, bombos: 0x6f6e9, ether: 0x6f6f9, quake: 0x6f709,
@@ -458,7 +585,7 @@ const ICONS = {
 
 /** 15-bit BGR → [r, g, b], each 5-bit channel stretched to 8.
  *  15 ビットの BGR → [r, g, b]。5 ビットの各成分を 8 ビットに広げる。 */
-const bgr = (c) => [c & 31, (c >> 5) & 31, (c >> 10) & 31].map((v) => (v << 3) | (v >> 2));
+const bgr = (c: number): number[] => [c & 31, (c >> 5) & 31, (c >> 10) & 31].map((v) => (v << 3) | (v >> 2));
 
 /**
  * The game's LZ format. A command byte holds the operation (top 3 bits)
@@ -469,8 +596,8 @@ const bgr = (c) => [c & 31, (c >> 5) & 31, (c >> 10) & 31].map((v) => (v << 3) |
  * 残りが長さ - 1。操作 7 は、長さを 10 ビットに延ばすための特別な値。$FF で
  * 終わる。`next` は圧縮データの次の 1 バイトを返す。
  */
-function decompress(next, limit) {
-  const out = [];
+function decompress(next: () => number, limit: number): number[] {
+  const out: number[] = [];
   while (out.length <= limit) {
     const head = next();
     if (head === 0xff) return out;
@@ -492,6 +619,12 @@ function decompress(next, limit) {
   return [];
 }
 
+/** A square of RGBA pixels. / 正方形の RGBA ピクセル。 */
+interface Picture {
+  size: number;
+  px: Uint8ClampedArray<ArrayBuffer>;
+}
+
 /**
  * All pictures as { size, px } (square RGBA), or null if the graphics
  * aren't where the randomizer's base ROM has them.
@@ -499,16 +632,16 @@ function decompress(next, limit) {
  * すべての絵を { size, px }（正方形の RGBA）で返す。グラフィックが、
  * ランダマイザーの元になる ROM と同じ場所にない場合は null。
  */
-export function decodeArt(read) {
-  const rom = (off) => read(lorom(off));
-  const word = (off) => rom(off) | (rom(off + 1) << 8);
+export function decodeArt(read: Read): Record<string, Picture> | null {
+  const rom = (off: number): number => read(lorom(off));
+  const word = (off: number): number => rom(off) | (rom(off + 1) << 8);
 
   // Tiles are stored as compressed sheets, found through pointer tables
   // (bank, high and low bytes stored apart, one byte per sheet).
   // タイルは圧縮されたシートとして入っていて、ポインタの表から場所がわかる。表
   // はバンク、上位バイト、下位バイトに分かれていて、それぞれシート 1 枚につき 1
   // バイト。
-  const sheet = (n, [bank, high, low], size) => {
+  const sheet = (n: number, [bank, high, low]: readonly [number, number, number], size: number) => {
     const ptr = (rom(bank + n) << 16) | (rom(high + n) << 8) | rom(low + n);
     let at = ((ptr & 0x7f0000) >> 1) | (ptr & 0x7fff);
     const tiles = decompress(() => rom(at++), size);
@@ -516,15 +649,15 @@ export function decodeArt(read) {
   };
   // The HUD and item menu: three sheets of 128 2bpp tiles.
   // HUD とアイテム画面: 2bpp のタイル 128 枚のシートが 3 つ。
-  const SPRITES = [0x5033, 0x5112, 0x51f1], BACKGROUNDS = [0x4fc0, 0x509f, 0x517e];
+  const SPRITES = [0x5033, 0x5112, 0x51f1] as const, BACKGROUNDS = [0x4fc0, 0x509f, 0x517e] as const;
   const menu = [0x6a, 0x6b, 0x69].map((n) => sheet(n, SPRITES, 0x800));
   // Dungeon furniture, chests included: 64 3bpp tiles.
   // ダンジョンの家具（宝箱を含む）: 3bpp のタイル 64 枚。
   const furniture = sheet(0x0f, BACKGROUNDS, 0x600);
-  if (!furniture || menu.includes(null)) return null;
+  if (!furniture || !menu.every((tiles) => tiles !== null)) return null;
   const hud = menu.flat();
 
-  const art = {};
+  const art: Record<string, Picture> = {};
   for (const [name, at] of Object.entries(ICONS)) {
     const px = new Uint8ClampedArray(16 * 16 * 4);
     for (let i = 0; i < 256; i++) {
@@ -546,7 +679,7 @@ export function decodeArt(read) {
   // アイテム画面のクリスタルは、タイル $144 と $145 の境目をまたいでいる。
   for (const [name, tile, palette, shift] of [
     ["crystal", 0x144, 3, 4], ["redcrystal", 0x144, 1, 4], ["smallkey", 0x10, 2, 0],
-  ]) {
+  ] as const) {
     const px = new Uint8ClampedArray(8 * 8 * 4);
     for (let i = 0; i < 64; i++) {
       const x = (i & 7) + shift, row = (tile + (x >> 3)) * 16 + (i >> 3) * 2, bit = 7 - (x & 7);
@@ -562,12 +695,12 @@ export function decodeArt(read) {
   // 宝箱は、縦に並んだタイル 2 枚と、それを左右反転したものでできている。3bpp
   // のタイルは、プレーン 0 と 1 を交互に並べたあとにプレーン 2 を置く。色は
   // リンクの家のパレットを使う（ダンジョンごとに違う）。
-  for (const [name, top] of [["chest", 0x21], ["openchest", 0x22]]) {
+  for (const [name, top] of [["chest", 0x21], ["openchest", 0x22]] as const) {
     const px = new Uint8ClampedArray(16 * 16 * 4);
     for (let i = 0; i < 256; i++) {
       const x = i & 15, y = i >> 4, line = y & 7;
       const tile = (top + (y >> 3) * 16) * 24, bit = x < 8 ? 7 - x : x - 8;
-      const plane = (at) => (furniture[tile + at] >> bit) & 1;
+      const plane = (at: number) => (furniture[tile + at] >> bit) & 1;
       const c = plane(line * 2) | (plane(line * 2 + 1) << 1) | (plane(16 + line) << 2);
       if (c) px.set([...bgr(word(0xdd914 + (c - 1) * 2)), 255], i * 4);
     }
@@ -576,7 +709,7 @@ export function decodeArt(read) {
   // Both boomerangs in one tile, red in front.
   // 2 つのブーメランを 1 つのマスに描く。手前が赤。
   const both = new Uint8ClampedArray(20 * 20 * 4);
-  for (const [{ px }, shift] of [[art.boomerangblue, 0], [art.boomerangred, 4]]) {
+  for (const [{ px }, shift] of [[art.boomerangblue, 0], [art.boomerangred, 4]] as const) {
     for (let i = 0; i < 256; i++) {
       if (px[i * 4 + 3]) {
         both.set(px.subarray(i * 4, i * 4 + 4), (((i >> 4) + shift) * 20 + (i & 15) + shift) * 4);
@@ -593,7 +726,7 @@ export function decodeArt(read) {
   // ブロックごとに 1 マス 1 バイトの表でできている。光の世界は 2x2 ブロックで、
   // まわりを雲が囲む。その中央の 256x256 ピクセルが、1 ブロックだけの闇の世界と
   // 同じ範囲に当たる。
-  const map = (cells, blocks, crop, palette) => {
+  const map = (cells: number, blocks: number, crop: number, palette: number): Picture => {
     const colors = Array.from({ length: 128 }, (_, i) => bgr(word(palette + i * 2)));
     const px = new Uint8ClampedArray(256 * 256 * 4);
     for (let y = 0; y < 256; y++) {
@@ -634,7 +767,7 @@ export const LEVEL = { NONE: 0, INSPECT: 1, BREAK: 2, OK: 3 };
  *   crystal56:2 2 個以上必要
  *   {book}      （ルール全体を囲む）アイテムが見えるだけで、取れはしない
  */
-export function evalRules(rules, has) {
+export function evalRules(rules: readonly string[], has: Counts): number {
   let best = rules.length ? LEVEL.NONE : LEVEL.OK;
   for (const rule of rules) {
     const inspect = rule.startsWith("{");
@@ -699,10 +832,10 @@ const TURTLE = [DM, EAST_DM, ["pearl,hammer,lift2,somaria"], TR_OPEN];
  *                 キーサニティでは w 個、この宝箱自身にカギが入っている
  *                 なら s 個
  */
-const GT_SIDES = (rest) => [`hammer,hookshot,${rest}`, `firerod,somaria,${rest}`];
+const GT_SIDES = (rest: string) => [`hammer,hookshot,${rest}`, `firerod,somaria,${rest}`];
 const EYE_BRIDGE = ["advanced", "[cape]", "[byrna]", "[mirrorshield]"]
   .map((safe) => `[lamp],bigkey,keys:3,${safe}`);
-const DUNGEON_LOGIC = {
+const DUNGEON_LOGIC: Record<DungeonId, Record<string, readonly string[]>> = {
   hc: {
     "11.0 11.1 11.2": ["lift1", "[lamp],keys:1", "firerod,advanced,keys:1"], // secret room / 秘密の部屋
     "32.0": ["[lamp]", "firerod,advanced"], // dark cross / 暗い十字路
@@ -794,16 +927,21 @@ const DUNGEON_LOGIC = {
     "4d.0": ["bow,firesource,hookshot,bigkey,keys:4"], // Moldorm / デグテール
   },
 };
-const spotName = ([room, mask]) =>
+const spotName = ([room, mask]: Spot): string =>
   mask === 0x800 ? "boss" : mask === 0x400 ? "item" : `${room.toString(16)}.${Math.log2(mask) - 4}`;
-const spotRules = (d, name) =>
+const spotRules = (d: DungeonId, name: string): readonly string[] =>
   Object.entries(DUNGEON_LOGIC[d]).find(([names]) => names.split(" ").includes(name))?.[1] ?? [];
 
 /** An inventory with everything, to ask what keys alone hold up.
  *  何でも持っている持ち物。カギだけが理由で進めない場所を調べるために使う。 */
-const EVERYTHING = new Proxy({}, { get: () => 99 });
-const withKeys = (has, keys, bigkey) =>
-  new Proxy(has, { get: (h, c) => (c === "keys" ? keys : c === "bigkey" ? bigkey : h[c]) });
+const EVERYTHING: Counts = new Proxy({}, { get: () => 99 });
+const withKeys = (has: Counts, keys: number, bigkey: number): Counts =>
+  new Proxy(has, { get: (h, c: string) => (c === "keys" ? keys : c === "bigkey" ? bigkey : h[c]) });
+
+interface DungeonState {
+  level: Counts;
+  keys: number;
+}
 
 /**
  * Which unopened spots of a dungeon are in logic?
@@ -828,11 +966,13 @@ const withKeys = (has, keys, bigkey) =>
  *
  * 戻り値は { level: 場所の名前 → LEVEL, keys: 確実に手に入る小さなカギの数 }。
  */
-export function solveDungeon(id, spots, has, rom, held, heldBig) {
-  const k = KEYS.find((x) => x.id === id);
+export function solveDungeon(
+  id: DungeonId, spots: readonly Spot[], has: Counts, rom: AlttpRom, held: number, heldBig: number,
+): DungeonState {
+  const k = KEYS.find((x) => x.id === id)!;
   if (rom.genericKeys) held = k.small;
   const variant = rom.wildKeys ? 2 : 1;
-  const rulesFor = (name, which) => spotRules(id, name).map((rule) =>
+  const rulesFor = (name: string, which?: "self") => spotRules(id, name).map((rule) =>
     rule.replace(/keys:[\d:]+/, (t) => {
       const [, n, w = n, self = n] = t.split(":");
       return `keys:${which === "self" ? self : variant === 2 ? w : n}`;
@@ -845,10 +985,20 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
   // カギ）は、その数のカギで開くかどうかを表す。これを［プレイヤーの持ち物、
   // 全部の持ち物］×［その場所にカギがない場合、ある場合］の組み合わせごとに
   // 作る。
-  const classes = new Map();
+  interface SpotClass {
+    t: number[];
+    names: string[];
+    /** Keys that are in these spots, in the way being tried.
+     *  いま試している配置で、これらの場所に入っているカギの数。 */
+    small: number;
+    big: number;
+    /** Reached in every way so far. / これまでのどの配置でも届いた。 */
+    sure: boolean;
+  }
+  const classes = new Map<string, SpotClass>();
   for (const spot of spots) {
     const name = spotName(spot);
-    const table = (rules, inventory) => {
+    const table = (rules: string[], inventory: Counts) => {
       let bits = 0;
       for (let i = 0; i < (k.small + 1) * 2; i++) {
         if (evalRules(rules, withKeys(inventory, i >> 1, i & 1)) === LEVEL.OK) bits |= 1 << i;
@@ -867,7 +1017,7 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
 
   /** Collect keys until nothing new opens; returns the bit to test.
    *  新しく開く場所がなくなるまでカギを集める。調べるべきビットの番号を返す。 */
-  const walk = (full) => {
+  const walk = (full: 0 | 2): number => {
     for (let small = held, big = heldBig; ;) {
       let s = held, b = heldBig;
       for (const c of all) {
@@ -889,7 +1039,7 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
     keys = Math.min(keys, end >> 1);
     for (const c of all) if (!((c.t[c.small || c.big ? 1 : 0] >> end) & 1)) c.sure = false;
   };
-  const spread = (i, small) => {
+  const spread = (i: number, small: number): void => {
     if (i === all.length) {
       if (!small) judge();
       return;
@@ -911,11 +1061,11 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
   // カギが足りずロジック外の場所。そのカギがこのダンジョンの中にあるかもしれ
   // ないか、使えるカギを持っているなら、可能性がある。どちらでもなければ、その
   // 扉は開かない。
-  const soft = (rule) => {
+  const soft = (rule: string) => {
     if (!rom.wildKeys || held > 0) rule = rule.replace(/keys:\d+/, "[$&]");
     return rom.wildBigKeys ? rule : rule.replace("bigkey", "[bigkey]");
   };
-  const inventory = withKeys(has, held, heldBig), level = {};
+  const inventory = withKeys(has, held, heldBig), level: Counts = {};
   for (const c of all) {
     for (const name of c.names) {
       level[name] = c.sure ? LEVEL.OK
@@ -932,13 +1082,14 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
 
 /** Save flags as [offset from $7EF000, mask].
  *  セーブのフラグを [$7EF000 からの位置, マスク] で表す。 */
-const room = (r, mask) => (mask < 0x100 ? [r * 2, mask] : [r * 2 + 1, mask >> 8]);
-const chests = (r, from, n) => Array.from({ length: n }, (_, i) => room(r, 0x10 << (from + i)));
-const screen = (s) => [[0x280 + s, 0x40]]; // overworld pickup on screen s / 地上の画面 s に落ちているアイテム
-const npc = (mask) => [mask < 0x100 ? [0x410, mask] : [0x411, mask >> 8]];
+const room = (r: number, mask: number): Flag => (mask < 0x100 ? [r * 2, mask] : [r * 2 + 1, mask >> 8]);
+const chests = (r: number, from: number, n: number): Flag[] => Array.from({ length: n }, (_, i) => room(r, 0x10 << (from + i)));
+const screen = (s: number): Flag[] => [[0x280 + s, 0x40]]; // overworld pickup on screen s / 地上の画面 s に落ちているアイテム
+const npc = (mask: number): Flag[] => [mask < 0x100 ? [0x410, mask] : [0x411, mask >> 8]];
 
-const lw = (x, y) => ["lw", x, y];
-const dw = (x, y) => ["dw", x, y];
+type Place = readonly [world: World, x: number, y: number];
+const lw = (x: number, y: number): Place => ["lw", x, y];
+const dw = (x: number, y: number): Place => ["dw", x, y];
 
 /**
  * Map squares. `gates` are rule lists that must all pass (region first); each
@@ -958,15 +1109,29 @@ const dw = (x, y) => ["dw", x, y];
  *            クリアになる。`lair` はボスがいるダンジョン
  * 位置は、パックの 2007×2007 ピクセルのマップでの座標。
  */
-const loc = (name, at, gates, ...sections) => ({ name, at, gates, sections });
-const sec = (name, flags, rules = []) => ({ name, flags, rules });
-const inside = (dungeon) => ({ name: "Dungeon", dungeon, rules: [] });
-const boss = (name, prize, lair = prize) => ({ name, prize, lair, rules: [] });
+interface MapLocation {
+  name: string;
+  at: Place[];
+  gates: string[][];
+  sections: Section[];
+}
+type Section = { name: string; rules: string[] } & (
+  | { flags: Flag[]; dungeon?: undefined; prize?: undefined }
+  | { flags?: undefined; dungeon: DungeonId; prize?: undefined }
+  | { flags?: undefined; dungeon?: undefined; prize: string; lair: DungeonId }
+);
+const loc = (name: string, at: Place[], gates: string[][], ...sections: Section[]): MapLocation =>
+  ({ name, at, gates, sections });
+const sec = (name: string, flags: Flag[], rules: string[] = []): Section => ({ name, flags, rules });
+const inside = (dungeon: DungeonId): Section => ({ name: "Dungeon", dungeon, rules: [] });
+/** Its prize belongs to the dungeon it is in, except for Agahnim's.
+ *  賞品はボスのいるダンジョンのもの。ただし、アグニムは別。 */
+const boss = (name: string, lair: DungeonId, prize: string = lair): Section => ({ name, prize, lair, rules: [] });
 
-export const LOCATIONS = [
+export const LOCATIONS: readonly MapLocation[] = [
   // -- Dungeons (gates only: the insides are DUNGEON_LOGIC's) / ダンジョン（入る条件だけ。中は DUNGEON_LOGIC） ---
   loc("Hyrule Castle & Sanctuary", [lw(1003, 906), lw(925, 536)], [], inside("hc")),
-  loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]], inside("ct"), boss("Agahnim", "aga1", "ct")),
+  loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]], inside("ct"), boss("Agahnim", "ct", "aga1")),
   loc("Eastern Palace", [lw(1925, 791)], [], inside("ep"), boss("Armos Knights", "ep")),
   loc("Desert Palace", [lw(146, 1584)], [["book", "flute,lift2,mirror"]],
     inside("dp"), boss("Lanmolas", "dp")),
@@ -1096,7 +1261,7 @@ export const LOCATIONS = [
 
 /** What you've clicked, plus what the game has shown you. Saved per ROM.
  *  クリックした内容と、ゲームが見せてくれたもの。ROM ごとに保存する。 */
-export const freshUser = () => ({
+export const freshUser = (): AlttpUser => ({
   tiles: {},      // id → { v, auto }: holds until the game changes that item
                   // id → { v, auto }: ゲーム側でそのアイテムが変わるまで有効
   sections: {},   // "Location/Section" → items left: holds until undone
@@ -1111,13 +1276,14 @@ export const freshUser = () => ({
 /** A tile's value after your clicks. The game wins as soon as it moves.
  *  クリックを反映したあとのマスの値。ゲーム側の値が変わったら、すぐそちらを優先
  *  する。 */
-function effective(user, key, auto) {
+function effective(user: AlttpUser, key: string, auto: number): number {
   const o = user.tiles[key];
   return o && o.auto === auto ? o.v : auto;
 }
 
-const solved = new Map(); // dungeon id → its last { inputs, result }
-                          // ダンジョンの id → 前回の { inputs, result }
+/** The last result for each dungeon, and what it was made from.
+ *  ダンジョンごとの前回の結果と、そのときの入力。 */
+const solved = new Map<DungeonId, { inputs: string; result: DungeonState }>();
 
 /**
  * The whole tracker state from a save snapshot. `save` is a byte array of
@@ -1126,17 +1292,17 @@ const solved = new Map(); // dungeon id → its last { inputs, result }
  * セーブデータの写しから、トラッカーの状態をすべて求める。`save` は $7EF000
  * からのバイト配列、`rom` は decodeRom の結果、`user` は freshUser の結果。
  */
-export function compute(save, rom, user) {
-  const b = (off) => save[off] ?? 0;
-  const auto = {}, val = {};
-  const put = (key, a) => {
+export function compute(save: ArrayLike<number>, rom: AlttpRom, user: AlttpUser): AlttpModel {
+  const b = (off: number): number => save[off] ?? 0;
+  const auto: Counts = {}, val: Counts = {};
+  const put = (key: string, a: number): void => {
     auto[key] = a;
     val[key] = effective(user, key, a);
   };
 
   for (const it of ITEMS) put(it.id, it.read(b));
-  for (const [i, id] of ["bombos", "ether", "quake"].entries()) {
-    const known = (d) => (user.seen[d] && rom.medallions[d] === id ? 1 << d : 0);
+  for (const id of ["bombos", "ether", "quake"]) {
+    const known = (d: 0 | 1) => (user.seen[d] && rom.medallions[d] === id ? 1 << d : 0);
     put(`${id}:mark`, known(0) | known(1));
   }
   put("gt_crystals", rom.gtCrystals);
@@ -1161,7 +1327,7 @@ export function compute(save, rom, user) {
 
   // The codes rules can ask for.
   // ルールの中で使える名前。
-  const has = { ...val, advanced: user.advanced ? 1 : 0 };
+  const has: Counts = { ...val, advanced: user.advanced ? 1 : 0 };
   has.bow = val.bow === 1 || val.bow === 2 ? 1 : 0; // silvers alone don't shoot / 銀の矢だけでは撃てない
   has.lift1 = val.gloves;
   has.lift2 = val.gloves === 2 ? 1 : 0;
@@ -1170,17 +1336,17 @@ export function compute(save, rom, user) {
   has.medallions = has.curtains = val.sword || rom.swordless ? 1 : 0;
   has.tablets = rom.swordless ? val.hammer : val.sword >= 2 ? 1 : 0;
   has.barrier = val.cape || has.tablets;
-  const opens = (bit) => (["bombos", "ether", "quake"].some((m) => val[m] && val[`${m}:mark`] & bit) ? 1 : 0);
+  const opens = (bit: number) => (["bombos", "ether", "quake"].some((m) => val[m] && val[`${m}:mark`] & bit) ? 1 : 0);
   has.mm_medallion = opens(1);
   has.tr_medallion = opens(2);
-  const won = (...kinds) => DUNGEONS.filter((d) => val[d.id] && kinds.includes(val[`${d.id}:kind`])).length;
+  const won = (...kinds: number[]) => DUNGEONS.filter((d) => val[d.id] && kinds.includes(val[`${d.id}:kind`])).length;
   has.crystal = won(0, 1);
   has.crystal56 = won(1);
   has.pendant = won(2, 4);
   has.greenpendant = won(3);
   has.gt_open = has.crystal >= val.gt_crystals ? 1 : 0;
 
-  const dungeons = {};
+  const dungeons = {} as Record<DungeonId, DungeonState>;
   for (const d of ALL_DUNGEONS) {
     const all = dungeonSpots(d);
     if (d.id === "ct") all.push([0, 0x800]); // Agahnim, who drops nothing / アグニム。何も落とさない
@@ -1193,30 +1359,32 @@ export function compute(save, rom, user) {
     // ない。
     const inputs = [closed.map(spotName), Object.values(has), val[`${d.id}:keys`], val[`${d.id}:bigkey`],
       rom.wildKeys, rom.wildBigKeys, rom.genericKeys].join("|");
-    if (solved.get(d.id)?.inputs !== inputs) {
-      solved.set(d.id, { inputs,
-        result: solveDungeon(d.id, closed, has, rom, val[`${d.id}:keys`], val[`${d.id}:bigkey`]) });
+    let last = solved.get(d.id);
+    if (last?.inputs !== inputs) {
+      last = { inputs,
+        result: solveDungeon(d.id, closed, has, rom, val[`${d.id}:keys`], val[`${d.id}:bigkey`]) };
+      solved.set(d.id, last);
     }
-    dungeons[d.id] = solved.get(d.id).result;
+    dungeons[d.id] = last.result;
   }
   has.tr_keys = dungeons.tr.keys;
 
   const locations = LOCATIONS.map((l) => {
     const gate = Math.min(LEVEL.OK, ...l.gates.map((g) => evalRules(g, has)));
-    const sections = l.sections.map((s) => {
+    const sections = l.sections.map((s): SectionState => {
       const key = `${l.name}/${s.name}`;
-      let total = 1, left;
-      if (s.prize) left = val[s.prize] ? 0 : 1;
+      let total = 1, left: number;
+      if (s.prize !== undefined) left = val[s.prize] ? 0 : 1;
       else {
         const flags = s.dungeon
-          ? (rom.spots[s.dungeon] ?? dungeonSpots(ALL_DUNGEONS.find((d) => d.id === s.dungeon)))
+          ? (rom.spots[s.dungeon] ?? dungeonSpots(ALL_DUNGEONS.find((d) => d.id === s.dungeon)!))
             .map(([r, m]) => room(r, m))
           : s.flags;
         total = flags.length;
         left = user.sections[key] ?? flags.filter(([off, m]) => !(b(off) & m)).length;
       }
       const base = { key, name: s.name, prize: s.prize ?? null, total, left };
-      if (s.prize) return { ...base, level: Math.min(gate, dungeons[s.lair].level.boss ?? LEVEL.OK) };
+      if (s.prize !== undefined) return { ...base, level: Math.min(gate, dungeons[s.lair].level.boss ?? LEVEL.OK) };
       if (!s.dungeon) return { ...base, level: Math.min(gate, evalRules(s.rules, has)) };
       // Judge by every closed chest, not just the ones we know hold
       // something useful: that would give away which those are.
@@ -1237,7 +1405,7 @@ export function compute(save, rom, user) {
 
 /** One color for a square: what's left there, and can you get it?
  *  四角 1 つ分の色。何が残っていて、それを取れるか。 */
-function squareStatus(sections) {
+function squareStatus(sections: SectionState[]): Status {
   const open = sections.filter((s) => s.left > 0).map((s) => s.level);
   if (sections.some((s) => s.left > 0 && sectionStatus(s) === "partial")) return "partial";
   if (!open.length) return "cleared";
@@ -1245,16 +1413,16 @@ function squareStatus(sections) {
   if (best === LEVEL.OK && worst < LEVEL.OK) return "partial";
   return LEVEL_STATUS[best];
 }
-const LEVEL_STATUS = ["none", "inspect", "break", "ok"];
-const sectionStatus = (s) =>
-  !s.left ? "cleared" : s.inLogic && s.inLogic < s.closed ? "partial" : LEVEL_STATUS[s.level];
+const LEVEL_STATUS: readonly Status[] = ["none", "inspect", "break", "ok"];
+const sectionStatus = ({ left, level, inLogic = 0, closed = 0 }: SectionState): Status =>
+  !left ? "cleared" : inLogic && inLogic < closed ? "partial" : LEVEL_STATUS[level];
 
 // ===========================================================================
 // Panel
 // パネル
 // ===========================================================================
 
-const STATUS_TEXT = {
+const STATUS_TEXT: Readonly<Record<Status, string>> = {
   ok: "available", break: "possible, but out of logic", partial: "partly in logic",
   inspect: "visible only", none: "out of reach", cleared: "cleared",
 };
@@ -1387,127 +1555,89 @@ const CSS = `
   .zt-maps{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
 }`;
 
+
+
 /** Picture → data URL. Each picture object is converted once.
  *  絵 → data URL。変換は絵のオブジェクトごとに 1 回だけ。 */
-const urls = new WeakMap();
-function pictureUrl(pic) {
-  if (!urls.has(pic)) {
+const urls = new WeakMap<Picture, string>();
+function pictureUrl(pic: Picture): string {
+  let url = urls.get(pic);
+  if (!url) {
     const c = document.createElement("canvas");
     c.width = c.height = pic.size;
-    c.getContext("2d").putImageData(new ImageData(pic.px, pic.size, pic.size), 0, 0);
-    urls.set(pic, c.toDataURL());
+    c.getContext("2d")!.putImageData(new ImageData(pic.px, pic.size, pic.size), 0, 0);
+    url = c.toDataURL();
+    urls.set(pic, url);
   }
-  return urls.get(pic);
+  return url;
 }
 
-export default {
-  name: "ALTTP Tracker",
-  description: "EmoTracker-style auto-tracker for the A Link to the Past randomizer",
+/** A tile on the page. / ページ上のマス。 */
+interface Tile {
+  readonly el: HTMLElement;
+  set(view: View): void;
+}
+/** A square on a map. `i` is its place in LOCATIONS.
+ *  マップ上の四角。`i` は LOCATIONS での番号。 */
+interface Square {
+  readonly el: HTMLElement;
+  readonly i: number;
+  readonly world: World;
+  readonly big: boolean;
+}
+type Timer = ReturnType<typeof setTimeout>;
 
-  onLoad(api) {
-    this.api = api;
-    this.save = new Uint8Array(SAVE_LEN);
-    this.rom = NO_ROM;
-    this.art = {};
-    this.user = freshUser();
-    this.live = false;
-    this.build();
-    this.update();
-    api.onCleanup(() => {
-      clearInterval(this.watch);
-      this.popup?.close();
-      this.root.remove(); // re-enabling builds a new one / 再び有効にすると新しく作られる
-    });
-  },
+/** The panel, and what it shows. There is a new one each time the plugin is
+ *  switched on.
+ *  パネルと、そこに表示する内容。プラグインを有効にするたびに新しく作られる。 */
+class Tracker {
+  private save: Uint8Array = new Uint8Array(SAVE_LEN);
+  private rom = NO_ROM;
+  private art: Partial<Record<string, Picture>> = {};
+  private user = freshUser();
+  private model = compute(this.save, this.rom, this.user);
+  private live = false;
 
-  onRomLoad(api) {
-    this.save = new Uint8Array(SAVE_LEN);
-    this.rom = NO_ROM;
-    this.live = false;
-    const read = (a) => api.mem.read(a);
-    if ("L" in api.input.BUTTON) this.rom = decodeRom(read); // SNES pads have L/R
-                                                             // SNES のパッドには L/R がある
-    this.art = (this.rom.valid && decodeArt(read)) || {};
-    for (const [world, img] of Object.entries(this.mapImages)) {
-      img.hidden = !this.art[world]; // the tinted background remains / 色を付けた背景だけが残る
-      if (this.art[world]) img.src = pictureUrl(this.art[world]);
-    }
-    this.user = { ...freshUser(), ...api.storage.get(this.key()) };
-    this.advancedBox.checked = this.user.advanced;
-    this.update();
-    this.poll(api); // don't wait for a frame: the game may be paused
-                    // フレームを待たない（ゲームが一時停止中かもしれない）
-  },
+  private readonly root: HTMLElement;
+  private readonly tiles = new Map<string, Tile>();
+  private readonly squares: Square[] = [];
+  private readonly mapImages: Readonly<Record<World, HTMLImageElement>>;
+  private readonly advancedBox: HTMLInputElement;
+  private readonly note: HTMLElement;
+  private readonly pins: HTMLElement;
+  private readonly tip: HTMLElement;
+  /** Which location the tip shows. / ツールチップに表示している場所。 */
+  private tipFor: number | undefined;
+  /** Which layout the tiles are in; undefined: none yet.
+   *  マスの今の並べ方。undefined なら、まだ並べていない。 */
+  private keysanity: boolean | undefined;
+  private readonly arrange: (keysanity: boolean) => void;
 
-  onFrame(api) {
-    if (api.frame() % 10 === 0) this.poll(api);
-  },
-
-  poll(api) {
-    if (!this.rom.valid) return;
-    // A real save has ≥ 3 hearts; that rejects zeroed RAM on power-up.
-    // 本物のセーブデータならハートが 3 個以上ある。これで、電源投入直後の 0 で
-    // 埋まった RAM を除外できる。
-    const live = moduleInGame(api.mem.read(0x7e0010)) && api.mem.read(SAVE + 0x36c) >= 0x18;
-    let dirty = live !== this.live;
-    this.live = live;
-    if (live) {
-      const now = api.mem.readRange(SAVE, SAVE_LEN);
-      if (now.some((v, i) => v !== this.save[i])) {
-        this.save = now;
-        dirty = true;
-      }
-      // Standing on the entrance screen shows you its medallion.
-      // 入口の画面に立つと、必要なメダルが見える。
-      if (api.mem.read(0x7e001b) === 0) {
-        const at = [0x70, 0x47].indexOf(api.mem.read(0x7e008a));
-        if (at >= 0 && !this.user.seen[at]) {
-          this.user.seen[at] = true;
-          this.persist();
-          dirty = true;
-        }
-      }
-    }
-    if (dirty) this.update(); // otherwise the DOM is left alone / 変化がなければ DOM には触らない
-  },
-
-  key() {
-    return `state:${this.api.romHash()}`;
-  },
-  persist() {
-    if (this.rom.valid) this.api.storage.set(this.key(), this.user);
-  },
-  /** After a click: remember it and redraw (works while paused too).
-   *  クリックのあとに、内容を保存して描き直す（一時停止中でも動く）。 */
-  changed() {
-    this.persist();
-    this.update();
-  },
+  private readonly popButton: HTMLElement;
+  private popup: Window | null = null;
+  private watch: Timer | undefined;
 
   // ---- building the DOM / DOM の組み立て ----------------------------------
 
-  build() {
-    const { el, panel } = this.api.ui;
-    const div = (cls, ...kids) => {
-      const d = el("div", { className: cls });
-      d.append(...kids);
-      return d;
-    };
-    const group = (title, body, ...buttons) =>
+  constructor(private readonly api: PluginApi) {
+    const { el, panel, compact } = api.ui;
+    const { div } = this;
+    const group = (title: string, body: HTMLElement, ...buttons: HTMLElement[]) =>
       div("zt-group", div("zt-head", el("span", {}, title), ...buttons), body);
-    this.div = div;
 
     // Items
     // アイテム
     const grid = div("zt-grid");
-    this.tiles = new Map();
     for (const id of GRID.flat()) {
       const it = ITEMS.find((i) => i.id === id);
       const tile = this.icon();
-      const side = it?.medallion ? [`${id}:mark`, 0, 3] : it ? null : [`${id}:kind`, -1, 4];
-      this.onClick(tile.el,
-        () => this.step(id, 1, 0, it?.max ?? 1),
-        () => (side ? this.step(side[0], 1, side[1], side[2]) : this.step(id, -1, 0, it.max)));
+      // What the right button changes: [key, by, lowest, highest].
+      // 右クリックで変えるもの: [キー, 増減, 最小, 最大]。
+      const [key, by, lo, hi]: [string, number, number, number] =
+        !it ? [`${id}:kind`, 1, -1, 4]
+        : it.medallion ? [`${id}:mark`, 1, 0, 3]
+        : [id, -1, 0, it.max];
+      this.onClick(tile.el, () => this.step(id, 1, 0, it?.max ?? 1), () => this.step(key, by, lo, hi));
       this.tiles.set(id, tile);
     }
     for (const id of ["gt_crystals", "ganon_crystals"]) {
@@ -1516,7 +1646,7 @@ export default {
       this.tiles.set(id, tile);
     }
     for (const k of KEYS) {
-      for (const [key, max] of [[`${k.id}:keys`, k.small], [`${k.id}:bigkey`, k.big ? 1 : 0]]) {
+      for (const [key, max] of [[`${k.id}:keys`, k.small], [`${k.id}:bigkey`, k.big ? 1 : 0]] as const) {
         if (!max) continue;
         const tile = this.icon();
         this.onClick(tile.el, () => this.step(key, 1, 0, max), () => this.step(key, -1, 0, max));
@@ -1526,7 +1656,7 @@ export default {
     // Which tile goes where; update() switches when the seed calls for it.
     // どのマスをどこに置くか。シードに応じて update()が切り替える。
     const side = div("zt-side"), dungeons = div("zt-dungeons");
-    const at = (id) => this.tiles.get(id)?.el ?? div("zt-icon"); // or a gap / なければ空きにする
+    const at = (id: string | null) => (id !== null && this.tiles.get(id)?.el) || div("zt-icon"); // or a gap / なければ空きにする
     this.arrange = (keysanity) => {
       this.keysanity = keysanity;
       this.root.classList.toggle("keysanity", keysanity);
@@ -1548,8 +1678,8 @@ export default {
       this.user.advanced = this.advancedBox.checked;
       this.changed();
     };
-    const label = el("label", { title: "The seed's “item placement” setting" });
-    label.append(this.advancedBox, "Advanced item placement");
+    const label = el("label", { title: "The seed's “item placement” setting" },
+      this.advancedBox, "Advanced item placement");
     this.note = div("zt-note");
     this.popButton = el("button", { title: "Open the tracker in its own window" }, "Pop out");
     this.popButton.onclick = () => this.popOut();
@@ -1558,7 +1688,6 @@ export default {
       this.user = { ...freshUser(), seen: this.user.seen, advanced: this.user.advanced };
       this.changed();
     };
-    const { compact } = this.api.ui;
     const opts = div("zt-opts", label);
     if (compact) opts.append(reset); // the header it normally sits in is hidden
                                      // 普段このボタンがある見出しは隠れている
@@ -1566,21 +1695,19 @@ export default {
       div("zt-body", div("zt-items", grid, side), dungeons, opts, this.note),
       ...(compact ? [] : [reset, this.popButton]));
 
-    // Maps
-    // マップ
-    this.squares = [];
-    const maps = {};
-    this.mapImages = {}; // filled in from the ROM / ROM から読んだ絵が入る
-    for (const world of ["lw", "dw"]) {
-      const img = (this.mapImages[world] = el("img", { alt: "", hidden: true }));
-      maps[world] = div(`zt-map ${world}`, img);
-    }
+    // Maps. Their pictures are filled in from the ROM.
+    // マップ。絵は ROM から読んだものを後で入れる。
+    this.mapImages = { lw: el("img", { alt: "", hidden: true }), dw: el("img", { alt: "", hidden: true }) };
+    const maps: Record<World, HTMLElement> = {
+      lw: div("zt-map lw", this.mapImages.lw),
+      dw: div("zt-map dw", this.mapImages.dw),
+    };
     for (const [i, l] of LOCATIONS.entries()) {
       for (const [world, x, y] of l.at) {
         const sq = div("zt-sq");
         // Keep edge squares fully on the map.
         // 端にある四角もマップからはみ出さないようにする。
-        const pct = (v) => Math.min(97.5, Math.max(2.5, (v / 2007) * 100));
+        const pct = (v: number) => Math.min(97.5, Math.max(2.5, (v / 2007) * 100));
         sq.style.left = `${pct(x)}%`;
         sq.style.top = `${pct(y)}%`;
         if (!compact) {
@@ -1606,7 +1733,7 @@ export default {
       // 四角は指で押すには小さすぎる。そこで、タップはマップが受け取り、
       // いちばん近い四角を選ぶ。マウスを重ねたりクリックしたりする代わりは、
       // その四角のカードが務める。
-      for (const world of ["lw", "dw"]) {
+      for (const world of ["lw", "dw"] as const) {
         this.onClick(maps[world],
           (e) => {
             const sq = this.nearest(world, e);
@@ -1618,29 +1745,33 @@ export default {
             if (sq) this.toggleCleared(sq.i);
           });
       }
-      const buttons = [["items", "Items"], ["lw", "Light World"], ["dw", "Dark World"]].map(([id, text]) => {
-        const b = el("button", {}, text);
-        b.onclick = () => show(id);
-        return [id, b];
+      const buttons = ([["items", "Items"], ["lw", "Light World"], ["dw", "Dark World"]] as const).map(([id, text]) => {
+        const button = el("button", {}, text);
+        button.onclick = () => show(id);
+        return { id, button };
       });
-      const show = (id) => {
-        this.root.dataset.tab = id;
-        for (const [other, b] of buttons) b.className = other === id ? "on" : "";
+      const show = (tab: string) => {
+        this.root.dataset.tab = tab;
+        for (const { id, button } of buttons) button.className = id === tab ? "on" : "";
         this.hideTip();
       };
-      tabs.append(...buttons.map(([, b]) => b));
+      tabs.append(...buttons.map(({ button }) => button));
       show("items");
     }
     panel.append(this.root);
-  },
+    this.update();
+  }
+
+  private readonly div = (className: string, ...children: (Node | string)[]): HTMLElement =>
+    this.api.ui.el("div", { className }, ...children);
 
   /** Left and right click, EmoTracker style. On touch, holding is the
    *  right click; done by timer because iOS sends no contextmenu event.
    *  左クリックと右クリック（EmoTracker と同じ操作）。タッチでは長押しが右
    *  クリックになる。iOS は contextmenu イベントを送らないので、タイマーで判定
    *  する。 */
-  onClick(node, left, right) {
-    let timer = 0, held = false, touch = false, from = null;
+  private onClick(node: HTMLElement, left: (e: MouseEvent) => void, right: (e: MouseEvent) => void): void {
+    let timer: Timer | undefined, held = false, touch = false, from: PointerEvent | null = null;
     node.onpointerdown = (e) => {
       touch = e.pointerType === "touch";
       held = false;
@@ -1648,7 +1779,7 @@ export default {
       clearTimeout(timer);
       if (touch) timer = setTimeout(() => {
         held = true;
-        right(from);
+        right(e);
       }, 450);
     };
     node.onpointermove = (e) => {
@@ -1663,12 +1794,12 @@ export default {
       e.preventDefault();
       if (!touch) right(e); // Android also sends this for a hold / Android は長押しでもこれを送る
     };
-  },
+  }
 
   /** The square closest to a tap, within a fingertip.
    *  タップした位置にいちばん近い四角。指先ほどの範囲内だけを探す。 */
-  nearest(world, e) {
-    let best = null, reach = 24;
+  private nearest(world: World, e: MouseEvent): Square | null {
+    let best: Square | null = null, reach = 24;
     for (const sq of this.squares) {
       if (sq.world !== world) continue;
       const r = sq.el.getBoundingClientRect();
@@ -1679,20 +1810,20 @@ export default {
       }
     }
     return best;
-  },
+  }
 
   /** A tile: picture (or text), corner texts. set() only touches the DOM
    *  when something changed.
    *  マス。絵（または文字）と、隅の文字でできている。set()は、何かが変わった
    *  ときだけ DOM に触る。 */
-  icon() {
+  private icon(): Tile {
     const { el } = this.api.ui;
     const node = el("div", { className: "zt-icon" });
-    let key = "", shown;
+    let key = "", shown: Picture | undefined;
     return {
       el: node,
       set: ({ img, dim, low, tag, badge, title, text, mine }) => {
-        const pic = this.art[img];
+        const pic = img === undefined ? undefined : this.art[img];
         const k = [img, dim, tag, badge, title, text, mine].join("|");
         if (k === key && pic === shown) return;
         key = k;
@@ -1703,37 +1834,109 @@ export default {
         node.classList.toggle("low", !!low);
         node.replaceChildren(pic
           ? el("img", { src: pictureUrl(pic), alt: "" })
-          : el("span", { className: text?.length <= 3 ? "big" : "" }, text ?? title ?? img));
+          : el("span", { className: text && text.length <= 3 ? "big" : "" }, text ?? title ?? img ?? ""));
         if (tag && (pic || !low)) node.append(el("em", {}, tag)); // else the text says it
                                                                   // なければ本文の文字でわかる
         if (badge !== undefined) node.append(el("b", {}, String(badge)));
       },
     };
-  },
+  }
+
+  // ---- called by the plugin's hooks / プラグインのフックから呼ばれるもの ----
+
+  romLoaded(): void {
+    const { api } = this;
+    this.save = new Uint8Array(SAVE_LEN);
+    this.live = false;
+    const read: Read = (a) => api.mem.read(a);
+    this.rom = api.system() === "snes" ? decodeRom(read) : NO_ROM;
+    this.art = (this.rom.valid && decodeArt(read)) || {};
+    for (const world of ["lw", "dw"] as const) {
+      const picture = this.art[world];
+      const img = this.mapImages[world];
+      img.hidden = !picture; // the tinted background remains / 色を付けた背景だけが残る
+      if (picture) img.src = pictureUrl(picture);
+    }
+    this.user = { ...freshUser(), ...api.storage.get<Partial<AlttpUser>>(this.key()) };
+    this.advancedBox.checked = this.user.advanced;
+    this.update();
+    this.poll(); // don't wait for a frame: the game may be paused
+                 // フレームを待たない（ゲームが一時停止中かもしれない）
+  }
+
+  poll(): void {
+    if (!this.rom.valid) return;
+    const { mem } = this.api;
+    // A real save has ≥ 3 hearts; that rejects zeroed RAM on power-up.
+    // 本物のセーブデータならハートが 3 個以上ある。これで、電源投入直後の 0 で
+    // 埋まった RAM を除外できる。
+    const live = moduleInGame(mem.read(0x7e0010)) && mem.read(SAVE + 0x36c) >= 0x18;
+    let dirty = live !== this.live;
+    this.live = live;
+    if (live) {
+      const now = mem.readRange(SAVE, SAVE_LEN);
+      if (now.some((v, i) => v !== this.save[i])) {
+        this.save = now;
+        dirty = true;
+      }
+      // Standing on the entrance screen shows you its medallion.
+      // 入口の画面に立つと、必要なメダルが見える。
+      if (mem.read(0x7e001b) === 0) {
+        const at = [0x70, 0x47].indexOf(mem.read(0x7e008a));
+        if (at >= 0 && !this.user.seen[at]) {
+          this.user.seen[at] = true;
+          this.persist();
+          dirty = true;
+        }
+      }
+    }
+    if (dirty) this.update(); // otherwise the DOM is left alone / 変化がなければ DOM には触らない
+  }
+
+  close(): void {
+    clearInterval(this.watch);
+    this.popup?.close();
+  }
 
   // ---- clicks / クリック --------------------------------------------------
 
+  private key(): string {
+    return `state:${this.api.romHash()}`;
+  }
+  private persist(): void {
+    if (this.rom.valid) this.api.storage.set(this.key(), this.user);
+  }
+  /** After a click: remember it and redraw (works while paused too).
+   *  クリックのあとに、内容を保存して描き直す（一時停止中でも動く）。 */
+  private changed(): void {
+    this.persist();
+    this.update();
+  }
+
   /** Advance a tile's value, wrapping within lo..hi.
    *  マスの値を進める。lo〜hi の範囲で折り返す。 */
-  step(key, by, lo, hi) {
+  private step(key: string, by: number, lo: number, hi: number): void {
     const span = hi - lo + 1;
     const v = ((((this.model.val[key] + by - lo) % span) + span) % span) + lo;
+    this.setTile(key, v);
+    this.changed();
+  }
+  private setTile(key: string, v: number): void {
     const auto = this.model.auto[key];
     if (v === auto) delete this.user.tiles[key];
     else this.user.tiles[key] = { v, auto };
-    this.changed();
-  },
+  }
 
-  togglePin(name) {
+  private togglePin(name: string): void {
     const at = this.user.pins.indexOf(name);
     if (at >= 0) this.user.pins.splice(at, 1);
     else this.user.pins.unshift(name);
     this.changed();
-  },
+  }
 
   /** Right-click a square: clear it, or go back to auto-tracking it.
    *  四角を右クリックしたとき: クリア済みにするか、自動追跡に戻す。 */
-  toggleCleared(i) {
+  private toggleCleared(i: number): void {
     const { sections, status } = this.model.locations[i];
     for (const s of sections) {
       if (s.prize) {
@@ -1742,24 +1945,22 @@ export default {
       else delete this.user.sections[s.key];
     }
     this.changed();
-  },
-  flipPrize(id) {
-    const auto = this.model.auto[id], v = this.model.val[id] ? 0 : 1;
-    if (v === auto) delete this.user.tiles[id];
-    else this.user.tiles[id] = { v, auto };
-  },
+  }
+  private flipPrize(id: string): void {
+    this.setTile(id, this.model.val[id] ? 0 : 1);
+  }
 
   /** Click a chest in a card: one fewer left; right-click: one more.
    *  カードの宝箱をクリックすると残りが 1 つ減り、右クリックすると 1 つ増える。 */
-  stepSection(s, by) {
+  private stepSection(s: SectionState, by: number): void {
     if (s.prize) this.flipPrize(s.prize);
     else this.user.sections[s.key] = Math.min(s.total, Math.max(0, s.left + by));
     this.changed();
-  },
+  }
 
   // ---- drawing / 描画 -----------------------------------------------------
 
-  update() {
+  private update(): void {
     const m = (this.model = compute(this.save, this.rom, this.user));
     if (this.keysanity !== this.rom.keysanity) this.arrange(this.rom.keysanity);
     // Cleared places unpin themselves.
@@ -1767,46 +1968,47 @@ export default {
     this.user.pins = this.user.pins.filter((n) =>
       m.locations.some((l) => l.name === n && l.status !== "cleared"));
 
-    const done = (name) => m.locations.find((l) => l.name === name).status === "cleared";
+    const find = (name: string) => m.locations.find((l) => l.name === name)!;
+    const done = (name: string) => find(name).status === "cleared";
     // Dot whatever a click has changed, so it can't pass for tracking.
     // クリックで変えたものには点を付け、自動追跡の結果と見分けられるように
     // する。
-    const mine = (...keys) => keys.some((k) => m.val[k] !== m.auto[k]);
+    const mine = (...keys: string[]) => keys.some((k) => m.val[k] !== m.auto[k]);
+    const show = (id: string, view: View) => this.tiles.get(id)?.set(view);
     for (const it of ITEMS) {
       const view = it.view(m.val[it.id], m.val[`${it.id}:mark`], done, this.rom);
-      this.tiles.get(it.id).set({ ...view, title: it.name,
+      show(it.id, { ...view, title: it.name,
         mine: mine(it.id, ...(it.medallion ? [`${it.id}:mark`] : [])) });
     }
     for (const d of DUNGEONS) {
-      this.tiles.get(d.id).set({ ...this.prizeView(d), mine: mine(d.id, `${d.id}:kind`) });
+      show(d.id, { ...this.prizeView(d), mine: mine(d.id, `${d.id}:kind`) });
     }
     for (const k of KEYS) {
       const small = `${k.id}:keys`, big = `${k.id}:bigkey`;
       const n = m.val[small];
-      this.tiles.get(small)?.set({ img: "smallkey", dim: !n, badge: `${n}/${k.small}`, text: "key",
+      show(small, { img: "smallkey", dim: !n, badge: `${n}/${k.small}`, text: "key",
         title: `${k.name}: small keys found`, mine: mine(small) });
-      this.tiles.get(big)?.set({ img: "bigkey", dim: !m.val[big], text: "BK",
+      show(big, { img: "bigkey", dim: !m.val[big], text: "BK",
         title: `${k.name}: big key`, mine: mine(big) });
     }
-    this.tiles.get("gt_crystals").set({
+    show("gt_crystals", {
       img: "crystal", tag: "GT", low: true, badge: m.val.gt_crystals, title: "Crystals to enter Ganon's Tower", text: "GT",
       mine: mine("gt_crystals") });
-    this.tiles.get("ganon_crystals").set({
+    show("ganon_crystals", {
       img: "crystal", tag: "Ganon", low: true, badge: m.val.ganon_crystals, title: "Crystals to hurt Ganon", text: "Ganon",
       mine: mine("ganon_crystals") });
 
     for (const sq of this.squares) {
       sq.el.className = `zt-sq ${sq.big ? "big " : ""}${m.locations[sq.i].status}`;
     }
-    this.pins.replaceChildren(...this.user.pins.map((n) =>
-      this.card(m.locations.find((l) => l.name === n))));
-    if (this.tipFor !== undefined) this.fillTip();
+    this.pins.replaceChildren(...this.user.pins.map((n) => this.card(find(n))));
+    this.fillTip();
     this.renderNote();
-  },
+  }
 
-  prizeView(d) {
+  private prizeView(d: Dungeon): View {
     const kind = this.model.val[`${d.id}:kind`];
-    const label = d.id === "pd" ? "PD" : d.id.toUpperCase();
+    const label = d.id.toUpperCase();
     return {
       img: ["crystal", "redcrystal", "bluependant", "greenpendant", "redpendant"][kind], // none if unknown
                                                                                          // 不明なら undefined
@@ -1816,31 +2018,29 @@ export default {
       title: `${d.name}: ${["prize unknown", "crystal", "red crystal", "blue pendant", "green pendant", "red pendant"][kind + 1]}`,
       text: label,
     };
-  },
+  }
 
-  renderNote() {
-    const { api } = this;
-    this.note.textContent = !api.romHash() ? "Load an ALTTP randomizer seed to start tracking."
+  private renderNote(): void {
+    this.note.textContent = !this.api.romHash() ? "Load an ALTTP randomizer seed to start tracking."
       : !this.rom.valid ? "This doesn't look like an ALTTP randomizer seed."
       : !this.live ? "Waiting for a save file to be loaded…" : "";
-  },
+  }
 
-  /** A location's name and its chests, as pinned or hovered.
+  /** A location's name and its chests, as pinned or hovered. `corner` is what
+   *  stands behind the name.
    *  場所の名前とその宝箱。ピン留めしたとき、またはマウスを重ねたときに表示
-   *  する。 */
-  card(l) {
+   *  する。`corner` は名前の後ろに置く文字。 */
+  private card(l: LocationState, corner = "✕"): HTMLElement {
     const { el } = this.api.ui;
-    const head = el("h4", { title: "Unpin" });
-    head.append(el("span", {}, l.name), "✕");
+    const head = el("h4", { title: "Unpin" }, el("span", {}, l.name), corner);
     head.onclick = () => this.togglePin(l.name);
     const secs = this.div("zt-secs");
     for (const s of l.sections) {
       const icon = this.icon();
-      if (s.prize && s.prize !== "aga1") {
-        icon.set(this.prizeView(DUNGEONS.find((d) => d.id === s.prize)));
-      } else if (s.prize) {
-        icon.set({ text: "AGA", dim: !s.left, title: s.name });
-      } else {
+      const dungeon = DUNGEONS.find((d) => d.id === s.prize);
+      if (dungeon) icon.set(this.prizeView(dungeon));
+      else if (s.prize) icon.set({ text: "AGA", dim: !s.left, title: s.name });
+      else {
         icon.set({ img: s.left ? "chest" : "openchest", title: s.name, text: s.left ? "▣" : "□",
           badge: s.total > 1 && s.left ? s.left : undefined });
       }
@@ -1850,9 +2050,9 @@ export default {
         ...(sectionStatus(s) === "partial" ? [el("small", {}, `${s.inLogic} of ${s.closed} in logic`)] : [])));
     }
     return this.div("zt-card", head, secs);
-  },
+  }
 
-  showTip(i, square) {
+  private showTip(i: number, square: HTMLElement): void {
     this.tipFor = i;
     this.fillTip();
     this.tip.style.display = "block";
@@ -1866,34 +2066,35 @@ export default {
     const top = this.api.ui.compact ? 34 : 0;
     const y = above > top ? above : s.bottom - r.top + 6;
     this.tip.style.top = `${this.api.ui.compact ? Math.max(top, Math.min(r.height - h - 2, y)) : y}px`;
-  },
-  fillTip() {
-    const l = this.model.locations[this.tipFor];
-    const card = this.card(l);
-    card.firstChild.lastChild.remove(); // no ✕ on a tooltip / ツールチップには✕を付けない
-    if (this.api.ui.compact) {
-      const { el } = this.api.ui;
-      const pinned = this.user.pins.includes(l.name);
-      card.firstChild.append(pinned ? "Unpin" : "Pin");
-      const foot = el("footer");
-      const clear = el("button", {}, l.status === "cleared" ? "Undo" : "Clear");
-      clear.onclick = () => this.toggleCleared(this.tipFor);
-      foot.append(el("span", {}, STATUS_TEXT[l.status]), clear);
-      this.tip.replaceChildren(...card.childNodes, foot);
+  }
+  private fillTip(): void {
+    const i = this.tipFor;
+    if (i === undefined) return;
+    const { el, compact } = this.api.ui;
+    const l = this.model.locations[i];
+    if (!compact) {
+      this.tip.replaceChildren(...this.card(l, "").childNodes, el("small", {}, STATUS_TEXT[l.status]));
       return;
     }
-    this.tip.replaceChildren(...card.childNodes,
-      this.api.ui.el("small", {}, STATUS_TEXT[l.status]));
-  },
-  hideTip() {
+    const clear = el("button", {}, l.status === "cleared" ? "Undo" : "Clear");
+    clear.onclick = () => this.toggleCleared(i);
+    this.tip.replaceChildren(
+      ...this.card(l, this.user.pins.includes(l.name) ? "Unpin" : "Pin").childNodes,
+      el("footer", {}, el("span", {}, STATUS_TEXT[l.status]), clear),
+    );
+  }
+  private hideTip(): void {
     this.tipFor = undefined;
     this.tip.style.display = "none";
-  },
+  }
 
   /** Move the live panel into its own window, and back when it closes.
    *  動いているパネルを専用ウィンドウに移し、ウィンドウが閉じたら元に戻す。 */
-  popOut() {
-    if (this.popup && !this.popup.closed) return this.popup.focus();
+  private popOut(): void {
+    if (this.popup && !this.popup.closed) {
+      this.popup.focus();
+      return;
+    }
     const w = window.open("", "alttp-tracker", "popup,width=1440,height=570");
     if (!w) {
       this.note.textContent = "The browser blocked the window: allow popups for this page.";
@@ -1922,5 +2123,22 @@ export default {
     // エミュレーターを閉じたり再読み込みしたりしたとき、動かなくなった
     // ウィンドウを残さない。
     window.addEventListener("pagehide", () => w.close(), { once: true });
+  }
+}
+
+export default {
+  name: "ALTTP Tracker",
+  description: "EmoTracker-style auto-tracker for the A Link to the Past randomizer",
+
+  setup(api) {
+    const tracker = new Tracker(api);
+    api.onCleanup(() => tracker.close());
+    return {
+      onRomLoad: () => tracker.romLoaded(),
+      onFrame() {
+        if (api.frame() % 10 === 0) tracker.poll();
+      },
+      onStateLoad: () => tracker.poll(),
+    };
   },
-};
+} satisfies Plugin;

@@ -41,6 +41,15 @@ export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
  *  つなげるコントローラーの数。NES（ファミコン）と SNES（スーパーファミコン）に
  *  は、数を増やすアダプタもあったが、エミュレートしていない。 */
 export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4 };
+/** Which byte of a bigger number comes first in memory: the low one ("little")
+ *  or the high one ("big"). The 6502 and 65816 are little-endian, the VR4300 and
+ *  Gekko big-endian.
+ *  複数バイトの数で、メモリの先頭に来るのがどちらのバイトか。下位なら"little"、
+ *  上位なら"big"。6502 と 65816 はリトルエンディアン、VR4300 と Gekko は
+ *  ビッグエンディアン。 */
+export const BYTE_ORDER: Readonly<Record<SystemId, "little" | "big">> = {
+  nes: "little", snes: "little", n64: "big", gamecube: "big",
+};
 
 /** What the page offers, but not every console has (yet): savestates, recording
  *  and playing movies, cheat codes, picture filters, and timing a game's frames

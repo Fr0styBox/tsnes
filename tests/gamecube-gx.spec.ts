@@ -35,10 +35,10 @@ import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
 import { PictureMaker } from "../src/cores/gamecube/gx/picture";
 import { C, COLOUR_WORDS, COPY, DRAW, type Picture, R, RECORD, SHOW } from "../src/cores/gamecube/gx/records";
 import { Parser } from "../src/cores/gamecube/gx/parser";
-import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
-import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
+import { combine, pixelShader, readsScreen, vertexShader } from "../src/cores/gamecube/gx/shader";
+import { decodeTexture, levelsBytes, texelAt, textureBytes } from "../src/cores/gamecube/gx/texture";
 import {
-  ARRAYS, decodeExtrasSlowly, decodeSlowly, Decoders, DEFAULTS, EXTRA_WORDS, SLOTS, VERTEX_WORDS, VERTICES,
+  ARRAYS, decodeExtrasSlowly, decodeSlowly, Decoders, DEFAULTS, EXTRA_WORDS, EXTRAS, SLOTS, VERTEX_WORDS, type VertexFormat, VERTICES,
 } from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
 
@@ -131,6 +131,32 @@ describe("vertices", () => {
   });
 });
 
+describe("parts of vertices", () => {
+  /** One vertex at the start of RAM, decoded into both tables.
+   *  RAM の先頭に置いた 1 つの頂点を、2 つの表に分解する。 */
+  const decode = (format: VertexFormat, ...bytes: number[]): GameCubeMemory => {
+    const mem = new GameCubeMemory();
+    mem.u8.set(bytes, RAM);
+    const d = new Decoders(mem, () => 0).get(format, bytes.length);
+    d.first(false)(RAM, VERTICES, 1, 0);
+    d.extras(false)(RAM, EXTRAS, 1, 0);
+    return mem;
+  };
+  const position = { parts: 1 << 9, textures: 0, a: 0, b: 0, c: 0 }; // two bytes / 2 バイト
+  // Bit 31 of register 80 is something else, though the format of the fifth coordinate
+  // is on both sides of it. It has a u8 with 4 bits behind the point.
+  // レジスタ 80 のビット 31 は、5 つ目の座標の形式に挟まれているが、別の意味を持つ。
+  // ここでの座標は u8 で、小数部は 4 ビット。
+  it("the fifth coordinate has its format in two registers", () => {
+    const mem = decode({ ...position, textures: 1 << 8, b: (1 << 31) >>> 0, c: 4 }, 1, 2, 24);
+    expect(mem.f32[(EXTRAS >> 2) + 4]).toBe(1.5);
+  });
+  it("a second colour alone counts as the first", () => {
+    const mem = decode({ ...position, parts: position.parts | (1 << 15), a: 5 << 18 }, 1, 2, 10, 20, 30, 40);
+    expect([mem.u32[(VERTICES >> 2) + 5], mem.u32[(VERTICES >> 2) + 6]]).toEqual([0x281e140a, 0xffffffff]);
+  });
+});
+
 describe("textures", () => {
   const bytes = (...b: number[]): Uint8Array => Uint8Array.from(b);
   it("have the right size in RAM", () => {
@@ -142,6 +168,21 @@ describe("textures", () => {
     // 16 x 8、8 x 4、4 x 2、2 x 1、1 x 1。最後の 3 つは、それぞれタイル 1 つを
     // 占める。
     expect([1, 2, 3, 5].map((levels) => levelsBytes(1, 16, 8, levels))).toEqual([128, 160, 192, 256]);
+  });
+  it("a single texel is the same as in the whole texture", () => {
+    const mem = new GameCubeMemory();
+    const next = random(7);
+    const [at, width, height] = [0x2000, 19, 13]; // not whole tiles / タイルの倍数ではない
+    const palette = Uint16Array.from({ length: 0x4000 }, () => next(0x10000));
+    for (const format of [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 14]) {
+      const bytes = Uint8Array.from({ length: textureBytes(format, width, height) }, () => next(256));
+      mem.store(at, bytes);
+      for (const paletteFormat of format >= 8 && format <= 10 ? [0, 1, 2] : [0]) {
+        const whole = decodeTexture(format, width, height, bytes, palette, paletteFormat);
+        const single = Uint32Array.from(whole, (_, i) => texelAt(mem, format, at, width, i % width, Math.floor(i / width), palette, 0, paletteFormat));
+        expect(single, `format ${format}`).toEqual(whole);
+      }
+    }
   });
   it("of 16 bits: with alpha only if the first bit is 0", () => {
     const b = new Uint8Array(32);
@@ -215,6 +256,11 @@ class Commands {
   /** One triangle: x, y, z of each corner, as bytes. / 三角形を 1 つ。各頂点の x、y、z をバイトで。 */
   triangle(...places: number[]): this {
     this.bytes.push(0x90, 0, 3, ...places);
+    return this;
+  }
+  /** The same for a line. / 線も同じように。 */
+  line(...places: number[]): this {
+    this.bytes.push(0xa8, 0, 2, ...places);
     return this;
   }
   /** In pieces of 32 bytes, as they come from the processor.
@@ -303,6 +349,71 @@ describe("pictures", () => {
     expect(using(0)).toEqual([1, 0, 6]);
     expect(using(1)).toEqual([6, 7, 6 | 64]);
     expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth / 深度のコピー
+  });
+  // Lines are rectangles here, of two triangles: see expand() in picture.ts. Two
+  // lines from four vertices, and two from a strip of three.
+  // 線は、三角形 2 つの長方形にする。picture.ts の expand()を参照。4 つの頂点から
+  // 2 本、3 つの頂点のストリップから 2 本。
+  it("lines have four corners, and know their other end", () => {
+    const c = setup().bp(0, 1 << 14).draw(5, 4).draw(6, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    const [draw] = recordsOf(p);
+    expect([draw[R.count], draw[R.points], draw[R.cull]]).toEqual([4 * 6, 2, 0]);
+    expect([p.vertexCount, p.extraCount, p.programs[0].key.extra]).toEqual([16, 16, 2]);
+    expect([...new Uint32Array(p.indices, 0, 6)]).toEqual([0, 1, 2, 2, 1, 3]);
+    const [vertices, extras] = [new Float32Array(p.vertices), new Float32Array(p.extras)];
+    const place = (i: number): number[] => [...vertices.subarray(i * VERTEX_WORDS, i * VERTEX_WORDS + 3)];
+    const other = (i: number): number[] => [...extras.subarray(i * EXTRA_WORDS + 16, i * EXTRA_WORDS + 19)];
+    expect([0, 1, 2, 3].map(place)).toEqual([[0, 1, 2], [0, 1, 2], [3, 4, 5], [3, 4, 5]]);
+    expect([0, 1, 2, 3].map(other)).toEqual([[3, 4, 5], [3, 4, 5], [0, 1, 2], [0, 1, 2]]);
+    expect([0, 1, 2, 3].map((i) => new Uint32Array(p.extras)[i * EXTRA_WORDS + 19] >>> 16)).toEqual([0, 1, 0, 1]);
+    // The second line of the strip begins where the first ends.
+    // ストリップの 2 本目は、1 本目の終わりから始まる。
+    expect([place(10), place(12), place(14)]).toEqual([[3, 4, 5], [3, 4, 5], [6, 7, 8]]);
+  });
+  // 22: bits 19-21, by how much a texture coordinate changes across a point, and bit 19 of
+  // 30, for which. 00: one coordinate.
+  // 22 のビット 19-21 は、点の端から端までのテクスチャ座標の変化。どの座標かは、30 の
+  // ビット 19。00: 座標は 1 つ。
+  it("points are rectangles only if a texture changes across them", () => {
+    const using = (size: number, coordinate: number): number[] => {
+      const [p] = setup().bp(0, 1).bp(0x22, size).bp(0x30, coordinate).draw(7, 2).bp(0x52, 0x4000).run().pictures;
+      return [recordsOf(p)[0][R.points], recordsOf(p)[0][R.count], p.programs[0].key.extra ?? 0];
+    };
+    expect(using(5 << 19, 1 << 19)).toEqual([2, 12, 4 | 256]);
+    expect(using(5 << 19, 0)).toEqual([1, 2, 0]);
+    expect(using(0, 1 << 19)).toEqual([1, 2, 0]);
+  });
+  // 1040: how a texture coordinate is made, its input from bit 7 on. 5 is the first of the
+  // vertex's own, 7 the third.
+  // 1040: テクスチャ座標の作り方。入力はビット 7 以上。5 が頂点の 1 つ目の座標、7 が
+  // 3 つ目。
+  it("the second table is only there for those who need it", () => {
+    const c = setup().bp(0, 1).xf(0x1040, 5 << 7).draw(2, 3).xf(0x1040, 7 << 7).draw(2, 3).draw(2, 3).xf(0x1040, 5 << 7).draw(2, 3);
+    const [p] = c.xf(0x1040, 7 << 7).draw(2, 3).bp(0x52, 0x4000).run().pictures;
+    const draws = recordsOf(p).filter((r) => r[0] === DRAW);
+    expect([p.vertexCount, p.extraCount]).toEqual([15, 9]);
+    // By how much the number of a vertex is higher in the first table: a word of the block
+    // "Transform".
+    // 1 つ目の表での頂点の番号が、2 つ目の表よりどれだけ大きいか。ブロック
+    // "Transform"の 1 ワード。
+    expect(draws.map((r) => [r[R.count], new Float32Array(p.blocks)[(r[R.transform] >> 2) + 15]])).toEqual([[3, 0], [6, 3], [3, 0], [3, 6]]);
+    expect(vertexShader(p.programs[0].key)).not.toContain("extras");
+    expect(vertexShader(p.programs[1].key)).toContain("intBitsToFloat(extra(0).xy)");
+  });
+  // 41: bit 1 a logic operation, bits 12-15 which. Bit 0 is blending, which counts more.
+  // 41 のビット 1 が論理演算、ビット 12-15 がその種類。ビット 0 のブレンドが優先される。
+  it("logic operations are part of the program", () => {
+    const using = (blend: number): [number | undefined, number, boolean] => {
+      const [p] = setup().bp(0x41, blend).draw(2, 3).bp(0x52, 0x4000).run().pictures;
+      const { key } = p.programs[0];
+      return [key.logic, recordsOf(p)[0][R.blend] & 24, readsScreen(key)];
+    };
+    expect(using(2 | 24 | (6 << 12))).toEqual([7, 24, true]);
+    expect(using(2 | 24)).toEqual([1, 24, false]); // all bits 0 / すべてのビットを 0 にする
+    expect(using(2 | 24 | (3 << 12))).toEqual([undefined, 24, false]); // the new colour as it is / 新しい色のまま
+    expect(using(2 | 24 | (5 << 12))).toEqual([undefined, 0, false]); // the old one: nothing to write / 今の色のまま。何も書かない
+    expect(using(3 | 24 | (6 << 12))).toEqual([undefined, 24, false]);
   });
   // 42 with bit 8: write the alpha in bits 0-7 instead of the calculated one. In
   // 41, bit 4 lets alpha be written at all.
@@ -425,7 +536,7 @@ describe("pictures", () => {
   });
 });
 
-describe("the depth of a pixel, for the processor", () => {
+describe("a pixel, for the processor: its depth", () => {
   const float = (...values: number[]): number[] => [...new Uint32Array(Float32Array.from(values).buffer)];
   const FAR = 0xffffff;
   /** A screen of 640 x 480 where every pixel is let through, and depths are compared
@@ -488,6 +599,49 @@ describe("the depth of a pixel, for the processor", () => {
     // 距離 d のものは、中央から 240 / d だけ下に見え、深度は 1 - 1 / d になる。
     for (const y of [250, 300, 400, 470]) near(c.maker.depthAt(320, y), (1 - (y + 0.5 - 240) / 240) * FAR);
     expect(c.maker.depthAt(320, 230)).toBe(FAR); // the sky / 空
+  });
+  it("counts the holes that a texture or a colour makes", () => {
+    // f3: alpha has to be more than 128. The stage's result is register c0, which e2 sets
+    // (alpha from bit 12 on).
+    // f3: アルファが 128 より大きいこと。ステージの結果はレジスタ c0 で、e2 で設定する
+    // （アルファはビット 12 以上）。
+    const using = (alpha: number): number =>
+      painting().bp(0xf3, (4 << 16) | (7 << 19) | 128).bp(0xe2, alpha << 12).triangle(10, 10, 80, 100, 10, 80, 10, 100, 80).run().maker.depthAt(20, 20);
+    expect(using(100)).toBe(FAR);
+    near(using(200), 80 << 16);
+  });
+  /** One stage, whose result is register c0. Its red and alpha are in e2, blue and green in
+   *  e3.
+   *  ステージは 1 つで、結果はレジスタ c0。赤とアルファは e2、青と緑は e3 にある。 */
+  const painting = (): Commands => flat().bp(0xc0, 0xfff2 | (1 << 19)).bp(0xc1, 0xff90 | (1 << 19)).bp(0x41, 24);
+  const paint = (c: Commands, r: number, g: number, b: number, a: number): Commands =>
+    c.bp(0xe2, r | (a << 12)).bp(0xe3, b | (g << 12)).triangle(10, 10, 80, 100, 10, 80, 10, 100, 80);
+  it("and its colour, in the bits that the screen has", () => {
+    const using = (format: number): number => paint(painting().bp(0x43, format), 200, 80, 40, 100).run().maker.colourAt(20, 20);
+    expect(using(0)).toBe(0xffc85028);
+    expect(using(1)).toBe(0x65cb5128); // 6 bits each / 6 ビットずつ
+    expect(using(2)).toBe(0xffce5129); // 5, 6, 5
+    expect(paint(painting(), 200, 80, 40, 100).run().maker.colourAt(90, 90)).toBe(0xff000000); // beside it / 三角形の外
+  });
+  it("blended, combined bit by bit, and cleared", () => {
+    const over = (blend: number): number => paint(paint(painting(), 200, 80, 40, 255).bp(0x41, blend), 100, 100, 100, 128).run().maker.colourAt(20, 20);
+    expect(over(24)).toBe(0xff646464);
+    // Factors: alpha for the new colour, 1 minus alpha for the old one.
+    // 係数: 新しい色にはアルファ、今の色には 1 - アルファ。
+    expect(over(25 | (4 << 8) | (5 << 5))).toBe(0xff955a46);
+    expect(over(25 | (1 << 11))).toBe(0xff640000); // minus / 引き算
+    expect(over(26 | (6 << 12))).toBe(0xffac344c); // xor
+    // To the screen, and clear: 4f has alpha and red, 50 green and blue.
+    // 画面に出して消去する。4f がアルファと赤、50 が緑と青。
+    const c = paint(painting(), 200, 80, 40, 255).bp(0x4f, 0xff12).bp(0x50, 0x3456).bp(0x52, 0x4800).run();
+    expect(c.maker.colourAt(20, 20)).toBe(0xff123456);
+  });
+  it("lines count, too, with their width", () => {
+    // 12 sixths of a pixel, from 10, 50 to 100, 50: rows 49 and 50.
+    // 幅は 6 分の 12 ピクセル。10, 50 から 100, 50 まで引くと、49 行目と 50 行目になる。
+    const c = painting().bp(0x22, 12).bp(0xe2, 200).line(10, 50, 80, 100, 50, 80).run();
+    expect([48, 49, 50, 51].map((y) => (c.maker.colourAt(50, y) >> 16) & 255)).toEqual([0, 200, 200, 0]);
+    expect((c.maker.colourAt(105, 50) >> 16) & 255).toBe(0);
   });
   it("is at address c8400000", () => {
     const head = new Uint8Array(0x1000);

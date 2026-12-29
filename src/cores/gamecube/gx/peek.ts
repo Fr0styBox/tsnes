@@ -31,7 +31,7 @@
  */
 
 import { CORNER, type Drawn, Shading } from "./pixel";
-import { C, COPY, DRAW, R, RECORD } from "./records";
+import { C, COPY, DRAW, MATRIX_FLOATS, R, RECORD } from "./records";
 import { VERTEX_WORDS, VERTICES } from "./vertices";
 
 /** 24 bits. What is cleared usually gets this.
@@ -113,10 +113,14 @@ export class Peek {
           bounds[box] = bounds[box + 1] = Infinity;
           bounds[box + 2] = bounds[box + 3] = -Infinity;
         }
+        const from = Math.max(indices[first], this.vertices);
+        if (r[at + R.points] === 2) for (let v = from; v < end; v++) this.shading.place(p, at, v, places, 4 * v);
+        else this.placeAll(p, r[at + R.transform] >> 2, from, end);
         const wide = r[at + R.points] === 1 ? p.blocks[(r[at + R.transform] >> 2) + 7] / 2 : 0; // points / 点
-        for (let v = Math.max(indices[first], this.vertices); v < end; v++) {
-          this.shading.place(p, at, v, places, 4 * v);
-          const [right, down, w] = [places[4 * v], places[4 * v + 1], places[4 * v + 3]];
+        for (let v = from; v < end; v++) {
+          const right = places[4 * v];
+          const down = places[4 * v + 1];
+          const w = places[4 * v + 3];
           // A triangle that begins behind the viewer can be anywhere.
           // 視点より後ろから始まる三角形は、どこにあってもおかしくない。
           bounds[box] = Math.min(bounds[box], w > 0 ? right / w - wide : -Infinity);
@@ -129,6 +133,32 @@ export class Peek {
       // More vertices may still come to the last one.
       // 最後の DRAW には、まだ頂点が加わるかもしれない。
       if (this.record === p.recordCount - 1) return;
+    }
+  }
+
+  /** The same as Shading.place() for many vertices, with everything in one loop: there can
+   *  be tens of thousands.
+   *  Shading.place()と同じことを、たくさんの頂点に対して行う。何万個にもなることが
+   *  あるので、すべてを 1 つのループの中で計算する。 */
+  private placeAll({ mem, matrices: m, blocks: b }: Drawn, t: number, from: number, end: number): void {
+    const { f32, u32 } = mem;
+    const { places } = this;
+    const flat = b[t + 6] !== 0;
+    for (let v = from; v < end; v++) {
+      const i = (VERTICES >> 2) + v * VERTEX_WORDS;
+      const x = f32[i];
+      const y = f32[i + 1];
+      const z = f32[i + 2];
+      const k = (u32[i + 7] & 0xffff) * MATRIX_FLOATS;
+      const px = m[k] * x + m[k + 1] * y + m[k + 2] * z + m[k + 3];
+      const py = m[k + 4] * x + m[k + 5] * y + m[k + 6] * z + m[k + 7];
+      const pz = m[k + 8] * x + m[k + 9] * y + m[k + 10] * z + m[k + 11];
+      const w = flat ? 1 : -pz;
+      const q = flat ? 1 : pz;
+      places[4 * v] = (b[t] * px + b[t + 1] * q) * b[t + 8] + w * b[t + 10];
+      places[4 * v + 1] = (b[t + 2] * py + b[t + 3] * q) * b[t + 9] + w * b[t + 11];
+      places[4 * v + 2] = (b[t + 4] * pz + b[t + 5]) * b[t + 12] + w * b[t + 13];
+      places[4 * v + 3] = w;
     }
   }
 

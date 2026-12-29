@@ -31,22 +31,43 @@ const ANSWER = 0x20;
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
-/** A real drive reads 2 to 3 MB per second. Before that, it moves its head to
- *  the right place, which takes a tenth of a second or so, but only if it isn't
- *  there already: the disc keeps turning, so what comes next on it is read
- *  without a break. That matters a lot. Melee loads a fight in 300 pieces of
- *  16 KB, nearly all right behind each other: 2 seconds, but 11 if the head
- *  "moved" for each of them.
+/**
+ * == How long it takes ==
  *
- *  We could be faster, but the time for a move is useful: the file with the
- *  disc's contents may be slow as well, and we ask it at the start of the
- *  command (Disc.prepare). A phone needs 90 ms for a piece of a file. Games
- *  know that drives are slow, and do something else meanwhile, so while the
- *  emulated drive moves its head, nobody has to wait for the real file. It has
- *  to be longer than a field, as whoever runs the machine can only wait for
- *  the file between two fields. */
+ * A real drive reads 2 to 3 MB per second. Before that, it moves its head to the
+ * right place, which takes a tenth of a second or so. But it does that as rarely
+ * as it can. The disc keeps turning, so once it is somewhere, it goes on reading
+ * what comes next, although nobody has asked for it yet, and keeps it in a
+ * BUFFER. Also, it can't read less than a BLOCK of 32 KB, as the numbers that
+ * repair scratches belong to a whole one.
+ *
+ *            what was asked for
+ *              |        |
+ *   ---+-------+--------+-----------------------------+------------ the disc
+ *      |   in the buffer, or will be soon   -->       |
+ *      block                                          at most AHEAD
+ *
+ * Games depend on that. Melee loads a fight in 300 pieces of 16 KB, nearly all
+ * right behind each other: 2 seconds, but 11 if the head moved for each of them.
+ * Wind Waker opens 40 archives when it starts, and looks at the first 32 bytes of
+ * each four times.
+ *
+ * We could be faster, but the time for a move is useful: the file with the disc's
+ * contents may be slow as well, and we ask it at the start of the command
+ * (Disc.prepare). A phone needs 90 ms for a piece of a file. Games know that
+ * drives are slow, and do something else meanwhile, so while the emulated drive
+ * moves its head, nobody has to wait for the real file. It has to be longer than
+ * a field, as whoever runs the machine can only wait for the file between two
+ * fields.
+ */
 const BYTES_PER_SECOND = 3_000_000;
 const MOVE = CLOCK * 0.1;
+const BLOCK = 0x8000;
+/** The buffer, and how far the drive reads ahead of what was asked for. */
+const BUFFER = 0x100000;
+const AHEAD = 0x80000;
+/** From the buffer to RAM. An estimate. */
+const BUFFER_BYTES_PER_SECOND = 15_000_000;
 /** Commands that don't read. */
 const SHORT = CLOCK * 0.0002;
 
@@ -55,8 +76,11 @@ export class DiscInterface implements Device {
   private readonly regs = new Uint32Array(16);
   /** Bytes read so far. */
   total = 0;
-  /** Where the drive's head is: behind what it read last. */
-  private head = -1;
+  /** The buffer has the disc from `from` on. It was empty at the time `since`,
+   *  and has been filling up since then, but not beyond `limit`. */
+  private from = 0;
+  private limit = 0;
+  private since = 0;
   /** When the current read ends, and needs its data. */
   due = Infinity;
 
@@ -92,11 +116,33 @@ export class DiscInterface implements Device {
     if (reads) {
       const offset = this.offset();
       this.disc.prepare(offset, bytes);
-      time = (offset === this.head ? 0 : MOVE) + (bytes / BYTES_PER_SECOND) * CLOCK;
-      this.head = offset + bytes;
+      time = this.timeFor(offset, bytes);
       this.due = this.m.now + time;
     }
     this.m.events.at(Event.Disc, this.m.now + time);
+  }
+
+  /** How long does it take to read this from now on? */
+  private timeFor(offset: number, bytes: number): number {
+    const { now } = this.m;
+    const end = offset + bytes;
+    /** Bytes that the head passes in a time, and the other way round. */
+    const speed = BYTES_PER_SECOND / CLOCK;
+    const reached = Math.min(this.from + Math.max(now - this.since, 0) * speed, this.limit);
+    // Is it in the buffer, or will the head be there soon? The oldest part is
+    // overwritten when the buffer is full.
+    if (offset >= Math.max(this.from, reached - BUFFER) && offset <= reached + BLOCK) {
+      if (reached === this.limit) { // it had stopped, and goes on now
+        this.from = Math.max(this.from, reached - BUFFER);
+        this.since = now - (reached - this.from) / speed;
+      }
+      this.limit = Math.max(this.limit, end + AHEAD);
+      return Math.max((bytes / BUFFER_BYTES_PER_SECOND) * CLOCK, (end - reached) / speed);
+    }
+    this.from = offset - (offset % BLOCK);
+    this.since = now + MOVE;
+    this.limit = end + AHEAD;
+    return MOVE + (end - this.from) / speed;
   }
 
   /** Where to read. The register counts in words, for discs of up to 16 GB.

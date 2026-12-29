@@ -6,6 +6,8 @@
 import { readFileSync } from "node:fs";
 import { expect, test } from "vitest";
 import { RateConverter } from "../src/cores/gamecube/sound/rate";
+import { Zelda } from "../src/cores/gamecube/sound/zelda";
+import type { ZeldaMixer } from "../src/cores/gamecube/sound/zelda-mixer";
 import { axGolden, playCases, soundOf, sumOf } from "./ax_golden";
 
 const golden = axGolden();
@@ -73,4 +75,45 @@ test("changing the rate keeps tones, and doesn't invent others", () => {
     expect(loudness, `${from} to ${to}`).toBeCloseTo(20000 / 32768, 2);
     expect(10 * Math.log10(rest / (loudness ** 2 / 2)), `${from} to ${to}`).toBeLessThan(-70);
   }
+});
+
+test("the Zelda program takes turns with the main processor", () => {
+  // Everything that it says, and when it wants to be called again.
+  const said: string[] = [];
+  let waiting = false;
+  const voice = {
+    say: (mail: number, interrupt = false) => void said.push(mail.toString(16) + (interrupt ? "!" : "")),
+    later: () => void (waiting = true),
+  };
+  const played: number[] = [];
+  const mixer = {
+    voiceCount: 0,
+    setUp(voices: number) { this.voiceCount = voices; },
+    begin() {}, beginFrame() {}, endFrame() {},
+    play: (n: number) => played.push(n) > 0,
+  };
+  const zelda = new Zelda(voice, mixer as unknown as ZeldaMixer);
+  /** What it says after these mails, and when its work is done. */
+  const answers = (...mails: number[]): string[] => {
+    said.length = 0;
+    for (const mail of mails) zelda.hear(mail);
+    while (waiting) {
+      waiting = false;
+      zelda.due();
+    }
+    return [...said];
+  };
+  zelda.start();
+  expect(said).toEqual(["dcd10000!", "f3551111"]);
+  // Two commands at once: 32 voices, and play two frames.
+  expect(answers(5, 0x81000020, 0, 0, 0, 0, 3, 0x82024000, 0, 0)).toEqual(["dcd10004!", "f3558100"]);
+  // Voices are ready: of the first 16 the first and the last, of the others all.
+  expect(answers(0, 0x00008001)).toEqual([]);
+  expect(played).toEqual([0, 15]);
+  expect(answers(0, 0x0001ffff)).toEqual(["dcd10004!", "f355ff01"]);
+  expect(played.length).toBe(18);
+  expect(answers(0, 0x00000000, 0, 0x00010000)).toEqual(["dcd10004!", "f355ff02", "dcd10005!"]);
+  // It waits for permission before it takes the next command.
+  expect(answers(5, 0x81000040, 0, 0, 0, 0)).toEqual([]);
+  expect(answers(0xcdd10003)).toEqual(["dcd10004!", "f3558100"]);
 });

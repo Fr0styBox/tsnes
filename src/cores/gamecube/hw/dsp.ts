@@ -13,13 +13,18 @@
  *      0x80544348 ("TCH").
  *   2. The boot ROM says 0x8071FEED: ready. It is then told where the game's
  *      program is, in pairs of mails that begin with 0x80F3.
- *   3. That program says 0xDCD10000: running. For most games it's Nintendo's
- *      AX: every 5 ms it gets a mail 0xBABExxxx and then the address of a
- *      list of things to do. When it's finished, it says 0xDCD10002.
+ *   3. That program says 0xDCD10000: running. All else depends on which one it
+ *      is. There are two families: AX, which most games use (../sound/ax.ts),
+ *      and "Zelda" in games by Nintendo itself (../sound/zelda.ts).
  *
  * Programs are recognized by a checksum. One that isn't known gets the same
- * answers as if it were AX, but makes no sound. Games by Nintendo itself,
- * like Wind Waker, bring another program ("Zelda") that talks differently.
+ * answers as if it were AX, but makes no sound.
+ *
+ * The DSP can also change its program while the game runs. When one has nothing
+ * to do, it asks the main processor whether it may go on. The answer can be
+ * 0xCDD10001: no, make room for another one. That is described by ten mails: where
+ * to save the old one's data (3), where the new one is (3), and where it begins
+ * or goes on (4).
  *
  * == To the speakers ==
  *
@@ -37,6 +42,9 @@
 
 import { DMA_SLOW, type AudioInterface } from "./ai";
 import { Ax } from "../sound/ax";
+import { AxProgram, type Program, type Voice } from "../sound/program";
+import { Zelda } from "../sound/zelda";
+import { ZeldaMixer } from "../sound/zelda-mixer";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 // Registers have 16 bits. What needs more has two, the upper half first.
@@ -53,6 +61,7 @@ const DMA_LEFT = 0x3a; //     and how many of them are still to come
 
 /** Control. Three interrupts, "allowed" one bit above "has happened". */
 const RESET = 0x001;
+const NUDGE = 0x002; //     interrupt the DSP
 const HALT = 0x004; //      the DSP stands still
 const AUDIO_IRQ = 0x008; // the speakers' DMA has begun a piece
 const ARAM_IRQ = 0x020; //  ARAM's DMA is done
@@ -63,8 +72,9 @@ const FROM_ROM = 0x800; //  after a reset, start with the boot ROM
 
 const ARAM_SIZE = 16 * 1024 * 1024;
 
-/** Versions of AX that work as sound/ax.ts says, by checksum. */
-const KNOWN_AX = new Set([0x6a696ce7]); // Super Smash Bros. Melee
+/** Programs that work as sound/ax.ts and sound/zelda.ts say, by checksum. */
+const KNOWN_AX = new Set([0x6a696ce7]); //    Super Smash Bros. Melee
+const KNOWN_ZELDA = new Set([0x09cd143f]); // The Wind Waker
 
 /** CRC-32, the checksum that ZIP files use, too. */
 export function checksum(bytes: Uint8Array): number {
@@ -86,8 +96,10 @@ export class Dsp implements Device {
   private control = HALT | FROM_ROM;
   readonly aram = new Uint8Array(ARAM_SIZE);
 
-  /** Mails to the processor that it hasn't read yet, oldest first. */
-  private readonly mails: number[] = [];
+  /** Mails to the processor that it hasn't read yet, oldest first. The mailbox
+   *  has room for one. The others are what the program will say next: it waits
+   *  until the box is empty. Those with an interrupt cause it when they get in. */
+  private readonly mails: { mail: number; interrupt: boolean }[] = [];
   /** The upper half of the mail that the processor is writing. */
   private high = 0;
   // How far the conversation with the DSP's programs has come:
@@ -95,16 +107,19 @@ export class Dsp implements Device {
    *  what the second is. 0: none. */
   private booting = 0;
   private fresh = true; // hasn't run since the last reset
-  /** The next mail is the address of a list for AX. */
-  private listNext = false;
-  /** Sound lists that games have sent. */
-  lists = 0;
-
   /** Where the program for the DSP is in RAM, and its length. */
-  private program = 0;
-  private programLength = 0;
+  private address = 0;
+  private length = 0;
+  /** The mails about a change of programs, or null if there is none. */
+  private change: number[] | null = null;
+  /** The one that runs. null: the boot ROM. */
+  private program: Program | null = null;
+  /** Those that ran before, by address. They may go on. */
+  private readonly programs = new Map<number, Program>();
   readonly ax: Ax;
-  private axRuns = false;
+  readonly zelda: Zelda;
+  private readonly axProgram: AxProgram;
+  private readonly unknown: AxProgram;
   /** Told about sound programs, or parts of them, that aren't built. */
   onUnknown: (what: string) => void = () => {};
 
@@ -117,13 +132,20 @@ export class Dsp implements Device {
 
   constructor(private readonly m: Machine, private readonly ai: AudioInterface) {
     this.ax = new Ax(m.mem, this.aram);
-    this.ax.onUnknown = (what) => this.onUnknown(what);
+    const voice: Voice = {
+      say: (mail, interrupt) => this.say(mail, interrupt),
+      later: (cycles) => m.events.at(Event.Dsp, m.now + cycles),
+    };
+    this.zelda = new Zelda(voice, new ZeldaMixer(m.mem, this.aram));
+    this.axProgram = new AxProgram(voice, this.ax);
+    this.unknown = new AxProgram(voice, null);
+    this.ax.onUnknown = this.zelda.onUnknown = (what) => this.onUnknown(what);
     m.events.handle(Event.Aram, () => {
       this.control = (this.control & ~ARAM_BUSY) | ARAM_IRQ;
       this.update();
     });
     m.events.handle(Event.AudioDma, () => this.nextBuffer());
-    m.events.handle(Event.Dsp, () => this.say(0xdcd10002, true));
+    m.events.handle(Event.Dsp, () => this.program?.due());
   }
 
   read(reg: number): number {
@@ -131,8 +153,12 @@ export class Dsp implements Device {
       // Bit 31 of a mailbox: there is a mail that hasn't been read. (All mails
       // from the DSP have it anyway.) Reading the lower half takes the mail.
       case TO_DSP: return this.high & 0x7fff; // it has always been read already
-      case FROM_DSP: return this.mails.length ? this.mails[0] >>> 16 : 0;
-      case FROM_DSP + 2: return this.mails.length ? this.mails.shift()! & 0xffff : 0;
+      case FROM_DSP: return this.mails.length ? this.mails[0].mail >>> 16 : 0;
+      case FROM_DSP + 2: {
+        const read = this.mails.shift();
+        if (this.mails.length) this.arrive();
+        return read ? read.mail & 0xffff : 0;
+      }
       case CONTROL: return this.control;
       case ARAM_MODE: return this.regs[reg >> 1] | 1; // it has started up
       case DMA_LEFT: {
@@ -175,47 +201,75 @@ export class Dsp implements Device {
       this.mails.length = 0;
       this.fresh = true;
       this.booting = 0;
-      this.listNext = false;
+      this.change = null;
+      this.program = null;
+      this.programs.clear();
       this.m.events.cancel(Event.Dsp);
     }
     if (this.fresh && !(v & HALT)) { // it starts to run: the boot ROM, or what is in its memory
       this.fresh = false;
       this.say(v & FROM_ROM ? 0x8071feed : 0x80544348);
     }
+    if (v & NUDGE) this.program?.nudge();
     this.update();
+  }
+
+  /** How often the game has asked for sound. */
+  get lists(): number {
+    return this.axProgram.lists + this.zelda.lists + this.unknown.lists;
   }
 
   /** A mail to the processor, with an interrupt or without. */
   private say(mail: number, interrupt = false): void {
-    this.mails.push(mail);
-    if (interrupt) {
-      this.control |= DSP_IRQ;
-      this.update();
-    }
+    this.mails.push({ mail, interrupt });
+    if (this.mails.length === 1) this.arrive();
+  }
+  /** A mail is in the mailbox now. */
+  private arrive(): void {
+    if (!this.mails[0].interrupt) return;
+    this.control |= DSP_IRQ;
+    this.update();
   }
 
   /** A mail from the processor. */
   private hear(mail: number): void {
-    if (this.booting) {
+    if (this.change) this.changing(this.change, mail);
+    else if (mail === 0xcdd10001) this.change = [];
+    else if (this.program) this.program.hear(mail);
+    else if (this.booting) {
       // The other pairs say where in the DSP's memory the program goes, which
       // doesn't matter here.
-      if (this.booting === 0x80f3a001) this.program = mail;
-      else if (this.booting === 0x80f3a002) this.programLength = mail & 0xffff;
-      else if (this.booting === 0x80f3d001) { // where to start: go
-        const sum = checksum(this.m.mem.load(this.program, this.programLength));
-        this.axRuns = KNOWN_AX.has(sum);
-        if (!this.axRuns) this.onUnknown(`sound program ${sum.toString(16).padStart(8, "0")}, ${this.programLength} bytes`);
-        this.say(0xdcd10000, true);
-      }
+      if (this.booting === 0x80f3a001) this.address = mail;
+      else if (this.booting === 0x80f3a002) this.length = mail & 0xffff;
+      else if (this.booting === 0x80f3d001) this.load().start(); // where to start: go
       this.booting = 0;
-    } else if (this.listNext) {
-      this.listNext = false;
-      this.lists++;
-      // All is done right now, though the game only hears of it later, when
-      // the DSP would be finished. It doesn't look before that.
-      this.m.events.at(Event.Dsp, this.m.now + (this.axRuns ? this.ax.run(mail) : CLOCK * 0.001));
     } else if (mail >>> 16 === 0x80f3) this.booting = mail;
-    else if (mail >>> 16 === 0xbabe) this.listNext = true;
+  }
+
+  /** Another program comes. */
+  private changing(mails: number[], mail: number): void {
+    mails.push(mail);
+    if (mails.length < 10) return;
+    this.change = null;
+    this.address = mails[3];
+    this.length = mails[4] & 0xffff;
+    // One that has run before brings its data along, and goes on.
+    const before = mails[8] ? this.programs.get(this.address) : undefined;
+    if (before) {
+      this.program = before;
+      this.say(0xdcd10001, true);
+    } else this.load().start();
+  }
+
+  /** Which program is it? */
+  private load(): Program {
+    const sum = checksum(this.m.mem.load(this.address & 0x3ffffff, this.length));
+    const program = KNOWN_AX.has(sum) ? this.axProgram : KNOWN_ZELDA.has(sum) ? this.zelda : this.unknown;
+    if (program === this.unknown) {
+      this.onUnknown(`sound program ${sum.toString(16).padStart(8, "0")}, ${this.length} bytes`);
+    }
+    this.programs.set(this.address, program);
+    return (this.program = program);
   }
 
   /** Copy between RAM and ARAM. Bit 31 of the count: from ARAM. */

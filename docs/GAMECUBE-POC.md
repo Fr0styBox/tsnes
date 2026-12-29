@@ -7,7 +7,7 @@ measuring. Nothing of it is in the app yet.
 | Stage | Question | Limit | State |
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
-| 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | Melee runs; phone not measured yet |
+| 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
 | 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
@@ -135,7 +135,7 @@ pictures per second.
 
 **State:** Melee (USA, 1.02) runs from the start through movies, title screen
 and menu to its demo fights, at 60 pictures per second of its own time.
-Nothing is drawn and there is no sound. Not measured on a phone yet.
+Nothing is drawn and there is no sound.
 
 ### What there is
 
@@ -164,6 +164,48 @@ One fight and the next, 7 in a row, on an M4 (node, other programs running):
 
 The plan assumed 4 million instructions: about right, on the low side.
 
+### On a phone
+
+Pixel 7a (a mid-range phone of 2023), Chrome 159, 12 minutes at normal speed,
+busy scenes only:
+
+| | Pixel 7a | Limit |
+|---|---|---|
+| Median | 11.0 ms | |
+| 19 of 20 fields, all 12 minutes | 14.8 ms | 12 ms |
+| The same, minutes 3 to 12 | 14.1 to 14.8 ms | 12 ms |
+| The same, minute 1 | 31.2 ms | 12 ms |
+| Longest pause for compiling | 123 ms | |
+
+- **A flagship was not measured.** It has to be 1.25 times as fast as this
+  phone. In Geekbench 6 with one core, published results are 1,200 to 1,400 for
+  the Pixel 7a and 3,500 to 3,900 for the flagships of 2025 and 2026: more
+  than twice as fast. So we go on, and measure one when there is one.
+- **No slowdown from heat.** The last minutes are as fast as the third.
+- **This phone may have more to give.** On the M4, fields with 6 million
+  instructions take a third longer than fields with 3.6 million. On the phone,
+  both take 11 ms. Probably it lowers its clock when there is time left. This
+  hasn't been tested.
+- **The start is too slow.** In the first minute, compiling takes 12% of the
+  time, in pauses of up to 123 ms. See "Open".
+- Reading the disc, over Wi-Fi in this test, took 96 seconds in total, and the
+  game stood still for them. They aren't in the times above, because a console
+  doesn't wait for its drive. But a player would notice.
+
+### What the graphics chip is sent
+
+Per picture, in the first and the second fight (M4, 4,000 fields):
+
+| | |
+|---|---|
+| Draw commands | 4,700 and 2,700 |
+| The same, joined where nothing changes in between | 850 and 550 |
+| Vertices | 71,000 and 46,000 |
+| Triangles | 40,000 |
+| Different settings of the pixel stages | 90 and 80 |
+| Textures | 190 and 240 |
+| Copies of the screen to memory | 6 and 5 |
+
 ### Is it right?
 
 - Interpreter and compiler ran side by side for 1,500 fields, including the
@@ -187,6 +229,8 @@ Anyone in the same network can read the image while that is running. Or leave
 - The first fight stutters: 2,300 regions are compiled in it. Ideas:
   remember from the last time what gets hot, and compile it on another thread
   while the game starts.
+- The disc is read when the emulated drive is done, and everything waits for
+  it. Reading should begin when the drive is asked, so that it's there in time.
 - Movies are skipped in the measurement. They take up to 7.7 million
   instructions per picture.
 - Graphics commands are parsed in TypeScript on the same thread. In stage 3

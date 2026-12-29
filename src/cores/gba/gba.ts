@@ -18,6 +18,27 @@
  *
  * To read the code, begin with bus.ts: every cycle passes through there. Then
  * events.ts, for how the other chips keep up, and cpu/arm7tdmi.ts.
+ *
+ * ゲームボーイアドバンス（2001 年）。各チップと、そのつながり。
+ *
+ * ほぼすべてが 1 つのチップに入っている。ARM7TDMI、画面用のチップ（PPU）、
+ * 音声、4 つの DMA チャンネル、4 つのタイマー。その外にあるのは、256 KB の
+ * メモリ、液晶画面、カートリッジ。
+ *
+ *            +--------------------------------------------------+
+ *            |  CPU ---- バス ------ DMA                        |
+ *            |             |                                    |
+ *            |   +------+--+---+-------+--------+--------+      |
+ *            | BIOS   高速    PPU     音声   タイマー ボタン    |
+ *            |        RAM   とその                              |
+ *            |              メモリ                              |
+ *            +-------------+------------------+-----------------+
+ *                          |                  |
+ *                    大容量の RAM       カートリッジ
+ *
+ * コードは bus.ts から読むとよい。すべてのサイクルがそこを通る。次に、ほかの
+ * チップがどう歩調を合わせるかを events.ts で、それから cpu/arm7tdmi.ts を
+ * 読む。
  */
 
 import { StateReader, StateWriter } from "../shared/serialize";
@@ -34,10 +55,11 @@ import { Keypad } from "./keypad";
 import { CYCLES_PER_FRAME, Ppu, SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/ppu";
 import { Timers } from "./timers";
 
-/** 2^24 cycles per second. */
+/** 2^24 cycles per second. / 1 秒に 2^24 サイクル。 */
 export const CLOCK = 16_777_216;
 
-/** "GB", and the version of the layout of our savestates. */
+/** "GB", and the version of the layout of our savestates.
+ *  「GB」と、ステートセーブの形式の番号。 */
 const GBA_STATE_FORMAT = 0x47420001;
 
 /**
@@ -51,12 +73,23 @@ const GBA_STATE_FORMAT = 0x47420001;
  * (Test ROMs: alyosha's ppu/start_up*, irq/IRQ_sub_2 and Interactions/Halt_IRQ
  * for the picture. For the divider, timer/timer: it can only tell where a group
  * of 64 cycles begins, not how many of them have passed.)
+ *
+ * CPU がゲームの最初の命令を実行しようとするとき、実機では BIOS がしばらく
+ * 動いた後で、PPU は画面の途中（走査線 126）を描いている。サイクルを数える
+ * プログラムには、この違いがわかる。自作の BIOS はゲームの開始と同時に
+ * 始まるので、時計を実機での時刻に合わせておく。画面の方がタイマーの分周器より
+ * 少し進んでいるのは、先にオンになったため。
+ *
+ * （テスト ROM: 画面については alyosha の ppu/start_up*、irq/IRQ_sub_2、
+ * Interactions/Halt_IRQ。分周器については timer/timer。後者でわかるのは、64
+ * サイクルの区切りがどこにあるかだけで、それまでに何回過ぎたかはわからない）
  */
 const START_OF_GAME = 156_056;
 const PICTURE_AHEAD = 17;
 
 export interface GbaOptions {
-  /** Nintendo's BIOS, 16 KB. Without it, ours is used (bios/). */
+  /** Nintendo's BIOS, 16 KB. Without it, ours is used (bios/).
+   *  任天堂の BIOS（16 KB）。なければ自作のものを使う（bios/）。 */
   bios?: Uint8Array;
 }
 
@@ -104,26 +137,30 @@ export class Gba {
   }
 
   /** Until the picture is complete. The last instruction may take a little
-   *  longer than that. What it uses is missing in the next frame. */
+   *  longer than that. What it uses is missing in the next frame.
+   *  1 画面が完成するまで。最後の命令は少しはみ出すことがある。その分だけ、
+   *  次のフレームが短くなる。 */
   runFrame(): void {
     const { ppu } = this;
     const { frame } = ppu;
     while (ppu.frame === frame) this.step();
   }
 
-  /** One instruction, or a piece of sleep. */
+  /** One instruction, or a piece of sleep.
+   *  1 命令、または眠っている時間の一区切り。 */
   step(): void {
     const { cpu, irq } = this;
     if (irq.halted) {
       this.sleep();
       return;
     }
-    // Nearly always, `active` is false.
+    // Nearly always, `active` is false. / ほとんどの場合、`active` は false。
     if (irq.active && irq.arrived() && cpu.acceptsInterrupts) cpu.interrupt();
     else cpu.step();
   }
 
-  /** The CPU is halted. DMA and everything else go on. */
+  /** The CPU is halted. DMA and everything else go on.
+   *  CPU は止まっている。DMA やほかの部品は動き続ける。 */
   private sleep(): void {
     if (this.dma.ready !== 0) this.bus.runDma();
     else if (!this.irq.pending) this.time.skip();

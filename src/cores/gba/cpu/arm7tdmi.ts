@@ -59,13 +59,69 @@
  *
  * Documentation: the ARM7TDMI Data Sheet (ARM DDI 0029E), and "GBATEK" by
  * nocash, which also has what the data sheet calls unpredictable.
+ *
+ * ARM7TDMI。GBA のプロセッサで、16.78 MHz で動く。
+ *
+ * 6502 の仲間はレジスタが少なく、命令がメモリを直接操作する。ARM はその反対の
+ * RISC という設計で、32 ビットのレジスタが 16 個あり、計算はその
+ * 間でしかできない。メモリに触れるのはロードとストアの命令だけ。この設計の
+ * 子孫は、今のスマートフォンのどれにも入っている。
+ *
+ * 名前の文字の意味は、T が Thumb、D と I がデバッグ用の機能、M が高速な乗算器。
+ *
+ * == 2 つの命令セット ==
+ *
+ *   ARM    1 命令が 32 ビット。どの命令にも条件を付けられ、多くの命令では
+ *          オペランドをシフトもできる。（arm.ts）
+ *   Thumb  1 命令が 16 ビット。よく使う ARM 命令を短くしたもの。（thumb.ts）
+ *
+ * Thumb があるのは、GBA のカートリッジのように 16 ビットずつしか読めない
+ * メモリのため。そこから ARM の命令を読むには 2 回、Thumb なら 1 回で済む。
+ * そのため、ゲームの大部分は Thumb で書かれている。速さが必要な少数の
+ * ルーチンだけは ARM で書かれ、速い内蔵 RAM にコピーされる。プログラムは BX
+ * 命令で、いつでも切り替えられる。
+ *
+ * == パイプライン ==
+ *
+ * このプロセッサは 3 つの命令を同時に扱う。1 つを実行している間に、次の命令を
+ * デコードし、その次の命令を読む。このことから、2 つの違いが生まれる。
+ *
+ * R15 はプログラムカウンタで、読んでいる命令を指している。そのため、R15 を読む
+ * 命令には、自分のアドレスに 8（Thumb では 4）を足した値が見える。
+ * コンパイラはこれを知っていて、その分を引く。
+ *
+ * ジャンプすると、途中まで処理した 2 つの命令は捨てられる。次の命令を実行する
+ * 前に、新しく 2 つ読まなければならない。ジャンプに 3 回分の
+ * 読み込みがかかるのも、ループ展開で速くなるのも、このため。
+ *
+ * 待っている 2 つの命令が `pipeline`。ハードウェアと同じ時点で読むことが
+ * 大事で、これは時間だけの話ではない。今の命令のすぐ後ろを書き換える
+ * プログラムでも、実行されるのは古いほうになる。
+ *
+ * == 時間 ==
+ *
+ * ここではサイクルを数えない。読み込み、ロード、ストア、内部サイクルはどれも、
+ * ハードウェアと同じ順にバスを呼ぶ。それぞれにかかる時間は、バスが知っている
+ * （../bus.ts）。そのために、CPU はもう 1 つだけバスに伝える。前のアクセスの
+ * 次のアドレスかどうか。そのような「連続」アクセスは、安く済むことが多い。
+ *
+ * == 7 つのモード ==
+ *
+ * 割り込みなどの例外が起きると、CPU は専用のモードに切り替わる。モードごとに
+ * 専用の R13 と R14 がある（特に速いハンドラのための FIQ には、R8〜R12
+ * もある）。そのため、ハンドラは自分専用の空のスタックポインタを使え、戻り先の
+ * アドレスが何かを上書きすることもない。見えていないレジスタは `banks` にある。
+ *
+ * 資料: ARM7TDMI Data Sheet（ARM DDI 0029E）と、nocash 氏の"GBATEK"。後者には、
+ * データシートが「予測できない」としている動作も書かれている。
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
 import { ARM_INSTRUCTIONS } from "./arm";
 import { THUMB_INSTRUCTIONS } from "./thumb";
 
-/** Is this access to the address behind the previous one? */
+/** Is this access to the address behind the previous one?
+ *  このアクセスは、前のアクセスの次のアドレスか。 */
 export const enum Access {
   NonSequential = 0,
   Sequential = 1,
@@ -76,6 +132,11 @@ export const enum Access {
  * may be anything: it is up to the bus to ignore the lowest bits, as the
  * GBA's does. `fetch` is a read of an instruction. Memory can't tell the
  * difference, but the GBA's cartridge prefetch only works for those.
+ *
+ * CPU がつながっている相手。値は符号付き 32 ビット整数。アドレスは何でもよい。
+ * GBA のバスと同じように、下位のビットを無視するのはバスの役目。`fetch` は
+ * 命令の読み込み。メモリからはほかの読み込みと区別がつかないが、GBA の
+ * カートリッジのプリフェッチは命令にだけ働く。
  */
 export interface BusArm7 {
   fetch32(address: number, access: Access): number;
@@ -86,31 +147,41 @@ export interface BusArm7 {
   write32(address: number, value: number, access: Access): void;
   write16(address: number, value: number, access: Access): void;
   write8(address: number, value: number, access: Access): void;
-  /** A cycle in which the CPU doesn't need the bus. */
+  /** A cycle in which the CPU doesn't need the bus.
+   *  CPU がバスを必要としないサイクル。 */
   idle(): void;
-  /** SWP reads and writes without letting anybody in between. */
+  /** SWP reads and writes without letting anybody in between.
+   *  SWP は、間に誰も入れずに、読み込みと書き込みを行う。 */
   lock(on: boolean): void;
 }
 
 /** The bits of a status register that exist: four flags, and the lowest eight
- *  for interrupts, Thumb and the mode. The rest always reads as 0. */
+ *  for interrupts, Thumb and the mode. The rest always reads as 0.
+ *  ステータスレジスタに実在するビット。4 つのフラグと、割り込み、Thumb、
+ *  モードに使う下位 8 ビット。残りは常に 0 と読める。 */
 export const STATUS_BITS = 0xf00000ff;
 
-/** The lowest 5 bits of the status register. */
+/** The lowest 5 bits of the status register.
+ *  ステータスレジスタの下位 5 ビット。 */
 export const enum Mode {
   User = 0x10,
-  /** Fast interrupt. The GBA doesn't use it. */
+  /** Fast interrupt. The GBA doesn't use it.
+   *  高速割り込み。GBA では使わない。 */
   Fiq = 0x11,
   Irq = 0x12,
-  /** Entered by SWI, the instruction for calling the BIOS. */
+  /** Entered by SWI, the instruction for calling the BIOS.
+   *  BIOS を呼ぶ命令 SWI で入る。 */
   Supervisor = 0x13,
   Abort = 0x17,
   Undefined = 0x1b,
-  /** Shares User's registers, but may change the mode. Games run in it. */
+  /** Shares User's registers, but may change the mode. Games run in it.
+   *  User と同じレジスタを使うが、モードを変えることができる。ゲームはこの
+   *  モードで動く。 */
   System = 0x1f,
 }
 
-/** Which registers belong to a mode: 0 for User and System. */
+/** Which registers belong to a mode: 0 for User and System.
+ *  モードがどのレジスタを使うか。User と System は 0。 */
 const enum Bank {
   User,
   Fiq,
@@ -132,7 +203,9 @@ function bankOf(mode: number): Bank {
 }
 
 /** Where the CPU goes when something happens. These are the first bytes of
- *  the BIOS; each has room for one instruction, a jump. */
+ *  the BIOS; each has room for one instruction, a jump.
+ *  何かが起きたときに CPU が進む先。BIOS の先頭にあり、それぞれに 1 命令分
+ *  （ジャンプ 1 つ）の場所がある。 */
 export const enum Vector {
   Reset = 0x00,
   Undefined = 0x04,
@@ -143,58 +216,76 @@ export const enum Vector {
 export class Arm7tdmi {
   /** The 16 registers as the current mode sees them. By convention R13 is the
    *  stack pointer (SP), and by design R14 receives the return address of
-   *  calls (LR), and R15 is the program counter. */
+   *  calls (LR), and R15 is the program counter.
+   *  現在のモードから見える 16 個のレジスタ。R13 は、慣習として
+   *  スタックポインタ（SP）。R14 には、設計上、呼び出しの戻り先が入る
+   *  （LR）。R15 はプログラムカウンタ。 */
   readonly r = new Int32Array(16);
 
   // The status register (CPSR), in pieces, because its pieces are used far
   // more often than the whole. Flags are 0 or 1.
-  /** Negative: bit 31 of the last result. */
+  // ステータスレジスタ（CPSR）を部分ごとに分けたもの。全体よりも、個々の
+  // 部分のほうがずっとよく使われるため。フラグは 0 か 1。
+  /** Negative: bit 31 of the last result.
+   *  Negative: 直前の結果のビット 31。 */
   n = 0;
-  /** Zero: the last result was 0. */
+  /** Zero: the last result was 0. / Zero: 直前の結果が 0 だった。 */
   z = 0;
-  /** Carry. */
+  /** Carry. / キャリー。 */
   c = 0;
-  /** Overflow of signed numbers. */
+  /** Overflow of signed numbers. / 符号付きの数のオーバーフロー。 */
   v = 0;
-  /** 1: no interrupts, please. */
+  /** 1: no interrupts, please. / 1 なら、割り込みを受け付けない。 */
   irqDisable = 1;
   fiqDisable = 1;
-  /** 1: executing Thumb instructions. */
+  /** 1: executing Thumb instructions. / 1 なら、Thumb の命令を実行している。 */
   thumb = 0;
   mode: number = Mode.Supervisor;
 
-  /** R8-R14 of each mode while it isn't active, 7 for each bank. */
+  /** R8-R14 of each mode while it isn't active, 7 for each bank.
+   *  使われていないときの、各モードの R8〜R14。バンクごとに 7 個。 */
   readonly banks = new Int32Array(6 * 7);
   /** Saved status: what CPSR was before an exception, for each bank. (User
-   *  has none, and its place stays unused.) */
+   *  has none, and its place stays unused.)
+   *  例外が起きる前の CPSR（SPSR）。バンクごとに 1 つ。（User にはなく、その
+   *  場所は使わない） */
   readonly spsr = new Int32Array(6);
 
-  /** The next two instructions: decoded, and just fetched. */
+  /** The next two instructions: decoded, and just fetched.
+   *  次の 2 つの命令。デコード済みのものと、読んだばかりのもの。 */
   readonly pipeline = new Int32Array(2);
-  /** Kind of the next fetch. A load or store in between breaks the sequence. */
+  /** Kind of the next fetch. A load or store in between breaks the sequence.
+   *  次の読み込みの種類。ロードやストアが挟まると、連続が切れる。 */
   nextFetch = Access.NonSequential;
-  /** Did the current instruction jump? */
+  /** Did the current instruction jump? / 今の命令はジャンプしたか。 */
   private jumped = false;
   /** Some registers are mixed up: see `stepWithMixedRegisters`. This only lasts
-   *  for a moment within `step`, so savestates needn't know. */
+   *  for a moment within `step`, so savestates needn't know.
+   *  レジスタのいくつかが混ざっている。`stepWithMixedRegisters` を参照。
+   *  `step` の途中の一瞬だけなので、ステートセーブに入れる必要はない。 */
   mixed = false;
   private readonly unmixed = new Int32Array(7);
   private readonly mixture = new Int32Array(7);
-  /** What `irqDisable` was before the current instruction. */
+  /** What `irqDisable` was before the current instruction.
+   *  今の命令の前の `irqDisable`。 */
   private irqDisabledBefore = 1;
 
   /**
    * What to do about undefined instructions inside the BIOS. Ours has some,
    * where it hands over to a function in TypeScript (../bios/program.ts). False
    * means that the function isn't finished, and wants to go on in a moment.
+   *
+   * BIOS の中にある未定義命令の扱い。自作の BIOS には、TypeScript の関数に
+   * 処理を渡す場所として、これがいくつかある（../bios/program.ts）。false を
+   * 返した場合は、関数がまだ終わっておらず、少し後で続きをしたいという意味。
    */
   onTrap: ((instruction: number) => boolean) | null = null;
 
   constructor(readonly bus: BusArm7) {}
 
-  // ---- running ---------------------------------------------------------------------
+  // ---- running / 実行 --------------------------------------------------------------
 
-  /** Execute one instruction. */
+  /** Execute one instruction. / 命令を 1 つ実行する。 */
   step(): void {
     const { r, pipeline } = this;
     const instruction = pipeline[0];
@@ -203,6 +294,8 @@ export class Arm7tdmi {
     this.irqDisabledBefore = this.irqDisable;
     // This fetch happens during the first cycle of the instruction, so an
     // instruction with nothing else to do on the bus takes no time besides.
+    // この読み込みは、命令の最初のサイクルに行われる。そのため、ほかにバスを
+    // 使わない命令には、これ以上の時間がかからない。
     if (this.thumb) {
       pipeline[1] = this.bus.fetch16(r[15] & ~1, this.nextFetch);
       this.nextFetch = Access.Sequential;
@@ -219,7 +312,8 @@ export class Arm7tdmi {
   }
 
   /** Continue at `address`, in ARM or Thumb, whichever is active: fetch two
-   *  instructions. */
+   *  instructions.
+   *  `address` から続ける。ARM か Thumb かは、今のほう。命令を 2 つ読む。 */
   jump(address: number): void {
     const { r, pipeline, bus } = this;
     this.jumped = true;
@@ -237,11 +331,14 @@ export class Arm7tdmi {
     this.nextFetch = Access.Sequential;
   }
 
-  /** Execute the current instruction once more, after a possible interrupt. */
+  /** Execute the current instruction once more, after a possible interrupt.
+   *  割り込みがあればそのあとで、今の命令をもう一度実行する。 */
   repeat(instruction: number): void {
     this.pipeline[1] = this.pipeline[0];
     this.pipeline[0] = instruction;
-    this.jumped = true; // R15 stays where it is, and what is there is fetched again
+    // R15 stays where it is, and what is there is fetched again
+    // R15 は動かさず、そこにあるものを読み直す
+    this.jumped = true;
   }
 
   /**
@@ -252,29 +349,38 @@ export class Arm7tdmi {
    * CMP a, b computes a - b, and then the names make sense: EQ (equal) if the
    * result was zero, LT (less than) if it was negative, allowing for overflow,
    * and so on. HI, LS, CS and CC compare unsigned numbers.
+   *
+   * ARM の命令の上位 4 ビットにある条件。成り立たなければ、命令は何もせず、1
+   * 回の読み込みの時間だけで終わる。これを飛び越すジャンプより安い。
+   *
+   * CMP a, b は a - b を計算する。そう考えると、名前の意味がわかる。EQ
+   * （等しい）は結果が 0、LT（より小さい）は結果が負（オーバーフローも考えに
+   * 入れる）、など。HI、LS、CS、CC は、符号なしの数を比べる。
    */
   condition(code: number): boolean {
     switch (code) {
-      case 0xe: return true; // AL: always
+      case 0xe: return true; // AL: always / AL: いつも
       case 0x0: return this.z === 1; // EQ
       case 0x1: return this.z === 0; // NE
       case 0x2: return this.c === 1; // CS
       case 0x3: return this.c === 0; // CC
-      case 0x4: return this.n === 1; // MI: minus
-      case 0x5: return this.n === 0; // PL: plus
+      case 0x4: return this.n === 1; // MI: minus / MI: 負
+      case 0x5: return this.n === 0; // PL: plus / PL: 正か 0
       case 0x6: return this.v === 1; // VS
       case 0x7: return this.v === 0; // VC
-      case 0x8: return this.c === 1 && this.z === 0; // HI: higher
-      case 0x9: return this.c === 0 || this.z === 1; // LS: lower or same
+      case 0x8: return this.c === 1 && this.z === 0; // HI: higher / HI: より大きい
+      case 0x9: return this.c === 0 || this.z === 1; // LS: lower or same / LS: 小さいか等しい
       case 0xa: return this.n === this.v; // GE
       case 0xb: return this.n !== this.v; // LT
       case 0xc: return this.z === 0 && this.n === this.v; // GT
       case 0xd: return this.z === 1 || this.n !== this.v; // LE
-      default: return false; // NV: never. Later ARMs use it for other things.
+      // NV: never. Later ARMs use it for other things.
+      // NV: 決して実行しない。後の ARM は別の用途に使っている。
+      default: return false;
     }
   }
 
-  // ---- status ----------------------------------------------------------------------
+  // ---- status / ステータス ---------------------------------------------------------
 
   setNZ(result: number): void {
     this.n = result >>> 31;
@@ -288,7 +394,8 @@ export class Arm7tdmi {
     );
   }
 
-  /** Everything at once, as when returning from an exception. */
+  /** Everything at once, as when returning from an exception.
+   *  例外から戻るときのように、全体をまとめて。 */
   set cpsr(value: number) {
     this.setFlags(value);
     this.irqDisable = (value >>> 7) & 1;
@@ -297,7 +404,8 @@ export class Arm7tdmi {
     this.switchMode(value & 0x1f);
   }
 
-  /** Only the flags, which is all that User mode may change. */
+  /** Only the flags, which is all that User mode may change.
+   *  フラグだけ。User モードが変えてよいのは、これだけ。 */
   setFlags(value: number): void {
     this.n = value >>> 31;
     this.z = (value >>> 30) & 1;
@@ -305,12 +413,14 @@ export class Arm7tdmi {
     this.v = (value >>> 28) & 1;
   }
 
-  /** Does the current mode have a saved status? */
+  /** Does the current mode have a saved status?
+   *  現在のモードに、保存されたステータスがあるか。 */
   get hasSpsr(): boolean {
     return bankOf(this.mode) !== Bank.User;
   }
 
-  /** Without one of its own, a mode reads the current status instead. */
+  /** Without one of its own, a mode reads the current status instead.
+   *  自分の保存領域がないモードでは、代わりに現在のステータスが読める。 */
   get savedStatus(): number {
     return this.hasSpsr ? this.spsr[bankOf(this.mode)] : this.cpsr;
   }
@@ -319,11 +429,12 @@ export class Arm7tdmi {
     if (this.hasSpsr) this.spsr[bankOf(this.mode)] = value & STATUS_BITS;
   }
 
-  // ---- modes and exceptions --------------------------------------------------------
+  // ---- modes and exceptions / モードと例外 -----------------------------------------
 
-  /** Put away the registers of one mode and bring out those of another. */
+  /** Put away the registers of one mode and bring out those of another.
+   *  あるモードのレジスタをしまい、別のモードのものを出す。 */
   switchMode(mode: number): void {
-    mode |= 0x10; // this bit is always set
+    mode |= 0x10; // this bit is always set / このビットはいつも 1
     const from = bankOf(this.mode);
     const to = bankOf(mode);
     this.mode = mode;
@@ -335,6 +446,7 @@ export class Arm7tdmi {
     r[13] = banks[to * 7 + 5];
     r[14] = banks[to * 7 + 6];
     // R8-R12 only exist twice: once for FIQ, and once for everybody else.
+    // R8〜R12 は 2 組しかない。FIQ 用と、それ以外の全モード用。
     if (from === Bank.Fiq || to === Bank.Fiq) {
       const old = from === Bank.Fiq ? Bank.Fiq : Bank.User;
       const now = to === Bank.Fiq ? Bank.Fiq : Bank.User;
@@ -346,7 +458,9 @@ export class Arm7tdmi {
   }
 
   /** A register, as the current mode sees it or, for the LDM and STM that ask
-   *  for that, as User mode does. */
+   *  for that, as User mode does.
+   *  現在のモードから見たレジスタ。または、LDM や STM がそう指定した場合は、
+   *  User モードから見たもの。 */
   register(i: number, user: boolean): number {
     return user && this.isHidden(i) ? this.banks[i - 8] : this.r[i];
   }
@@ -365,10 +479,19 @@ export class Arm7tdmi {
    * reading gives a mixture: a bit is 1 if it is 1 in either. The data sheet only
    * says to put an instruction there that doesn't use them. Writing works as
    * usual. (Test ROMs: alyosha's LDM/.)
+   *
+   * User モードのレジスタをロードした LDM の、次の命令を実行する。
+   *
+   * CPU は、別のモードにいるままで User モードのレジスタに届くように、それらを
+   * 内部の線につなぐ。その切り離しが少し遅れる。次の 1 サイクルの間は、
+   * レジスタの 2 つの版が同じ線につながっていて、読むと混ざった値になる。
+   * どちらかで 1 のビットが 1 になる。データシートには、そこにはそれらの
+   * レジスタを使わない命令を置くように、とだけ書いてある。書き込みは
+   * 普段どおり。（テスト ROM: alyosha の LDM/）
    */
   stepWithMixedRegisters(): void {
     const { r, banks } = this;
-    r[15] += 4; // the LDM is finished
+    r[15] += 4; // the LDM is finished / LDM が終わった
     for (let i = 8; i < 15; i++) {
       this.unmixed[i - 8] = r[i];
       if (this.isHidden(i)) r[i] |= banks[i - 8];
@@ -377,10 +500,11 @@ export class Arm7tdmi {
     this.mixed = true;
     this.step();
     if (this.mixed) this.unmix();
-    this.jumped = true; // R15 is already right
+    this.jumped = true; // R15 is already right / R15 はもう正しい
   }
 
-  /** The first cycle is over: put back the registers that haven't been written. */
+  /** The first cycle is over: put back the registers that haven't been written.
+   *  最初のサイクルが終わった。書き込まれなかったレジスタを元に戻す。 */
   unmix(): void {
     this.mixed = false;
     for (let i = 0; i < 7; i++) {
@@ -388,7 +512,8 @@ export class Arm7tdmi {
     }
   }
 
-  /** Is User mode's version of this register put away at the moment? */
+  /** Is User mode's version of this register put away at the moment?
+   *  このレジスタの User モードの版は、今しまわれているか。 */
   private isHidden(i: number): boolean {
     const bank = bankOf(this.mode);
     return bank !== Bank.User && i >= (bank === Bank.Fiq ? 8 : 13) && i < 15;
@@ -399,13 +524,18 @@ export class Arm7tdmi {
    * interrupts off. `returnTo` goes into the new mode's R14, and the status
    * into its SPSR, so that one instruction at the end of the handler can
    * restore both: MOVS PC, LR.
+   *
+   * プログラムを離れ、別のモードで BIOS のベクタの 1 つへ進む。割り込みは
+   * オフにする。`returnTo` は新しいモードの R14 に、ステータスはその SPSR に
+   * 入れる。そうすれば、ハンドラの最後の 1 命令 MOVS PC, LR で、両方を元に
+   * 戻せる。
    */
   exception(vector: Vector, mode: Mode, returnTo: number): void {
     const status = this.cpsr;
     this.switchMode(mode);
     this.savedStatus = status;
     this.r[14] = returnTo;
-    this.thumb = 0; // the vectors are ARM code
+    this.thumb = 0; // the vectors are ARM code / ベクタは ARM のコード
     this.irqDisable = 1;
     this.jump(vector);
   }
@@ -418,6 +548,14 @@ export class Arm7tdmi {
    * comes too late to matter. So an interrupt can still get in right after
    * they have been switched off with MSR. If it returned from an exception,
    * that was a jump, and took long enough. (Test ROM: alyosha's psr/psr.)
+   *
+   * 2 つの命令の間で、CPU は今、割り込みを受け付けるか。
+   *
+   * それを決めるのは、前の命令の最後のサイクル。その命令がフラグを
+   * 変えるもので、1 サイクルしかかからない場合、変更は間に合わない。そのため、
+   * MSR で割り込みをオフにした直後にも、まだ割り込みが入ることがある。例外から
+   * 戻る命令の場合はジャンプでもあるので、時間は十分にかかる。（テスト ROM:
+   * alyosha の psr/psr）
    */
   get acceptsInterrupts(): boolean {
     return (this.jumped ? this.irqDisable : this.irqDisabledBefore) === 0;
@@ -430,6 +568,13 @@ export class Arm7tdmi {
    * fetch is already under way and can't be called back, so it costs time.
    * The address to return to is off by 4 in both instruction sets: handlers
    * end in SUBS PC, LR, #4.
+   *
+   * 割り込みが来て、CPU が次の命令の前に受け付けた。
+   *
+   * 次の命令とは pipeline[0] のもので、R15 - 8（Thumb では R15 - 4）にある。
+   * その最初の読み込みはもう始まっていて取り消せないので、時間がかかる。
+   * 戻り先のアドレスは、どちらの命令セットでも 4 だけずれている。ハンドラは
+   * SUBS PC, LR, #4 で終わる。
    */
   interrupt(): void {
     const { r } = this;
@@ -442,7 +587,7 @@ export class Arm7tdmi {
     }
   }
 
-  // ---- savestates ------------------------------------------------------------------
+  // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {
     w.i32s(this.r);
@@ -459,6 +604,7 @@ export class Arm7tdmi {
     const registers = new Int32Array(16);
     r.i32s(registers);
     // Setting the status moves registers between banks, so do it first.
+    // ステータスを設定するとレジスタのバンクが入れ替わるので、先に行う。
     this.cpsr = r.i32();
     this.r.set(registers);
     r.i32s(this.banks);

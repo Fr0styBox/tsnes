@@ -13,12 +13,27 @@
 #             of them about time (MIT)
 #
 # Each comes from a fixed commit, so that everybody tests against the same.
+#
+# ゲームボーイアドバンスのテスト ROM。どれもそのまま動かすことができ、ソースも
+# 付いている。失敗したテストが何のためのものかは、ソースを見ればわかる。
+#
+#   jsmolka   CPU、メモリ、セーブメモリ（MIT）
+#   alyosha   それに加えて、プリフェッチ、DMA、処理の途中の割り込み。
+#             実機と比べてある（MIT）
+#   hw-test   NanoBoyAdvance の作者によるもの。PPU、DMA、タイマーがどのサイクル
+#             に何をするか。実機で測定した（BSD-3-Clause）
+#   fuzzarm   ランダムな命令と、本物の CPU の結果（GPL-3。実行するだけ）
+#   mgba      エミュレーター mGBA のテスト集。何千もの検査があり、多くは
+#             時間に関するもの（MIT）
+#
+# どれも決まったコミットのものを使うので、誰が試しても同じ内容になる。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 OUT=roms/gba-tests
 mkdir -p "$OUT"
 
 # Unpack one repository, without the first folder that archives have.
+# リポジトリを 1 つ展開する。アーカイブの一番外側のフォルダは除く。
 fetch() {
   local name="$1" url="$2"; shift 2
   [ -d "$OUT/$name" ] && return 0
@@ -27,6 +42,7 @@ fetch() {
   tar -xzf "$OUT/$name.tar.gz" -C "$OUT/$name.tmp" --strip-components 1
   rm "$OUT/$name.tar.gz"
   # Only what is of use here: no programs for other computers.
+  # ここで使うものだけ。ほかのコンピュータ用のプログラムは入れない。
   find "$OUT/$name.tmp" -type f ! \( -name '*.gba' -o -name '*.asm' -o -name '*.inc' -o -name '*.s' \
     -o -name '*.c' -o -name '*.h' -o -name '*.cpp' -o -name '*.hpp' -o -name '*.png' -o -name '*.jpg' \
     -o -iname '*readme*' -o -iname 'license*' \) -delete
@@ -42,6 +58,8 @@ fetch hw-test "https://codeberg.org/nba-emu/hw-test/archive/bdaa0b14ac102feb170e
 
 # mGBA's suite is only published as "latest". If it has changed since our
 # expectations were written down, say so instead of failing mysteriously.
+# mGBA のテスト集は「最新版」しか公開されていない。期待値を記録してから
+# 変わっていれば、わけのわからない失敗をせずに、そう知らせる。
 if [ ! -s "$OUT/mgba/suite.gba" ]; then
   mkdir -p "$OUT/mgba"
   curl -fsSL --retry 3 "https://s3.amazonaws.com/mgba/suite-latest.zip" -o "$OUT/mgba/suite.zip"

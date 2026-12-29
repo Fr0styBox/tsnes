@@ -33,34 +33,76 @@
  * a visible effect: an interrupt that arrives in that time is served one or two
  * instructions after it, not immediately. (Test ROMs: alyosha's irq/halt_pc and
  * Interactions/.)
+ *
+ * 割り込みコントローラー。
+ *
+ * 割り込みは、CPU がしていることを中断させ、ハンドラへ移らせる。画面を
+ * 描き終えた、タイマーがあふれた、DMA が終わったなど、待てない
+ * 用事ができたときに使う。CPU 側には、このための線が 1 本しかない。
+ * コントローラーは 14 の要求元をまとめ、線を有効にするかどうかを 3 つの
+ * レジスタで決める。
+ *
+ *   IF   どの要求元が要求したか。プログラムは、確認したビットに 1 を書いて知らせ
+ *        る。すると、そのビットは *消える*。逆のように見えるが、これなら 1 回の
+ *        書き込みで自分の担当のビットだけを消せる。同じ瞬間に届いた別の要求には
+ *        影響しない。
+ *   IE   プログラムが受け取りたい要求元
+ *   IME  ビット 0 で、全体をオンまたはオフにする
+ *
+ * CPU の側でも、ステータスレジスタのフラグで断ることができる。ハンドラの
+ * 実行中は、自動的にそうなる。
+ *
+ * == Halt ==
+ *
+ * 次の画面まですることがなくなったプログラムは、CPU を止めて電池を節約する
+ * （HALTCNT。普通は BIOS を通して使う）。IE で選んだ要求元のどれかが
+ * 要求すると、すぐに目を覚ます。このとき、IME と CPU のフラグは関係ない。
+ * そのため、ハンドラを用意しなくても、何かが起きるまで眠ることができる。
+ *
+ * == 遅れ ==
+ *
+ * CPU はすぐには気づかない。要求は途中でいくつかのフリップフロップを通り、1
+ * サイクルに 1 つずつ先へ進む。その中身を、`history` という 1 つの数の
+ * ビットとして持つ。CPU が止まっている間（Halt 中や、DMA がバスを返すのを待つ
+ * 間）は、フリップフロップも止まる。これは外から見える違いになる。その間に
+ * 届いた割り込みは、直後ではなく、1〜2 命令あとに処理される。（テスト ROM:
+ * alyosha の irq/halt_pc と Interactions/）
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
 import type { Timeline } from "./events";
 
-/** Bit numbers in IE and IF. */
+/** Bit numbers in IE and IF. / IE と IF でのビット番号。 */
 export const enum Irq {
   VBlank = 0,
   HBlank = 1,
-  /** The line chosen in DISPSTAT has been reached. */
+  /** The line chosen in DISPSTAT has been reached.
+   *  DISPSTAT で選んだ走査線に達した。 */
   Line = 2,
-  /** The first of four: timer n is 3 + n. */
+  /** The first of four: timer n is 3 + n.
+   *  4 つのうちの最初。タイマー n は 3 + n。 */
   Timer = 3,
   Serial = 7,
-  /** The first of four: DMA channel n is 8 + n. */
+  /** The first of four: DMA channel n is 8 + n.
+   *  4 つのうちの最初。DMA チャンネル n は 8 + n。 */
   Dma = 8,
   Keypad = 12,
-  /** A chip in the cartridge. The clock in some games can use it. */
+  /** A chip in the cartridge. The clock in some games can use it.
+   *  カートリッジ内のチップ。一部のゲームの時計が使うことがある。 */
   Cartridge = 13,
 }
 
-/** How many cycles after a request the CPU's wire becomes active. */
+/** How many cycles after a request the CPU's wire becomes active.
+ *  要求から、CPU の線が有効になるまでのサイクル数。 */
 const DELAY = 3;
 
-/** The CPU still finishes an access before it stops. */
+/** The CPU still finishes an access before it stops.
+ *  CPU は、止まる前にアクセスをもう 1 つ終わらせる。 */
 const FALL_ASLEEP = 1;
 /** It goes on this many cycles after the request, but sleeps for at least so
- *  many. (Test ROMs: hw-test's haltcnt, alyosha's irq/halt_pc.) */
+ *  many. (Test ROMs: hw-test's haltcnt, alyosha's irq/halt_pc.)
+ *  要求からこのサイクル数だけ後に再開する。ただし、眠る時間には下限がある。
+ *  （テスト ROM: hw-test の haltcnt、alyosha の irq/halt_pc） */
 const WAKE_UP = 4;
 const SHORTEST_SLEEP = 2;
 
@@ -69,33 +111,38 @@ export class Interrupts {
   private enabled = 0;
   /** IF. */
   private requested = 0;
-  /** What was asked for last, and when. */
+  /** What was asked for last, and when. / 最後に要求されたものと、その時刻。 */
   private latest = 0;
   private latestAt = -1;
   /** IME. */
   private master = 0;
 
-  /** The CPU is asleep. */
+  /** The CPU is asleep. / CPU が眠っている。 */
   halted = false;
   private haltedAt = 0;
-  /** When a source asked that the program is interested in, if none had before. */
+  /** When a source asked that the program is interested in, if none had before.
+   *  プログラムが受け取りたい要求元が、最初に要求した時刻。 */
   private pendingSince = 0;
 
   /** Is there anything on its way to the CPU, or there already? While this is
-   *  false, which is most of the time, nothing else has to be looked at. */
+   *  false, which is most of the time, nothing else has to be looked at.
+   *  CPU に向かっている要求、またはすでに届いた要求があるか。ほとんどの
+   *  時間は false で、その間はほかに何も調べなくてよい。 */
   active = false;
-  /** What the wire was in the last 32 cycles, the latest in bit 0. */
+  /** What the wire was in the last 32 cycles, the latest in bit 0.
+   *  過去 32 サイクルの線の状態。ビット 0 が最新。 */
   private history = 0;
-  /** Up to when `history` goes. */
+  /** Up to when `history` goes. / `history` がどの時刻までのものか。 */
   private recorded = 0;
-  /** The CPU stands still. */
+  /** The CPU stands still. / CPU が止まっている。 */
   private frozen = false;
-  /** Since when the wire has been active, if that happened during a DMA. */
+  /** Since when the wire has been active, if that happened during a DMA.
+   *  DMA 中に線が有効になった場合の、その時刻。 */
   private risen = Infinity;
 
   constructor(private readonly time: Timeline) {}
 
-  /** Somebody wants the CPU's attention. */
+  /** Somebody wants the CPU's attention. / 誰かが CPU を呼んでいる。 */
   request(source: number): void {
     this.record();
     const before = this.pending;
@@ -107,7 +154,7 @@ export class Interrupts {
     this.update(before);
   }
 
-  // ---- halt ------------------------------------------------------------------------
+  // ---- halt / 停止 -----------------------------------------------------------------
 
   halt(): void {
     this.halted = true;
@@ -115,7 +162,8 @@ export class Interrupts {
     this.freeze();
   }
 
-  /** There is a reason to wake up. When does the CPU go on? */
+  /** There is a reason to wake up. When does the CPU go on?
+   *  起きる理由ができた。CPU はいつ再開するか。 */
   get wakeUpTime(): number {
     return Math.max(this.pendingSince + WAKE_UP, this.haltedAt + SHORTEST_SLEEP);
   }
@@ -123,12 +171,13 @@ export class Interrupts {
   wakeUp(): void {
     this.halted = false;
     this.thaw();
-    this.time.latest = 1; // sleeping isn't an access
+    this.time.latest = 1; // sleeping isn't an access / 眠っている時間はアクセスに数えない
   }
 
-  // ---- the wire --------------------------------------------------------------------
+  // ---- the wire / CPU への線 -------------------------------------------------------
 
-  /** Is a source asking that the program is interested in? */
+  /** Is a source asking that the program is interested in?
+   *  プログラムが受け取りたい要求元のどれかが、要求しているか。 */
   get pending(): boolean {
     return (this.enabled & this.requested) !== 0;
   }
@@ -142,16 +191,27 @@ export class Interrupts {
    * it began, and an interrupt that came later has to wait for another
    * instruction. (Test ROMs: alyosha's irq/IRQ_sub_2_slow, ppu/start_up_vbl_irq
    * and Interactions/Internal_Cycle_DMA_IRQ*.)
+   *
+   * CPU が命令の前に線を見たとき、そこにあるもの。
+   *
+   * 最後のフリップフロップは CPU の中にあり、CPU のクロックで動く。ところが、
+   * メモリが CPU を待たせる方法は、まさにこのクロックを止めておくことである。
+   * そのため、直前のアクセスに何サイクルもかかった場合は、それが始まったときの
+   * 状態で決まる。その後に来た割り込みは、もう 1 命令待つことになる。（テスト
+   * ROM: alyosha の irq/IRQ_sub_2_slow、ppu/start_up_vbl_irq、
+   * Interactions/Internal_Cycle_DMA_IRQ*）
    */
   arrived(): boolean {
     this.record();
     const arrived = ((this.history >>> (DELAY - 2 + this.time.latest)) & 1) !== 0;
     // Nothing coming in and nothing under way?
+    // 新しい要求も、途中の要求もないか。
     if (this.history === 0 && !this.wire) this.active = false;
     return arrived;
   }
 
-  /** The CPU stands still from here on, and the flip-flops with it. */
+  /** The CPU stands still from here on, and the flip-flops with it.
+   *  ここから CPU が止まる。フリップフロップも一緒に止まる。 */
   freeze(): void {
     this.record();
     this.frozen = true;
@@ -169,6 +229,11 @@ export class Interrupts {
    * does. The DMA has been dealt with in one go by then, so these cycles are
    * made up for afterwards, one by one. `when` is the time of such a cycle.
    * (Waking up from a halt has a cycle like that, too.)
+   *
+   * 例外。DMA が始まったときに CPU が内部の処理（たとえば乗算）をしていれば、
+   * バスは必要ないので、必要になるまで動き続ける。その時点で DMA はもう一気に
+   * 処理してあるため、このサイクルは後から 1 つずつ補う。`when` は、その
+   * サイクルの時刻。（Halt から起きるときにも、このようなサイクルが 1 つある）
    */
   passMeanwhile(when: number): void {
     this.history = (this.history << 1) | (when >= this.risen ? 1 : 0);
@@ -179,7 +244,9 @@ export class Interrupts {
   }
 
   /** Bring `history` up to date. The wire hasn't changed since the last time,
-   *  or this would have been called. */
+   *  or this would have been called.
+   *  `history` を現在に合わせる。前回から線は変わっていない。
+   *  変わっていれば、そのときに呼ばれているはず。 */
   private record(): void {
     if (this.frozen) return;
     const cycles = this.time.now - this.recorded;
@@ -189,7 +256,8 @@ export class Interrupts {
     this.recorded = this.time.now;
   }
 
-  /** IE, IF or IME has changed. `before`: what `pending` was. */
+  /** IE, IF or IME has changed. `before`: what `pending` was.
+   *  IE、IF、IME のどれかが変わった。`before` は、変わる前の `pending`。 */
   private update(before: boolean): void {
     if (this.pending && !before) this.pendingSince = this.time.now;
     if (!this.wire) return;
@@ -197,20 +265,23 @@ export class Interrupts {
     if (this.frozen && this.risen === Infinity) this.risen = this.time.now;
   }
 
-  // ---- registers -------------------------------------------------------------------
+  // ---- registers / レジスタ --------------------------------------------------------
 
   read(address: number): number {
     switch (address) {
       case 0x200: return this.enabled;
       // A program that reads IF in the very cycle of a request doesn't see it
       // yet. (Test ROM: alyosha's irq/IF.)
+      // 要求とちょうど同じサイクルに IF を読んでも、まだ見えない。（テスト ROM:
+      // alyosha の irq/IF）
       case 0x202: return this.time.now === this.latestAt ? this.requested & ~this.latest : this.requested;
       case 0x208: return this.master;
       default: return 0;
     }
   }
 
-  /** `mask` has the bits that are written: the lower or upper 8, or all. */
+  /** `mask` has the bits that are written: the lower or upper 8, or all.
+   *  `mask` は、書き込むビット。下位 8 ビット、上位 8 ビット、または全部。 */
   write(address: number, value: number, mask: number): void {
     this.record();
     const before = this.pending;
@@ -222,7 +293,7 @@ export class Interrupts {
     this.update(before);
   }
 
-  // ---- savestates ------------------------------------------------------------------
+  // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {
     w.u16(this.enabled);

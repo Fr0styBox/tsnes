@@ -8,6 +8,16 @@
  * smaller, and from 16-bit memory they run faster.
  *
  * See arm.ts for what the operations do, and how time passes.
+ *
+ * Thumb の命令。1 つ 16 ビット。
+ *
+ * どれもよく使う ARM 命令で、選べることが少なくなっている。レジスタを表す場所が
+ * 3 ビットしかないため、多くの命令は R0〜R7 しか使えない。結果はたいてい
+ * オペランドの 1 つを上書きする。定数は小さく、条件を付けられるのは
+ * ジャンプだけで、算術は必ずフラグを変える。その代わりプログラムは 3 分の 2
+ * ほどの大きさになり、16 ビットのメモリからはより速く動く。
+ *
+ * それぞれの演算の内容と、時間の進み方は、arm.ts を参照。
  */
 
 import { addWithCarry, carryOut, overflowOut, Shift, shiftByImmediate, shiftByRegister } from "./alu";
@@ -20,9 +30,10 @@ const SP = 13;
 const LR = 14;
 const PC = 15;
 
-// ---- arithmetic ----------------------------------------------------------------------
+// ---- arithmetic / 算術 ---------------------------------------------------------------
 
-/** a + b + carry with all flags, or a - b as a + NOT b + 1. */
+/** a + b + carry with all flags, or a - b as a + NOT b + 1.
+ *  a + b + キャリーと、すべてのフラグ。または a - b を a + NOT b + 1 として。 */
 function add(cpu: Arm7tdmi, a: number, b: number, carryIn: number): number {
   const result = addWithCarry(a, b, carryIn);
   cpu.setNZ(result);
@@ -31,7 +42,7 @@ function add(cpu: Arm7tdmi, a: number, b: number, carryIn: number): number {
   return result;
 }
 
-/** LSL, LSR, ASR by a constant. */
+/** LSL, LSR, ASR by a constant. / 定数による LSL、LSR、ASR。 */
 function shift(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const type = (instruction >>> 11) & 3;
@@ -42,7 +53,9 @@ function shift(cpu: Arm7tdmi, instruction: number): void {
 }
 
 /** Three registers, or two and a number from 0 to 7. ADD with 0 is what
- *  assemblers make of MOV r0, r1. */
+ *  assemblers make of MOV r0, r1.
+ *  3 つのレジスタか、2 つのレジスタと 0〜7 の数。0 を足すと MOV になり、
+ *  アセンブラは MOV r0, r1 をこれに変える。 */
 function addSubtract(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const field = (instruction >>> 6) & 7;
@@ -51,7 +64,8 @@ function addSubtract(cpu: Arm7tdmi, instruction: number): void {
   r[instruction & 7] = instruction & (1 << 9) ? add(cpu, a, ~b, 1) : add(cpu, a, b, 0);
 }
 
-/** MOV, CMP, ADD, SUB with a number from 0 to 255. */
+/** MOV, CMP, ADD, SUB with a number from 0 to 255.
+ *  0〜255 の数を使う MOV、CMP、ADD、SUB。 */
 function immediate(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const d = (instruction >>> 8) & 7;
@@ -67,7 +81,8 @@ function immediate(cpu: Arm7tdmi, instruction: number): void {
   }
 }
 
-/** Sixteen operations on two registers. */
+/** Sixteen operations on two registers.
+ *  2 つのレジスタの間の 16 種類の演算。 */
 function operate(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const d = instruction & 7;
@@ -104,7 +119,7 @@ function operate(cpu: Arm7tdmi, instruction: number): void {
 }
 
 function shiftByAmount(cpu: Arm7tdmi, type: Shift, value: number, amount: number): number {
-  cpu.bus.idle(); // to read the amount, as in ARM
+  cpu.bus.idle(); // to read the amount, as in ARM / ARM と同じく、量を読むため
   cpu.nextFetch = Access.NonSequential;
   const result = shiftByRegister(type, value, amount & 0xff, cpu.c);
   cpu.c = carryOut;
@@ -112,7 +127,9 @@ function shiftByAmount(cpu: Arm7tdmi, type: Shift, value: number, amount: number
 }
 
 /** ADD, CMP, MOV for all 16 registers. Of these, only CMP sets flags. With PC
- *  as the destination, ADD and MOV are jumps. */
+ *  as the destination, ADD and MOV are jumps.
+ *  16 個すべてのレジスタで使える ADD、CMP、MOV。このうちフラグを変えるのは
+ *  CMP だけ。結果の先が PC なら、ADD と MOV はジャンプになる。 */
 function highRegisters(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const d = (instruction & 7) | ((instruction >>> 4) & 8);
@@ -127,7 +144,8 @@ function highRegisters(cpu: Arm7tdmi, instruction: number): void {
   else r[d] = result;
 }
 
-/** BX: how to get back to ARM code (lowest bit 0). */
+/** BX: how to get back to ARM code (lowest bit 0).
+ *  BX: ARM のコードに戻る方法（最下位ビットを 0 にする）。 */
 function branchExchange(cpu: Arm7tdmi, instruction: number): void {
   const target = cpu.r[(instruction >>> 3) & 0xf];
   cpu.thumb = target & 1;
@@ -135,22 +153,25 @@ function branchExchange(cpu: Arm7tdmi, instruction: number): void {
 }
 
 /** ADD Rd, PC, #n or ADD Rd, SP, #n: the address of a constant or of a local
- *  variable. (PC counts as a multiple of 4 here.) */
+ *  variable. (PC counts as a multiple of 4 here.)
+ *  ADD Rd, PC, #n と ADD Rd, SP, #n: 定数やローカル変数のアドレス。
+ *  （ここでの PC は 4 の倍数として扱う） */
 function addressOf(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const base = instruction & (1 << 11) ? r[SP] : r[PC] & ~3;
   r[(instruction >>> 8) & 7] = base + (instruction & 0xff) * 4;
 }
 
-/** Make room on the stack, or give it back. */
+/** Make room on the stack, or give it back.
+ *  スタックに場所を取る、または返す。 */
 function moveStack(cpu: Arm7tdmi, instruction: number): void {
   const bytes = (instruction & 0x7f) * 4;
   cpu.r[SP] += instruction & (1 << 7) ? -bytes : bytes;
 }
 
-// ---- loads and stores ----------------------------------------------------------------
+// ---- loads and stores / ロードとストア -----------------------------------------------
 
-/** What is loaded or stored. */
+/** What is loaded or stored. / ロードやストアの対象。 */
 const enum Kind {
   Word,
   Half,
@@ -181,7 +202,9 @@ function store(cpu: Arm7tdmi, kind: Kind, d: number, address: number): void {
 }
 
 /** LDR Rd, [PC, #n]: 32-bit constants don't fit into instructions, so they
- *  are stored behind the function that uses them. */
+ *  are stored behind the function that uses them.
+ *  LDR Rd, [PC, #n]: 32 ビットの定数は命令に入りきらないので、それを使う
+ *  関数の後ろに置いてある。 */
 function loadConstant(cpu: Arm7tdmi, instruction: number): void {
   load(cpu, Kind.Word, (instruction >>> 8) & 7, (cpu.r[PC] & ~3) + (instruction & 0xff) * 4);
 }
@@ -204,7 +227,9 @@ function transferRegister(cpu: Arm7tdmi, instruction: number): void {
 }
 
 /** [Rb, #n]. The offset counts in units of what is transferred, so that 5
- *  bits reach further. */
+ *  bits reach further.
+ *  [Rb, #n]。オフセットは転送する大きさを単位に数えるので、5 ビットでも
+ *  遠くまで届く。 */
 function transferWord(cpu: Arm7tdmi, instruction: number): void {
   transferAt(cpu, instruction, Kind.Word, 4);
 }
@@ -223,7 +248,7 @@ function transferAt(cpu: Arm7tdmi, instruction: number, kind: Kind, unit: number
   else store(cpu, kind, instruction & 7, address);
 }
 
-/** [SP, #n]: local variables. */
+/** [SP, #n]: local variables. / [SP, #n]: ローカル変数。 */
 function transferStack(cpu: Arm7tdmi, instruction: number): void {
   const address = (cpu.r[SP] + (instruction & 0xff) * 4) | 0;
   const d = (instruction >>> 8) & 7;
@@ -237,6 +262,12 @@ function transferStack(cpu: Arm7tdmi, instruction: number): void {
  * POP can take that straight into PC, which returns.
  *
  * As in ARM, an empty list transfers R15 and moves the base by 64 bytes.
+ *
+ * PUSH と POP: 関数の始まりでレジスタをスタックに保存し、終わりで元に戻す。PUSH
+ * には戻り先のアドレス LR を加えられ、POP はそれを直接 PC に入れられる。それで
+ * 戻ることになる。
+ *
+ * ARM と同じく、一覧が空なら R15 を転送し、ベースを 64 バイト動かす。
  */
 function pushPop(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
@@ -253,7 +284,8 @@ function pushPop(cpu: Arm7tdmi, instruction: number): void {
   }
 }
 
-/** LDMIA and STMIA Rb!, {...}: for copying. */
+/** LDMIA and STMIA Rb!, {...}: for copying.
+ *  LDMIA と STMIA Rb!, {...}: コピー用。 */
 function transferBlock(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
   const n = (instruction >>> 8) & 7;
@@ -261,11 +293,15 @@ function transferBlock(cpu: Arm7tdmi, instruction: number): void {
   const base = r[n];
   const after = base + size(list);
   if (instruction & (1 << 11)) {
-    r[n] = after; // unless it is in the list, which then overwrites it
+    // Unless it is in the list, which then overwrites it
+    // 一覧に含まれていない場合。含まれていれば、ロードした値で上書きされる
+    r[n] = after;
     loadBlock(cpu, list || 1 << PC, base);
   } else {
     // The base is stored unchanged if it is the first in the list. Otherwise
     // it has moved by the time its turn comes.
+    // ベースが一覧の最初にあれば、変わる前の値がストアされる。そうでなければ、
+    // 順番が来るときにはもう動いている。
     const first = list & -list;
     if (first !== 1 << n) r[n] = after;
     storeBlock(cpu, list || 1 << PC, base);
@@ -304,14 +340,15 @@ function storeBlock(cpu: Arm7tdmi, list: number, address: number): void {
   cpu.nextFetch = Access.NonSequential;
 }
 
-// ---- jumps ---------------------------------------------------------------------------
+// ---- jumps / ジャンプ ----------------------------------------------------------------
 
-/** BEQ, BNE and so on, within 256 bytes. */
+/** BEQ, BNE and so on, within 256 bytes.
+ *  BEQ、BNE など。前後 256 バイトまで。 */
 function branchIf(cpu: Arm7tdmi, instruction: number): void {
   if (cpu.condition((instruction >>> 8) & 0xf)) cpu.jump(cpu.r[PC] + ((instruction << 24) >> 23));
 }
 
-/** B, within 2 KB. */
+/** B, within 2 KB. / B。前後 2 KB まで。 */
 function branch(cpu: Arm7tdmi, instruction: number): void {
   cpu.jump(cpu.r[PC] + ((instruction << 21) >> 20));
 }
@@ -322,6 +359,11 @@ function branch(cpu: Arm7tdmi, instruction: number): void {
  * into LR. The second adds the lower half, jumps there, and leaves the
  * address behind itself in LR, with the lowest bit set: a BX LR then returns
  * to Thumb code.
+ *
+ * BL: 4 MB 以内の呼び出し。22 ビットの距離は 16 ビットに入らないので、2 つの
+ * 命令でできている。1 つ目は距離の上位半分を LR に入れる。2 つ目は下位半分を
+ * 足してジャンプし、自分の次のアドレスを、最下位ビットを 1 にして LR に残す。
+ * それで、BX LR が Thumb のコードに戻ることになる。
  */
 function longBranchStart(cpu: Arm7tdmi, instruction: number): void {
   cpu.r[LR] = cpu.r[PC] + ((instruction << 21) >> 9);
@@ -342,11 +384,13 @@ function undefinedInstruction(cpu: Arm7tdmi): void {
   cpu.exception(Vector.Undefined, Mode.Undefined, cpu.r[PC] - 2);
 }
 
-// ---- the table -----------------------------------------------------------------------
+// ---- the table / 表 ------------------------------------------------------------------
 
 const THUMB_ROWS: readonly Row[] = [
   // Fields: d s n b registers (b: base), o operation, i immediate number,
   // L load, B byte, r list of registers, c condition.
+  // フィールド: d s n b レジスタ（b はベース）、o 演算、i 即値、L ロード、B
+  // バイト、r レジスタの一覧、c 条件。
   ["0001 1Ioi iiss sddd", addSubtract],
   ["000t taaa aass sddd", shift],
   ["001o oddd iiii iiii", immediate],
@@ -371,5 +415,5 @@ const THUMB_ROWS: readonly Row[] = [
   ["xxxx xxxx xxxx xxxx", undefinedInstruction],
 ];
 
-/** By bits 15-6. */
+/** By bits 15-6. / ビット 15〜6 で引く。 */
 export const THUMB_INSTRUCTIONS = buildTable(THUMB_ROWS, 16, [15, 14, 13, 12, 11, 10, 9, 8, 7, 6]);

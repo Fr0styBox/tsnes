@@ -15,6 +15,22 @@
  * for its kind. What else is in them can be seen below.
  *
  * Run a part of them:  ARM7=mul npx vitest run tests/gba-cpu.spec.ts
+ *
+ * ARM7TDMI を SingleStepTests のデータと比べる。命令の種類ごとに 50,000
+ * 件あり、それぞれに実行前と実行後の CPU と、その間のすべてのメモリアクセスが
+ * 入っている。
+ *
+ * データは実機ではなく、エミュレーター NanoBoyAdvance から記録したもの。
+ * アクセスの順序は信頼できるが、サイクル数は信頼できない（作者がそう
+ * 書いている）ので、見ていない。時間はテスト ROM で調べる。
+ *
+ * == 形式 ==
+ *
+ * 数はすべて 32 ビットのリトルエンディアン。まずマジックナンバーと件数があり、
+ * その後に 1 件ごとに、バイト数、2 つの状態、アクセス、命令が続く。各部分は、
+ * 自分の大きさと種類の番号で始まる。残りの中身は、下のコードを見ればわかる。
+ *
+ * 一部だけ実行するには:  ARM7=mul npx vitest run tests/gba-cpu.spec.ts
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -31,7 +47,10 @@ const files = existsSync(DIR)
 const MAGIC = 0xd33dbae0;
 /** 32-bit numbers in a state: R0-R15, then R8-R14 of FIQ and R13-R14 of the
  *  four other modes, CPSR, five SPSRs, the pipeline, and the kind of the next
- *  fetch. */
+ *  fetch.
+ *  状態に入っている 32 ビットの数。R0〜R15、FIQ の R8〜R14、ほかの 4 つの
+ *  モードの R13 と R14、CPSR、5 つの SPSR、パイプライン、次の読み込みの
+ *  種類。 */
 const STATE_WORDS = 40;
 const NAMES = [
   ..."0123456789".split("").map((i) => `r${i}`), "r10", "r11", "r12", "r13", "r14", "r15",
@@ -39,14 +58,17 @@ const NAMES = [
   "r13_svc", "r14_svc", "r13_abt", "r14_abt", "r13_irq", "r14_irq", "r13_und", "r14_und",
   "cpsr", "spsr_fiq", "spsr_svc", "spsr_abt", "spsr_irq", "spsr_und", "pipeline0", "pipeline1", "next fetch",
 ];
-/** Bits of an access's kind. */
+/** Bits of an access's kind. / アクセスの種類を表すビット。 */
 const SEQUENTIAL = 1;
 
 /** Memory as the vectors want it: reads return what is written in the case,
- *  fetches the instruction under test, or from elsewhere just the address. */
+ *  fetches the instruction under test, or from elsewhere just the address.
+ *  テストデータが求めるメモリ。読み込みはデータに書いてある値を返す。命令の
+ *  読み込みは、テストする命令を返し、それ以外の場所ではアドレスだけを返す。 */
 class VectorBus implements BusArm7 {
   data = new Int32Array(0);
-  /** Where the current case's accesses are, and how many there are. */
+  /** Where the current case's accesses are, and how many there are.
+   *  今の件のアクセスの位置と、その個数。 */
   at = 0;
   count = 0;
   done = 0;
@@ -87,11 +109,14 @@ const hex = (x: number): string => (x >>> 0).toString(16);
 
 /** R8-R14 of the banks, as the vectors order them and as the CPU does: bank
  *  number times 7, plus register. (Fiq 1, Supervisor 2, Abort 3, Irq 4,
- *  Undefined 5.) */
+ *  Undefined 5.)
+ *  テストデータの順での、バンクの R8〜R14。CPU の側では、バンク番号 × 7 +
+ *  レジスタ。（Fiq 1、Supervisor 2、Abort 3、Irq 4、Undefined 5） */
 const BANKED = [7, 8, 9, 10, 11, 12, 13, 19, 20, 26, 27, 33, 34, 40, 41];
 
 function enter(cpu: Arm7tdmi, d: Int32Array, at: number): void {
   // Start in User mode, where nothing is hidden, and switch from there.
+  // 何も隠れていない User モードから始めて、そこから切り替える。
   cpu.cpsr = 0x10;
   for (let i = 0; i < 16; i++) cpu.r[i] = d[at + i];
   BANKED.forEach((place, i) => (cpu.banks[place] = d[at + 16 + i]));
@@ -103,7 +128,10 @@ function enter(cpu: Arm7tdmi, d: Int32Array, at: number): void {
 }
 
 /** MRC and MCR for coprocessor 14. That emulator doesn't have it, consoles do.
- *  (Test ROM: alyosha's arm/Coprocessor_14, in gba-roms.spec.ts.) */
+ *  (Test ROM: alyosha's arm/Coprocessor_14, in gba-roms.spec.ts.)
+ *  コプロセッサ 14 に対する MRC と MCR。そのエミュレーターにはないが、
+ *  実機にはある。（テスト ROM: alyosha の arm/Coprocessor_14、
+ *  gba-roms.spec.ts） */
 const isDebugChannel = (cpu: Arm7tdmi): boolean =>
   cpu.thumb === 0 && (cpu.pipeline[0] & 0x0f000f10) === 0x0e000e10;
 
@@ -115,6 +143,14 @@ const isDebugChannel = (cpu: Arm7tdmi): boolean =>
  *    No instruction can tell.
  *  - Status registers there have 32 bits. On the console, 20 of them don't
  *    exist.
+ *
+ * ほかに、わざと違えてあり、比べないものが 2 つある。
+ *
+ *  - 奇数アドレスへジャンプしたあと、データの側では R15 に下位のビットが
+ *    残っている。そのエミュレーターは次の読み込みで消すが、こちらはその場で
+ *    消す。どの命令からも違いはわからない。
+ *  - データの側のステータスレジスタは 32 ビットある。実機では、そのうちの 20
+ *    ビットは存在しない。
  */
 function compare(cpu: Arm7tdmi, d: Int32Array, at: number): string {
   const { cpsr, nextFetch, thumb } = cpu;
@@ -144,6 +180,8 @@ describe.skipIf(files.length === 0)("ARM7TDMI SingleStepTests", () => {
     const cpu = new Arm7tdmi(bus);
     // After an LDM for User mode's registers, we execute the next instruction
     // along with it. The vectors don't have a next instruction.
+    // User モードのレジスタをロードする LDM のあと、こちらは次の命令も一緒に
+    // 実行する。データには次の命令が入っていない。
     cpu.stepWithMixedRegisters = () => {};
     const failures: string[] = [];
     let failed = 0;

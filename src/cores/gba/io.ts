@@ -19,6 +19,28 @@
  * All of them are 16 bits wide. A program may also access single bytes, or two
  * registers at once. So a write comes with a mask of the bits it is about, and
  * the bus splits the large ones.
+ *
+ * レジスタ。プログラムがハードウェアとやり取りする場所。
+ *
+ * GBA には、各チップを操作するための特別な命令がない。チップのレジスタには、
+ * メモリと同じように 04000000 からのアドレスが付いている。プログラムがそこに
+ * 数を書くと、何かがオンになったり、コピーが始まったり、色の効果が
+ * 変わったりする。
+ *
+ *   000-057  画面           ppu/ppu.ts
+ *   060-0A7  音声
+ *   0B0-0DF  DMA            dma.ts
+ *   100-10F  タイマー       timers.ts
+ *   120-15B  通信ケーブル。ただし、
+ *   130-133  はボタン       keypad.ts
+ *   200-209  割り込み       irq.ts
+ *   204      WAITCNT。カートリッジの速さ            bus.ts
+ *   300      POSTFLG と HALTCNT。この下
+ *   800      256 KB のメモリの速さ                  bus.ts
+ *
+ * どれも 16 ビット幅。プログラムは 1 バイトだけに触れることも、2 つの
+ * レジスタにまとめて触れることもできる。そのため、書き込みには対象のビットを
+ * 示すマスクが付いている。大きいアクセスはバスが分割する。
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
@@ -30,13 +52,16 @@ import type { Ppu } from "./ppu/ppu";
 import type { Timers } from "./timers";
 
 /** What `read` returns for registers that can only be written, or don't
- *  exist. */
+ *  exist.
+ *  書き込み専用のレジスタや、存在しないレジスタに対して `read` が返す値。 */
 export const UNREADABLE = -1;
 
 export class Io {
   private bus!: Bus;
   /** POSTFLG: 1 once the BIOS has started the console. If the program jumps to
-   *  the start of the BIOS again, it can tell the difference. */
+   *  the start of the BIOS again, it can tell the difference.
+   *  POSTFLG。BIOS が本体を起動し終えると 1 になる。プログラムがもう一度
+   *  BIOS の先頭へジャンプしたとき、BIOS はこれで区別できる。 */
   started = 0;
 
   constructor(
@@ -81,9 +106,13 @@ export class Io {
         case 0x300:
           // These two only listen to the BIOS. A program that wants to sleep
           // has to call it. (Test ROM: hw-test's haltcnt.)
+          // この 2 つは BIOS からの書き込みしか受け付けない。眠りたい
+          // プログラムは BIOS を呼ぶ必要がある。（テスト ROM: hw-test の
+          // haltcnt）
           if (!this.bus.inBios) break;
-          if (mask & 0xff) this.started |= value & 1; // can't be undone
+          if (mask & 0xff) this.started |= value & 1; // can't be undone / 元には戻せない
           // The upper byte is HALTCNT. Any write puts the CPU to sleep.
+          // 上位バイトは HALTCNT。何を書いても CPU は眠る。
           if (mask & 0xff00) this.irq.halt();
           break;
       }

@@ -35,6 +35,43 @@
  * that only work because of it. So we remember what is on the lines
  * (`dataLines`), exactly, including half of it being older when 16 bits come
  * from the fast RAM. (Test ROMs: mGBA's memory suite, alyosha's Bus/.)
+ *
+ * バス。CPU が読み書きするもののすべてと、それにかかる時間。
+ *
+ * アドレスは 32 ビットで、上位 8 ビットがどのチップかを示す。
+ *
+ *   00  BIOS            16 KB   32 本   1 サイクル
+ *   02  大容量の RAM   256 KB   16 本   3 サイクル     CPU のチップの外
+ *   03  高速 RAM        32 KB   32 本   1 サイクル     チップの中
+ *   04  レジスタ         1 KB   32 本   1 サイクル     （io.ts）
+ *   05  パレット         1 KB   16 本   1 サイクル     （ppu/ppu.ts。06、07 も）
+ *   06  VRAM            96 KB   16 本   1 サイクル
+ *   07  OAM              1 KB   32 本   1 サイクル
+ *   08  カートリッジ    32 MB   16 本   3〜9 サイクル  08〜0D は同じ ROM の 3 つの
+ *                                                      窓口で、速さを別々に決められる
+ *   0E  セーブデータ    64 KB    8 本   3〜9 サイクル
+ *
+ * 線が 16 本しかない場所では、32 ビットに 2 回のアクセスが必要になる。同じ
+ * 命令が、ある場所では 1 サイクル、別の場所では 8 サイクルかかるのはこのため。
+ * 速さが必要なルーチンが、最初に自分自身を 03 へコピーさせるのも同じ理由。
+ *
+ * == 時間はここで進む ==
+ *
+ * CPU はサイクルを数えない。下のメソッドを正しい順に呼ぶだけ。各メソッドは、
+ * そのアクセスにかかる時間を調べ、その分だけ時間を進め（これでほかのチップも
+ * 全部進む）、それから値を渡す。そのため、タイマーを読むプログラムは、
+ * アクセスが終わる時点の値を受け取る。
+ *
+ * アクセスの前に、CPU が DMA を待つことがある（`waitForDma`）。
+ *
+ * == オープンバス ==
+ *
+ * 何もないアドレスを読むと、何が返ってくるか。32 本のデータ線には、最後に
+ * 送られたものがまだ残っている。普通は、読み込んだばかりの命令である。CPU
+ * はそれを答えとして受け取る。このおかげで、バグがあるのに動いている
+ * ゲームもある。そこで、線の上に何があるかを正確に覚えておく（`dataLines`）。
+ * 高速 RAM から 16 ビットを読んだときに、残りの半分が古いままになることも
+ * 含める。（テスト ROM: mGBA の memory、alyosha の Bus/）
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
@@ -47,7 +84,7 @@ import type { Interrupts } from "./irq";
 import type { Ppu } from "./ppu/ppu";
 import { Prefetch } from "./prefetch";
 
-/** The top 8 bits of an address. */
+/** The top 8 bits of an address. / アドレスの上位 8 ビット。 */
 const enum Region {
   Bios = 0x0,
   LargeRam = 0x2,
@@ -57,7 +94,9 @@ const enum Region {
   Vram = 0x6,
   Oam = 0x7,
   /** The first of six for the ROM: 08 and 09 are "wait state 0", 0A and 0B
-   *  1, 0C and 0D 2. */
+   *  1, 0C and 0D 2.
+   *  ROM 用の 6 つのうちの最初。08 と 09 が「ウェイトステート 0」、0A と 0B
+   *  が 1、0C と 0D が 2。 */
   Rom = 0x8,
   Save = 0xe,
   SaveMirror = 0xf,
@@ -66,9 +105,11 @@ const enum Region {
 const BIOS_SIZE = 0x4000;
 const BLOCK = 0x20000;
 
-/** Cycles that WAITCNT adds to an access: to the first of a sequence... */
+/** Cycles that WAITCNT adds to an access: to the first of a sequence...
+ *  WAITCNT がアクセスに足すサイクル数。連続アクセスの最初の 1 回の分と、 */
 const FIRST = [4, 3, 2, 8];
-/** ...and to the others, for each of the three views of the ROM. */
+/** ...and to the others, for each of the three views of the ROM.
+ *  残りの分。ROM の 3 つの窓口ごとにある。 */
 const FOLLOWING = [[2, 1], [4, 1], [8, 1]];
 
 export class Bus implements BusArm7, BusDma {
@@ -82,39 +123,53 @@ export class Bus implements BusArm7, BusDma {
   private readonly fastRam32 = new Int32Array(this.fastRam.buffer);
 
   /** Cycles for an access of up to 16 bits, or of 32, by region. The first 16
-   *  are for accesses that begin a sequence, the others for the rest. */
+   *  are for accesses that begin a sequence, the others for the rest.
+   *  16 ビットまでのアクセスと、32 ビットのアクセスにかかるサイクル数。
+   *  領域ごと。最初の 16 個は連続の始まり、残りはその続き。 */
   private readonly cycles16 = new Uint8Array(32).fill(1);
   private readonly cycles32 = new Uint8Array(32).fill(1);
 
   readonly prefetch = new Prefetch();
-  /** WAITCNT: how fast the cartridge is. */
+  /** WAITCNT: how fast the cartridge is. / WAITCNT。カートリッジの速さ。 */
   waitControl = 0;
-  /** The register at 04000800, which can do the same for the large RAM. */
+  /** The register at 04000800, which can do the same for the large RAM.
+   *  04000800 のレジスタ。大容量の RAM の速さを同じように決める。 */
   private ramControl = 0x0d000020;
 
   /** What was last on the data lines, as a whole and in halves. (An array
-   *  only because that makes it easy to change one half.) */
+   *  only because that makes it easy to change one half.)
+   *  データ線に最後に乗ったもの。全体と、半分ずつ。（配列にしたのは、
+   *  半分だけを書き換えやすいからというだけ） */
   private readonly lines32 = new Int32Array(1);
   private readonly lines16 = new Uint16Array(this.lines32.buffer);
-  /** The same for the BIOS, which has its own: see `readBios`. */
+  /** The same for the BIOS, which has its own: see `readBios`.
+   *  BIOS 専用の線の分。`readBios` を参照。 */
   private biosLines = 0;
   /** And for the fast RAM. It always puts 32 bits on the lines, but if only 16
-   *  were asked for, just that half is new. */
+   *  were asked for, just that half is new.
+   *  高速 RAM の分。線には常に 32 ビットを出すが、16 ビットだけを求められた
+   *  場合は、その半分だけが新しくなる。 */
   private readonly ramLines32 = new Int32Array(1);
   private readonly ramLines16 = new Uint16Array(this.ramLines32.buffer);
 
-  /** The CPU was busy with itself, and the cartridge was left alone. */
+  /** The CPU was busy with itself, and the cartridge was left alone.
+   *  CPU が内部の処理をしていて、カートリッジには触れなかった。 */
   private idled = false;
-  /** SWP is between its read and its write. */
+  /** SWP is between its read and its write. / SWP の読み込みと書き込みの間。 */
   private locked = false;
-  /** A DMA has used the bus since the CPU last did. */
+  /** A DMA has used the bus since the CPU last did.
+   *  CPU が最後に使ってから、DMA がバスを使った。 */
   private afterDma = false;
-  /** Cycles of that DMA in which the CPU could still do internal work. */
+  /** Cycles of that DMA in which the CPU could still do internal work.
+   *  その DMA のサイクルのうち、CPU が内部の処理を進められた分。 */
   private headStart = 0;
-  /** It was that DMA that put the CPU to sleep. */
+  /** It was that DMA that put the CPU to sleep.
+   *  CPU を眠らせたのは、その DMA だった。 */
   private haltedByDma = false;
   /** The next instruction from the BIOS has been fetched, as far as time is
-   *  concerned. See `wakeUp`. */
+   *  concerned. See `wakeUp`.
+   *  時間の計算の上では、BIOS の次の命令はもう読み終えている。`wakeUp` を
+   *  参照。 */
   private fetched = false;
 
   private cpu!: Arm7tdmi;
@@ -144,7 +199,9 @@ export class Bus implements BusArm7, BusDma {
     this.cpu = cpu;
   }
 
-  /** The BIOS has just been running, although it hasn't: we skip its start. */
+  /** The BIOS has just been running, although it hasn't: we skip its start.
+   *  実際には動いていないが、直前まで BIOS が動いていたことにする。起動部分を
+   *  飛ばすため。 */
   prepare(biosLines: number): void {
     this.biosLines = biosLines;
   }
@@ -156,13 +213,18 @@ export class Bus implements BusArm7, BusDma {
     this.lines32[0] = value;
   }
 
-  // ---- speed -----------------------------------------------------------------------
+  // ---- speed / 速さ ----------------------------------------------------------------
 
   /**
    * WAITCNT, 04000204. Cartridges differ in speed, so the program has to say
    * how long to wait for its own. Bits 0-1 are for the saves; then for each
    * view of the ROM two bits for the first access and one for those that
    * follow. Bit 14 switches on the prefetch.
+   *
+   * WAITCNT（04000204）。カートリッジの速さは製品によって違うので、自分の
+   * カートリッジをどれだけ待つかはプログラムが決める。ビット 0〜1 は
+   * セーブデータ用。その上に、ROM の窓口ごとに、最初のアクセス用の 2 ビットと、
+   * 続きのアクセス用の 1 ビットがある。ビット 14 はプリフェッチをオンにする。
    */
   setWaitControl(value: number): void {
     this.waitControl = value & 0x5fff;
@@ -190,6 +252,10 @@ export class Bus implements BusArm7, BusDma {
    * 04000800: not in Nintendo's manuals. Bits 24-27 are 15 minus the cycles to
    * wait for the large RAM, normally 2. One less works on most consoles, but
    * not on the Micro.
+   *
+   * 04000800。任天堂のマニュアルには載っていない。ビット 24〜27 は、15 から
+   * 大容量の RAM の待ちサイクル数を引いたもの。通常の待ちは 2。1 つ減らしても、
+   * ほとんどの本体で動くが、ミクロでは動かない。
    */
   private setRamControl(value: number): void {
     this.ramControl = value & 0xff00002f;
@@ -201,18 +267,24 @@ export class Bus implements BusArm7, BusDma {
   }
 
   /** What an access costs. Above 0FFFFFFF there is nothing, and nothing takes
-   *  one cycle. */
+   *  one cycle.
+   *  1 回のアクセスにかかる時間。0FFFFFFF より上には何もなく、何もない場所は
+   *  1 サイクル。 */
   private cost(table: Uint8Array, address: number, access: Access): number {
     const region = address >>> 24;
     return region < 16 ? table[(access << 4) | region] : 1;
   }
 
-  // ---- the CPU and DMA -------------------------------------------------------------
+  // ---- the CPU and DMA / CPU と DMA ------------------------------------------------
 
   /**
    * The CPU wants the bus. If a DMA has asked for it, that comes first. After a
    * DMA, the CPU's access is never in sequence: the cartridge has been told
    * other addresses in the meantime, or at least might have been.
+   *
+   * CPU がバスを使いたい。DMA が先に要求していれば、そちらが先。DMA のあとの
+   * CPU のアクセスは、連続とは見なされない。その間に、カートリッジが別の
+   * アドレスを受け取ったかもしれないため。
    */
   private waitForDma(access: Access): Access {
     if (this.dma.ready !== 0 && !this.locked) this.runDma();
@@ -222,14 +294,18 @@ export class Bus implements BusArm7, BusDma {
     return Access.NonSequential;
   }
 
-  /** Let the DMA work while the CPU stands still. */
+  /** Let the DMA work while the CPU stands still.
+   *  CPU を止めたまま、DMA を働かせる。 */
   runDma(): void {
     const began = this.time.now;
     // If the CPU is asleep, it already stands still.
+    // CPU が眠っているなら、もう止まっている。
     const { halted } = this.irq;
     if (!halted) this.irq.freeze();
     // If another channel wants the bus while it is being given back, the CPU
     // doesn't get in between. (Test ROM: alyosha's DMA/DMA_pause_timing_end_4.)
+    // バスを返している間に別のチャンネルがバスを求めると、CPU はその間に
+    // 入れない。（テスト ROM: alyosha の DMA/DMA_pause_timing_end_4）
     do this.dma.run();
     while (this.dma.ready !== 0);
     if (!halted) {
@@ -251,6 +327,19 @@ export class Bus implements BusArm7, BusDma {
    * If it was a DMA that wrote to HALTCNT, it is the other way round. The CPU was
    * waiting to make an access, and we have let it, but in truth it only comes
    * now. (Test ROMs: hw-test's haltcnt, alyosha's Interactions/Halt_DMA_IRQ.)
+   *
+   * Halt のあと、CPU が再開する。
+   *
+   * 実機の CPU は、HALTCNT への書き込みの直後ではなく、もう 1 回
+   * アクセスしてから止まる。そのアクセスは BIOS の次の命令の読み込み（Halt
+   * できるのは BIOS だけ）。ここでは命令と命令の間で止めるほうが簡単なので、
+   * その読み込みは飛ばしてある。そのため、再開後の最初の読み込みには
+   * 時間がかからない。
+   *
+   * HALTCNT に書いたのが DMA だった場合は逆になる。CPU はアクセスを待っていて、
+   * ここではもう済ませたことにしたが、実際にはそのアクセスが今になって
+   * 行われる。（テスト ROM: hw-test の haltcnt、alyosha の
+   * Interactions/Halt_DMA_IRQ）
    */
   wakeUp(): void {
     this.irq.wakeUp();
@@ -264,6 +353,11 @@ export class Bus implements BusArm7, BusDma {
    * multiplies. A DMA can use the bus then, and both happen at the same time.
    * We let the DMA finish first, and then give the CPU as many cycles for free
    * as that took. (Test ROMs: alyosha's Interactions/Internal_Cycle_*.)
+   *
+   * CPU がバスを使わずに働くサイクル。乗算の途中などにある。DMA はその間に
+   * バスを使えるので、両方が同時に進む。ここでは先に DMA を最後まで進め、CPU
+   * にはその長さの分だけ、このサイクルをただで与える。（テスト ROM: alyosha の
+   * Interactions/Internal_Cycle_*）
    */
   idle(): void {
     if (this.dma.ready !== 0 && !this.locked) this.runDma();
@@ -280,7 +374,7 @@ export class Bus implements BusArm7, BusDma {
     this.locked = on;
   }
 
-  // ---- instructions ----------------------------------------------------------------
+  // ---- instructions / 命令 ---------------------------------------------------------
 
   fetch32(address: number, access: Access): number {
     if (this.dma.ready !== 0 || this.afterDma) access = this.waitForDma(access);
@@ -328,6 +422,7 @@ export class Bus implements BusArm7, BusDma {
         return this.lines16[(address >>> 1) & 1];
       case Region.Oam:
         // These two always put 32 bits on the lines.
+        // この 2 つは、線にいつも 32 ビットを出す。
         this.time.advance(1);
         this.lines32[0] = this.ppu.oam32[(address & 0x3ff) >>> 2];
         return this.lines16[(address >>> 1) & 1];
@@ -340,12 +435,17 @@ export class Bus implements BusArm7, BusDma {
   }
 
   /** The time it takes to get an instruction from the cartridge. `units` is how
-   *  many times 16 bits. */
+   *  many times 16 bits.
+   *  カートリッジから命令を読むのにかかる時間。`units` は 16 ビット単位の
+   *  数。 */
   private fetchFromRom(address: number, access: Access, units: number): void {
     if ((address & (BLOCK - 1)) === 0) access = Access.NonSequential;
     // Nobody needed the cartridge during the CPU's internal cycle, and without
     // the prefetch, that ends the sequence. nocash calls it the "prefetch
     // disable bug".
+    // CPU の内部サイクルの間、カートリッジは誰にも使われなかった。
+    // プリフェッチがオフのときは、それで連続アクセスが途切れる。nocash
+    // 氏はこれを"prefetch disable bug"と呼んでいる。
     if (this.idled && !this.prefetch.enabled) access = Access.NonSequential;
     this.idled = false;
 
@@ -360,10 +460,12 @@ export class Bus implements BusArm7, BusDma {
     this.time.advance(cycles);
   }
 
-  // ---- data ------------------------------------------------------------------------
+  // ---- data / データ ---------------------------------------------------------------
 
   // The CPU's accesses. A DMA that is waiting goes first. LDM and STM, which
   // access several addresses in a row, begin again at a new block.
+  // CPU のアクセス。待っている DMA があれば先に通す。複数のアドレスへ続けて
+  // アクセスする LDM と STM は、新しいブロックに入るところで連続が切れる。
 
   read32(address: number, access: Access): number {
     if (this.dma.ready !== 0 || this.afterDma) access = this.waitForDma(access);
@@ -391,6 +493,10 @@ export class Bus implements BusArm7, BusDma {
    * What the lines carry after the CPU has read 16 bits. Its next fetch replaces
    * that, so only a DMA that starts in between can find it. (Test ROMs:
    * alyosha's Bus/. What a byte leaves behind isn't tested.)
+   *
+   * CPU が 16 ビットを読んだあと、線に残るもの。次の命令の読み込みで
+   * 消えるので、その間に始まる DMA だけが見ることができる。（テスト ROM:
+   * alyosha の Bus/。1 バイトの読み込みのあとに何が残るかは、テストがない）
    */
   private leaveOnLines(address: number, value: number): void {
     switch (address >>> 24) {
@@ -424,6 +530,7 @@ export class Bus implements BusArm7, BusDma {
   }
 
   // The same for a DMA, which already has the bus.
+  // DMA 用の同じもの。DMA はすでにバスを持っている。
 
   load32(address: number, access: Access): number {
     this.stopPrefetch(address);
@@ -449,14 +556,15 @@ export class Bus implements BusArm7, BusDma {
     this.put16(address, value, access);
   }
 
-  /** Data from the cartridge gets in the way of the prefetch. */
+  /** Data from the cartridge gets in the way of the prefetch.
+   *  カートリッジのデータを読むと、プリフェッチが邪魔される。 */
   private stopPrefetch(address: number): void {
-    if (address >>> 27 !== 1) return; // not 08-0F
+    if (address >>> 27 !== 1) return; // not 08-0F / 08〜0F ではない
     const wait = this.prefetch.stop(this.time.now);
     if (wait > 0) this.time.advance(wait);
   }
 
-  // ---- what is where: reading ------------------------------------------------------
+  // ---- what is where: reading / どこに何があるか: 読み込み -------------------------
 
   private get32(address: number, access: Access): number {
     switch (address >>> 24) {
@@ -509,18 +617,22 @@ export class Bus implements BusArm7, BusDma {
    * The BIOS only shows itself to itself. If the program that is running isn't
    * inside, reading from there gives the last instruction that was fetched from
    * the BIOS, whatever the address. It was a protection against copying.
+   *
+   * BIOS は自分自身にしか中身を見せない。BIOS の外で動いているプログラムが
+   * 読むと、どのアドレスでも、BIOS から最後に読まれた命令が返ってくる。コピーを
+   * 防ぐための仕組みだった。
    */
   private readBios(address: number): number {
     if (address >= BIOS_SIZE) return this.lines32[0];
     return this.inBios ? this.bios32[address >>> 2] : this.biosLines;
   }
 
-  /** Is the CPU executing the BIOS? */
+  /** Is the CPU executing the BIOS? / CPU が BIOS を実行しているか。 */
   get inBios(): boolean {
     return this.cpu.r[15] >>> 0 < BIOS_SIZE;
   }
 
-  /** 16 bits of the registers. */
+  /** 16 bits of the registers. / レジスタの 16 ビット。 */
   private readRegister(address: number): number {
     const register = address & 0x00ffffff;
     if (register < 0x400) {
@@ -528,6 +640,8 @@ export class Bus implements BusArm7, BusDma {
       if (value !== UNREADABLE) return value;
       // Registers come in pairs of 32 bits. If the other one can be read, this
       // half of the lines is 0; if neither can, nobody drives them at all.
+      // レジスタは 32 ビットの組になっている。もう一方が読めるなら、この半分は
+      // 0。どちらも読めないなら、線は誰にも駆動されない。
       if (this.io.read(register ^ 2) !== UNREADABLE) return 0;
     } else if ((register & 0xfffc) === 0x800) {
       return register & 2 ? this.ramControl >>> 16 : this.ramControl & 0xffff;
@@ -535,7 +649,7 @@ export class Bus implements BusArm7, BusDma {
     return this.lines16[(address >>> 1) & 1];
   }
 
-  // ---- what is where: writing ------------------------------------------------------
+  // ---- what is where: writing / どこに何があるか: 書き込み -------------------------
 
   private put32(address: number, value: number, access: Access): void {
     switch (address >>> 24) {
@@ -552,6 +666,7 @@ export class Bus implements BusArm7, BusDma {
         this.cart.write32(address & ~3, value, access === Access.NonSequential);
         break;
       // Eight lines: only the byte that belongs to the address arrives.
+      // 8 本の線しかないので、そのアドレスのバイトだけが届く。
       case Region.Save:
       case Region.SaveMirror: this.cart.save.write(address, (value >>> (8 * (address & 3))) & 0xff); break;
     }
@@ -603,9 +718,10 @@ export class Bus implements BusArm7, BusDma {
     }
   }
 
-  // ---- for debuggers and plugins ---------------------------------------------------
+  // ---- for debuggers and plugins / デバッガとプラグイン向け ------------------------
 
-  /** A byte, without using up time or disturbing anything. */
+  /** A byte, without using up time or disturbing anything.
+   *  1 バイト読む。時間を使わず、何にも影響を与えない。 */
   peek(address: number): number {
     const shift = 8 * (address & 1);
     switch (address >>> 24) {
@@ -616,7 +732,7 @@ export class Bus implements BusArm7, BusDma {
     }
   }
 
-  // ---- savestates ------------------------------------------------------------------
+  // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {
     w.bytes(this.largeRam);
@@ -647,7 +763,7 @@ export class Bus implements BusArm7, BusDma {
     this.headStart = r.u32();
     this.haltedByDma = r.bool();
     this.fetched = r.bool();
-    this.locked = false; // only during an instruction
+    this.locked = false; // only during an instruction / 命令の実行中だけ使う
     this.prefetch.loadState(r);
   }
 }

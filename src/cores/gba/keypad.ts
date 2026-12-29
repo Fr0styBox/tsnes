@@ -5,12 +5,20 @@
  * request an interrupt, either when any of the chosen buttons is held or only
  * when all of them are. Its real purpose is waking a console that was put in
  * stop mode, from which nothing else wakes it.
+ *
+ * 10 個のボタン。
+ *
+ * すべてが 1 つのレジスタのビットで、押している間は 0 になる。割り込みを
+ * 要求することもでき、選んだボタンのどれか 1 つで要求するか、全部が
+ * 押されたときだけ要求するかを選べる。本来の用途は、Stop モードにした本体を
+ * 起こすこと。このモードは、ほかのほとんどのものでは解除されない。
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
 import { type Interrupts, Irq } from "./irq";
 
-/** As in KEYINPUT, except that 1 is "held down" for us. */
+/** As in KEYINPUT, except that 1 is "held down" for us.
+ *  KEYINPUT と同じ並び。ただし、ここでは 1 が「押している」。 */
 export const GbaButton = {
   A: 0x001,
   B: 0x002,
@@ -25,12 +33,13 @@ export const GbaButton = {
 } as const;
 
 const ALL = 0x3ff;
-/** KEYCNT: request interrupts; and only if all chosen buttons are held. */
+/** KEYCNT: request interrupts; and only if all chosen buttons are held.
+ *  KEYCNT: 割り込みを要求する。選んだ全ボタンが押されたときだけにする。 */
 const INTERRUPT = 0x4000;
 const TOGETHER = 0x8000;
 
 export class Keypad {
-  /** Buttons held down. */
+  /** Buttons held down. / 押されているボタン。 */
   held = 0;
   /** KEYCNT. */
   private control = 0;
@@ -42,7 +51,8 @@ export class Keypad {
     this.check();
   }
 
-  /** Are the buttons held that the program waits for? */
+  /** Are the buttons held that the program waits for?
+   *  プログラムが待っているボタンが押されているか。 */
   private check(): void {
     if (!(this.control & INTERRUPT)) return;
     const chosen = this.control & ALL;

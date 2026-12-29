@@ -6,11 +6,20 @@
 # About 950 MB raw, so each file is gzipped on arrival, like the 65816's. The
 # files are binary; tests/gba-cpu.spec.ts describes the format and reads them
 # as they are.
+#
+# SingleStepTests の ARM7TDMI のテストデータ。GBA の CPU 用で、命令の種類ごとに
+# 1 ファイル、それぞれ 50,000 件。1 件には、1 つの命令の前と後の CPU と、その
+# 間のすべてのメモリアクセスが入っている。
+#
+# そのままだと約 950 MB あるので、65816 用のものと同じように、届いたファイルから
+# gzip で圧縮する。中身はバイナリで、形式は tests/gba-cpu.spec.ts に書いてある。
+# 展開せずにそのまま読む。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p roms/arm7tdmi/v1
 
 # A fixed commit, so that everybody tests against the same cases.
+# 決まったコミットのものを使うので、誰が試しても同じ内容になる。
 COMMIT=e3097d88d428752736b949d94c094d5da50f0db6
 BASE="https://raw.githubusercontent.com/SingleStepTests/ARM7TDMI/$COMMIT/v1"
 

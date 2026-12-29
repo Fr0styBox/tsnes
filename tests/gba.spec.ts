@@ -1,13 +1,17 @@
 /**
  * The Game Boy Advance as a whole: is it deterministic, and do savestates
  * contain everything?
+ *
+ * ゲームボーイアドバンス全体のテスト。決定的に動くか、ステートセーブにすべてが
+ * 入っているか。
  */
 
 import { describe, expect, it } from "vitest";
 import { Gba } from "../src/cores/gba/gba";
 import { haveGbaTests, loadGba } from "./gba_suite";
 
-/** Programs in which a lot is under way at the same time. */
+/** Programs in which a lot is under way at the same time.
+ *  同時に多くのことが進んでいるプログラム。 */
 const PROGRAMS = [
   "alyosha/Interactions/Internal_Cycle_DMA_MUL_IRQ.gba",
   "alyosha/Interactions/Halt_DMA_IRQ.gba",
@@ -22,11 +26,14 @@ describe.skipIf(!haveGbaTests("alyosha"))("GBA savestates", () => {
     const original = loadGba(path);
     // These programs do what they are about within some 300 instructions. Then
     // they wait for the next picture, and write a line of text.
+    // これらのプログラムは、本題を 300 命令ほどで終える。そのあとは次の画面を
+    // 待って、1 行を書く。
     for (let i = 0; i < 400; i++) {
       compareFromHere(original);
       original.step();
     }
     // One of them first waits for a certain line. So look for halts, too.
+    // このうちの 1 つは、最初に特定のラインを待つ。そのため Halt も探す。
     for (let i = 0, saves = 0; i < 40_000 && saves < 100; i++) {
       if (original.irq.halted || original.irq.active) {
         compareFromHere(original);
@@ -37,7 +44,8 @@ describe.skipIf(!haveGbaTests("alyosha"))("GBA savestates", () => {
   });
 });
 
-/** Save, and see whether a second console goes on in the same way. */
+/** Save, and see whether a second console goes on in the same way.
+ *  保存し、もう 1 つの本体が同じように続くかを見る。 */
 function compareFromHere(original: Gba): void {
   const state = original.saveState();
   const copy = new Gba(new Uint8Array(original.cart.rom16.buffer));

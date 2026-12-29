@@ -16,7 +16,7 @@
 import { Access, type Arm7tdmi } from "../cpu/arm7tdmi";
 import { FETCH, PROGRESS, spend, wait } from "./step";
 
-const SOUNDBIAS = 0x04000088;
+export const SOUNDBIAS = 0x04000088;
 const LEVEL = 0x3ff;
 const MIDDLE = 0x200;
 

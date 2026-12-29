@@ -103,6 +103,12 @@ const START_DELAY = 2;
  *  映像の取り込みの合図は、走査線の始まりよりこれだけ遅れる。（テスト ROM:
  *  hw-test の ppu/status-irq-dma） */
 const CAPTURE_DELAY = 3;
+/** And the signal from the sound comes this much later than the timer's overflow,
+ *  which has to pass through the sound chip first. (Test ROMs: alyosha's
+ *  fifo_dma/fifo_2 to fifo_6.)
+ *  音声からの合図は、タイマーのオーバーフローよりこれだけ遅れる。先に音声の回路を
+ *  通るため。（テスト ROM: alyosha の fifo_dma/fifo_2〜fifo_6） */
+const SOUND_DELAY = 1;
 
 /** What DMA needs from the bus: accesses that take their usual time.
  *  DMA がバスに求めるもの。普段どおりの時間がかかるアクセス。 */
@@ -198,7 +204,7 @@ export class Dma {
   signalSound(address: number): void {
     for (let i = 1; i <= 2; i++) {
       const channel = this.channels[i];
-      if (channel.control & ON && channel.feedsSound && channel.to === address) this.begin(channel);
+      if (channel.control & ON && channel.feedsSound && channel.to === address) this.begin(channel, SOUND_DELAY);
     }
   }
 

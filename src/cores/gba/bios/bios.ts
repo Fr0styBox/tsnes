@@ -49,14 +49,14 @@
  * timing の"BIOS Division"と"CpuSet"）
  */
 
-import { type Arm7tdmi, Mode } from "../cpu/arm7tdmi";
+import { Access, type Arm7tdmi, Mode } from "../cpu/arm7tdmi";
 import { GBA_BIOS_SUM } from "../hardware";
 import { backgroundMatrix, spriteMatrix } from "./affine";
 import { arcTangent, arcTangent2, divide, divideArm, squareRoot } from "./math";
 import { cpuFastSet, cpuSet, registerRamReset } from "./memory";
 import { isStart } from "./program";
 import { type BiosFunction, PROGRESS, wait } from "./step";
-import { midiKeyToFrequency, soundBias } from "./sound";
+import { midiKeyToFrequency, soundBias, SOUNDBIAS } from "./sound";
 import {
   bitUnpack, differences16, differencesVram, differencesWram, huffman, lz77Vram, lz77Wram, runLengthsVram, runLengthsWram,
 } from "./unpack";
@@ -125,6 +125,8 @@ const LARGE_RAM = 0x02000000;
  */
 export function start(cpu: Arm7tdmi): boolean {
   prepareStacks(cpu);
+  cpu.bus.write16(SOUNDBIAS, 0x0200, Access.NonSequential); // the middle, for the logo's sound
+                                                            // 出力の真ん中。ロゴの音のため
   cpu.jump(ROM);
   return true;
 }

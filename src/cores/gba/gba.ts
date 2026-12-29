@@ -44,6 +44,7 @@
 import type { Feature, Machine } from "../machine";
 import { type Cheat, CheatEngine } from "../shared/cheats";
 import { StateReader, StateWriter } from "../shared/serialize";
+import { Apu } from "./apu/apu";
 import { runBios, start } from "./bios/bios";
 import { buildBios, LAST_WORD_OF_START } from "./bios/program";
 import { BIOS_SIZE, Bus } from "./bus";
@@ -124,7 +125,8 @@ export class Gba implements Machine {
   readonly timers = new Timers(this.time, this.irq);
   readonly keypad = new Keypad(this.irq);
   readonly ppu = new Ppu(this.time, this.irq, this.dma);
-  readonly io = new Io(this.ppu, this.dma, this.timers, this.keypad, this.irq);
+  readonly apu = new Apu(this.time, this.dma, CLOCK);
+  readonly io = new Io(this.ppu, this.apu, this.dma, this.timers, this.keypad, this.irq);
   readonly cart: Cart;
   readonly bus: Bus;
   readonly cpu: Arm7tdmi;
@@ -144,10 +146,6 @@ export class Gba implements Machine {
    *  電源が入った瞬間のステートセーブ。 */
   private readonly atPowerOn: Uint8Array;
 
-  private sampleRate = 48_000;
-  /** Up to when the sound has been fetched. / どの時刻までの音を渡したか。 */
-  private heardUntil = 0;
-
   constructor(rom: Uint8Array, options: GbaOptions = {}) {
     if (options.bios && options.bios.length !== BIOS_SIZE) throw new Error("a GBA BIOS has 16 KB");
     this.biosSum = options.bios ? sumOfWords(options.bios) : 0;
@@ -159,6 +157,7 @@ export class Gba implements Machine {
     this.bus.connect(this.cpu);
     this.dma.connect(this.bus);
     this.io.connect(this.bus);
+    this.timers.onOverflow = (timer) => this.apu.timerOverflow(timer);
 
     if (options.bios) {
       this.cpu.jump(Vector.Reset);
@@ -170,7 +169,7 @@ export class Gba implements Machine {
       this.time.now = START_OF_GAME;
       this.ppu.startWithGame(PICTURE_AHEAD);
     }
-    this.heardUntil = this.time.now;
+    this.apu.clearOutput();
     this.atPowerOn = this.saveState();
   }
 
@@ -312,19 +311,11 @@ export class Gba implements Machine {
   readonly stereo = true;
 
   setSampleRate(hz: number): void {
-    this.sampleRate = hz;
+    this.apu.setSampleRate(hz);
   }
 
-  /** Silence, but the right amount of it: the page runs the console as fast as
-   *  its sound is played.
-   *  無音だが、長さは正しい。ページは、音が再生される速さに合わせて本体を
-   *  動かすため。 */
   drainSamples(out: Float32Array): number {
-    const cycles = this.time.now - this.heardUntil;
-    const count = Math.min(Math.floor((cycles * this.sampleRate) / CLOCK), out.length >>> 1);
-    this.heardUntil += (count * CLOCK) / this.sampleRate;
-    out.fill(0, 0, 2 * count);
-    return 2 * count;
+    return this.apu.drainSamples(out);
   }
 
   // ---- savestates / ステートセーブ ----------------------------------------------------
@@ -339,6 +330,7 @@ export class Gba implements Machine {
     this.timers.saveState(w);
     this.keypad.saveState(w);
     this.ppu.saveState(w);
+    this.apu.saveState(w);
     this.io.saveState(w);
     this.cart.saveState(w);
     this.bus.saveState(w);
@@ -357,12 +349,12 @@ export class Gba implements Machine {
     this.timers.loadState(r);
     this.keypad.loadState(r);
     this.ppu.loadState(r);
+    this.apu.loadState(r);
     this.io.loadState(r);
     this.cart.loadState(r);
     this.bus.loadState(r);
     this.cpu.loadState(r);
     this.cheats.loadState(r);
     r.expectEnd();
-    this.heardUntil = this.time.now;
   }
 }

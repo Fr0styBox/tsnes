@@ -6,7 +6,7 @@
  * there is switching something on, starting a copy, or changing a color effect.
  *
  *   000-057  picture        ppu/ppu.ts
- *   060-0A7  sound
+ *   060-0A7  sound          apu/apu.ts
  *   0B0-0DF  DMA            dma.ts
  *   100-10F  timers         timers.ts
  *   120-15B  link cable, except
@@ -28,7 +28,7 @@
  * 変わったりする。
  *
  *   000-057  画面           ppu/ppu.ts
- *   060-0A7  音声
+ *   060-0A7  音声           apu/apu.ts
  *   0B0-0DF  DMA            dma.ts
  *   100-10F  タイマー       timers.ts
  *   120-15B  通信ケーブル。ただし、
@@ -44,6 +44,7 @@
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
+import type { Apu } from "./apu/apu";
 import type { Bus } from "./bus";
 import type { Dma } from "./dma";
 import type { Interrupts } from "./irq";
@@ -66,6 +67,7 @@ export class Io {
 
   constructor(
     private readonly ppu: Ppu,
+    private readonly apu: Apu,
     private readonly dma: Dma,
     private readonly timers: Timers,
     private readonly keypad: Keypad,
@@ -78,7 +80,8 @@ export class Io {
 
   read(address: number): number {
     if (address < 0x60) return this.ppu.read(address);
-    if (address >= 0xb0 && address < 0xe0) return this.dma.read(address);
+    if (address < 0xb0) return this.apu.read(address);
+    if (address < 0xe0) return this.dma.read(address);
     if (address >= 0x100 && address < 0x110) return this.timers.read(address);
     switch (address) {
       case 0x130:
@@ -94,7 +97,8 @@ export class Io {
 
   write(address: number, value: number, mask: number): void {
     if (address < 0x60) this.ppu.write(address, value, mask);
-    else if (address >= 0xb0 && address < 0xe0) this.dma.write(address, value, mask);
+    else if (address < 0xb0) this.apu.write(address, value, mask);
+    else if (address < 0xe0) this.dma.write(address, value, mask);
     else if (address >= 0x100 && address < 0x110) this.timers.write(address, value, mask);
     else {
       switch (address) {

@@ -38,6 +38,14 @@ const KNOWN_FAILURES: Record<string, string> = {
   // Looks at what Nintendo's BIOS has left in timer 0.
   // 任天堂の BIOS がタイマー 0 に残した値を見る。
   "timer/timer_reset": "needs the original BIOS",
+  // Plays 524,288 samples a second. The timer overflows again while DMA is still
+  // copying the samples for the time before. On a console, five words are copied
+  // then, and three the next time; here it is four and four. No game is anywhere
+  // near that fast.
+  // 1 秒に 524,288 サンプルを再生する。前回の分を DMA がまだコピーしている間に、
+  // タイマーが次のオーバーフローを迎える。実機では、このとき 5 ワード、次に 3
+  // ワードがコピーされる。ここでは 4 ワードずつになる。これほど速いゲームはない。
+  "fifo_dma/fifo": "samples faster than DMA",
 };
 
 /** These only show a picture. / これらは画面を表示するだけ。 */
@@ -50,7 +58,7 @@ const PICTURES = [
  *  author doesn't trust on every console.
  *  別のテストがあるハードウェア用のもの。または unsafe/ にあり、すべての
  *  本体で動くとは作者も保証していないもの。 */
-const ELSEWHERE = ["Serial", "fifo_dma", "save", "unsafe", "lib"];
+const ELSEWHERE = ["Serial", "save", "unsafe", "lib"];
 
 const have = haveGbaTests("alyosha");
 const root = romPath("gba-tests/alyosha");

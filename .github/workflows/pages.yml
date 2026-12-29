@@ -1,6 +1,12 @@
 # Build and publish to GitHub Pages on every push to main.
 # One-time setup: repo Settings → Pages → Source: "GitHub Actions".
 #
+# A repository has only one site, and each deployment replaces all of it. So
+# to look at other branches as well, they are built along with main, and each
+# goes into a folder with its name: <site>/gamecube-poc/gamecube.html.
+# Pushing to such a branch doesn't deploy. Start this workflow by hand for
+# that (Actions → Deploy to GitHub Pages → Run workflow).
+#
 # No game data is published: ROMs are gitignored, and the ALTTP tracker
 # decodes its icons and maps from the ROM the visitor loads.
 name: Deploy to GitHub Pages
@@ -19,6 +25,10 @@ concurrency:
   group: pages
   cancel-in-progress: true
 
+env:
+  # Branches to publish besides main, separated by spaces.
+  PREVIEWS: gamecube-poc
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -27,12 +37,28 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main # also if it was started from another branch
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npm run build
+      # Each branch has its own dependencies, so it gets a folder of its own
+      # to build in. If that fails, or the branch is gone, the rest is
+      # published without it.
+      - name: Build the other branches
+        run: |
+          for branch in $PREVIEWS; do
+            place="$(mktemp -d)/source"
+            git fetch --depth=1 origin "$branch" &&
+              git worktree add --detach "$place" FETCH_HEAD &&
+              (cd "$place" && npm ci && npm run build) &&
+              mkdir -p "dist/$branch" &&
+              cp -R "$place/dist/." "dist/$branch/" ||
+              echo "::warning::$branch could not be built, so it is not published"
+          done
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

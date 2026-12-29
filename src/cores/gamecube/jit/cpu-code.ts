@@ -8,11 +8,28 @@
  *
  *  - Registers have 32 bits, like Wasm's i32. No widening, no narrowing.
  *  - "Is it RAM?" takes a mask and a comparison, not a table (../memory.ts).
- *  - Nothing in here ever gives up halfway through. Whatever isn't RAM is a
- *    call to TypeScript that returns a value, so registers need saving only
- *    where a region is left.
+ *  - Loads and stores don't plan for anything but RAM (see below).
  *  - Guest calls are Wasm calls. A region that calls a function waits for
  *    it to come back, its own registers still loaded where possible.
+ *
+ * == The price of code that never runs ==
+ *
+ * An address could lead to a hardware register. The obvious thing is to test
+ * for that and call a function if so. That was the first version, and most of
+ * the machine code it became was those calls, although they hardly ever
+ * happened: a call may change every register of the host processor, so each
+ * was surrounded by instructions that saved all values in use and loaded them
+ * again. That cost room in the instruction cache, the scarcest resource for
+ * programs as large as games, and even the common path did some of the saving.
+ *
+ * Now the region is left if an address isn't in RAM, and the interpreter does
+ * the instruction. Leaving needs no way back, so there is nothing to keep.
+ * (Compilers call this a "side exit".) It is slow, but the few instructions
+ * that do access hardware give themselves away: CpuJit counts, and has them
+ * compiled with a call after all. They are called "careful" here.
+ *
+ * There is another advantage. Behind the test, the address IS in RAM, and so
+ * are its neighbors: one test does for all fields of an object.
  *
  * == Which registers to load and store ==
  *
@@ -75,6 +92,9 @@ export interface Options {
   exactNaN: boolean;
   /** Tell the browser which paths are rare. */
   hints: boolean;
+  /** Leave the region if an address isn't in RAM. Otherwise: be careful
+   *  everywhere. */
+  sideExits: boolean;
   /** Instructions per region, roughly at most. */
   limit: number;
 }
@@ -174,7 +194,7 @@ const NATIVE_31 = new Set([
 const NATIVE_4 = new Set([0, 32, 64, 96, 72, 40, 136, 264, 528, 560, 592, 624]);
 const NATIVE_63 = new Set([0, 32, 12, 14, 15, 72, 40, 136, 264]);
 
-function isNative(op: number): boolean {
+export function isNative(op: number): boolean {
   const major = op >>> 26;
   const x = (op >>> 1) & 0x3ff;
   const low = x & 31;
@@ -205,12 +225,14 @@ const targetOf = (op: number, pc: number): number => {
 /**
  * Compile what can be reached from `roots`. `fetch` returns the instruction
  * at an address, or -1 if there is none. `gqr` reads a quantization register.
+ * `careful` says if the instruction at an address is known to use hardware.
  */
 export function compileRegion(
   roots: readonly number[],
   fetch: (pc: number) => number,
   gqr: (n: number) => number,
   options: Options,
+  careful: (pc: number) => boolean = () => false,
 ): Region | null {
   const code = new Map<number, number>();
   const labels = new Set<number>();
@@ -258,7 +280,7 @@ export function compileRegion(
       return { pc: start, ops, end, target, after: pc + 4, conditional: end !== End.Interpret && !isAlways(op) };
     }
   });
-  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options);
+  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful);
   const func = compiler.compile();
   return { func, entries: compiler.entries(), code, gqrs: compiler.gqrs };
 }
@@ -305,8 +327,11 @@ class RegionCompiler {
   private readonly writes: RegSet[] = [];
   private readonly dirty: RegSet[] = []; // at the end
   private readonly live: RegSet[] = []; //  at the start
+  private readonly dirtyIn: RegSet[] = []; // at the start
+  /** What had been written before the first side exit, if there is one. */
+  private readonly beforeExit: (RegSet | null)[] = [];
   /** The segment being noted down or written. */
-  private noting: { reads: RegSet; writes: RegSet } | null = null;
+  private noting: { reads: RegSet; writes: RegSet; beforeExit: RegSet | null } | null = null;
   private i = 0;
 
   /** Known while translating a segment: registers with constants, and what
@@ -314,12 +339,31 @@ class RegionCompiler {
   private readonly known = new Map<number, number>();
   private readonly compares = new Map<number, Compare>();
 
+  /** The instruction being translated: its address, how many came before it
+   *  in this segment, and what those have written. */
+  private at = 0;
+  private spent = 0;
+  private written = new RegSet();
+  /** For a load or store: the register that has the base address, or -1, and
+   *  the constant added to it. */
+  private baseReg = -1;
+  private baseOffset = 0;
+  /** Registers known to point into RAM, and at a multiple of what. Where in
+   *  linear memory that is, is in a local for each, `places`. */
+  private bases = new Map<number, number>();
+  private readonly places = new Map<number, number>();
+  /** `bases` at the end of each segment, and which segment can take over
+   *  those of which other. */
+  private readonly basesAtEnd: Map<number, number>[] = [];
+  private inherits: number[] = [];
+
   constructor(
     private readonly segments: readonly Segment[],
     private readonly root: number,
     private readonly outside: ReadonlySet<number>,
     private readonly gqr: (n: number) => number,
     private readonly options: Options,
+    private readonly careful: (pc: number) => boolean,
   ) {
     segments.forEach((s, i) => this.index.set(s.pc, i));
   }
@@ -352,11 +396,13 @@ class RegionCompiler {
     const { segments } = this;
     const n = segments.length;
     for (let i = 0; i < n; i++) {
-      this.noting = { reads: new RegSet(), writes: new RegSet() };
+      this.noting = { reads: new RegSet(), writes: new RegSet(), beforeExit: null };
       this.f = new Code([], []);
       this.segment(i);
       this.reads.push(this.noting.reads);
       this.writes.push(this.noting.writes);
+      this.beforeExit.push(this.noting.beforeExit);
+      this.dirtyIn.push(new RegSet());
       this.dirty.push(new RegSet());
       this.live.push(new RegSet());
       this.dirty[i].merge(this.writes[i]);
@@ -369,13 +415,19 @@ class RegionCompiler {
     }
     // A segment stores what is dirty unless all its jumps stay inside, and
     // even then if one goes backwards, as the time may be up.
+    jumps.forEach((to, i) => to.forEach((j) => this.dirtyIn[j].merge(this.dirty[i])));
     const stores = segments.map((s, i) => {
       const inside = (pc: number): boolean => this.index.has(pc);
       if (s.end === End.Fall) return !inside(s.target);
       if (s.end !== End.Branch) return true;
       return !inside(s.target) || s.target < s.after || (s.conditional && !inside(s.after)) || jumps[i].length === 0;
     });
-    for (let i = 0; i < n; i++) this.live[i].merge(this.reads[i]);
+    for (let i = 0; i < n; i++) {
+      this.live[i].merge(this.reads[i]);
+      // A side exit stores what is dirty at that point.
+      const before = this.beforeExit[i];
+      if (before) this.live[i].merge(this.dirtyIn[i], before);
+    }
     for (let again = true; again; ) {
       again = false;
       for (let i = n - 1; i >= 0; i--) {
@@ -388,6 +440,11 @@ class RegionCompiler {
   compile(): Code {
     const { segments } = this;
     const jumps = segments.map((s) => this.jumps(s));
+    // If there is only one way to get to a segment, everything known about
+    // addresses at the end of the one before is still true.
+    const from = segments.map((): number[] => []);
+    jumps.forEach((to, i) => to.forEach((j) => from[j].push(i)));
+    this.inherits = segments.map((s, i) => (from[i].length === 1 && from[i][0] < i && !this.outside.has(s.pc) ? from[i][0] : -1));
     this.analyse(jumps);
     const all = segments.map((s, i) => {
       const back = this.returnsTo(s);
@@ -455,6 +512,8 @@ class RegionCompiler {
   /** Pop into a register. */
   private set(r: number): void {
     this.noting?.writes.add(r);
+    this.written.add(r);
+    this.bases.delete(r);
     this.known.delete(r);
     if (r < CRS) {
       for (const [field, c] of this.compares) if (c.regs.includes(r)) this.compares.delete(field);
@@ -563,7 +622,14 @@ class RegionCompiler {
     this.compares.clear();
     const n = s.ops.length;
     const plain = s.end === End.Fall ? n : n - 1;
-    for (let k = 0; k < plain; k++) this.instruction(s.ops[k]);
+    this.written = new RegSet();
+    this.bases = new Map(this.inherits[i] >= 0 ? this.basesAtEnd[this.inherits[i]] : []);
+    for (let k = 0; k < plain; k++) {
+      this.at = s.pc + 4 * k;
+      this.spent = k;
+      this.instruction(s.ops[k]);
+    }
+    this.basesAtEnd[i] = this.bases;
     // The interpreter counts the instruction it does.
     const time = s.end === End.Interpret ? n - 1 : n;
     if (time) f.get(this.left).i32(time).op(Op.i32_sub).set(this.left);
@@ -731,18 +797,103 @@ class RegionCompiler {
 
   // ---- memory ----------------------------------------------------------------------
 
+  /** Side exit: pops a condition, and if it's true, this instruction and
+   *  what follows are the interpreter's. */
+  private exitIf(): void {
+    const { f } = this;
+    if (this.noting) {
+      if (!this.noting.beforeExit) {
+        this.noting.beforeExit = new RegSet();
+        this.noting.beforeExit.merge(this.noting.writes);
+      }
+      return;
+    }
+    f.unlikely().if_();
+    const dirty = new RegSet();
+    dirty.merge(this.dirtyIn[this.i]);
+    dirty.merge(this.written);
+    this.store(dirty);
+    f.i32(0).get(this.left);
+    if (this.spent) f.i32(this.spent).op(Op.i32_sub);
+    f.mem(Mem.i32_store, LEFT);
+    f.i32(this.at | INTERPRET).op(Op.return_).end();
+  }
+
+  /** Leave if this address isn't in RAM? Otherwise, be careful. */
+  private sideExits(): boolean {
+    return this.options.sideExits && !this.careful(this.at);
+  }
+
+  /** The local for where register `a` points to. */
+  private placeOfBase(a: number): number {
+    let p = this.places.get(a);
+    if (p === undefined) this.places.set(a, (p = this.main.local(I32)));
+    return p;
+  }
+
   /**
-   * A load or store at `addr`: `fast`, with the place in linear memory on
-   * the stack, or `slow`. Both leave a `type`, if given.
+   * Push an address in linear memory, having made sure that it is in RAM and
+   * a multiple of `size`. Returns a constant to add to it: loads and stores
+   * have room for one, so it costs nothing. `flip` finds the right part of a
+   * word (../memory.ts, "Byte order"), and `extra` is added to the address.
+   *
+   * What is tested is the register, not the sum. The constant is less than
+   * 32 KB, so from a pointer into RAM it can't lead anywhere but RAM, or
+   * past the end of it, where the real machine has nothing at all. In front
+   * of RAM is something else, so negative constants get a test of their own.
    */
-  private access(size: number, type: ValType | undefined, fast: Emit, slow: Emit): void {
+  private inRam(size: number, flip: number, extra: number): number {
+    const { f } = this;
+    const { baseReg: a } = this;
+    const o = this.baseOffset + extra;
+    if (a > 0 && o >= 0 && o % size === 0) {
+      const p = this.placeOfBase(a);
+      const known = this.bases.get(a) ?? 0;
+      if (known < size) {
+        this.get(a);
+        f.i32(RAM_BASE).op(Op.i32_xor).tee(p).i32(RAM_TEST | (size - 1)).op(Op.i32_and);
+        this.exitIf();
+        f.get(p).i32(RAM).op(Op.i32_add).set(p);
+        this.bases.set(a, size);
+      }
+      f.get(p);
+      // From an aligned base, which byte of its word it is is known now.
+      if (!flip || known >= 4) {
+        return o ^ flip;
+      }
+      if (o) f.i32(o).op(Op.i32_add);
+      f.i32(flip).op(Op.i32_xor);
+      return 0;
+    }
+    f.get(this.addr).i32(RAM_BASE).op(Op.i32_xor).tee(this.place).i32(RAM_TEST | (size - 1)).op(Op.i32_and);
+    this.exitIf();
+    f.get(this.place);
+    if (extra) f.i32(extra).op(Op.i32_add);
+    if (flip) f.i32(flip).op(Op.i32_xor);
+    return RAM;
+  }
+
+  /**
+   * A load or store at `addr`. `fast` is for RAM: it finds an address on the
+   * stack and is given a constant to go with it. `slow` calls TypeScript, and
+   * only careful instructions have it. Both leave a `type`, if given.
+   */
+  private access(
+    size: number, type: ValType | undefined, fast: (offset: number) => void, slow: Emit, flip = 0, extra = 0,
+  ): void {
     const { f, addr } = this;
+    if (this.sideExits()) {
+      fast(this.inRam(size, flip, extra));
+      return;
+    }
     f.get(addr).i32(RAM_BASE).op(Op.i32_xor).tee(this.place).i32(RAM_TEST | (size - 1)).op(Op.i32_and);
     f.unlikely().if_(type);
     slow();
     f.else_();
     f.get(this.place);
-    fast();
+    if (extra) f.i32(extra).op(Op.i32_add);
+    if (flip) f.i32(flip).op(Op.i32_xor);
+    fast(RAM);
     f.end();
   }
 
@@ -765,20 +916,19 @@ class RegionCompiler {
   private loadStore(kind: number, d: number): void {
     const { f } = this;
     const F = FPRS + d;
-    const flip = (by: number): Code => f.i32(by).op(Op.i32_xor);
     switch (kind) {
-      case 0: this.access(4, I32, () => f.mem(Mem.i32_load, RAM), () => this.slowRead(4)); this.set(d); return;
-      case 1: this.access(1, I32, () => flip(3).mem(Mem.i32_load8_u, RAM), () => this.slowRead(1)); this.set(d); return;
-      case 2: this.access(4, undefined, () => { this.get(d); f.mem(Mem.i32_store, RAM); }, () => this.slowWrite(4, () => this.get(d))); return;
-      case 3: this.access(1, undefined, () => { flip(3); this.get(d); f.mem(Mem.i32_store8, RAM); }, () => this.slowWrite(1, () => this.get(d))); return;
-      case 4: this.access(2, I32, () => flip(2).mem(Mem.i32_load16_u, RAM), () => this.slowRead(2)); this.set(d); return;
+      case 0: this.access(4, I32, (at) => f.mem(Mem.i32_load, at), () => this.slowRead(4)); this.set(d); return;
+      case 1: this.access(1, I32, (at) => f.mem(Mem.i32_load8_u, at), () => this.slowRead(1), 3); this.set(d); return;
+      case 2: this.access(4, undefined, (at) => { this.get(d); f.mem(Mem.i32_store, at); }, () => this.slowWrite(4, () => this.get(d))); return;
+      case 3: this.access(1, undefined, (at) => { this.get(d); f.mem(Mem.i32_store8, at); }, () => this.slowWrite(1, () => this.get(d)), 3); return;
+      case 4: this.access(2, I32, (at) => f.mem(Mem.i32_load16_u, at), () => this.slowRead(2), 2); this.set(d); return;
       case 5:
-        this.access(2, I32, () => flip(2).mem(Mem.i32_load16_s, RAM), () => { this.slowRead(2); f.op(Op2.i32_extend16_s); });
+        this.access(2, I32, (at) => f.mem(Mem.i32_load16_s, at), () => { this.slowRead(2); f.op(Op2.i32_extend16_s); }, 2);
         this.set(d);
         return;
-      case 6: this.access(2, undefined, () => { flip(2); this.get(d); f.mem(Mem.i32_store16, RAM); }, () => this.slowWrite(2, () => this.get(d))); return;
+      case 6: this.access(2, undefined, (at) => { this.get(d); f.mem(Mem.i32_store16, at); }, () => this.slowWrite(2, () => this.get(d)), 2); return;
       case 8: // lfs
-        this.access(4, F32, () => f.mem(Mem.f32_load, RAM), () => { this.slowRead(4); f.op(Op.f32_reinterpret_i32); });
+        this.access(4, F32, (at) => f.mem(Mem.f32_load, at), () => { this.slowRead(4); f.op(Op.f32_reinterpret_i32); });
         f.op(Op.f64_promote_f32);
         this.sane();
         f.simd(Simd2.f64x2_splat);
@@ -786,7 +936,7 @@ class RegionCompiler {
         return;
       case 9: // lfd: the first word is the upper half
         this.get(F);
-        this.access(4, I64, () => f.mem(Mem.i64_load, RAM).i64(32).op(Op.i64_rotl), () => {
+        this.access(4, I64, (at) => f.mem(Mem.i64_load, at).i64(32).op(Op.i64_rotl), () => {
           this.slowRead(4);
           f.op(Op.i64_extend_i32_u).i64(32).op(Op.i64_shl);
           this.slowRead(4, 4);
@@ -799,13 +949,13 @@ class RegionCompiler {
         this.half(F, 0);
         this.saneSingle();
         f.op(Op.i32_reinterpret_f32).set(this.t);
-        this.access(4, undefined, () => f.get(this.t).mem(Mem.i32_store, RAM), () => this.slowWrite(4, () => f.get(this.t)));
+        this.access(4, undefined, (at) => f.get(this.t).mem(Mem.i32_store, at), () => this.slowWrite(4, () => f.get(this.t)));
         return;
       }
       case 11: // stfd
         this.half(F, 0);
         f.op(Op.i64_reinterpret_f64).set(this.w);
-        this.access(4, undefined, () => f.get(this.w).i64(32).op(Op.i64_rotl).mem(Mem.i64_store, RAM), () => {
+        this.access(4, undefined, (at) => f.get(this.w).i64(32).op(Op.i64_rotl).mem(Mem.i64_store, at), () => {
           this.slowWrite(4, () => f.get(this.w).i64(32).op(Op.i64_shr_u, Op.i32_wrap_i64));
           this.slowWrite(4, () => f.get(this.w).op(Op.i32_wrap_i64), 4);
         });
@@ -818,6 +968,21 @@ class RegionCompiler {
     const each = (body: (r: number, offset: number) => void): void => {
       for (let r = d; r < 32; r++) body(r, 4 * (r - d));
     };
+    if (this.sideExits()) {
+      const at = this.inRam(4, 0, 0);
+      f.set(this.place);
+      each((r, offset) => {
+        f.get(this.place);
+        if (isStore) {
+          this.get(r);
+          f.mem(Mem.i32_store, at + offset);
+        } else {
+          f.mem(Mem.i32_load, at + offset);
+          this.set(r);
+        }
+      });
+      return;
+    }
     f.get(this.addr).i32(RAM_BASE).op(Op.i32_xor).tee(this.place).i32(RAM_TEST | 3).op(Op.i32_and);
     f.unlikely().if_();
     each((r, offset) => {
@@ -863,18 +1028,18 @@ class RegionCompiler {
         const word = (lane: number): void => {
           f.get(this.v).lane(Simd.i32x4_extract_lane, lane);
         };
-        this.access(4, undefined, () => {
+        this.access(4, undefined, (at) => {
           if (one) {
             word(0);
-            f.mem(Mem.i32_store, RAM);
-          } else f.get(this.v).vmem(Simd.v128_store64_lane, 2, RAM).byte(0);
+            f.mem(Mem.i32_store, at);
+          } else f.get(this.v).vmem(Simd.v128_store64_lane, 2, at).byte(0);
         }, () => {
           this.slowWrite(4, () => word(0));
           if (!one) this.slowWrite(4, () => word(1), 4);
         });
         return;
       }
-      this.access(4, V128, () => f.vmem(one ? 0x5c : Simd.v128_load64_zero, 2, RAM), () => {
+      this.access(4, V128, (at) => f.vmem(one ? 0x5c : Simd.v128_load64_zero, 2, at), () => {
         this.slowRead(4);
         f.simd(Simd.i32x4_splat);
         if (!one) {
@@ -897,10 +1062,8 @@ class RegionCompiler {
         this.half(F, lane);
         f.op(Op.f32_demote_f64, Op.f64_promote_f32).double(scale).op(Op.f64_mul);
         f.double(low).op(0xa5).double(high).op(0xa4).truncToI32(true).set(this.t); // f64.max, f64.min
-        this.access(size, undefined, () => {
-          f.i32(lane * size).op(Op.i32_add).i32(flip).op(Op.i32_xor);
-          f.get(this.t).mem(size === 1 ? Mem.i32_store8 : Mem.i32_store16, RAM);
-        }, () => this.slowWrite(size, () => f.get(this.t), lane * size));
+        this.access(size, undefined, (at) => f.get(this.t).mem(size === 1 ? Mem.i32_store8 : Mem.i32_store16, at),
+          () => this.slowWrite(size, () => f.get(this.t), lane * size), flip, lane * size);
       }
       return;
     }
@@ -908,12 +1071,10 @@ class RegionCompiler {
     const extend = [0, 0, Op2.i32_extend8_s, Op2.i32_extend16_s][type - 4];
     for (const lane of one ? [0] : [0, 1]) {
       if (lane) f.get(this.v);
-      this.access(size, I32, () => {
-        f.i32(lane * size).op(Op.i32_add).i32(flip).op(Op.i32_xor).mem(code, RAM);
-      }, () => {
+      this.access(size, I32, (at) => f.mem(code, at), () => {
         this.slowRead(size, lane * size);
         if (extend) f.op(extend);
-      });
+      }, flip, lane * size);
       f.op(Op.f64_convert_i32_s).double(scale).op(Op.f64_mul);
       if (lane) f.lane(Simd2.f64x2_replace_lane, 1);
       else f.simd(Simd2.f64x2_splat);
@@ -1026,6 +1187,8 @@ class RegionCompiler {
     this.base(a);
     if (offset) f.i32(offset).op(Op.i32_add);
     f.set(this.addr);
+    this.baseReg = a || -1;
+    this.baseOffset = offset;
     if (isPair) this.quantized(major >= 60, d, (op >>> 12) & 7, (op & 0x8000) !== 0);
     else if (major >= 46 && major < 48) this.multiple(d, major === 47);
     else this.loadStore((major - 32) >> 1, d);
@@ -1076,6 +1239,8 @@ class RegionCompiler {
       this.base(a);
       this.get(b);
       f.op(Op.i32_add).set(this.addr);
+      this.baseReg = -1;
+      this.baseOffset = 0;
       this.loadStore(x >> 6, d);
       if (x & 32) this.update(a);
       return;
@@ -1199,6 +1364,11 @@ class RegionCompiler {
       case 954: S(); f.op(Op2.i32_extend8_s); break;
     }
     this.set(a);
+    // A copy (mr) points to the same place.
+    if (x === 444 && s === b && s !== a && this.bases.has(s)) {
+      f.get(this.placeOfBase(s)).set(this.placeOfBase(a));
+      this.bases.set(a, this.bases.get(s)!);
+    }
   }
 
   // ---- floating point --------------------------------------------------------------
@@ -1349,6 +1519,8 @@ class RegionCompiler {
         this.base(a);
         this.get(B - FPRS);
         f.op(Op.i32_add).set(this.addr);
+        this.baseReg = -1;
+        this.baseOffset = 0;
         this.quantized(low === 7, D - FPRS, (op >>> 7) & 7, (op & 0x400) !== 0);
         if (op & 0x40) this.update(a);
         return;

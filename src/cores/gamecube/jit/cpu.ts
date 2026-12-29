@@ -27,12 +27,14 @@ import { CODE, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR,
 import type { Gekko } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
 import { buildModule, type Func, I32, Mem, Op } from "../../n64/jit/wasm";
-import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, type Options, type Region, STOP } from "./cpu-code";
+import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, type Options, type Region, STOP } from "./cpu-code";
 import { addHints, Code } from "./ops";
 
 /** How far back to look for the start of a function, in instructions. */
 const LOOK_BACK = 1024;
 const BLR = 0x4e800020;
+/** Side exits an instruction may take before it is compiled differently. */
+const MOST_EXITS = 3;
 
 interface Compiled {
   readonly slot: number;
@@ -47,7 +49,7 @@ export class CpuJit {
   hot = 50;
   /** Regions per module. */
   batch = 16;
-  options: Options = { nested: true, exactNaN: true, hints: true, limit: 800 };
+  options: Options = { nested: true, exactNaN: true, hints: true, sideExits: true, limit: 800 };
   readonly stats = {
     regions: 0, instructions: 0, modules: 0, bytes: 0, dropped: 0,
     /** Milliseconds spent compiling, in total and at most at a time. Only
@@ -111,9 +113,13 @@ export class CpuJit {
         u32[pc] = next & ~3;
         if (next & STOP) return;
         if (next & INTERPRET) {
-          this.stats.interpreted++;
-          if (cpu.runBlock(1) && i32[left] <= 0) return;
+          const before = i32[left];
+          // Behind an instruction that can't be compiled, there is an entry
+          // to go on at. A side exit has none, so go on to the next jump.
+          const checkpoint = cpu.runBlock(this.sideExit(u32[pc]) ? undefined : 1);
+          this.stats.interpreted += before - i32[left];
           this.checkGqrs();
+          if (checkpoint && i32[left] <= 0) return;
           continue;
         }
         if (this.warm(u32[pc])) continue;
@@ -124,6 +130,28 @@ export class CpuJit {
       this.stats.interpreted += before - i32[left];
       if (checkpoint && i32[left] <= 0) return;
     }
+  }
+
+  /** Side exits taken, by address; and instructions that took too many. */
+  private readonly exits = new Map<number, number>();
+  private readonly careful = new Set<number>();
+
+  /**
+   * Compiled code stopped at `pc`. If that is an instruction it can do, the
+   * address it used wasn't in RAM. When that has happened a few times, the
+   * instruction is probably there to talk to hardware, or works on data that
+   * isn't aligned. The region is then compiled again, ready for it.
+   */
+  private sideExit(pc: number): boolean {
+    if (!isNative(this.mem.u32[(RAM + (pc & RAM_MASK)) >> 2])) return false;
+    const n = (this.exits.get(pc) ?? 0) + 1;
+    this.exits.set(pc, n);
+    if (n === MOST_EXITS) {
+      this.careful.add(pc);
+      const w = (pc & RAM_MASK) >> 2;
+      for (const c of [...(this.byPage.get(w >> 10) ?? [])]) if (c.words.includes(w)) this.drop(c);
+    }
+    return true;
   }
 
   /** Compile what is waiting. Call it between frames. */
@@ -166,7 +194,7 @@ export class CpuJit {
       }
       const first = this.functionStart(pc, fetch);
       const from = first === pc ? [pc] : [first, pc];
-      const region = compileRegion(from, fetch, gqr, this.options);
+      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at));
       if (!region) continue;
       for (const r of from) roots.add(r);
       regions.push(region);
@@ -280,6 +308,11 @@ export class CpuJit {
       for (const c of this.byPage.get(page) ?? []) if (c.words.some((w) => w >= first && w <= last)) this.drop(c);
     }
     this.heat.fill(0, first, last + 1);
+    // Different code, different habits.
+    for (let w = first; w <= last && this.careful.size + this.exits.size > 0; w++) {
+      this.careful.delete((RAM_BASE | (w << 2)) >>> 0);
+      this.exits.delete((RAM_BASE | (w << 2)) >>> 0);
+    }
   }
 
   /** The number formats that regions were made for. */

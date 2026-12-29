@@ -26,6 +26,7 @@ const named = (name: string): (typeof PROGRAMS)[number] => PROGRAMS.find((p) => 
 const VARIANTS: [string, Partial<Options>][] = [
   ["as it is", {}],
   ["calls not nested", { nested: false }],
+  ["no side exits", { sideExits: false }],
   ["no branch hints", { hints: false }],
   ["inexact NaNs", { exactNaN: false }],
   ["smaller regions", { limit: 200 }],

@@ -132,6 +132,51 @@ const branches: Program = {
   },
 };
 
+/** Functions of a few instructions, as object-oriented code is full of. The
+ *  wide program has none: its smallest has 17, so that it doesn't look
+ *  better than it is thanks to a guess about how many a game has. */
+const small: Program = {
+  name: "small",
+  about: "calls to functions of 2 to 9 instructions",
+  load(cpu) {
+    const functions = {
+      get: [lwz(3, 8, 3), BLR],
+      set: [stw(4, 8, 3), BLR],
+      limit: [cmpwi(3, 1000), 0x4c810020, li(3, 0), BLR], // blelr
+      add: [ // r3 = r4 + r5, vectors
+        psq_l(0, 0, 4), psq_l(1, 0, 5), psq_l(2, 8, 4, 1), psq_l(3, 8, 5, 1), ps(0, 0, 1, 0, 21), ps(2, 2, 3, 0, 21),
+        psq_st(0, 0, 3), psq_st(2, 8, 3, 1), BLR,
+      ],
+      scale: [lfs(0, 12, 3), fmuls(1, 1, 0), stfs(1, 12, 3), BLR],
+    };
+    const code: number[] = [];
+    const at = Object.fromEntries(Object.entries(functions).map(([name, body]) => {
+      const from = code.length;
+      code.push(...body);
+      return [name, from];
+    }));
+    const call = (name: keyof typeof functions): void => void code.push(bl(at[name] - code.length));
+    const entry = code.length;
+    code.push(lis(31, DATA >>> 16), li(30, 500), mtctr(30));
+    const top = code.length;
+    code.push(mr(3, 31));
+    call("get");
+    code.push(addi(3, 3, 7));
+    call("limit");
+    code.push(mr(4, 3), mr(3, 31));
+    call("set");
+    code.push(addi(3, 31, 16), addi(4, 31, 32), addi(5, 31, 48));
+    call("add");
+    code.push(mr(3, 31), lfs(1, 20, 31));
+    call("scale");
+    code.push(addi(31, 31, 64), bdnz(top - code.length - 1), b(entry - code.length - 2));
+    start(cpu, code, entry);
+    const { f32 } = cpu.mem;
+    const data = (RAM + (DATA & RAM_MASK)) >> 2;
+    for (let i = 0; i < 500 * 16; i++) if ((i & 15) >= 3) f32[data + i] = (i & 15) === 3 ? 1 : i % 7;
+  },
+};
+
 // ---- the wide program ----------------------------------------------------------------
 
 const OBJECTS = 4096;
@@ -281,4 +326,4 @@ function wide(name: string, functions: number): Program {
   };
 }
 
-export const PROGRAMS: readonly Program[] = [matrix, copy, branches, wide("medium", 600), wide("wide", 4000)];
+export const PROGRAMS: readonly Program[] = [matrix, copy, branches, small, wide("medium", 600), wide("wide", 4000)];

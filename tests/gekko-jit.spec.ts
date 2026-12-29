@@ -6,7 +6,7 @@
  */
 
 import { describe, expect, it } from "vitest";
-import { BLR } from "../src/cores/gamecube/bench/asm";
+import { b, BLR, bt, EQ, lbz, lwz, sth } from "../src/cores/gamecube/bench/asm";
 import { Gekko, type Hardware } from "../src/cores/gamecube/cpu/gekko";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
 import { CTR, FPR, GameCubeMemory, GPR, LEFT, LOCKED_CACHE, LR, RAM, SPR, XER_CA } from "../src/cores/gamecube/memory";
@@ -60,6 +60,12 @@ function differences(): string {
   return out.join("\n");
 }
 
+/** Start the next test from the same state, after a difference. */
+function copyMemory(): void {
+  compiled.mem.u8.set(plain.mem.u8.subarray(0, RAM + 0x200000));
+  compiled.mem.u8.set(plain.mem.u8.subarray(LOCKED_CACHE, LOCKED_CACHE + 0x4000), LOCKED_CACHE);
+}
+
 /** Programs given up because they overwrote themselves without saying so.
  *  Compiled code then does what the old instructions said, as a real
  *  instruction cache might; there is no right result to compare with. */
@@ -83,12 +89,19 @@ function race(seed: number, options: Options): void {
     }
     for (const h of hardware) h.log = [];
     const cycles = 1 + r.below(seed % 2 ? 60 : 900);
-    plain.run(cycles);
-    jit.run(cycles);
+    let error: unknown = null;
+    try {
+      plain.run(cycles);
+      jit.run(cycles);
+    } catch (e) {
+      error = e; // what it wrote may not even be instructions
+    }
     if (Buffer.compare(code, original) !== 0) {
       givenUp++;
+      copyMemory();
       return;
     }
+    if (error) throw error;
     const found = differences();
     if (found) expect.fail(`seed ${seed}, slice ${slice}, ${cycles} cycles\n${found}`);
   }
@@ -121,10 +134,33 @@ describe("Gekko recompiler", () => {
       const major = op >>> 26;
       const x = (op >>> 1) & 0x3ff;
       wrong.set(`${major}${[4, 19, 31, 59, 63].includes(major) ? `, ${x & 31} or ${x}` : ""}`, `${op.toString(16)}\n${found}`);
-      compiled.mem.u8.set(plain.mem.u8.subarray(0, RAM + 0x200000));
-      compiled.mem.u8.set(plain.mem.u8.subarray(LOCKED_CACHE, LOCKED_CACHE + 0x4000), LOCKED_CACHE);
+      copyMemory();
     }
     if (wrong.size) expect.fail([...wrong].map(([k, v]) => `${k}: ${v}`).join("\n"));
+  });
+
+  // One path to the last line reads a byte through r3 and one a word, so on
+  // only one of them it's certain that r3 is aligned.
+  it("only trusts what is known on all paths", () => {
+    const code = [bt(EQ, 3), lwz(5, 0, 3), b(2), lbz(5, 0, 3), lwz(6, 4, 3), sth(6, 8, 3), BLR];
+    for (const c of cpus) {
+      c.powerOn();
+      c.mem.u32.set(code, (RAM + (ENTRY & 0x1ffffff)) >> 2);
+      for (let i = 0; i < 16; i++) c.mem.u8[RAM + 0x20000 + i] = 17 * i + 5;
+      c.onCodeChange(ENTRY, 4 * code.length);
+    }
+    for (const [offset, zero] of [[0, 0], [0, 2], [2, 2], [1, 2], [2, 0], [1, 0]]) {
+      const values = 1 + offset;
+      cpus.forEach((c, n) => {
+        randomRegisters(c, new Rng(values), [ENTRY]);
+        c.mem.i32[(GPR >> 2) + 3] = 0x80020000 + offset;
+        c.setCr(0, zero);
+        hardware[n].log = [];
+      });
+      plain.run(5);
+      jit.run(5);
+      expect(differences(), `offset ${offset}, condition ${zero}`).toBe("");
+    }
   });
 
   for (const nested of [true, false]) {
@@ -135,10 +171,11 @@ describe("Gekko recompiler", () => {
       ["formats, flags and code that change", { float: 25, system: 20, branch: 15 }],
     ])(`random programs, calls ${nested ? "nested" : "not nested"}: %s`, (_, options) => {
       jit.options = { ...jit.options, nested };
-      const before = jit.stats.regions;
+      const { regions, inlined } = jit.stats;
       givenUp = 0;
       for (let seed = 1; seed <= 60; seed++) race(seed, options);
-      expect(jit.stats.regions - before).toBeGreaterThan(100);
+      expect(jit.stats.regions - regions).toBeGreaterThan(100);
+      expect(jit.stats.inlined - inlined).toBeGreaterThan(100);
       expect(givenUp).toBeLessThan(10); // of 60
     });
   }

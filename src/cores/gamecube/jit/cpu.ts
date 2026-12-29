@@ -56,9 +56,9 @@ export class CpuJit {
   hot = 50;
   /** Regions per module. */
   batch = 16;
-  options: Options = { nested: true, exactNaN: true, hints: true, sideExits: true, limit: 800 };
+  options: Options = { nested: true, exactNaN: true, hints: true, sideExits: true, limit: 800, inline: 24 };
   readonly stats = {
-    regions: 0, instructions: 0, modules: 0, bytes: 0, dropped: 0,
+    regions: 0, inlined: 0, instructions: 0, modules: 0, bytes: 0, dropped: 0,
     /** Milliseconds spent compiling, in total and at most at a time. Only
      *  measured if there is a `clock`: the core itself must not look. */
     time: 0, longest: 0,
@@ -302,6 +302,7 @@ export class CpuJit {
       here.add(compiled);
     }
     this.stats.regions++;
+    this.stats.inlined += region.inlined;
     this.stats.instructions += words.length;
   }
 

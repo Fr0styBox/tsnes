@@ -110,6 +110,19 @@ export function randomProgram(cpu: Gekko, r: Rng, options: Options): number[] {
   const starts: number[] = [];
   /** Jumps to fill in once it's known where everything is. */
   const jumps: { at: number; make: (n: number) => number }[] = [];
+  /** Functions so small that the compiler makes them part of their callers.
+   *  Some return early, some skip an instruction or two. */
+  const small: number[] = [];
+  for (let i = 0; i < 12; i++) {
+    small.push(code.length);
+    starts.push(code.length);
+    for (let n = r.below(7); n > 0; n--) {
+      code.push(...piece(r, options));
+      if (r.below(4) === 0) code.push(A.xform(19, r.pick([12, 4]), r.below(32), 0, 16));
+      if (r.below(4) === 0) code.push(A.bc(r.pick([12, 4]), r.below(32), 2), integer(r));
+    }
+    code.push(A.BLR);
+  }
   while (code.length < WORDS) {
     starts.push(code.length);
     if (r.below(100) >= options.branch) {
@@ -121,7 +134,8 @@ export function randomProgram(cpu: Gekko, r: Rng, options: Options): number[] {
       code.push(0);
     };
     const bit = r.below(32);
-    switch (r.below(12)) {
+    switch (r.below(14)) {
+      case 12: case 13: code.push(A.bl(r.pick(small) - code.length)); break;
       case 0: jump(A.b); break;
       case 1: case 2: jump(A.bl); break;
       case 3: code.push(A.BLR); break;
@@ -163,6 +177,8 @@ export function randomRegisters(cpu: Gekko, r: Rng, starts: readonly number[]): 
   for (let i = 20; i < 28; i++) i32[(GPR >> 2) + i] = DATA + 0x4000 + r.below(0x1000) * 4;
   // Some of them at things that aren't RAM.
   if (r.below(3) === 0) i32[(GPR >> 2) + 27] = r.pick([0xcc008000, 0xe0000400, DATA + 0x4001, 0xc0104000]);
+  // And some in RAM, but not at a multiple of 4.
+  for (let i = 24; i < 27; i++) if (r.below(3) === 0) i32[(GPR >> 2) + i] += r.pick([1, 2, 2, 3]);
   i32[(GPR >> 2) + 19] = starts[starts.length - 1];
   i32[(GPR >> 2) + 28] = r.pick(starts);
   i32[(GPR >> 2) + 29] = r.pick(starts);

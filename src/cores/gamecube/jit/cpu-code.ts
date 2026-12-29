@@ -31,6 +31,19 @@
  * There is another advantage. Behind the test, the address IS in RAM, and so
  * are its neighbors: one test does for all fields of an object.
  *
+ * == Small functions ==
+ *
+ * Many functions only return a field of an object, or add two vectors. A
+ * call costs more than that: the registers in use have to be stored before
+ * and loaded after, and nothing is known any more of what was in them. So
+ * small functions that don't call others become part of their caller. Each
+ * call gets a copy of its own, whose return is just a jump to the instruction
+ * behind the call. ("Inlining".)
+ *
+ * It must not be possible to tell the difference. LR is still set, and calls
+ * and returns are still checkpoints. If time is up in the copy, execution
+ * goes on in the original, which does return through LR.
+ *
  * == Which registers to load and store ==
  *
  * Between regions, registers live in memory; inside, in locals. The guest's
@@ -107,6 +120,8 @@ export interface Options {
   sideExits: boolean;
   /** Instructions per region, roughly at most. */
   limit: number;
+  /** Functions up to this size become part of those that call them. */
+  inline: number;
 }
 
 export interface Region {
@@ -118,6 +133,8 @@ export interface Region {
   readonly code: ReadonlyMap<number, number>;
   /** GQRs whose contents it takes for granted. */
   readonly gqrs: ReadonlySet<number>;
+  /** Calls that became part of it. */
+  readonly inlined: number;
 }
 
 // Everything held in locals gets a number: general registers 0-31, then
@@ -157,11 +174,13 @@ class RegSet {
   }
 }
 
-/** How a segment ends. */
+/** How a segment ends. The first three are jumps to a known address. */
 const enum End {
   /** It runs into the next one. */
   Fall,
   Branch,
+  /** A call or return where the other function is part of this region. */
+  Inline,
   Call,
   /** Through LR or CTR; and the same as a call. */
   Register,
@@ -170,15 +189,29 @@ const enum End {
   Interpret,
 }
 
+/**
+ * A place in the region: an address, plus COPY times a number if it's in a
+ * copy of a small function (see "Small functions" above). Same address and
+ * different number: same code, but it returns to somewhere else.
+ */
+type Place = number;
+const COPY = 2 ** 32;
+const addressOf = (p: Place): number => p % COPY;
+
 interface Segment {
+  readonly place: Place;
   readonly pc: number;
   readonly ops: number[];
   readonly end: End;
   /** Where a jump leads, and what comes behind this segment. */
-  readonly target: number;
-  readonly after: number;
+  readonly target: Place;
+  readonly after: Place;
   /** The jump is conditional. */
   readonly conditional: boolean;
+  /** The jump is a checkpoint: it's made only if there is time left. */
+  readonly check: boolean;
+  /** It's a call, which sets LR to this. */
+  readonly link: number | null;
 }
 
 function endOf(op: number): End {
@@ -234,6 +267,33 @@ const targetOf = (op: number, pc: number): number => {
   return (op & 2 ? offset : pc + offset) >>> 0;
 };
 
+/** Can the function at `start` be inlined? Only if it's small, doesn't call
+ *  others or change LR, has no loops, and returns in the usual way. */
+function isSmall(start: number, fetch: (pc: number) => number, limit: number): boolean {
+  const seen = new Set<number>();
+  const work = [start];
+  while (work.length) {
+    let pc = work.pop()!;
+    while (!seen.has(pc)) {
+      const op = fetch(pc);
+      if (op < 0 || seen.size >= limit) return false;
+      seen.add(pc);
+      if (op >>> 26 === 31 && ((op >>> 1) & 0x3ff) === 467) return false; // mtlr, mtctr
+      const end = endOf(op);
+      if (end === End.Branch) {
+        const target = targetOf(op, pc);
+        if (target <= pc) return false;
+        work.push(target);
+      } else if (end === End.Register) {
+        if (((op >>> 1) & 0x3ff) !== 16) return false; // through CTR
+      } else if (end !== End.Fall) return false;
+      if (end !== End.Fall && isAlways(op)) break;
+      pc += 4;
+    }
+  }
+  return true;
+}
+
 /**
  * Compile what can be reached from `roots`. `fetch` returns the instruction
  * at an address, or -1 if there is none. `gqr` reads a quantization register.
@@ -250,20 +310,32 @@ export function compileRegion(
   slotOf: (pc: number) => number,
 ): Region | null {
   const code = new Map<number, number>();
-  const labels = new Set<number>();
-  const outside = new Set<number>(roots);
-  const work = [...roots].reverse();
+  const labels = new Set<Place>();
+  const outside = new Set<Place>(roots);
+  const work: Place[] = [...roots].reverse();
+  /** Calls that are inlined, and where each copy returns to. */
+  const inlined = new Map<Place, number>();
+  const returns: Place[] = [0];
+  let size = 0;
   while (work.length) {
     const start = work.pop()!;
-    if (labels.has(start) || fetch(start) < 0 || (code.size >= options.limit && !roots.includes(start))) continue;
+    if (labels.has(start) || fetch(addressOf(start)) < 0 || (size >= options.limit && !roots.includes(start))) continue;
     labels.add(start);
-    for (let pc = start; ; pc += 4) {
+    for (let at = start; ; at += 4) {
+      const pc = addressOf(at);
       const op = fetch(pc);
-      if (op < 0 || (pc !== start && labels.has(pc))) break;
+      if (op < 0 || (at !== start && labels.has(at))) break;
       code.set(pc, op);
+      size++;
       const end = endOf(op);
       if (end === End.Fall) continue;
-      const after = pc + 4;
+      const after = at + 4;
+      if (end === End.Call && size < options.limit && isSmall(targetOf(op, pc), fetch, options.inline)) {
+        inlined.set(at, returns.length);
+        work.push(after, COPY * returns.length + targetOf(op, pc));
+        returns.push(after);
+        break;
+      }
       if (end === End.Call || end === End.CallRegister || end === End.Interpret) {
         work.push(after);
         outside.add(after);
@@ -271,33 +343,43 @@ export function compileRegion(
       }
       if (!isAlways(op)) work.push(after);
       if (end === End.Branch) {
-        const target = targetOf(op, pc);
+        const target = at - pc + targetOf(op, pc);
         work.push(target);
         // When time runs out in a loop, this is where it goes on later.
-        if (target <= pc) outside.add(target);
+        if (target <= at) outside.add(target);
       }
       break;
     }
   }
   if (labels.size === 0) return null;
 
-  const segments = [...labels].sort((a, b) => a - b).map((start): Segment => {
+  // In the order of addresses, with copies right behind the call.
+  const calls = [0, ...inlined.keys()];
+  const order = (p: Place): number => (p < COPY ? p : calls[Math.floor(p / COPY)] + 1);
+  const segments = [...labels].sort((a, b) => order(a) - order(b) || a - b).map((place): Segment => {
     const ops: number[] = [];
-    for (let pc = start; ; pc += 4) {
+    const segment = { place, pc: addressOf(place), ops, conditional: false, check: false, link: null };
+    for (let at = place; ; at += 4) {
+      const pc = addressOf(at);
       const op = code.get(pc);
-      if (op === undefined || (pc !== start && labels.has(pc))) {
-        return { pc: start, ops, end: End.Fall, target: pc, after: pc, conditional: false };
-      }
+      if (op === undefined || (at !== place && labels.has(at))) return { ...segment, end: End.Fall, target: at, after: at };
       ops.push(op);
       const end = endOf(op);
       if (end === End.Fall) continue;
-      const target = end === End.Branch || end === End.Call ? targetOf(op, pc) : 0;
-      return { pc: start, ops, end, target, after: pc + 4, conditional: end !== End.Interpret && !isAlways(op) };
+      const after = at + 4;
+      const copy = inlined.get(at);
+      if (copy) return { ...segment, end: End.Inline, target: COPY * copy + targetOf(op, pc), after, check: true, link: pc + 4 };
+      const conditional = end !== End.Interpret && !isAlways(op);
+      if (end === End.Register && at >= COPY) {
+        return { ...segment, end: End.Inline, target: returns[Math.floor(at / COPY)], after, conditional, check: true };
+      }
+      const target = end === End.Branch || end === End.Call ? at - pc + targetOf(op, pc) : 0;
+      return { ...segment, end, target, after, conditional, check: end === End.Branch && target <= at };
     }
   });
   const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful, slotOf);
   const func = compiler.compile();
-  return { root: roots[0], func, entries: compiler.entries(), code, gqrs: compiler.gqrs };
+  return { root: roots[0], func, entries: compiler.entries(), code, gqrs: compiler.gqrs, inlined: inlined.size };
 }
 
 type Emit = () => void;
@@ -378,7 +460,7 @@ class RegionCompiler {
   readonly main = this.f;
 
   private readonly locals = new Int32Array(ALL).fill(-1);
-  private readonly index = new Map<number, number>();
+  private readonly index = new Map<Place, number>();
   private flow!: Flow;
   readonly gqrs = new Set<number>();
 
@@ -425,12 +507,12 @@ class RegionCompiler {
     private readonly careful: (pc: number) => boolean,
     private readonly slotOf: (pc: number) => number,
   ) {
-    segments.forEach((s, i) => this.index.set(s.pc, i));
+    segments.forEach((s, i) => this.index.set(s.place, i));
     this.floats = new Floats(this, FPRS, TIDY, options.exactNaN);
   }
 
   entries(): { pc: number; entry: number }[] {
-    return this.segments.flatMap(({ pc }, i) => (this.outside.has(pc) ? [{ pc, entry: this.flow.numbers.get(i)! }] : []));
+    return this.segments.flatMap(({ place }, i) => (this.outside.has(place) ? [{ pc: place, entry: this.flow.numbers.get(i)! }] : []));
   }
 
   // ---- the plan --------------------------------------------------------------------
@@ -438,11 +520,11 @@ class RegionCompiler {
   /** Jumps inside the region, without calls. */
   private jumps(s: Segment): number[] {
     const out: number[] = [];
-    const add = (pc: number): void => {
-      const j = this.index.get(pc);
+    const add = (p: Place): void => {
+      const j = this.index.get(p);
       if (j !== undefined) out.push(j);
     };
-    if (s.end === End.Fall || s.end === End.Branch) add(s.target);
+    if (s.end <= End.Inline) add(s.target);
     if (s.conditional) add(s.after);
     return out;
   }
@@ -461,7 +543,7 @@ class RegionCompiler {
     for (let i = 0; i < n; i++) {
       // If all ways to get here are known by now, so is what they have in
       // common. Not at the top of a loop, which is reached from below, too.
-      const closed = from[i].length > 0 && from[i].every((j) => j < i) && !this.outside.has(segments[i].pc);
+      const closed = from[i].length > 0 && from[i].every((j) => j < i) && !this.outside.has(segments[i].place);
       this.atStart.push(closed ? meet(from[i].map((j) => this.atEnd[j])) : undefined);
       this.noting = { reads: new RegSet(), writes: new RegSet(), beforeExit: null };
       this.f = new Code([], []);
@@ -481,13 +563,11 @@ class RegionCompiler {
       for (let i = 0; i < n; i++) for (const j of jumps[i]) if (this.dirty[j].merge(this.dirty[i])) again = true;
     }
     // A segment stores what is dirty unless all its jumps stay inside, and
-    // even then if one goes backwards, as the time may be up.
+    // even then if one is a checkpoint, as the time may be up.
     jumps.forEach((to, i) => to.forEach((j) => this.dirtyIn[j].merge(this.dirty[i])));
     const stores = segments.map((s, i) => {
-      const inside = (pc: number): boolean => this.index.has(pc);
-      if (s.end === End.Fall) return !inside(s.target);
-      if (s.end !== End.Branch) return true;
-      return !inside(s.target) || s.target < s.after || (s.conditional && !inside(s.after)) || jumps[i].length === 0;
+      if (s.end > End.Inline || s.check || !this.index.has(s.target)) return true;
+      return (s.conditional && !this.index.has(s.after)) || jumps[i].length === 0;
     });
     for (let i = 0; i < n; i++) {
       this.live[i].merge(this.reads[i]);
@@ -621,22 +701,22 @@ class RegionCompiler {
     this.f.get(this.left).i32(0).op(Op.i32_le_s, Op.i32_or);
   }
 
-  /** Go to an address, by a jump that is at the end of the segment. */
-  private jump(target: number, behind: boolean): void {
+  /** Go to another place, by a jump that is at the end of the segment.
+   *  `check`: only if there is time left. */
+  private jump(target: Place, behind: boolean, check = false): void {
     const { f } = this;
     const j = this.index.get(target);
-    const s = this.segments[this.i];
-    const back = s.end === End.Branch && target < s.after && target === s.target;
+    const pc = addressOf(target);
     if (j === undefined) {
       this.leave(() => {
-        f.i32(target);
-        if (back) this.orStop();
+        f.i32(pc);
+        if (check) this.orStop();
       });
       return;
     }
-    if (back) {
+    if (check) {
       f.get(this.left).i32(0).op(Op.i32_le_s).unlikely().if_();
-      this.leave(() => f.i32(target | STOP), true);
+      this.leave(() => f.i32(pc | STOP), true);
       f.end();
     }
     if (this.noting) return;
@@ -723,6 +803,7 @@ class RegionCompiler {
     const time = s.end === End.Interpret ? n - 1 : n;
     if (time) f.get(this.left).i32(time).op(Op.i32_sub).set(this.left);
     const op = s.ops[n - 1];
+    if (s.link !== null) this.constant(LINK, s.link);
     if (s.conditional) this.condition(op); // may change CTR
     this.atEnd[i] = {
       known: new Map(this.known), compares: new Map(this.compares), bases: new Map(this.bases), floats: this.floats.snapshot(),
@@ -743,13 +824,13 @@ class RegionCompiler {
         this.call(() => f.get(this.addr), null, s.after);
         return;
       }
-      case End.Branch:
+      case End.Branch: case End.Inline:
         if (s.conditional) {
           f.if_();
-          this.jump(s.target, false);
+          this.jump(s.target, false, s.check);
           f.end();
           this.jump(s.after, true);
-        } else this.jump(s.target, true);
+        } else this.jump(s.target, true, s.check);
         return;
       case End.Register: {
         const from = ((op >>> 1) & 0x3ff) === 16 ? LINK : COUNT;

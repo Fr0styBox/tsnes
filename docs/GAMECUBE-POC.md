@@ -26,25 +26,63 @@ npm run build && npx vite preview --host   # then open http://<this computer>:41
 
 ### Results
 
-Nanoseconds per PowerPC instruction, median of slices of 400,000.
+Nanoseconds per PowerPC instruction on an Apple M4. The versions took turns
+in one process (node 24, with branch hints switched on), so that other work
+on the machine disturbed all of them alike.
 
-| | Apple M4, Chromium 158 | flagship phone |
-|---|---|---|
-| tight loops (matrix, copy, branches) | 0.56, 0.31, 0.52 | |
-| medium: 600 functions, 154 KB of code | 0.85 | |
-| wide: 4000 functions, 1.1 MB of code, 40-50 s | 1.52 | |
-| wide, after 5 minutes | not measured | |
-| longest pause for compiling | 3.8 ms | |
+| Program | first version | side exits | now | flagship phone |
+|---|---|---|---|---|
+| wide: 4000 functions, 1.1 MB of code | 2.25 | 1.50 | **1.02** | |
+| medium: 600 functions, 154 KB | 0.84 | 0.73 | **0.54** | |
+| matrix, copy, branches | 0.56, 0.27, 0.52 | | 0.39, 0.13, 0.52 | |
+| small: calls to functions of 2 to 9 instructions | | | 0.19 | |
 
-The M4 was busy with other work at the time, so its numbers are upper limits,
-and differences between variants of less than a third or so mean little.
-Calling guest functions as Wasm functions, instead of going through the
-dispatcher, clearly pays: 0.85 against 1.81.
+The page's quick test in Chromium 158 agrees: "wide" is at 0.72 after 40 to 50
+seconds, where the first version had 1.52, and the longest pause for
+compiling is 3.2 ms.
+
+The phone's column is for the page's full test, after 5 minutes. That is
+the one that decides.
+
+What made the difference, all explained where it is implemented:
+
+- **Side exits** (`jit/cpu-code.ts`): compiled code is left if an address
+  isn't in RAM, instead of having a call ready everywhere.
+- **Formats** (`jit/floats.ts`): singles stay singles until a register's bits
+  are needed, and NaNs are checked only then. Results are still the same on
+  all devices. That costs about 2% now; before, a seventh of the host instructions.
+- **Paths that meet** keep what is known on all of them: pointers into RAM,
+  constants, comparisons, formats.
+- **Calls** (`jit/module.ts`): the time counter is passed in a register, and
+  known functions have a fixed place in a table that needs no checks.
+- **Small functions** become part of their callers.
+
+What each is still worth, in ns on "medium" (0.54) unless noted:
+
+| Without | |
+|---|---|
+| guest calls as Wasm calls | 1.05 |
+| side exits | 0.68 |
+| branch hints | 0.56 |
+| exact NaNs | 0.53 |
+| inlining, on "small" (0.19) | 0.66 |
+
+Inlining functions of up to 48 instructions instead of 24 makes "wide" 0.91.
+That may be different on a phone, whose instruction cache may suffer from the
+copies, so the page compares it.
+
+"medium" and "wide" have hardly any functions small enough for inlining.
+Games do have them, but how many is a guess until stage 2, so they are
+measured separately.
 
 ### What this doesn't show yet
 
 - The programs are generated. Their mix of instructions (30% loads, 17%
   stores, 14% floating point, 12% jumps) is an estimate, not taken from games.
+- The first seconds are much slower: "wide" starts out interpreted, at 30 ns
+  and more, and takes about 5 seconds to get below 3. A game would stutter
+  whenever it does something for the first time. Ideas: compile on another
+  thread, and remember from the last time what gets hot.
 - The interpreter and the compiler agree with each other, bit for bit
   (`tests/gekko-jit.spec.ts`). Neither has been compared with a GameCube or
   with Dolphin, so both could share a mistake.

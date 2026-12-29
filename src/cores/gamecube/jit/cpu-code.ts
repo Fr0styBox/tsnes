@@ -10,7 +10,7 @@
  *  - "Is it RAM?" takes a mask and a comparison, not a table (../memory.ts).
  *  - Loads and stores don't plan for anything but RAM (see below).
  *  - Guest calls are Wasm calls. A region that calls a function waits for
- *    it to come back, its own registers still loaded where possible.
+ *    it to come back.
  *
  * == The price of code that never runs ==
  *
@@ -736,7 +736,7 @@ class RegionCompiler {
    * A guest call. The dispatcher in jit/cpu.ts could take us there and back,
    * but this way the host processor sees a call and a return, and predicts
    * both. If the callee doesn't come straight back, because it isn't compiled
-   * or the time is up, it doesn't matter: all state is in memory, so
+   * or the time is up, it doesn't matter: all registers are in memory, so
    * we return too, and the region is entered again in the middle later.
    */
   private call(target: Emit, constant: number | null, after: number): void {

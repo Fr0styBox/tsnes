@@ -30,13 +30,14 @@ const VARIANTS: [string, Partial<Options>][] = [
   ["no branch hints", { hints: false }],
   ["inexact NaNs", { exactNaN: false }],
   ["smaller regions", { limit: 200 }],
+  ["inlining more", { inline: 48 }],
 ];
 
 async function test(full: boolean): Promise<void> {
   const clock = (): number => performance.now();
   send({ type: "line", text: "ns per instruction:  median (fastest tenth)" });
-  for (const name of ["matrix", "copy", "branches"]) {
-    send({ type: "now", text: `Tight loop: ${name}` });
+  for (const name of ["matrix", "copy", "branches", "small"]) {
+    send({ type: "now", text: `Small program: ${name}` });
     await breathe();
     const bench = new Bench(named(name), clock);
     bench.run(1000);

@@ -64,6 +64,7 @@ export function buildModule({ imports, funcs, memory, makeTable, hints }: Conten
   const out = new Code([], []);
   const names = Object.keys(funcs);
   const defs = Object.values(funcs);
+  const bodies = defs.map((d) => d.encode());
   const name = (f: Code, s: string): Code => {
     const b = new TextEncoder().encode(s);
     return f.u(b.length).op(...b);
@@ -101,10 +102,10 @@ export function buildModule({ imports, funcs, memory, makeTable, hints }: Conten
     names.forEach((n, i) => name(f, n).byte(0x00).u(imports.length + i));
     if (makeTable) name(f, "table").op(0x01, 0x00);
   });
-  if (hints) section(0, (f) => branchHints(name(f, "metadata.code.branch_hint"), defs, imports.length));
+  if (hints) section(0, (f) => branchHints(name(f, "metadata.code.branch_hint"), defs, bodies, imports.length));
   section(10, (f) => {
     f.u(defs.length);
-    for (const d of defs) f.append(d.encode());
+    for (const b of bodies) f.append(b);
   });
   return out.content.slice();
 }
@@ -125,12 +126,12 @@ export function buildModule({ imports, funcs, memory, makeTable, hints }: Conten
  * `imported` is how many functions the module imports; they come first in
  * the numbering.
  */
-function branchHints(f: Code, funcs: readonly Code[], imported: number): void {
+function branchHints(f: Code, funcs: readonly Code[], bodies: readonly Uint8Array[], imported: number): void {
   f.u(funcs.filter((d) => d.rare.length > 0).length);
   funcs.forEach((d, i) => {
     if (d.rare.length === 0) return;
     // A body is: size, declarations of locals, code, end.
-    const all = d.encode();
+    const all = bodies[i];
     let size = 1;
     while (all[size - 1] & 0x80) size++;
     const locals = all.length - size - d.size - 1;

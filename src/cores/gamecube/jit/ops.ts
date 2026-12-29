@@ -36,7 +36,14 @@ export class Code extends Func {
     return this["bytes"]();
   }
   append(bytes: Uint8Array): this {
-    for (const b of bytes) this.byte(b);
+    const size = this.size + bytes.length;
+    if (size > this["buf"].length) {
+      const larger = new Uint8Array(2 * size);
+      larger.set(this.content);
+      this["buf"] = larger;
+    }
+    this["buf"].set(bytes, this.size);
+    this["len"] = size;
     return this;
   }
 

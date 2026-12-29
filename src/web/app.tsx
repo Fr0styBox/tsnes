@@ -19,10 +19,6 @@ import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
 
-/** Example plugins from public/plugins/, which load with one click.
- *  public/plugins/にあるサンプルのプラグイン。クリック 1 回で読み込める。 */
-const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
-
 /** What cheat codes look like on each console. The GameCube has none yet (see
  *  Machine.lacks).
  *  ゲーム機ごとの、チートコードの書き方。ゲームキューブはまだ対応していない
@@ -89,6 +85,7 @@ export function App() {
   const [showCard, setShowCard] = useState(false);
   const pluginsRef = useRef<PluginManager | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
+  const overlayRef = useRef<HTMLDivElement>(null);
   const pluginFileRef = useRef<HTMLInputElement>(null);
   const slotRef = useRef(1);
   slotRef.current = slot;
@@ -145,7 +142,10 @@ export function App() {
     plugins.onChange = () => setTick((t) => t + 1);
     host.onPluginFrame = () => plugins.dispatchFrame();
     host.onPluginRomLoad = () => plugins.dispatchRomLoad();
+    host.onPluginStateLoad = () => plugins.dispatchStateLoad();
+    host.onPluginDraw = () => plugins.dispatchDraw();
     host.pluginsActive = () => plugins.anyActive;
+    plugins.attachOverlay(overlayRef.current!);
     pluginsRef.current = plugins;
     void plugins.restore().then(() => {
       if (plugins.plugins.length > 0) setShowPlugins(true);
@@ -208,6 +208,8 @@ export function App() {
   // そのため。
   const host = hostRef.current;
   const session = host?.movieSession;
+  /** Plugins that load with one click. / クリック 1 回で読み込めるプラグイン。 */
+  const examples = pluginsRef.current?.bundled.names ?? [];
   const sheetDone = (problem = ""): void => {
     setPicked(null);
     setShowCard(false);
@@ -234,10 +236,11 @@ export function App() {
     return (
       <MobileUI
         canvasRef={canvasRef}
+        overlayRef={overlayRef}
         columnRef={pluginColRef}
         host={host}
         plugins={pluginsRef.current}
-        examples={EXAMPLE_PLUGINS}
+        examples={examples}
         error={error}
         onError={setError}
         discSheet={discSheet}
@@ -653,6 +656,7 @@ export function App() {
             ref={canvasRef}
             class="screen bg-black outline outline-black"
           />
+          <div ref={overlayRef} class="plugin-overlay" />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
               <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM or a GameCube disc (.iso / .ciso) here</div>
@@ -685,7 +689,7 @@ export function App() {
                   Load .js…
                 </button>
                 <span class="text-ink-dim text-sm">examples:</span>
-                {EXAMPLE_PLUGINS.map((name) => (
+                {examples.map((name) => (
                   <button class="btn text-sm" onClick={() => void loadExample(name)}>
                     {name}
                   </button>

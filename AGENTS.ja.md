@@ -10,7 +10,7 @@ tsnes は、NES（ファミコン）、SNES（スーパーファミコン）、N
 - `src/cores/machine.ts`: すべてのコアが実装するインターフェース。ステートセーブ、TAS、チート、プラグイン、ページは、これだけを通してコアを使います。
 - `src/cores/shared/`: シリアライズ、ムービー、チートエンジン。
 - `src/web/`: ページ、スマートフォン用のレイアウト、音、映像、入力、N64 のワーカー。`src/web/gamecube/` には、ゲームキューブのワーカーとレンダラー、それらを測定するためのページがあります。
-- `public/plugins/`: プラグインの例。API の説明は `docs/PLUGINS.ja.md` にあります。
+- `plugins/`: プラグインの例と、API の型を書いた `tsnes.ts`。説明は `docs/PLUGINS.ja.md` にあります。
 - `docs/ARCHITECTURE.ja.md`: NES のコアとフロントエンドの案内。`docs/GAMEBOY.ja.md`: ゲームボーイ版の案内。`docs/WEBASSEMBLY.ja.md`: N64 のコンパイラのしくみ。
 - `tests/`: ブラウザを使わず、node で動きます。
 - `roms/`: ダウンロードしたテスト ROM と、ユーザー自身のゲーム。Git の管理対象外です。
@@ -19,7 +19,8 @@ tsnes は、NES（ファミコン）、SNES（スーパーファミコン）、N
 
 ```sh
 npm run dev                  # 開発サーバー。SharedArrayBufferに必要なヘッダも付ける
-npm run build                # src/ の型を検査してからビルド
+npm run build                # src/ と plugins/ の型を検査してからビルド
+npm run build-plugin -- plugins/input-bot.ts   # プラグイン1つを.jsファイルにして dist/plugins/ に出力
 npm test                     # すべてのテスト。約2分
 npx vitest run tests/n64     # パスにこの文字列を含むファイルだけ
 ```

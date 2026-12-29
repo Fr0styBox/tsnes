@@ -1,76 +1,17 @@
 /**
- * The plugin API: what users' scripts can work with.
+ * The plugin API, implemented. plugins/tsnes.ts describes it to plugins, and
+ * `createPluginApi` has to return what is described there, or this file doesn't
+ * compile.
  *
- * A plugin is a plain ES module (see manager.ts for loading) whose default
- * export looks like this:
- *
- *   export default {
- *     name: "My Tracker",
- *     onLoad(api)    {...},   // activated (panel exists; ROM may not)
- *     onRomLoad(api) {...},   // a ROM was (re)loaded
- *     onFrame(api)   {...},   // after every emulated frame
- *     onUnload(api)  {...},   // disabled or removed
- *   }
- *
- * Its rules:
- *
- * - Reading never changes what the emulation does. `mem.read` uses the bus's
- *   peek, which has no side effects, so a tracker that keeps reading the memory
- *   around $2002 can't clear the vblank flag or clock a mapper.
- * - Writing is limited to RAM and the cartridge's PRG-RAM, which is what
- *   practice tools need. Registers can't be written.
- * - Everything that matters to a TAS goes through the recorder. Input overrides
- *   are applied before the movie records the frame, and state handles carry
- *   their movie frame, so that loading one while recording is a proper
- *   re-record. A bot that plays the game writes a valid .fm2.
- *
- * Plugins run as ordinary page JavaScript and may do anything the page may do,
- * like Lua scripts in desktop emulators. Load only code you trust.
- *
- * プラグイン API。ユーザーのスクリプトから使える機能をまとめたもの。
- *
- * プラグインは普通の ES モジュール（読み込み方は manager.ts を参照）で、default
- * export は次のような形にする。
- *
- *   export default {
- *     name: "My Tracker",
- *     onLoad(api)    {...},   // 有効化（パネルあり、ROM はまだの場合も）
- *     onRomLoad(api) {...},   // ROM が読み込まれた（読み込み直しも含む）
- *     onFrame(api)   {...},   // 1 フレームのエミュレーションが終わるたび
- *     onUnload(api)  {...},   // 無効にされたか、削除された
- *   }
- *
- * この API の決まり:
- *
- * - 読み取りがエミュレーションに影響することは決してない。`mem.read` はバスの
- *   peek を使い、副作用がない。そのため、トラッカーが $2002 の周辺を読み続けて
- *   も、VBlank フラグが消えたり、マッパーのクロックが進んだりはしない。
- * - 書き込めるのは RAM とカートリッジの PRG-RAM だけ。練習用ツールに必要なのは
- *   この範囲で、レジスタには書き込めない。
- * - TAS に影響するものは、すべて記録の仕組みを通る。入力の上書きは、ムービーが
- *   そのフレームを記録する前に適用される。ステートのハンドルはムービーの
- *   フレーム番号を持っているので、記録中に読み込むと正しく録り直しになる。
- *   ゲームを操作するボットからは、有効な .fm2 ファイルができる。
- *
- * プラグインはページの普通の JavaScript として動き、ページにできることは何でも
- * できる。デスクトップのエミュレーターで動く Lua スクリプトと同じ。信頼できる
- * コードだけを読み込むこと。
+ * プラグイン API の実装。プラグイン向けの説明は plugins/tsnes.ts にある。
+ * `createPluginApi` がそこに書かれたとおりのものを返さなければ、このファイルは
+ * コンパイルできない。
  */
 
-import type { Cheat } from "../../cores/shared/cheats";
-import type { MovieMode, MovieSession } from "../../cores/shared/movie";
-import type { MachineHandle, Player } from "../../cores/machine";
-
-/** What a plugin module's default export must look like.
- *  プラグインのモジュールの default export が満たすべき形。 */
-export interface TsnesPlugin {
-  name: string;
-  description?: string;
-  onLoad?(api: PluginApi): void | Promise<void>;
-  onRomLoad?(api: PluginApi): void;
-  onFrame?(api: PluginApi): void;
-  onUnload?(api: PluginApi): void;
-}
+import type { ButtonName, Player, PluginApi, PluginUi } from "../../../plugins/tsnes";
+import { BYTE_ORDER, type MachineHandle } from "../../cores/machine";
+import type { MovieSession } from "../../cores/shared/movie";
+import type { PictureArea } from "./overlay";
 
 /**
  * What the API needs from the host. EmuHost implements this; tests use a
@@ -95,6 +36,8 @@ export interface PluginHostBridge {
   tasPlayFm2(text: string): void;
   tasExportFm2(): string;
   overrides: InputOverrides;
+  /** Null if there is no picture. / 画像がなければ null。 */
+  picture(): PictureArea | null;
 }
 
 /**
@@ -131,180 +74,6 @@ export class InputOverrides {
   }
 }
 
-/** Handle for a savestate, which plugins shouldn't look into. It remembers the
- *  position in the movie, so that the movie still fits after loading it
- *  (loading during recording = re-record).
- *  ステートセーブのハンドル。プラグインは中身を見ない。ムービーの位置も覚えて
- *  いるので、読み込んだ後もムービーと食い違わない（記録中に読み込むと録り直しに
- *  なる）。 */
-export interface StateHandle {
-  /** On the N64, which runs on another thread, a promise for it.
-   *  別のスレッドで動く N64 では、データの Promise になる。 */
-  data: Uint8Array | Promise<Uint8Array>;
-  movieFrame: number;
-}
-
-/** Panel/UI services, provided by the manager (absent in headless tests).
- *  パネルと画面表示の機能。マネージャーが用意する（画面のないテストでは存在
- *  しない）。 */
-export interface PluginUi {
-  /** The plugin's own DOM container in the plugins column.
-   *  プラグインの列にある、このプラグイン専用の DOM 要素。 */
-  panel: HTMLElement;
-  /** Tiny element builder: ui.el("div", { className: "..." }, "text").
-   *  要素を作る小さな関数: ui.el("div", { className: "..." }, "text")。 */
-  el<K extends keyof HTMLElementTagNameMap>(
-    tag: K,
-    attrs?: Partial<HTMLElementTagNameMap[K]>,
-    text?: string,
-  ): HTMLElementTagNameMap[K];
-  /** True in the phone UI: the panel is a small fixed box (roughly
-   *  300x370 px) used by touch. Fit inside it; don't rely on hover.
-   *  スマートフォン用の画面では true。パネルは大きさの決まった小さな枠（およそ
-   *  300x370 px）で、タッチで操作する。この中に収め、ホバーを前提にしないこと。 */
-  readonly compact: boolean;
-  /** Append a line to the plugin's (lazily created) log area.
-   *  プラグインのログ欄に 1 行追加する（欄は必要になったときに作られる）。 */
-  log(message: string): void;
-}
-
-export interface PluginApi {
-  readonly version: 1;
-  /** Frames since power-on of the current console.
-   *  今のゲーム機の、電源投入からのフレーム数。 */
-  frame(): number;
-  romName(): string;
-  romHash(): string;
-  isPaused(): boolean;
-
-  mem: {
-    /** Side-effect-free CPU-bus read (NES: 16-bit address; SNES:
-     *  24-bit, e.g. 0x7E0010 = WRAM; Game Boy: 16-bit, with a bank in front
-     *  if you like, e.g. 0x3D123). 0 before a ROM loads.
-     *  CPU バスの読み取り。副作用はない（NES は 16 ビットのアドレス、SNES は 24
-     *  ビットで、たとえば 0x7E0010 は WRAM。ゲームボーイは 16 ビットで、0x3D123
-     *  のように前にバンク番号を付けてもよい）。ROM が読み込まれる前は 0 を
-     *  返す。 */
-    read(addr: number): number;
-    /** Little-endian 16-bit convenience (pointers, scores).
-     *  リトルエンディアンの 16 ビット値を読む補助関数（ポインタやスコアなどに
-     *  使う）。 */
-    read16(addr: number): number;
-    readRange(addr: number, length: number): Uint8Array;
-    /** Write the console's RAM or the cartridge's (on the NES $0000-$1FFF and
-     *  $6000-$7FFF). Registers and ROM can't be written, on purpose; use cheats
-     *  for patches.
-     *  本体かカートリッジの RAM に書き込む（NES では $0000-$1FFF と
-     *  $6000-$7FFF）。レジスタと ROM には、意図的に書き込めないようにしてある。
-     *  ROM を書き換えたいときはチートを使う。 */
-    write(addr: number, value: number): void;
-  };
-
-  input: {
-    /** Live (keyboard|gamepad merged) state of a pad, post-override.
-     *  Players count from 0; the N64 and GameCube have four, the Game Boy has
-     *  one, the others two.
-     *  コントローラーの今の状態（キーボードとゲームパッドを合わせ、上書きも反映
-     *  したもの）。プレイヤーは 0 から数える。N64 とゲームキューブは 4 人、
-     *  ゲームボーイは 1 人、ほかは 2 人まで。 */
-    get(player: Player): number;
-    /** Override a pad's input for the next frame. It lasts for that frame only;
-     *  to hold a button, call this in every onFrame. Recorded into movies when
-     *  recording.
-     *  次のフレームの、コントローラーの入力を上書きする。効くのはその 1
-     *  フレームだけなので、押し続けるには onFrame で毎回呼ぶ。記録中はムービー
-     *  にも記録される。 */
-    setNext(player: Player, buttons: number): void;
-    /** This system's button-name → bit table (NES and Game Boy: A..Right, with
-     *  different bits; SNES adds X, Y, L, R). Empty before a ROM loads.
-     *  今のゲーム機の、ボタン名とビットの対応表（NES とゲームボーイは A から
-     *  Right まで。ビットの割り当ては違う。SNES では X、Y、L、R が加わる）。ROM が
-     *  読み込まれる前は空。 */
-    readonly BUTTON: Readonly<Record<string, number>>;
-  };
-
-  /**
-   * The PPU's graphics memory, read-only: the tiles and palette that the game
-   * has decompressed. With it, a tracker can draw the game's own art, such as
-   * icons from VRAM, and doesn't have to bring any along. `available` is true
-   * only while a SNES game is loaded; otherwise, reads return 0.
-   *
-   * PPU のグラフィックメモリ（読み取り専用）。ゲームが展開したタイルとパレット
-   * が入っている。これを使えば、トラッカーは絵を同梱しなくても、VRAM にある
-   * アイコンなど、ゲーム自身の絵を描ける。`available` が true になるのは、SNES
-   * のゲームが読み込まれている間だけ。それ以外では、読むと 0 が返る。
-   */
-  gfx: {
-    readonly available: boolean;
-    /** SNES VRAM word at a 15-bit word address (two bitplane bytes).
-     *  SNES の VRAM を、15 ビットのワードアドレスで 1 ワード読む
-     *  （ビットプレーン 2 枚分のバイト）。 */
-    vram(wordAddr: number): number;
-    /** Palette entry (SNES: CGRAM, 15-bit BGR555).
-     *  パレットの 1 色（SNES: CGRAM、15 ビットの BGR555）。 */
-    cgram(index: number): number;
-  };
-
-  cheats: {
-    /** Game Genie code or hex "AAAA:VV" / "AAAA?CC:VV". Returns index.
-     *  Game Genie のコード、または 16 進数の"AAAA:VV"か"AAAA?CC:VV"。番号を
-     *  返す。 */
-    add(code: string, label?: string): number;
-    removeAt(index: number): void;
-    toggle(index: number, enabled: boolean): void;
-    list(): readonly Cheat[];
-  };
-
-  tas: {
-    mode(): MovieMode;
-    movieFrame(): number;
-    movieLength(): number;
-    rerecords(): number;
-    /** Start recording from power-on (resets the console).
-     *  電源投入から記録を始める（ゲーム機はリセットされる）。 */
-    record(): void;
-    stop(): void;
-    playFm2(text: string): void;
-    exportFm2(): string;
-  };
-
-  state: {
-    /** Instant in-memory snapshot (also bookmarks the movie position).
-     *  メモリ上にスナップショットを即座に取る（ムービーの位置も覚える）。 */
-    save(): StateHandle;
-    /** Restore a snapshot; during recording this truncates the movie
-     *  back to the handle's frame (a re-record), keeping it valid.
-     *  スナップショットを復元する。記録中の場合は、ムービーをハンドルのフレーム
-     *  まで切り詰める（録り直し）ので、ムービーは有効なまま保たれる。 */
-    load(handle: StateHandle): void;
-  };
-
-  emu: {
-    pause(): void;
-    resume(): void;
-    frameAdvance(): void;
-    setSpeed(speed: number): void;
-    reset(): void;
-  };
-
-  /** Tiny persistent key-value store, namespaced per plugin.
-   *  小さなキーと値の保存領域。ページを閉じても残り、プラグインごとに分かれて
-   *  いる。 */
-  storage: {
-    get<T>(key: string): T | undefined;
-    set(key: string, value: unknown): void;
-  };
-
-  /** Panel + helpers. Throws if used in a headless (test) context.
-   *  パネルと補助関数。画面のない環境（テスト）で使うと例外を投げる。 */
-  ui: PluginUi;
-
-  /** Register cleanup to run on unload/disable (timers, listeners).
-   *  アンロード時や無効化時に実行する後片付けを登録する（タイマー、
-   *  イベントリスナーなど）。 */
-  onCleanup(fn: () => void): void;
-}
-
 export function createPluginApi(
   bridge: PluginHostBridge,
   pluginName: string,
@@ -313,8 +82,22 @@ export function createPluginApi(
 ): PluginApi {
   const machine = () => bridge.getMachine();
 
+  // Several bytes as one number, in the order the console's CPU has them in.
+  // 数バイトを 1 つの数にまとめる。順序はそのゲーム機の CPU に合わせる。
+  const readNumber = (addr: number, bytes: number): number => {
+    const m = machine();
+    if (!m) return 0;
+    const big = BYTE_ORDER[m.system] === "big";
+    let value = 0;
+    for (let i = 0; i < bytes; i++) {
+      value |= m.peek(addr + i) << (8 * (big ? bytes - 1 - i : i));
+    }
+    return value >>> 0; // or bit 31 would make it negative / ビット 31 があると負の数になるため
+  };
+
   return {
-    version: 1,
+    version: 2,
+    system: () => machine()?.system ?? null,
     frame: () => machine()?.frameCount() ?? 0,
     romName: () => bridge.romName(),
     romHash: () => bridge.romHash(),
@@ -324,11 +107,8 @@ export function createPluginApi(
       read(addr) {
         return machine()?.peek(addr) ?? 0;
       },
-      read16(addr) {
-        const m = machine();
-        if (!m) return 0;
-        return m.peek(addr) | (m.peek(addr + 1) << 8);
-      },
+      read16: (addr) => readNumber(addr, 2),
+      read32: (addr) => readNumber(addr, 4),
       readRange(addr, length) {
         const out = new Uint8Array(length);
         const m = machine();
@@ -339,9 +119,9 @@ export function createPluginApi(
       },
       write(addr, value) {
         // Each machine limits this to those parts of RAM where it is safe (see
-        // the API above). Writes to registers and ROM do nothing.
-        // 書き込める範囲は、各ゲーム機が安全な RAM の領域に限っている（上の API
-        // の説明を参照）。レジスタや ROM への書き込みは何も起こさない。
+        // plugins/tsnes.ts). Writes to registers and ROM do nothing.
+        // 書き込める範囲は、各ゲーム機が安全な RAM の領域に限っている
+        // （plugins/tsnes.ts を参照）。レジスタや ROM への書き込みは何も起こさない。
         machine()?.pokeRam(addr, value);
       },
     },
@@ -354,7 +134,9 @@ export function createPluginApi(
         bridge.overrides.setNext(player, buttons);
       },
       get BUTTON() {
-        return machine()?.buttonTable() ?? {};
+        // Each console only has some of these. See BUTTON in plugins/tsnes.ts.
+        // 各ゲーム機にあるのは、この一部だけ。plugins/tsnes.ts の BUTTON を参照。
+        return (machine()?.buttonTable() ?? {}) as Readonly<Record<ButtonName, number>>;
       },
     },
 

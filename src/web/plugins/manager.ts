@@ -1,89 +1,145 @@
 /**
- * Plugin manager: loads plugin modules, owns the DOM of their panels, calls
- * their lifecycle hooks, and makes sure that a faulty script can't stop the
- * emulator.
+ * Plugin manager: loads plugins, owns the DOM of their panels, calls their
+ * hooks, and makes sure that a faulty one can't stop the emulator.
  *
- * Loading: a plugin arrives as JavaScript source text (from the file picker,
- * from fetching an example, or from IndexedDB on startup). We wrap it in a Blob
- * URL and `import()` it. That makes it a real ES module, so plugins can use
- * exports, top-level helpers, and even `import` other URLs.
+ * Loading: the plugins that come with the page are modules like any other (see
+ * bundled.ts). One that the user opens arrives as JavaScript source text, from
+ * the file picker or from IndexedDB on startup. We wrap it in a Blob URL and
+ * `import()` it. That makes it a real ES module, too, so it can use exports,
+ * top-level helpers, and even `import` other URLs.
+ *
+ * Switching on: each time, `setup` gets a new API object and an empty panel, and
+ * returns new hooks. All of that is a `Run`. Switching off throws it away, so
+ * nothing of it can leak into the next one.
  *
  * Errors: every call into a plugin is wrapped. If it throws, the error is shown
- * on the plugin's card and the plugin is disabled. The emulation loop's only
- * contact with plugins is `dispatchFrame()`, which does nothing when none is
- * enabled.
+ * on the plugin's card and the plugin is disabled. The host's only contact with
+ * plugins are the `dispatch` methods, which do nothing when none is enabled.
  *
- * プラグインマネージャー。プラグインのモジュールを読み込み、パネルの DOM を管理
- * し、ライフサイクルのフックを呼び出す。問題のあるスクリプトがエミュレーター
- * まで止めてしまわないようにもする。
+ * プラグインマネージャー。プラグインを読み込み、パネルの DOM を管理し、フックを
+ * 呼び出す。問題のあるプラグインがエミュレーターまで止めてしまわないようにも
+ * する。
  *
- * 読み込み: プラグインは JavaScript のソースコードの文字列として届く（ファイル
- * 選択、サンプルの取得、起動時の IndexedDB のいずれか）。これを Blob URL に包
- * んで `import()` する。本物の ES モジュールになるので、プラグインは export や
- * トップレベルの補助関数を使え、ほかの URL を `import` することさえできる。
+ * 読み込み: ページに付属するプラグインは、ほかと同じ普通のモジュール（bundled.ts
+ * を参照）。ユーザーが開いたものは、JavaScript のソースコードの文字列として届く
+ * （ファイル選択、または起動時の IndexedDB から）。これを Blob URL に包んで
+ * `import()` する。こちらも本物の ES モジュールになるので、export やトップレベル
+ * の補助関数を使え、ほかの URL を `import` することさえできる。
+ *
+ * 有効化: そのたびに、`setup` は新しい API オブジェクトと空のパネルを受け取り、
+ * 新しいフックを返す。これらをまとめたものが `Run`。無効にすると丸ごと捨てるの
+ * で、次に有効にしたときに何かが残っていることはない。
  *
  * エラー: プラグインの呼び出しは、すべて例外を捕まえるように包んである。例外が
  * 起きたら、プラグインのカードにエラーを表示し、そのプラグインを無効にする。
- * エミュレーションのループがプラグインと接するのは `dispatchFrame()` だけで、
- * 有効なプラグインがなければ何もしない。
+ * ホストがプラグインと接するのは `dispatch` で始まるメソッドだけで、有効な
+ * プラグインがなければ何もしない。
  */
 
-import {
-  createPluginApi,
-  type PluginApi,
-  type PluginHostBridge,
-  type PluginUi,
-  type TsnesPlugin,
-} from "./api";
+import type { Plugin, PluginHooks, PluginUi } from "../../../plugins/tsnes";
 import { Storage } from "../storage";
+import { createPluginApi, type PluginHostBridge } from "./api";
+import { type Bundled, bundled, onBundledChange } from "./bundled";
+import { fromLegacy, type LegacyPlugin } from "./legacy";
+import { Layer } from "./overlay";
+
+/** What belongs to a plugin from being switched on until it is switched off.
+ *  プラグインが有効になってから無効になるまでの間に属するもの。 */
+interface Run {
+  /** Empty until `setup` is done. / `setup` が終わるまでは空。 */
+  hooks: PluginHooks;
+  readonly cleanups: Array<() => void>;
+  /** Made when it first draws over the game.
+   *  ゲームの上に初めて描くときに作られる。 */
+  layer: Layer | null;
+}
 
 /** A plugin with its state and the DOM elements of its card.
  *  プラグインと、その状態、カードの DOM 要素。 */
 interface LoadedPlugin {
-  name: string;
-  source: string;
-  instance: TsnesPlugin;
-  api: PluginApi;
-  enabled: boolean;
+  readonly name: string;
+  readonly plugin: Plugin;
+  /** For one that the user opened: its text, to store it.
+   *  ユーザーが開いたものの場合: 保存しておくためのソースコード。 */
+  readonly source: string;
+  /** For one that comes with the page: its file name.
+   *  ページに付属するものの場合: ファイル名。 */
+  readonly bundled?: string;
+  /** Null while it is switched off. / 無効の間は null。 */
+  run: Run | null;
+  readonly enabled: boolean;
   error: string | null;
-  card: HTMLElement;
+  readonly card: HTMLElement;
   body: HTMLElement;
-  errorEl: HTMLElement;
-  toggleEl: HTMLInputElement;
-  cleanups: Array<() => void>;
-  bundled?: string;
+  readonly errorEl: HTMLElement;
+  readonly toggleEl: HTMLInputElement;
 }
 
-/** Fetch a plugin we ship (public/plugins/<file>.js).
- *  このアプリに付属するプラグイン（public/plugins/<file>.js）を取得する。 */
-async function fetchBundled(file: string): Promise<string> {
-  const res = await fetch(`${import.meta.env.BASE_URL}plugins/${file}.js`, {
-    cache: "no-cache",
-  });
-  // A missing file may come back as the app's index.html with a 200.
-  // ファイルがない場合でも、アプリの index.html がステータス 200 で返ってくる
-  // ことがある。
-  if (!res.ok || !res.headers.get("content-type")?.includes("javascript")) {
-    throw new Error(`couldn't fetch example "${file}"`);
+/** A misspelled hook would just never be called, and TypeScript only notices if
+ *  there is no correct one beside it.
+ *  フックの名前を間違えると、ただ呼ばれないだけになる。TypeScript が気づくのは、
+ *  正しいものがほかに 1 つもないときだけ。 */
+const HOOKS: Readonly<Record<keyof PluginHooks, true>> = {
+  onRomLoad: true, onFrame: true, onStateLoad: true, onDraw: true,
+};
+function checkHooks(hooks: PluginHooks): PluginHooks {
+  for (const name of Object.keys(hooks)) {
+    if (!(name in HOOKS)) throw new Error(`there is no hook "${name}"`);
   }
-  return res.text();
+  return hooks;
+}
+
+/** Turn source text into a plugin. / ソースコードの文字列をプラグインにする。 */
+async function importSource(source: string): Promise<Plugin> {
+  // A Blob URL gives the text an address that import() can load. It is only
+  // needed until the import is done.
+  // Blob URL を使うと、文字列に import()で読み込めるアドレスを付けられる。
+  // import が終われば不要になる。
+  const url = URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
+  try {
+    const { default: found } = (await import(/* @vite-ignore */ url)) as {
+      default?: Plugin | LegacyPlugin;
+    };
+    if (!found || typeof found !== "object") {
+      throw new Error("plugin must `export default { name, setup }`");
+    }
+    return "setup" in found ? found : fromLegacy(found);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
 }
 
 export class PluginManager {
   readonly plugins: LoadedPlugin[] = [];
+  /** The plugins that come with the page. / ページに付属するプラグイン。 */
+  bundled: Bundled = bundled;
   /** The column element plugins' cards live in (provided by the app).
    *  プラグインのカードを並べる列の要素（アプリから渡される）。 */
   private column: HTMLElement | null = null;
+  /** The element over the game that plugins' drawings go into.
+   *  ゲームの上に重なっていて、プラグインの絵を入れる要素。 */
+  private overlay: HTMLElement | null = null;
   onChange: () => void = () => {};
 
   constructor(
     private bridge: PluginHostBridge,
     private compact = false,
-  ) {}
+  ) {
+    onBundledChange((changed) => void this.reload(changed));
+  }
 
   attachColumn(el: HTMLElement): void {
     this.column = el;
     for (const p of this.plugins) el.appendChild(p.card);
+  }
+
+  attachOverlay(el: HTMLElement): void {
+    this.overlay = el;
+    // Its size changes with everything that moves the game's picture: the
+    // window, or the column beside it.
+    // ウィンドウの大きさや横の列など、ゲームの画像の位置を変えるものがあれば、こ
+    // の要素の大きさも変わる。
+    new ResizeObserver(() => this.redrawIfPaused()).observe(el);
   }
 
   get activeCount(): number {
@@ -99,21 +155,15 @@ export class PluginManager {
   async restore(): Promise<void> {
     for (const rec of await Storage.loadPlugins()) {
       try {
-        // The stored source is a snapshot from the day it was added. For
-        // plugins we ship, prefer the current file, or updates would
-        // never reach anyone who had already loaded one. (Records from
-        // before `bundled` existed: only the ALTTP tracker is assumed.)
-        // 保存されているソースは、追加した日の時点のもの。付属のプラグインでは
-        // 今のファイルを優先する。そうしないと、一度でも読み込んだ人には更新が
-        // 届かない。（`bundled` がなかった頃の記録では、ALTTP トラッカーだけを
-        // 付属のプラグインとみなす。）
-        const bundled =
-          rec.bundled ?? (rec.name === "ALTTP Tracker" ? "alttp-tracker" : undefined);
-        const source = bundled
-          ? await fetchBundled(bundled).catch(() => rec.source)
-          : rec.source;
-        const changed = source !== rec.source || bundled !== rec.bundled;
-        await this.loadFromSource(source, rec.name, rec.enabled, changed, bundled);
+        // Records of bundled plugins may still contain a source text, from when
+        // those were stored, too. It is out of date and ignored. (The oldest
+        // records don't say `bundled`: only the ALTTP tracker is assumed.)
+        // 付属のプラグインの記録に、ソースコードが残っている場合がある。以前は
+        // それも保存していたため。古くなっているので使わない。（最も古い記録に
+        // は `bundled` がなく、ALTTP トラッカーだけを付属のプラグインとみなす。）
+        const file = rec.bundled ?? (rec.name === "ALTTP Tracker" ? "alttp-tracker" : undefined);
+        if (file) await this.loadBundled(file, rec.enabled);
+        else await this.loadFromSource(rec.source, rec.name, rec.enabled);
       } catch (e) {
         console.error(`plugin "${rec.name}" failed to restore:`, e);
       }
@@ -121,188 +171,229 @@ export class PluginManager {
     this.onChange();
   }
 
-  /** Load one of the plugins we ship, by file name.
+  /** Load one of the plugins that come with the page, by file name.
    *  付属のプラグインを、ファイル名を指定して読み込む。 */
-  async loadBundled(file: string): Promise<void> {
-    await this.loadFromSource(await fetchBundled(file), file, true, true, file);
+  async loadBundled(file: string, enabled = true): Promise<void> {
+    await this.add(await this.bundled.load(file), { fallbackName: file, enabled, bundled: file });
   }
 
-  /**
-   * Compile + register a plugin from source text. `persist` is false
-   * during startup restore (the record already exists).
-   *
-   * ソースコードの文字列からプラグインをコンパイルして登録する。起動時の復元
-   * では、記録がすでにあるので `persist` は false。
-   */
-  async loadFromSource(
-    source: string,
-    fallbackName: string,
-    enabled = true,
-    persist = true,
-    bundled?: string,
-  ): Promise<LoadedPlugin> {
-    // A Blob URL gives the text an address that import() can load. It is only
-    // needed until the import is done.
-    // Blob URL を使うと、文字列に import()で読み込めるアドレスを付けられる。
-    // import が終われば不要になる。
-    const url = URL.createObjectURL(
-      new Blob([source], { type: "text/javascript" }),
-    );
-    let instance: TsnesPlugin;
-    try {
-      const mod = (await import(/* @vite-ignore */ url)) as {
-        default?: TsnesPlugin;
-      };
-      if (!mod.default || typeof mod.default !== "object") {
-        throw new Error("plugin must `export default { name, ... }`");
+  /** Load a plugin from its JavaScript source text.
+   *  JavaScript のソースコードの文字列からプラグインを読み込む。 */
+  async loadFromSource(source: string, fallbackName: string, enabled = true): Promise<void> {
+    await this.add(await importSource(source), { fallbackName, enabled, source });
+  }
+
+  /** The dev server has new versions of some plugins. One that hasn't changed is
+   *  still the same object.
+   *  開発サーバーで、いくつかのプラグインが新しくなった。変わっていないものは、
+   *  同じオブジェクトのまま。 */
+  private async reload(changed: Bundled): Promise<void> {
+    this.bundled = changed;
+    for (const old of [...this.plugins]) {
+      if (!old.bundled || !changed.names.includes(old.bundled)) continue;
+      try {
+        const plugin = await changed.load(old.bundled);
+        if (plugin === old.plugin) continue;
+        if (plugin.name !== old.name) this.removeAt(this.plugins.indexOf(old));
+        // One that failed gets another chance: maybe that was just fixed.
+        // エラーで止まっていたものも、もう一度動かす。今の変更で直ったかもしれ
+        // ない。
+        const enabled = old.enabled || old.error !== null;
+        await this.add(plugin, { fallbackName: old.bundled, enabled, bundled: old.bundled });
+      } catch (e) {
+        console.error(`plugin "${old.name}" failed to reload:`, e);
       }
-      instance = mod.default;
-    } finally {
-      URL.revokeObjectURL(url);
     }
+    this.onChange();
+  }
 
-    const name = instance.name || fallbackName;
-    // Reloading a plugin with the same name replaces it.
-    // 同じ名前のプラグインを読み込み直すと、前のものと置き換わる。
-    const existing = this.plugins.findIndex((p) => p.name === name);
-    if (existing >= 0) this.removeAt(existing, false);
-
-    const { card, body, errorEl, toggleEl } = this.buildCard(name, instance);
-    const cleanups: Array<() => void> = [];
-    const ui = this.buildUi(body);
-    const api = createPluginApi(this.bridge, name, ui, cleanups);
-
-    const plugin: LoadedPlugin = {
-      name,
-      source,
-      instance,
-      api,
-      enabled: false,
+  /** Give a plugin a card, and switch it on if wanted. It takes the place of one
+   *  with the same name.
+   *  プラグインのカードを作り、必要なら有効にする。同じ名前のものがあれば、それ
+   *  と置き換わる。 */
+  async add(
+    plugin: Plugin,
+    { fallbackName = "plugin", enabled = true, source = "", bundled }: {
+      fallbackName?: string; enabled?: boolean; source?: string; bundled?: string;
+    } = {},
+  ): Promise<LoadedPlugin> {
+    const name = plugin.name || fallbackName;
+    const added: LoadedPlugin = {
+      name, plugin, source, bundled,
+      run: null,
+      get enabled() {
+        return this.run !== null;
+      },
       error: null,
-      card,
-      body,
-      errorEl,
-      toggleEl,
-      cleanups,
-      bundled,
+      ...this.buildCard(name, plugin.description),
     };
-    this.plugins.push(plugin);
-    this.column?.appendChild(card);
-
-    toggleEl.addEventListener("change", () => {
-      void this.setEnabled(plugin, toggleEl.checked);
+    added.toggleEl.addEventListener("change", () => {
+      void this.setEnabled(added, added.toggleEl.checked);
     });
 
-    if (enabled) await this.setEnabled(plugin, true);
-    if (persist) {
-      void Storage.savePlugin({ name, source, enabled: plugin.enabled, bundled });
-    }
-    this.onChange();
-    return plugin;
-  }
-
-  // Switch a plugin on or off: run its lifecycle hooks and remember the
-  // choice.
-  // プラグインのオンとオフを切り替える。ライフサイクルのフックを実行し、選択を
-  // 保存する。
-  async setEnabled(plugin: LoadedPlugin, on: boolean): Promise<void> {
-    if (plugin.enabled === on) return;
-    if (on) {
-      plugin.error = null;
-      plugin.errorEl.textContent = "";
-      plugin.enabled = true;
-      await this.guard(plugin, async () => {
-        await plugin.instance.onLoad?.(plugin.api);
-        // Convenience: if a ROM is already running, tell the plugin now.
-        // すでに ROM が動いていれば、すぐにプラグインに知らせる。
-        if (this.bridge.getMachine()) plugin.instance.onRomLoad?.(plugin.api);
-      });
+    const at = this.plugins.findIndex((p) => p.name === name);
+    if (at >= 0) {
+      const old = this.plugins[at];
+      this.stop(old);
+      old.card.replaceWith(added.card);
+      this.plugins[at] = added;
     } else {
-      this.guardSync(plugin, () => plugin.instance.onUnload?.(plugin.api));
-      this.runCleanups(plugin);
-      plugin.enabled = false;
+      this.plugins.push(added);
+      this.column?.appendChild(added.card);
     }
-    plugin.toggleEl.checked = plugin.enabled;
-    void Storage.savePlugin({
-      name: plugin.name,
-      source: plugin.source,
-      enabled: plugin.enabled,
-      bundled: plugin.bundled,
-    });
+
+    if (enabled) await this.start(added);
+    this.remember(added);
+    this.onChange();
+    return added;
+  }
+
+  // Switch a plugin on or off, and remember the choice.
+  // プラグインのオンとオフを切り替え、選択を保存する。
+  async setEnabled(p: LoadedPlugin, on: boolean): Promise<void> {
+    if (p.enabled === on) return;
+    if (on) await this.start(p);
+    else this.stop(p);
+    this.remember(p);
     this.onChange();
   }
 
-  removeAt(index: number, persist = true): void {
-    const plugin = this.plugins[index];
-    if (!plugin) return;
-    if (plugin.enabled) {
-      this.guardSync(plugin, () => plugin.instance.onUnload?.(plugin.api));
-      this.runCleanups(plugin);
-    }
-    plugin.card.remove();
+  removeAt(index: number): void {
+    const p = this.plugins[index];
+    if (!p) return;
+    this.stop(p);
+    p.card.remove();
     this.plugins.splice(index, 1);
-    if (persist) void Storage.deletePlugin(plugin.name);
+    void Storage.deletePlugin(p.name);
     this.onChange();
   }
 
-  /** Host hook: after every emulated frame. It runs so often that it has to
-   *  return quickly if there is nothing to do.
-   *  ホストのフック: 1 フレームのエミュレーションが終わるたびに呼ばれる。
-   *  呼ばれる回数が多いので、することがなければすぐに戻る。 */
-  dispatchFrame(): void {
-    for (let i = 0; i < this.plugins.length; i++) {
-      const p = this.plugins[i];
-      if (!p.enabled || !p.instance.onFrame) continue;
-      this.guardSync(p, () => p.instance.onFrame!(p.api));
-    }
+  private remember({ name, source, enabled, bundled }: LoadedPlugin): void {
+    void Storage.savePlugin({ name, source, enabled, bundled });
   }
 
-  /** Host hook: a ROM was loaded. / ホストのフック: ROM が読み込まれた。 */
-  dispatchRomLoad(): void {
-    for (const p of this.plugins) {
-      if (!p.enabled) continue;
-      this.guardSync(p, () => p.instance.onRomLoad?.(p.api));
-    }
-  }
+  // ---- running a plugin / プラグインを動かす ----------------------------------
 
-  // ---- errors in plugins / プラグインのエラー ---------------------------
-
-  private async guard(p: LoadedPlugin, fn: () => unknown): Promise<void> {
+  private async start(p: LoadedPlugin): Promise<void> {
+    const run: Run = { hooks: {}, cleanups: [], layer: null };
+    p.run = run;
+    p.toggleEl.checked = true;
+    p.error = null;
+    p.errorEl.textContent = "";
+    this.newBody(p);
     try {
-      await fn();
+      const api = createPluginApi(this.bridge, p.name, this.buildUi(p.body), run.cleanups);
+      const hooks = checkHooks((await p.plugin.setup(api)) ?? {});
+      // It may have been switched off while `setup` was waiting for something.
+      // Then undo what it did since.
+      // `setup` が何かを待っている間に、無効にされたかもしれない。その場合は、
+      // それ以降にしたことを元に戻す。
+      if (p.run !== run) {
+        this.cleanUp(p, run);
+        return;
+      }
+      run.hooks = hooks;
+      // If a ROM is already running, tell the plugin now.
+      // すでに ROM が動いていれば、すぐにプラグインに知らせる。
+      if (this.bridge.getMachine()) hooks.onRomLoad?.();
+      this.redrawIfPaused();
     } catch (e) {
-      this.fail(p, e);
+      if (p.run === run) this.fail(p, e);
+      else this.cleanUp(p, run);
     }
   }
 
-  private guardSync(p: LoadedPlugin, fn: () => unknown): void {
-    try {
-      fn();
-    } catch (e) {
-      this.fail(p, e);
-    }
-  }
-
-  private fail(p: LoadedPlugin, e: unknown): void {
-    p.error = e instanceof Error ? e.message : String(e);
-    p.enabled = false;
+  private stop(p: LoadedPlugin): void {
+    if (p.run) this.cleanUp(p, p.run);
+    p.run = null;
     p.toggleEl.checked = false;
+    this.newBody(p);
+  }
+
+  /** The panel stays as it was: what it shows may help to find the mistake.
+   *  パネルはそのまま残す。表示されている内容が、間違いを探す手がかりになるかも
+   *  しれないため。 */
+  private fail(p: LoadedPlugin, e: unknown): void {
+    if (p.run) this.cleanUp(p, p.run);
+    p.run = null;
+    p.toggleEl.checked = false;
+    p.error = e instanceof Error ? e.message : String(e);
     p.errorEl.textContent = `error: ${p.error} (disabled, re-enable to retry)`;
-    this.runCleanups(p);
     console.error(`plugin "${p.name}":`, e);
     this.onChange();
   }
 
-  // Undo what the plugin registered through its API (timers, listeners).
+  // Undo what the plugin registered through its API (timers, listeners), and
+  // remove what it drew.
   // プラグインが API を通して登録したもの（タイマー、イベントリスナー）を元に
-  // 戻す。
-  private runCleanups(p: LoadedPlugin): void {
-    for (const fn of p.cleanups.splice(0)) {
+  // 戻し、描いたものを消す。
+  private cleanUp(p: LoadedPlugin, run: Run): void {
+    run.layer?.remove();
+    run.layer = null;
+    for (const fn of run.cleanups.splice(0)) {
       try {
         fn();
-      } catch {
+      } catch (e) {
         // A cleanup that fails must not affect the emulator.
         // 後片付けに失敗しても、エミュレーターに影響を与えてはならない。
+        console.error(`plugin "${p.name}", cleaning up:`, e);
+      }
+    }
+  }
+
+  // ---- called by the host / ホストから呼ばれるもの ------------------------------
+
+  /** After every emulated frame. It runs so often that it has to return quickly
+   *  if there is nothing to do.
+   *  1 フレームのエミュレーションが終わるたびに呼ばれる。呼ばれる回数が多いの
+   *  で、することがなければすぐに戻る。 */
+  dispatchFrame(): void {
+    this.dispatch("onFrame");
+  }
+
+  /** A ROM was loaded. / ROM が読み込まれた。 */
+  dispatchRomLoad(): void {
+    this.dispatch("onRomLoad");
+  }
+
+  /** The player loaded a savestate, and memory can be read.
+   *  プレイヤーがステートセーブを読み込んだ。メモリを読める状態になっている。 */
+  dispatchStateLoad(): void {
+    this.dispatch("onStateLoad");
+  }
+
+  /** The game's picture is new, or somewhere else on the page.
+   *  ゲームの画像が新しくなったか、ページ上の位置が変わった。 */
+  dispatchDraw(): void {
+    const { overlay } = this;
+    if (!overlay || !this.plugins.some((p) => p.run?.hooks.onDraw)) return;
+    const area = this.bridge.picture();
+    if (!area?.width) return;
+    for (const p of this.plugins) {
+      if (!p.run?.hooks.onDraw) continue;
+      try {
+        p.run.layer ??= new Layer(overlay);
+        p.run.hooks.onDraw(p.run.layer.begin(area), area.columns, area.rows);
+      } catch (e) {
+        this.fail(p, e);
+      }
+    }
+  }
+
+  /** While the game runs, the next picture comes soon anyway.
+   *  ゲームが動いている間は、どのみちすぐに次の画像が来る。 */
+  private readonly redrawIfPaused = (): void => {
+    if (this.bridge.isPaused()) this.dispatchDraw();
+  };
+
+  private dispatch(hook: "onFrame" | "onRomLoad" | "onStateLoad"): void {
+    for (let i = 0; i < this.plugins.length; i++) {
+      const p = this.plugins[i];
+      if (!p.run) continue;
+      try {
+        p.run.hooks[hook]?.();
+      } catch (e) {
+        this.fail(p, e);
       }
     }
   }
@@ -313,7 +404,7 @@ export class PluginManager {
   // あえて Preact を使っていない。DOM はプラグインのものなので、この列全体を
   // Preact の描画ツリーの外に置く。
 
-  private buildCard(name: string, instance: TsnesPlugin) {
+  private buildCard(name: string, description?: string) {
     const card = document.createElement("div");
     card.className = "plugin-card";
 
@@ -327,7 +418,7 @@ export class PluginManager {
     const title = document.createElement("span");
     title.className = "plugin-card-title";
     title.textContent = name;
-    if (instance.description) title.title = instance.description;
+    if (description) title.title = description;
 
     const remove = document.createElement("button");
     remove.className = "btn plugin-card-remove";
@@ -349,6 +440,24 @@ export class PluginManager {
     return { card, body, errorEl, toggleEl };
   }
 
+  /** Put an empty panel in the card. A `setup` that is still busy keeps the old
+   *  one, where nobody sees what it adds.
+   *  カードに空のパネルを入れる。まだ動いている `setup` があれば、古いパネルを使
+   *  い続けるので、そこに何を追加しても表示されない。 */
+  private newBody(p: LoadedPlugin): void {
+    const body = document.createElement("div");
+    body.className = "plugin-card-body";
+    // Whatever was clicked may change what the plugin draws. This runs after the
+    // plugin's own listeners, because events go from the inside to the outside.
+    // クリックされたものによって、プラグインの描く内容が変わるかもしれない。
+    // イベントは内側から外側へ伝わるので、これはプラグイン自身のリスナーの後に
+    // 実行される。
+    body.addEventListener("click", this.redrawIfPaused);
+    body.addEventListener("change", this.redrawIfPaused);
+    p.body.replaceWith(body);
+    p.body = body;
+  }
+
   // The `ui` object a plugin receives: its panel, and small helpers to fill
   // it.
   // プラグインに渡される `ui` オブジェクト。専用のパネルと、そこに中身を入れる
@@ -358,10 +467,14 @@ export class PluginManager {
     return {
       panel: body,
       compact: this.compact,
-      el(tag, attrs, text) {
+      el(tag, attributes, ...children) {
         const e = document.createElement(tag);
-        if (attrs) Object.assign(e, attrs);
-        if (text !== undefined) e.textContent = text;
+        // (Assigning a string to `style` sets its CSS text.)
+        // （`style` に文字列を代入すると、CSS のテキストが設定される。）
+        if (attributes) Object.assign(e, attributes);
+        // JavaScript plugins may pass undefined where a text is missing.
+        // JavaScript のプラグインは、文字がないときに undefined を渡すことがある。
+        e.append(...children.filter((child) => child !== undefined));
         return e;
       },
       log(message) {

@@ -15,7 +15,8 @@
 
 import { playLog } from "../src/cores/gamecube/gx/log";
 import { Parser } from "../src/cores/gamecube/gx/parser";
-import { type Picture, PictureMaker } from "../src/cores/gamecube/gx/picture";
+import { PictureMaker } from "../src/cores/gamecube/gx/picture";
+import { type Picture } from "../src/cores/gamecube/gx/records";
 import { GameCubeMemory } from "../src/cores/gamecube/memory";
 import { Renderer } from "../src/web/gamecube/renderer";
 

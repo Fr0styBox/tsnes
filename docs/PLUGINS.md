@@ -2,44 +2,113 @@
 
 English | [日本語](PLUGINS.ja.md)
 
-Plugins are user-supplied JavaScript that runs alongside the emulator:
-memory watchers, randomizer auto-trackers, TAS bots, practice tools.
-Each plugin gets a panel in a column beside the screen, and a small, stable
-API to work with the running console.
+Plugins are programs that you write and that run alongside the emulator: memory
+watchers, randomizer auto-trackers, TAS bots, practice tools. Each plugin gets a
+panel in a column beside the screen, can draw over the game, and has a small,
+stable API to work with the running console.
+
+They are written in TypeScript, so your editor knows the whole API, and mistakes
+show up before the game runs. The page itself loads JavaScript, which one command
+makes out of it. Writing JavaScript directly works, too.
 
 **Only load code you trust.** Plugins run as normal JavaScript of the page and
 may do anything the page may, much like Lua scripts in desktop emulators.
 
-## Anatomy
+## Writing a plugin
 
-A plugin is an ES module whose default export is an object:
+Make a file in `plugins/`, for example `plugins/my-tracker.ts`:
 
-```js
+```ts
+import type { Plugin } from "./tsnes";
+
 export default {
   name: "My Tracker",            // required, also the storage namespace
   description: "what it does",   // optional tooltip
 
-  onLoad(api)    {},  // activated: build your panel here
-  onRomLoad(api) {},  // a ROM was (re)loaded (also fires on activate if one is running)
-  onFrame(api)   {},  // after EVERY emulated frame (~60/s; more in fast-forward)
-  onUnload(api)  {},  // disabled or removed: tidy up
-};
+  setup(api) {                   // switched on: build your panel here
+    let most = 0;                // new each time it is switched on
+    const text = api.ui.el("div", { className: "plugin-big" });
+    api.ui.panel.append(text);
+
+    return {
+      onFrame() {
+        most = Math.max(most, api.mem.read(0x075e));
+        text.textContent = `most coins: ${most}`;
+      },
+    };
+  },
+} satisfies Plugin;
 ```
 
-Load it via **Plugins → Load .js…** (or click an example). Plugins
-are kept in IndexedDB and load again with the page. The bundled examples are
-read from `public/plugins/` each time, so they stay current. If a plugin throws
-an exception, it is disabled and its card shows the error, and the emulator
-keeps running.
+[tsnes.ts](../plugins/tsnes.ts) next to it has the types of the whole API, with
+a comment on everything. `satisfies Plugin` is what checks your object, and also
+what tells TypeScript the type of `api`.
+
+`setup` returns the hooks, which are functions that the emulator calls. All of
+them are optional:
+
+| | |
+|---|---|
+| `onRomLoad()` | A ROM was loaded, or loaded again. Also called right after `setup` if one is running. |
+| `onFrame()` | After **every** emulated frame: about 60 times per second, more in fast-forward. |
+| `onStateLoad()` | The player loaded a savestate, so memory has changed without a frame. |
+| `onDraw(g, width, height)` | A picture is shown, and you can [draw over it](#drawing-over-the-game). |
+
+Keep state in variables inside `setup`. Each time the plugin is switched on,
+`setup` runs again with an empty panel, so nothing is left over from before.
+`setup` may be async. No hook is called until it is done.
+
+If a plugin throws an exception, or returns a hook that doesn't exist (`onframe`),
+it is disabled and its card shows the error, and the emulator keeps running.
+
+### Trying it out
+
+With `npm run dev`, open **Plugins** and click your plugin among the examples.
+Every file in `plugins/` is in that list. When you save the file, the new version
+replaces the old one, and the game goes on where it is. A TypeScript mistake
+doesn't stop this: your editor shows it, and so does `npm run build`.
+
+### Giving it to others
+
+```sh
+npm run build-plugin -- plugins/my-tracker.ts
+```
+
+checks the types and writes `dist/plugins/my-tracker.js`: one file, with
+everything in it that the plugin imports. If there is a mistake, nothing is
+written. A second argument chooses another folder. The code isn't minified, so
+that people can read it before they run it.
+
+They open the file with **Plugins → Load .js…**. Such plugins are kept in
+IndexedDB and load again with the page. For a new version, open the new file: it
+replaces the plugin of the same name.
+
+Your plugin doesn't have to be in this repository. `tsnes.ts` imports nothing, so
+you can copy it into a project of your own and compile with any tool that makes
+an ES module. In plain JavaScript, leave out the `import` and `satisfies Plugin`.
+
+### Plugins for version 1
+
+Older plugins have `onLoad`, `onFrame` and so on directly in the exported object,
+and get `api` as the argument of each. They still work. To move one to version 2:
+
+- `onLoad(api)` becomes `setup(api)`, which returns the other hooks. These no
+  longer get `api`, because they can use the one from `setup`.
+- What was in `this` becomes a variable in `setup`.
+- What was in `onUnload` goes into `api.onCleanup(() => ...)`. The panel is
+  emptied for you.
+- On the N64, `mem.read16` now has the console's byte order (see below).
 
 **On the GameCube**, plugins can't read the game's memory yet: `mem.read`
 returns 0. `mem.write`, `gfx`, `tas`, `state` and `cheats` don't work either.
-Counting frames, pressing buttons and controlling the emulator do.
+Counting frames, pressing buttons, drawing over the game and controlling the
+emulator do.
 
-## The API (v1)
+## The API (v2)
 
 ### Emulator state
 ```js
+api.system()     // "nes" | "snes" | "n64" | "gamecube" | "gameboy", or null without a game
 api.frame()      // frames since power-on
 api.romName(); api.romHash(); api.isPaused()
 ```
@@ -47,10 +116,14 @@ api.romName(); api.romHash(); api.isPaused()
 ### Memory (reading never disturbs the emulation)
 ```js
 api.mem.read(0x075A)          // side-effect-free CPU bus peek
-api.mem.read16(addr)          // little-endian word
+api.mem.read16(addr)          // two bytes as one number, unsigned
+api.mem.read32(addr)          // four bytes
 api.mem.readRange(addr, len)  // Uint8Array
 api.mem.write(addr, value)    // RAM / battery SRAM only
 ```
+`read16` and `read32` use the byte order of the console's CPU: the low byte comes
+first on the NES, SNES and Game Boy, and the high byte on the N64.
+
 Addresses are whatever the system's CPU sees: 16-bit on NES, 24-bit on
 SNES (`0x7E0010` is WRAM, `0x7EF340` is where ALTTP keeps its copy of the save),
 32-bit on N64. There, the virtual addresses in KSEG0 and KSEG1 that GameShark
@@ -87,6 +160,30 @@ tilt).
 These inputs are applied **before the movie is recorded**, so if a bot plays
 while you record, the result is a valid .fm2.
 
+### Drawing over the game
+```js
+onDraw(g, width, height) {
+  g.strokeStyle = "lime";
+  g.strokeRect(x + 0.5, y + 0.5, 16, 16);   // around a sprite at (x, y)
+}
+```
+`g` is the [2D context](https://developer.mozilla.org/docs/Web/API/CanvasRenderingContext2D)
+of a canvas that lies over the game and belongs to your plugin alone. It is empty
+each time, so there is nothing to erase. Its unit is one pixel of the game, and
+(0, 0) is the top left corner of the picture, whatever its size on the page and
+whichever filter is on. `width` and `height` are the picture's size: 256x240 on
+the NES, where the page usually hides the top and bottom 8 rows, and 160x144 on
+the Game Boy. On the SNES and N64, the size depends on the game's video mode and
+can change. Lines and text are drawn with the display's own pixels, so they are
+sharp.
+
+`onDraw` comes after `onFrame`, and you can read memory in it. While the game is
+paused, it is also called after a click in your panel, so a checkbox for the
+drawing works right away. One thing to know: savestates of the NES and SNES don't
+contain the picture. If the player loads one while the game is paused, the old
+picture stays until the next frame, while memory, and what you draw from it, is
+already that of the state.
+
 ### Graphics: the game's own tiles (SNES)
 ```js
 api.gfx.available           // true on SNES with a ROM, false otherwise
@@ -115,6 +212,8 @@ api.state.load(h);            // restore; during recording this is a re-record
 ```
 This is what a search for the best inputs is made of: save, try inputs for N
 frames, look at RAM, load, and repeat. The movie stays consistent the whole time.
+`onStateLoad` isn't called for your own `state.load`, only when the player loads
+a state.
 
 ### Cheats
 ```js
@@ -133,9 +232,12 @@ api.emu.setSpeed(8); api.emu.reset()
 ### Panel UI
 ```js
 api.ui.panel                          // your own DOM element, for anything you like
-api.ui.el("div", {className: "plugin-kv"}, "text")   // makes an element
+api.ui.el("div", {className: "plugin-kv"}, "text", other)   // makes an element
 api.ui.log("msg")                     // appendable log area (capped)
 ```
+`el` takes the element's properties, then any number of texts and elements to put
+inside. `style` is CSS as text: `{ style: "margin-top:6px" }`.
+
 `api.ui.compact` is true in the phone UI, where the panel is a small
 fixed box (about 300×370 px) used by touch: fit inside it, and don't rely
 on hover or right-click.
@@ -150,14 +252,20 @@ hit the emulator's hotkeys.
 api.storage.get("key"); api.storage.set("key", value)  // per-plugin JSON kv
 api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
 ```
+TypeScript can't know what is in the storage. `api.storage.get<number[]>("key")`
+only says what you expect, so check it if it matters.
 
 ## Recipes
 
-**Tracker** (see [smb-tracker.js](../public/plugins/smb-tracker.js)):
+**Tracker** (see [smb-tracker.ts](../plugins/smb-tracker.ts)):
 read what you need from the game's RAM in `onFrame` and show it in the panel.
 Update the DOM only every tenth frame (`api.frame() % 10`). A large example of
-the same is [alttp-tracker.js](../public/plugins/alttp-tracker.js); see
+the same is [alttp-tracker.ts](../plugins/alttp-tracker.ts); see
 [below](#the-alttp-tracker).
+
+**Hitboxes** (also in [smb-tracker.ts](../plugins/smb-tracker.ts)): read the
+corners from RAM in `onDraw` and draw a rectangle for each. If the game stores
+positions in the level instead, subtract the position of the camera.
 
 **Reading the game's graphics** (`api.gfx`, SNES): a plugin can show the game's
 own art without including any. The game decompresses its tile sheets into VRAM
@@ -165,17 +273,17 @@ own art without including any. The game decompresses its tile sheets into VRAM
 and CGRAM has the current palette. Pixels read through `api.gfx.vram` and `cgram`
 always match the ROM that is loaded.
 
-**Memory watch** (see [memory-watch.js](../public/plugins/memory-watch.js)):
+**Memory watch** (see [memory-watch.ts](../plugins/memory-watch.ts)):
 a list of addresses kept in `api.storage`. Values flash when they change.
 
-**Bot / TAS automation** (see [input-bot.js](../public/plugins/input-bot.js)):
+**Bot / TAS automation** (see [input-bot.ts](../plugins/input-bot.ts)):
 decide on a pad byte for each frame and pass it to `setNext`. A bot that searches
 puts each attempt between `state.save()` and `state.load()`, and reads the result
 from RAM.
 
 ## The ALTTP tracker
 
-[alttp-tracker.js](../public/plugins/alttp-tracker.js) auto-tracks the
+[alttp-tracker.ts](../plugins/alttp-tracker.ts) auto-tracks the
 standard A Link to the Past randomizer (not inverted, entrance or door
 shuffle), modelled on EmoSaru's official EmoTracker pack: same item
 grid, map squares, colors and overworld logic. Dungeon logic is the
@@ -232,5 +340,5 @@ address against a real seed when one sits in the repo root.
 `onFrame` runs on the main thread once per **emulated** frame, which is about 60
 times per second normally, and several hundred while fast-forwarding. Do little
 in it: read only the bytes you need, and change the DOM less often (the examples
-do it every 10th frame). A plugin that throws an exception is disabled. Enable it
-again on its card once the script is fixed.
+do it every 10th frame). `onDraw` runs once per picture that is shown, so less
+often in fast-forward.

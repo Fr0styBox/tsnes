@@ -110,13 +110,14 @@ export const GAMECUBE_SETTINGS = "gamecubeSettings";
 
 export interface PluginRecord {
   name: string;
+  /** JavaScript, for a plugin that the user opened. Empty for one of ours.
+   *  ユーザーが開いたプラグインの JavaScript。付属のプラグインでは空。 */
   source: string;
   enabled: boolean;
-  /** Set for plugins we ship: the file under public/plugins/ (no .js).
-   *  Those refresh from there on startup instead of going stale.
-   *  このアプリに付属するプラグインの場合に設定する。値は public/plugins/の下の
-   *  ファイル名（.js は除く）。起動時にここから読み直すので、古い版のままには
-   *  ならない。 */
+  /** Set for plugins we ship: the file under plugins/ (no .ts). The page has
+   *  their code, so they are always up to date.
+   *  このアプリに付属するプラグインの場合に設定する。値は plugins/の下のファイル名
+   *  （.ts は除く）。コードはページに含まれているので、いつも最新になる。 */
   bundled?: string;
 }
 
@@ -150,9 +151,8 @@ export const Storage = {
     return idbGet<T>("settings", name);
   },
 
-  // Plugins persist as their source text so they survive reloads.
-  // プラグインはソースコードの文字列として保存するので、ページを開き直しても
-  // 残る。
+  // Which plugins are there, and which of them are on, survives reloads.
+  // どのプラグインがあり、どれが有効かは、ページを開き直しても残る。
   async savePlugin(rec: PluginRecord): Promise<void> {
     await idbPut("plugins", rec.name, rec);
   },

@@ -17,7 +17,7 @@ entirely on your device.
 | [NES](src/cores/nes/README.md) | Cycle-accurate | Passes all 147 AccuracyCoin tests, nestest and blargg's suites. Runs six cartridge types, which cover most licensed games. |
 | [SNES](src/cores/snes/README.md) | Exact CPUs, picture drawn line by line | Both CPUs pass every SingleStepTests vector. No games with extra chips in the cartridge, no high-resolution modes. |
 | [N64](src/cores/n64/README.md) | Low-level, compiled to WebAssembly while it runs | Built for the whole standard cartridge library, without per-game hacks. Instruction timing is approximate. |
-| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee is playable at full speed on a phone. No other game has been tried yet. |
+| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee is playable at full speed on a phone. The beginning of The Wind Waker runs on a computer. No other game has been tried yet. |
 | [Game Boy, Game Boy Color](src/cores/gameboy/README.md) | Cycle-accurate | Passes every SM83 vector, blargg's suites and Mooneye. Runs the four common cartridge chips, with clock and rumble. No link cable, no Super Game Boy. |
 
 Each core has a README with what it covers, what it leaves out, and how it is
@@ -81,9 +81,10 @@ far has only its in-game saves and the controllers.
   the console or the cartridge has it.
 - **Picture filters**: smooth and soft, scanlines and CRT for the consoles that
   were made for a TV set, LCD for the Game Boys. Off by default.
-- **Plugins**: JavaScript modules that read the game's memory, press buttons,
-  and draw a panel next to the screen. Four examples are included, among them
-  an auto-tracker for the A Link to the Past randomizer.
+- **Plugins**: small TypeScript programs that read the game's memory, press
+  buttons, draw over the game, and have a panel next to the screen. Four
+  examples are included, among them an auto-tracker for the A Link to the Past
+  randomizer.
   [How to write one](docs/PLUGINS.md).
 
 ## Controls

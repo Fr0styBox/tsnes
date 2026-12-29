@@ -56,6 +56,16 @@ export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64:
  */
 export interface HardwareChoice extends N64Choice, GameBoyChoice {}
 
+/** Which byte of a bigger number comes first in memory: the low one ("little")
+ *  or the high one ("big"). The 6502, 65816 and SM83 are little-endian, the
+ *  VR4300 and Gekko big-endian.
+ *  複数バイトの数で、メモリの先頭に来るのがどちらのバイトか。下位なら"little"、
+ *  上位なら"big"。6502、65816、SM83 はリトルエンディアン、
+ *  VR4300 と Gekko はビッグエンディアン。 */
+export const BYTE_ORDER: Readonly<Record<SystemId, "little" | "big">> = {
+  nes: "little", snes: "little", n64: "big", gamecube: "big", gameboy: "little",
+};
+
 /** What the page offers, but not every console has (yet): savestates, recording
  *  and playing movies, cheat codes, picture filters, and timing a game's frames
  *  ("Measure speed"). Buttons for what is missing aren't shown, or are grey.

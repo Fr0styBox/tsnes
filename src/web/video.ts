@@ -32,6 +32,7 @@
  */
 
 import { type FilterId, FilterRenderer } from "./filters";
+import type { PictureArea } from "./plugins/overlay";
 
 export class Video {
   private ctx: CanvasRenderingContext2D;
@@ -57,6 +58,10 @@ export class Video {
   private contextLost = false;
   /** A canvas that a console draws on by itself. / ゲーム機が自分で描画する canvas。 */
   private foreign: HTMLCanvasElement | null = null;
+  private foreignAspect = 0;
+  /** Another canvas is visible now, or it has another shape.
+   *  表示する canvas が変わったか、その形が変わった。 */
+  onLayout: () => void = () => {};
 
   constructor(private canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d", { alpha: false })!;
@@ -97,6 +102,35 @@ export class Video {
     const ratio = this.aspect ? `${this.aspect}` : `${this.canvas.width} / ${this.canvas.height}`;
     this.canvas.style.aspectRatio = ratio;
     if (this.glCanvas) this.glCanvas.style.aspectRatio = ratio;
+    this.onLayout();
+  }
+
+  /**
+   * Where on the page the picture is. It doesn't always fill its canvas: there
+   * may be bars at two sides, from the page's layout on phones (object-fit:
+   * contain), or from a filter, which adds its own.
+   *
+   * 画像がページのどこにあるか。canvas いっぱいに広がっているとは限らない。
+   * スマートフォンのレイアウト（object-fit: contain）や、自分で余白を付ける
+   * フィルタによって、両側に帯ができることがある。
+   */
+  pictureBox(): Omit<PictureArea, "columns" | "rows"> {
+    const filtered = !this.foreign && this.filtering;
+    const shown = this.foreign ?? (filtered ? this.glCanvas! : this.canvas);
+    const box = shown.getBoundingClientRect();
+    let { width, height } = box;
+    if (filtered || getComputedStyle(shown).objectFit === "contain") {
+      const ratio = this.foreign ? this.foreignAspect : this.canvas.width / this.canvas.height;
+      width = Math.min(box.width, box.height * ratio);
+      height = width / ratio;
+    }
+    return {
+      left: box.left + (box.width - width) / 2,
+      top: box.top + (box.height - height) / 2,
+      width,
+      height,
+      crop: this.foreign ? 0 : this.cropRows(),
+    };
   }
 
   setOverscan(on: boolean): void {
@@ -143,6 +177,7 @@ export class Video {
   showForeign(canvas: HTMLCanvasElement | null, aspect = 0): void {
     if (this.foreign !== canvas) this.foreign?.remove();
     this.foreign = canvas;
+    this.foreignAspect = aspect;
     if (canvas) {
       canvas.style.aspectRatio = `${aspect}`;
       canvas.style.display = "";
@@ -228,6 +263,7 @@ export class Video {
       if (visible) this.measureGl();
     }
     this.draw();
+    this.onLayout();
   }
 
   present(framebuffer: Uint32Array): void {

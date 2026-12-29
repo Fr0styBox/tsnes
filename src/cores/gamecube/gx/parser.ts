@@ -21,6 +21,8 @@
  *   parser.ts     (here) takes the commands apart and keeps the registers
  *   vertices.ts   brings vertices into one format
  *   picture.ts    makes a list of draws out of it, for another thread
+ *   records.ts    says what is where in that list
+ *   depth.ts      answers when the processor asks how far away something is
  *   texture.ts    reads the texture formats
  *   shader.ts     turns the settings of XF and TEV into programs
  *   log.ts        records all of it, to compare with Dolphin
@@ -72,6 +74,8 @@
  *   parser.ts    （このファイル）コマンドを分解し、レジスタの値を保持する
  *   vertices.ts  頂点を 1 つの形式にそろえる
  *   picture.ts   そこから、別のスレッドに渡す描画のリストを作る
+ *   records.ts   そのリストのどこに何があるかを決める
+ *   depth.ts     あるものがどれだけ遠いかを、プロセッサに尋ねられたら答える
  *   texture.ts   各テクスチャ形式を読む
  *   shader.ts    XF と TEV の設定をプログラムに変換する
  *   log.ts       Dolphin と比べるために、すべてを記録する
@@ -134,6 +138,9 @@ export interface Drawing {
    *  いる。`kind`: 0 四角形、2 三角形、3 三角形のストリップ、4 ファン、5 線、6
    *  線のストリップ、7 点。`format`: 8 つある頂点フォーマットのどれか。 */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
+  /** The processor reads the depth of a pixel, 24 bits.
+   *  プロセッサが、あるピクセルの深度（24 ビット）を読む。 */
+  depthAt(x: number, y: number): number;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean

@@ -346,11 +346,6 @@ export function summaries({ lines, names }: Golden, word: (at: number) => number
       if (at === 56 || at === 60) continue;
       let v = word(i * LINE + at) >>> 0;
       if (at >= 128) {
-        // An integer that was negative and rounded to 0 is marked in the
-        // unused upper half. Dolphin's own recompiler doesn't do that either.
-        // 負の数が 0 に丸められてできた整数には、使われない上位半分に印が付く。
-        // これは Dolphin 自身の再コンパイラもしていない。
-        if (names[i].startsWith("fctiw") && v === 0xfff80001) v = 0xfff80000;
         // Loading a NaN keeps its bits; here there is only one NaN.
         // NaN をロードしてもビットは変わらない。このコアの NaN は 1 種類だけ。
         if (/^(lfs|psq_l)/.test(names[i])) {

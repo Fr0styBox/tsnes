@@ -1359,13 +1359,15 @@ export class Gekko {
                           // fctiw、fctiwz: 整数は下位半分に入る
         // Then stfiwx or stfd bring it to memory, as there is no way from here to
         // a general register. "z": towards zero, as C wants it. What is too large
-        // becomes the largest there is, and NaN the smallest.
+        // becomes the largest there is, and NaN the smallest. The upper half is not
+        // used, but there the chip marks a 0 that was made of a negative number.
         // その後、stfiwx か stfd がメモリに書き込む。ここから汎用レジスタへ直接
         // 移す方法はない。"z"は 0 に近い方への丸め（towards zero）で、C 言語の
-        // 規則に合う。大きすぎる数は最大の整数に、NaN は最小の整数になる。
+        // 規則に合う。大きすぎる数は最大の整数に、NaN は最小の整数になる。上位半分は
+        // 使われないが、負の数からできた 0 には、チップがそこに印を付ける。
         const n = (op >>> 1) & 1 ? Math.trunc(b) : nearest(b);
         i32[high - 1] = n >= 0x7fffffff ? 0x7fffffff : n >= -0x80000000 ? n : -0x80000000;
-        i32[high] = 0xfff80000 | 0;
+        i32[high] = Object.is(n, -0) ? 0xfff80001 | 0 : 0xfff80000 | 0;
         return;
       }
       // These only touch the sign, even of a NaN. So they work on the bits: a

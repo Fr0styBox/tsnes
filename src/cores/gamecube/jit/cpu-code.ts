@@ -2466,7 +2466,12 @@ class RegionCompiler {
         // 数にしなければならない。自分自身と等しくないのは NaN だけ。
         if (x === 14) f.op(Op.f64_nearest);
         f.tee(this.d).truncToI32(true).i32(-0x80000000).get(this.d).get(this.d).op(Op.f64_eq, Op.select);
-        f.op(Op.i64_extend_i32_u).i64(0xfff80000n << 32n).op(Op.i64_or, Op.f64_reinterpret_i64);
+        f.tee(this.t).op(Op.i64_extend_i32_u);
+        // The upper half: fff80000, or fff80001 for a 0 made of a negative number.
+        // 上位半分は fff80000。負の数からできた 0 なら fff80001。
+        f.get(this.d).op(Op.i64_reinterpret_f64).i64(63n).op(Op.i64_shr_u);
+        f.get(this.t).op(Op.i32_eqz, Op.i64_extend_i32_u, Op.i64_and).i64(0xfff80000n).op(Op.i64_or).i64(32n).op(Op.i64_shl);
+        f.op(Op.i64_or, Op.f64_reinterpret_i64);
         floats.setFirst(D, false);
         return;
       case 72: case 40: case 136: case 264: this.sign(x, D, B); return;

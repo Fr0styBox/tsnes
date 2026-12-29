@@ -35,6 +35,7 @@
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK, RAM_SIZE } from "../memory";
+import { FARTHEST } from "./depth";
 import type { Drawing, Parser } from "./parser";
 
 const MAGIC = 0x0d01f1f0; // how to recognize such a file
@@ -87,17 +88,23 @@ export class LogWriter {
   private readonly constants = new Uint32Array(16);
   /** The parser's own feed(), which take() replaces. */
   private readonly feed: Parser["feed"];
+  private readonly drawing: Drawing | null;
   /** The last line of commands. */
   private last: Uint8Array = new Uint8Array(32);
 
   /** `pictures`: how many. Attach it some pictures before `begin`. */
   constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, private readonly pictures: number) {
     this.feed = parser.feed.bind(parser);
-    // Nothing is drawn, but we hear of registers: 52 with bit 14 is the end of a
-    // picture, and bit 23 of a constant is its kind.
+    // We hear of registers: 52 with bit 14 is the end of a picture, and bit 23 of
+    // a constant is its kind. Whoever draws hears of everything, as before.
+    const drawing = (this.drawing = parser.drawing);
     const watch: Drawing = {
-      cp() {}, xf() {}, primitive() {},
-      bp: (reg) => {
+      cp: (reg) => drawing?.cp(reg),
+      xf: (from, count) => drawing?.xf(from, count),
+      primitive: (kind, format, count, at, size) => drawing?.primitive(kind, format, count, at, size),
+      depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
+      bp: (reg, before) => {
+        drawing?.bp(reg, before);
         const v = parser.bp[reg];
         if (reg === 0x52 && v & 0x4000) this.shown = true;
         else if (reg >= 0xe0 && reg < 0xe8) this.constants[(reg - 0xe0) * 2 + (v >>> 23)] = v;
@@ -112,10 +119,10 @@ export class LogWriter {
   get done(): boolean {
     return this.frames.length === this.pictures;
   }
-  /** Give the parser back as it was, without anybody who draws. */
+  /** Give the parser back as it was. */
   stop(): void {
     this.parser.feed = this.feed;
-    this.parser.drawing = null;
+    this.parser.drawing = this.drawing;
   }
 
   /** Commands arrive. They are passed on in lines of 32 bytes, so as to see

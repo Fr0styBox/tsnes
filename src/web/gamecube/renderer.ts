@@ -36,7 +36,7 @@
 
 import {
   C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT, type ProgramKey, R, RECORD, SHOW,
-} from "../../cores/gamecube/gx/picture";
+} from "../../cores/gamecube/gx/records";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
@@ -95,7 +95,7 @@ void main() {
 }`;
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
- *  gx/picture.ts. Of the formats for depth, only 6 is known from a game.
+ *  gx/picture.ts. Of the formats for depth, only 6 and 11 are known from games.
  *  Brightness goes from 16 to 235, as on television, not from 0 to 255. */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
@@ -358,7 +358,7 @@ export class Renderer {
   }
 
   /** How to read a texture: beyond its edges, smoothed or not, and which of
-   *  its levels. `mode` is explained at R and findTextures() in picture.ts. In
+   *  its levels. `mode` is explained at findTextures() in picture.ts. In
    *  WebGL, that is a "sampler", an object of its own, as one texture may be read
    *  in different ways. MAG is for textures that are enlarged, MIN for smaller
    *  ones. In names like LINEAR_MIPMAP_NEAREST, the first part is about texels,
@@ -514,7 +514,7 @@ export class Renderer {
     this.forget();
   }
 
-  /** One DRAW: the record's words are explained at R in picture.ts. 704 is the
+  /** One DRAW: the record's words are explained in records.ts. 704 is the
    *  size of the block "Lights". */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
     const { gl, last } = this;

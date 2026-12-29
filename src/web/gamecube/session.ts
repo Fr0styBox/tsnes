@@ -19,7 +19,8 @@
 import { boot } from "../../cores/gamecube/boot";
 import { Disc } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
-import { buffersOf, type Buffers, PictureMaker, trimmed } from "../../cores/gamecube/gx/picture";
+import { PictureMaker } from "../../cores/gamecube/gx/picture";
+import { buffersOf, type Buffers, trimmed } from "../../cores/gamecube/gx/records";
 import { CLOCK } from "../../cores/gamecube/hw/machine";
 import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
 import { DiscFile, type DiscSource } from "./disc-file";

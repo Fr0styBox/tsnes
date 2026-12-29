@@ -40,7 +40,7 @@ picture on an M4.
 | [jit/](jit/) | The compiler. Start with [cpu-code.ts](jit/cpu-code.ts). |
 | [hw/](hw/) | Interrupts, video timing, disc drive, controllers, memory cards, clock |
 | [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
-| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
+| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [depth.ts](gx/depth.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
 
@@ -145,6 +145,11 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   too complicated for it, so its address is in a list ([idle.ts](cpu/idle.ts)).
 - **The pitch filters** of AX use a table from the console's ROM, which
   can't be included. [filters.ts](sound/filters.ts) calculates one of its own.
+- **Reading the depth.** Games can ask how far away a pixel of the unfinished
+  picture is, for example whether something hides the sun. The graphics card
+  can't answer that, or games would run differently on each one. So the core
+  calculates it from the triangles, leaving out those with holes
+  ([depth.ts](gx/depth.ts)).
 - **Copies of the screen** stay on the graphics card. A game that looks at them
   with the processor would find something old in memory.
 
@@ -157,7 +162,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   Music that the disc drive plays by itself isn't there either.
 - **Graphics**: more than two texture coordinates per vertex (Melee uses them,
   with little effect), more than one texture matrix per vertex, lines, logic
-  operations, and reading the screen with the processor. The report of
-  `gamecube.html` lists what a game asked for in vain.
+  operations, and reading colours of the screen with the processor. The report
+  of `gamecube.html` lists what a game asked for in vain.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

@@ -34,7 +34,7 @@
  * but one, so if the chip is too slow, that shows, too.
  */
 
-import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/picture";
+import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/records";
 import { recall, remember } from "./remember";
 import { Renderer } from "./renderer";
 

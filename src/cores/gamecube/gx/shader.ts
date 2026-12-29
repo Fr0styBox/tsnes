@@ -21,7 +21,7 @@
  * (ProgramKey), and web/gamecube/renderer.ts compiles the result.
  */
 
-import type { ProgramKey } from "./picture";
+import type { ProgramKey } from "./records";
 
 /** The first lines of all programs. "highp" is 32 bits for each number; for some
  *  kinds, phones would take half of that. */

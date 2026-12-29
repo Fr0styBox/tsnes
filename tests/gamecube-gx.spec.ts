@@ -15,8 +15,11 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { Disc } from "../src/cores/gamecube/disc";
+import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
-import { type Picture, PictureMaker, C, COLOUR_WORDS, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
+import { PictureMaker } from "../src/cores/gamecube/gx/picture";
+import { C, COLOUR_WORDS, COPY, DRAW, type Picture, R, RECORD, SHOW } from "../src/cores/gamecube/gx/records";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
 import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
@@ -160,6 +163,11 @@ class Commands {
     for (let i = 0; i < 3 * count; i++) this.bytes.push(i);
     return this;
   }
+  /** One triangle: x, y, z of each corner, as bytes. */
+  triangle(...places: number[]): this {
+    this.bytes.push(0x90, 0, 3, ...places);
+    return this;
+  }
   /** In pieces of 32 bytes, as they come from the processor. */
   run(): this {
     while (this.bytes.length % 32) this.bytes.push(0);
@@ -171,7 +179,7 @@ class Commands {
 }
 /** Vertices have nothing but a position, written directly: x, y, z as bytes. */
 const setup = (): Commands => new Commands().cp(0x50, 1 << 9).cp(0x70, 1);
-/** The records of a picture, see DRAW, COPY and SHOW in picture.ts. */
+/** The records of a picture, see DRAW, COPY and SHOW in records.ts. */
 const recordsOf = (p: Picture): Int32Array[] =>
   Array.from({ length: p.recordCount }, (_, i) => new Int32Array(p.records, 4 * RECORD * i, RECORD));
 
@@ -343,6 +351,72 @@ describe("pictures", () => {
     const c = setup();
     c.bp(0x28, 64).bp(0x88, 0x3ff | (0x3ff << 10) | (6 << 20)).bp(0x94, RAM_SIZE >> 5).draw(2, 3).bp(0x52, 0x4000).run();
     expect(c.pictures[0].textures[0].bytes.length).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe("the depth of a pixel, for the processor", () => {
+  const float = (...values: number[]): number[] => [...new Uint32Array(Float32Array.from(values).buffer)];
+  const FAR = 0xffffff;
+  /** A screen of 640 x 480 where every pixel is let through, and depths are compared
+   *  ("less or the same") and written. */
+  const screen = (): Commands => {
+    const c = setup().bp(0x59, 171 | (171 << 10)).bp(0x20, 342 | (342 << 12)).bp(0x21, (342 + 479) | ((342 + 639) << 12));
+    return c.bp(0x40, 1 | (3 << 1) | 16).bp(0xf3, (7 << 16) | (7 << 19));
+  };
+  /** Without perspective: x and y are pixels, and z the upper 8 bits of the depth. */
+  const flat = (): Commands => {
+    const c = screen().xf(0, ...float(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0));
+    c.xf(0x1020, ...float(1, 0, 1, 0, 1, 0), 1); // projection
+    return c.xf(0x101a, ...float(1, 1, 65536, 342, 342, 0)); // viewport: factors, then what to add
+  };
+  const near = (a: number, b: number): void => expect(Math.abs(a - b)).toBeLessThan(2);
+
+  it("is that of the nearest triangle, or what the screen was cleared to", () => {
+    const c = flat().triangle(10, 10, 80, 100, 10, 80, 10, 100, 80).run();
+    near(c.maker.depthAt(20, 20), 80 << 16);
+    expect(c.maker.depthAt(90, 90)).toBe(FAR); // beside it
+    c.triangle(10, 10, 90, 100, 10, 90, 10, 100, 90).run(); // behind it
+    near(c.maker.depthAt(20, 20), 80 << 16);
+    // Sloping, and before a change of something else. Its depth is 20 more per 80 pixels.
+    c.bp(0x41, 8).triangle(20, 20, 40, 100, 20, 60, 20, 100, 40).run();
+    near(c.maker.depthAt(40, 20), (40 + 20.5 / 4) * 65536);
+    near(c.maker.depthAt(12, 12), 80 << 16);
+    // To the screen, and clear: 51 has the new depth.
+    c.bp(0x51, 0x123456).bp(0x52, 0x4800).run();
+    expect(c.maker.depthAt(40, 20)).toBe(0x123456);
+  });
+  it("doesn't count what isn't drawn, or leaves no depth", () => {
+    const corners = [10, 10, 80, 100, 10, 80, 10, 100, 80];
+    const using = (reg: number, v: number): number => flat().bp(reg, v).triangle(...corners).run().maker.depthAt(20, 20);
+    near(using(0x41, 0), 80 << 16);
+    expect(using(0x40, 1 | (3 << 1))).toBe(FAR); // it isn't written
+    expect(using(0x40, 1 | (4 << 1) | 16)).toBe(FAR); // only what is behind the rest
+    expect(using(0xf3, (4 << 16) | (7 << 19) | 128)).toBe(FAR); // has holes, where alpha is low
+    expect(using(0x20, (342 + 50) | (342 << 12))).toBe(FAR); // only below line 50
+    // Register 00, bits 14-15: only fronts, or only backs. One of the two is left.
+    const sides = [using(0, 1 << 14), using(0, 2 << 14)].sort((a, b) => a - b);
+    near(sides[0], 80 << 16);
+    expect(sides[1]).toBe(FAR);
+  });
+  it("of a floor that begins behind the viewer", () => {
+    // The floor is one below the eye. A matrix moves z, so that the first two corners
+    // are 10 behind us, and the third 240 in front.
+    const c = screen().xf(0, ...float(1, 0, 0, -128, 0, 0, 0, -1, 0, 0, -1, 10));
+    c.xf(0x1020, ...float(1, 0, 1, 0, 0, -1), 0).xf(0x101a, ...float(320, -240, FAR, 342 + 320, 342 + 240, FAR));
+    c.triangle(0, 0, 0, 255, 0, 0, 128, 0, 250).run();
+    // What is d away appears 240 / d below the middle, and has the depth 1 - 1 / d.
+    for (const y of [250, 300, 400, 470]) near(c.maker.depthAt(320, y), (1 - (y + 0.5 - 240) / 240) * FAR);
+    expect(c.maker.depthAt(320, 230)).toBe(FAR); // the sky
+  });
+  it("is at address c8400000", () => {
+    const head = new Uint8Array(0x1000);
+    new DataView(head.buffer).setUint32(0x1c, 0xc2339f3d); // what makes it a disc
+    const gc = new GameCube(new Disc((at, n) => head.slice(at, at + n)));
+    expect(gc.read(0xc8400000 | (5 << 12) | (3 << 2), 4)).toBe(FAR); // nobody draws
+    const asked: number[][] = [];
+    gc.parser.drawing = { cp() {}, xf() {}, bp() {}, primitive() {}, depthAt: (x, y) => (asked.push([x, y]), 0x1234) };
+    expect(gc.read(0xc8400000 | (479 << 12) | (639 << 2), 4)).toBe(0x1234);
+    expect(asked).toEqual([[639, 479]]);
   });
 });
 

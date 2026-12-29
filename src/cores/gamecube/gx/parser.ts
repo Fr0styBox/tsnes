@@ -21,6 +21,8 @@
  *   parser.ts     (here) takes the commands apart and keeps the registers
  *   vertices.ts   brings vertices into one format
  *   picture.ts    makes a list of draws out of it, for another thread
+ *   records.ts    says what is where in that list
+ *   depth.ts      answers when the processor asks how far away something is
  *   texture.ts    reads the texture formats
  *   shader.ts     turns the settings of XF and TEV into programs
  *   log.ts        records all of it, to compare with Dolphin
@@ -72,6 +74,8 @@ export interface Drawing {
    *  `kind`: 0 quadrangles, 2 triangles, 3 a strip, 4 a fan, 5 lines, 6 a strip
    *  of lines, 7 points. `format`: which of the 8 vertex formats. */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
+  /** The processor reads the depth of a pixel, 24 bits. */
+  depthAt(x: number, y: number): number;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean

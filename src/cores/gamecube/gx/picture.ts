@@ -42,151 +42,14 @@
  */
 
 import { type GameCubeMemory, RAM_MASK } from "../memory";
+import { Depths, type Drawn, FARTHEST } from "./depth";
 import type { Drawing, Parser } from "./parser";
+import {
+  BLOCK, type Buffers, C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT,
+  type ProgramKey, R, RECORD, SHOW, type TextureData,
+} from "./records";
 import { levelsBytes, paletteSize, textureBytes } from "./texture";
 import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "./vertices";
-
-// ---- what a picture consists of ------------------------------------------------------
-
-/** Floats per entry in the table of matrices: 3 rows of 4 for positions, and
- *  the same for normals, where the fourth of each row isn't used. */
-export const MATRIX_FLOATS = 24;
-
-/** Words per entry in the table of colours: four registers to start from, with
- *  4 words each, and then the four constants, with 8 bits for each part. */
-export const COLOUR_WORDS = 20;
-
-/** Blocks start at multiples of this, in bytes. No graphics chip asks for more
- *  in WebGL, and many ask for exactly this. */
-export const BLOCK = 256;
-
-/** What to do, in RECORD words each. The first word is one of these. A list of
- *  numbers and not of objects, since it can be handed to another thread
- *  without copying, and used again without making garbage. */
-export const DRAW = 0;
-export const COPY = 1;
-export const SHOW = 2;
-export const RECORD = 32;
-/**
- * Words of a DRAW:
- *
- *   program                    its id, from `programs`
- *   first, count               which of the indices
- *   transform, lights, pixels  where its blocks begin, in bytes
- *   depth, blend               the registers 40 and 41, see below
- *   cull                       leave out triangles that show us their back (1),
- *                              their front (2), or both (3)
- *   x, y, width, height        nothing is drawn outside of this ("scissor")
- *   points                     1 if it's points, 0 for triangles
- *   alpha                      write this alpha to the screen, plus 1, instead of
- *                              the pixel's own; 0: no, its own
- *   texture                    8 words: which texture for each of the 8 maps, or
- *                              -1 for none
- *   sampler                    8 words: how to read it. The lowest 8 bits are
- *                              those of the register (see findTextures), then
- *                              the lowest and highest level to use, in 16ths
- */
-export const R = {
-  program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
-  depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, alpha: 15, texture: 16, sampler: 24,
-} as const;
-/** Words of a COPY from the screen to a texture, and of SHOW, the end. For
- *  `format`, see copy(). `half`: make it half as wide and high. `clear`: clear
- *  this part of the screen afterwards, to `colour` and `depthValue`; and
- *  `depth` and `blend` are registers 40 and 41 again, because their bits "write
- *  depth" and "write colour" count for clearing, too. */
-export const C = {
-  texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12,
-} as const;
-
-/** The settings that a shader program is made of (shader.ts, which explains
- *  their bits). Two draws with the same key can use the same program. */
-export interface ProgramKey {
-  /** How many colours to calculate with light, 0 to 2, and how: colour 0,
-   *  colour 1, alpha 0, alpha 1 (XF registers 100e to 1011). */
-  channels: number;
-  control: number[];
-  /** Per texture coordinate: how it's made (1040 to 1047). And the second step:
-   *  1 or 0, whether to normalize before it, or -1 if there is none. */
-  coordinates: number[];
-  second: number[];
-  /** Four words per stage: what it does with colour, with alpha (BP registers c0
-   *  to df), its inputs (28 to 2f), and its constants (f6 to fd). */
-  stages: number[];
-  /** Four orders of red, green, blue, alpha (also f6 to fd). */
-  swaps: number[];
-  /** Which pixels to leave out, by alpha: two comparisons, and how to combine
-   *  them (f3). */
-  alphaTest: number;
-  /** Bit 0: no perspective; then the kind of fog (f1). 0: none. */
-  fog: number;
-  /** Depth from a texture: bits 0-1 are its size (8, 16 or 24 bits), bits 2-3
-   *  say whether it's added to the triangle's depth (1) or replaces it (2).
-   *  Missing if there is none, so that lists from before this was built still
-   *  fit (remember.ts). */
-  depth?: number;
-  /** 1 if the screen can get another alpha than the one that is used for blending
-   *  (register 42). Missing if not. */
-  constantAlpha?: number;
-  /** Indirect textures, which move the coordinates of others: how many of them,
-   *  which maps and coordinates they use (register 27), by how much their
-   *  coordinates are made smaller (25 and 26), and then for each stage what it does
-   *  with them (10 to 1f). Missing if no stage does anything. */
-  indirect?: number[];
-}
-
-/** A texture as it is in RAM, with its palette, if it has one. Who draws decodes
- *  it (texture.ts), so that the game's thread doesn't have to. */
-export interface TextureData {
-  id: number;
-  width: number;
-  height: number;
-  /** How many sizes of it there are, one after the other. */
-  levels: number;
-  format: number;
-  bytes: Uint8Array<ArrayBuffer>;
-  palette: Uint16Array<ArrayBuffer> | null;
-  paletteFormat: number;
-}
-
-/** The arrays may be larger than what is in them, so each has a count. */
-export interface Picture {
-  vertices: ArrayBuffer;
-  vertexCount: number;
-  indices: ArrayBuffer;
-  indexCount: number;
-  matrices: ArrayBuffer;
-  matrixCount: number;
-  colours: ArrayBuffer;
-  colourCount: number;
-  blocks: ArrayBuffer;
-  blockBytes: number;
-  records: ArrayBuffer;
-  recordCount: number;
-  /** What is new, and what isn't needed any more after this picture. Everything
-   *  that was new once is known from then on, by its id. */
-  programs: { id: number; key: ProgramKey }[];
-  textures: TextureData[];
-  gone: number[];
-}
-
-/** The big arrays, for using them again. */
-export type Buffers = Pick<Picture, "vertices" | "indices" | "matrices" | "colours" | "blocks" | "records">;
-export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, p.matrices, p.colours, p.blocks, p.records];
-
-/** The same picture in arrays that are just big enough: a third of the memory,
- *  but they have to be copied. */
-export const trimmed = (p: Picture): Picture => ({
-  ...p,
-  vertices: p.vertices.slice(0, 4 * VERTEX_WORDS * p.vertexCount),
-  indices: p.indices.slice(0, 4 * p.indexCount),
-  matrices: p.matrices.slice(0, 4 * MATRIX_FLOATS * p.matrixCount),
-  colours: p.colours.slice(0, 4 * COLOUR_WORDS * p.colourCount),
-  blocks: p.blocks.slice(0, p.blockBytes),
-  records: p.records.slice(0, 4 * RECORD * p.recordCount),
-});
-
-// ---- making one ----------------------------------------------------------------------
 
 /** Groups of settings that have changed. STATE is what the graphics chip still
  *  has as switches today: depth, blending, the part of the screen. */
@@ -257,10 +120,6 @@ mark(0xf6, 0xfd, PROGRAM); //                     constants of the stages
 /** Of the register that says how to read a texture: use more than one level. */
 const LEVELS = 0x60;
 
-/** Bytes of the block "Pixels", and with what indirect textures need. */
-export const PIXELS_BYTES = 128;
-export const PIXELS_BYTES_INDIRECT = 288;
-
 /** A texture that was already handed on, and how to notice that it changed. */
 interface Known {
   id: number;
@@ -275,7 +134,19 @@ interface Copied extends Known {
   bytes: number;
 }
 
-export class PictureMaker implements Drawing {
+/** Does the alpha test let everything pass? It has two comparisons (0: never, 7:
+ *  always) and how to combine them: and, or, one of both, both or none. */
+function passesAlways(test: number): boolean {
+  const [a, b] = [test & 7, (test >> 3) & 7];
+  switch (test >> 6) {
+    case 0: return a === 7 && b === 7;
+    case 1: return a === 7 || b === 7;
+    case 2: return a + b === 7 && a * b === 0;
+    default: return a === b && a % 7 === 0;
+  }
+}
+
+export class PictureMaker implements Drawing, Drawn {
   /** Takes a picture when it is complete. */
   onPicture: (p: Picture) => void = () => {};
   /** Things that a game asked for and that aren't drawn, or not right. */
@@ -288,20 +159,21 @@ export class PictureMaker implements Drawing {
   /** Number of this picture. */
   private n = 0;
 
+  // What the picture consists of so far. Some of it is also for depth.ts.
   private vertices!: Float32Array;
   private vertexCount = 0;
-  private indices!: Uint32Array;
+  indices!: Uint32Array;
   private indexCount = 0;
-  private matrices!: Float32Array;
+  matrices!: Float32Array;
   private matrixCount = 0;
   private colours!: Int32Array;
   private colourCount = 0;
   /** The same memory twice, as blocks have floats and whole numbers. */
-  private blocks!: Float32Array;
+  blocks!: Float32Array;
   private blockBits!: Int32Array;
   private blockBytes = 0;
-  private records!: Int32Array;
-  private recordCount = 0;
+  records!: Int32Array;
+  recordCount = 0;
   private programs: Picture["programs"] = [];
   private textures: TextureData[] = [];
   private gone: number[] = [];
@@ -312,7 +184,7 @@ export class PictureMaker implements Drawing {
    *  again: making new ones of several MB for each picture would be slow. */
   readonly spare: Buffers[] = [];
 
-  constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser) {
+  constructor(readonly mem: GameCubeMemory, private readonly parser: Parser) {
     this.xff = new Float32Array(parser.xf.buffer);
     this.slots = mem.i32.subarray(SLOTS >> 2, (SLOTS >> 2) + 64);
     this.decoders = new Decoders(mem, (row) => this.addMatrix(row));
@@ -339,8 +211,20 @@ export class PictureMaker implements Drawing {
     this.recoloured = true;
     this.current = -1;
     this.latest.fill(-1);
+    this.depths.begin(this.cleared);
     this.n++;
   }
+
+  /** The processor asks how far away a pixel of the unfinished picture is. */
+  depthAt(x: number, y: number): number {
+    return this.depths.at(x, y, this);
+  }
+  private readonly depths = new Depths();
+  /** What the last picture left behind when it was copied to the screen. */
+  private cleared = FARTHEST;
+  /** By program: it leaves every pixel, with the depth of its triangle. */
+  readonly solid: boolean[] = [];
+
   private setBlocks(b: ArrayBuffer): void {
     this.blocks = new Float32Array(b);
     this.blockBits = new Int32Array(b);
@@ -700,6 +584,7 @@ export class PictureMaker implements Drawing {
     if (settings[at + 3]) key.constantAlpha = 1;
     if (settings[at + 4]) key.indirect = Array.from(settings.subarray(at + 5, at + 5 + settings[at + 4]));
     this.programs.push({ id, key });
+    this.solid[id] = passesAlways(key.alphaTest) && !key.depth;
     return id;
   }
 
@@ -1056,7 +941,10 @@ export class PictureMaker implements Drawing {
     r[at + C.depth] = bp[0x40];
     r[at + C.blend] = bp[0x41];
     this.changed |= TEXTURES;
-    if (show) this.finish();
+    if (show) {
+      this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that)
+      this.finish();
+    }
   }
 
   /** A copy: vertices are in the machine's memory, where generated code has put

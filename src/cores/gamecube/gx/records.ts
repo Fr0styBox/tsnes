@@ -29,7 +29,7 @@ export const COLOUR_WORDS = 20;
 export const BLOCK = 256;
 /** Bytes of the block "Pixels", and with what indirect textures need.
  *  ブロック"Pixels"のバイト数と、インダイレクトテクスチャの分も入れたとき。 */
-export const PIXELS_BYTES = 128;
+export const PIXELS_BYTES = 192;
 export const PIXELS_BYTES_INDIRECT = 288;
 
 /** What to do, in RECORD words each. The first word is one of these. A list of
@@ -90,14 +90,17 @@ export const R = {
  *  `format`, see copy() in picture.ts. `half`: make it half as wide and high.
  *  `clear`: clear this part of the screen afterwards, to `colour` and
  *  `depthValue`; and `depth` and `blend` are registers 40 and 41 again, because
- *  their bits "write depth" and "write colour" count for clearing, too.
+ *  their bits "write depth" and "write colour" count for clearing, too. `gamma`
+ *  and `sum` make it brighter or darker, see copy() as well; without change, they
+ *  are 0 and 64.
  *  COPY（画面からテクスチャへのコピー）と、SHOW（画像の終わり）の各ワード。
  *  `format` については picture.ts の copy()を参照。`half`: 縦横を半分にする。`clear`: コピー
  *  の後、画面のその部分を `colour` と `depthValue` で消去する。`depth` と
  *  `blend` はここでもレジスタ 40 と 41。「深度を書く」「色を書く」のビットが
- *  消去にも効くため、必要になる。 */
+ *  消去にも効くため、必要になる。`gamma` と `sum` は絵を明るくしたり暗くしたり
+ *  する。これも copy()を参照。変えない場合の値は 0 と 64。 */
 export const C = {
-  texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12,
+  texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12, gamma: 13, sum: 14,
 } as const;
 
 /** The settings that a shader program is made of (shader.ts, which explains

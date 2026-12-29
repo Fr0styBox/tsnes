@@ -147,7 +147,7 @@ export class LogWriter {
   /** `pictures`: how many. Attach it some pictures before `begin`.
    *  `pictures`: 記録する枚数。`begin` を true にするより画像数枚分は前に
    *  取り付けておくこと。 */
-  constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, private readonly pictures: number) {
+  constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, public pictures: number) {
     this.feed = parser.feed.bind(parser);
     // We hear of registers: 52 with bit 14 is the end of a picture, and bit 23 of
     // a constant is its kind. Whoever draws hears of everything, as before.

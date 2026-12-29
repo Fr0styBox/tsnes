@@ -898,30 +898,30 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /**
-   * Block "Pixels": 32 words, or 72 if there are indirect textures.
+   * Block "Pixels": 48 words, or 72 if there are indirect textures.
    *
    *   0, 1    what alpha is compared with
    *   2, 3    what to add to the level of each texture, 8 bits each
-   *   4-19    per texture: what to multiply its coordinates with
+   *   4-19    per texture: 1 divided by its width and height
    *   20-22   colour of the fog
    *   24-27   and its numbers, see the end of pixelShader()
    *   28      what to add to the depth from a texture
-   *   32-55   three matrices of 2 rows, for indirect textures. A row has three whole
+   *   32-47   for each texture coordinate: the size that it counts in
+   *   48-71   three matrices of 2 rows, for indirect textures. A row has three whole
    *           numbers. Behind the first row is by how much to shift the results to
    *           the right.
-   *   56-71   for each texture coordinate: the size that it counts in
    *
-   * ブロック"Pixels": 32 ワード。インダイレクトテクスチャがあれば 72 ワード。
+   * ブロック"Pixels": 48 ワード。インダイレクトテクスチャがあれば 72 ワード。
    *
    *   0, 1   アルファと比べる値
    *   2, 3   各テクスチャのレベルに足す値。8 ビットずつ
-   *   4-19   テクスチャごとに、座標に掛ける値
+   *   4-19   テクスチャごとに、1 を幅と高さで割った値
    *   20-22  フォグの色
    *   24-27  フォグの数値。pixelShader() の最後を参照
    *   28     テクスチャから取る深度に足す値
-   *   32-55  インダイレクトテクスチャ用の、2 行の行列が 3 つ。1 行に整数が 3 つ
+   *   32-47  テクスチャ座標ごとに、その単位になっているサイズ
+   *   48-71  インダイレクトテクスチャ用の、2 行の行列が 3 つ。1 行に整数が 3 つ
    *          入る。最初の行の後ろに、結果を右にシフトするビット数が付く
-   *   56-71  テクスチャ座標ごとに、その単位になっているサイズ
    */
   private pixelBlock(): number {
     const { bp } = this.parser;
@@ -932,18 +932,20 @@ export class PictureMaker implements Drawing, Drawn {
     bits[at + 1] = (bp[0xf3] >> 8) & 255;
     // Texture coordinates count in texels of a size of their own, which is
     // usually, but not always, that of the texture. For WebGL, 1 is the whole
-    // texture, so what remains is one size divided by the other.
+    // texture. So the program multiplies with one size, and divides by the other.
     // テクスチャ座標は、それ専用のサイズのテクセルを単位にしている。普通は
     // テクスチャのサイズと同じだが、そうでないこともある。WebGL では 1 が
-    // テクスチャ全体なので、一方のサイズをもう一方で割った値を掛ければよい。
+    // テクスチャ全体なので、プログラムは一方のサイズを掛けて、もう一方で割る。
     const count = this.findOrders();
     for (let i = 0; i < count; i++) {
       const map = this.orders[i] & 7;
       const base = (map < 4 ? 0x80 : 0x9c) + map;
       const size = bp[base + 8];
-      const coordinate = 0x30 + 2 * (this.orders[i] >> 3);
-      f[at + 4 + 2 * map] = ((bp[coordinate] & 0xffff) + 1) / ((size & 0x3ff) + 1);
-      f[at + 5 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
+      const coordinate = this.orders[i] >> 3;
+      f[at + 4 + 2 * map] = 1 / ((size & 0x3ff) + 1);
+      f[at + 5 + 2 * map] = 1 / (((size >> 10) & 0x3ff) + 1);
+      f[at + 32 + 2 * coordinate] = (bp[0x30 + 2 * coordinate] & 0xffff) + 1;
+      f[at + 33 + 2 * coordinate] = (bp[0x31 + 2 * coordinate] & 0xffff) + 1;
       // Which level to use, plus this many, in 32nds and signed: to have it
       // sharper or softer. 8 bits for each map.
       // 使うレベルに足す値。32 分の 1 単位の符号付き。絵をくっきりさせたり、
@@ -961,7 +963,7 @@ export class PictureMaker implements Drawing, Drawn {
     f[at + 26] = shortFloat(bp[0xf1]);
     f[at + 27] = 2 ** -(bp[0xf0] & 31);
     bits[at + 28] = bp[0xf4]; // 24 bits / 24 ビット
-    if (this.indirect) this.indirectBlock(at + 32);
+    if (this.indirect) this.indirectBlock(at + 48);
     return byte;
   }
 
@@ -978,7 +980,7 @@ export class PictureMaker implements Drawing, Drawn {
    */
   private indirectBlock(at: number): void {
     const { bp } = this.parser;
-    const { blocks: f, blockBits: bits } = this;
+    const bits = this.blockBits;
     for (let m = 0; m < 3; m++) {
       let exponent = 0;
       for (let column = 0; column < 3; column++) {
@@ -989,7 +991,6 @@ export class PictureMaker implements Drawing, Drawn {
       }
       bits[at + 8 * m + 3] = 17 - exponent;
     }
-    for (let i = 0; i < 16; i++) f[at + 24 + i] = (bp[0x30 + i] & 0xffff) + 1;
   }
 
   // ---- textures / テクスチャ ---------------------------------------------------------
@@ -1175,13 +1176,21 @@ export class PictureMaker implements Drawing, Drawn {
    * with, 51 the depth. Writing to 52 starts it, and has, in `v`:
    *
    *   bits 3-6   format of the texture, with its highest bit in bit 3
+   *   bits 7-8   gamma: brighten it, darker colours more. 1: 1.7, 2: 2.2
    *   bit 9      half as wide and high
    *   bit 11     clear afterwards
    *   bit 14     it goes to the screen, and isn't a texture
-   *   bit 15     brightness instead of colours
+   *   bits 15-16 both: brightness instead of colours
+   *
+   * Registers 53 and 54 have seven numbers of 6 bits, to mix each row with its
+   * neighbours: two for the row above, three for the row itself, two for the one
+   * below. That's against the flickering of thin lines on a television that shows
+   * only every other row at a time. We don't need it, and it would blur the picture.
+   * What we keep is their sum: 64 is as bright as before, and games may use other
+   * sums to make the picture darker or brighter.
    *
    * Formats 0 to 6 are those of texture.ts, with the first four taking red as
-   * brightness if bit 15 isn't set. 7 is alpha alone, 8, 9 and 10 red, green or
+   * brightness if bits 15 and 16 aren't set. 7 is alpha alone, 8, 9 and 10 red, green or
    * blue alone, 11 red and green, 12 green and blue. The game then uses such a
    * texture with a normal format of the same size, I8 or IA8.
    *
@@ -1205,13 +1214,20 @@ export class PictureMaker implements Drawing, Drawn {
    * 52 に書き込むとコピーが始まる。その値 `v` の内容:
    *
    *   ビット 3-6  テクスチャの形式。最上位のビットがビット 3 にある
+   *   ビット 7-8  ガンマ。暗い色ほど強く明るくする。1 は 1.7、2 は 2.2
    *   ビット 9    縦横を半分にする
    *   ビット 11   終わったら消去する
    *   ビット 14   テクスチャではなく、表示用の画像にする
-   *   ビット 15   色の代わりに明るさを使う
+   *   ビット 15-16  両方 1 なら、色の代わりに明るさを使う
    *
-   * 形式 0〜6 は texture.ts のもの。最初の 4 つは、ビット 15 が 0 なら、赤を明
-   * るさとして使う。7 はアルファだけ、8、9、10 は赤、緑、青のどれか 1 つだけ、
+   * レジスタ 53 と 54 には、各行を上下の行と混ぜるための 6 ビットの数が 7 つ
+   * ある。2 つが上の行、3 つがその行自身、2 つが下の行に掛かる。1 行おきに表示
+   * するテレビで、細い線がちらつくのを抑えるためのもの。ここでは必要がなく、絵が
+   * ぼやけるだけなので使わない。ただし合計だけは使う。64 なら元の明るさのまま
+   * で、別の値にして絵を暗くしたり明るくしたりするゲームもありうる。
+   *
+   * 形式 0〜6 は texture.ts のもの。最初の 4 つは、ビット 15 と 16 が 0 なら、
+   * 赤を明るさとして使う。7 はアルファだけ、8、9、10 は赤、緑、青のどれか 1 つだけ、
    * 11 は赤と緑、12 は緑と青。ゲームはこうしたテクスチャを、同じサイズの普通の
    * 形式である I8 や IA8 として使う。
    */
@@ -1222,13 +1238,13 @@ export class PictureMaker implements Drawing, Drawn {
     const [width, height] = [(bp[0x4a] & 0x3ff) + 1, ((bp[0x4a] >> 10) & 0x3ff) + 1];
     let id = -1;
     // Formats are like those of textures, but with more ways to choose which
-    // colour goes in. Bit 15: brightness instead of red. To that, we add 32
-    // if it's about depth, and 64 if the screen has alpha (see blending()).
+    // colour goes in. We add 16 for brightness instead of red, 32 if it's about
+    // depth, and 64 if the screen has alpha (see blending()).
     // 形式はテクスチャのものと似ているが、どの色を入れるかの選び方が多い。
-    // ビット 15: 赤の代わりに明るさ。ここではさらに、深度なら 32 を、画面に
+    // ここではさらに、赤の代わりに明るさを使うなら 16 を、深度なら 32 を、画面に
     // アルファがあれば 64 を足す（blending()を参照）。
     const screen = bp[0x43] & 7;
-    const format = ((v >> 4) & 7) | (v & 8) | ((v >> 11) & 16) | (screen === 3 ? 32 : 0) | (screen === 1 ? 64 : 0);
+    const format = ((v >> 4) & 7) | (v & 8) | (((v >> 15) & 3) === 3 ? 16 : 0) | (screen === 3 ? 32 : 0) | (screen === 1 ? 64 : 0);
     if (!show) {
       const at = (bp[0x4b] << 5) & RAM_MASK;
       const half = (v >> 9) & 1;
@@ -1257,6 +1273,10 @@ export class PictureMaker implements Drawing, Drawn {
     r[at + C.depthValue] = bp[0x51];
     r[at + C.depth] = bp[0x40];
     r[at + C.blend] = bp[0x41];
+    r[at + C.gamma] = (v >> 7) & 3;
+    let sum = 0;
+    for (let i = 0; i < 24; i += 6) sum += ((bp[0x53] >> i) & 63) + (i < 18 ? (bp[0x54] >> i) & 63 : 0);
+    r[at + C.sum] = sum || 64; // 0: never set / 0 なら、まだ設定されていない
     this.changed |= TEXTURES;
     if (show) {
       this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that) / （消去しない場合。そうするゲームは知られていない）
@@ -1389,6 +1409,8 @@ export class PictureMaker implements Drawing, Drawn {
           indices[n + 2] = indices[n + 4] = i + 2;
           indices[n + 5] = i + 3;
         }
+        // Three that are left make a triangle. / 3 つ余れば三角形になる。
+        if ((count & 3) === 3) for (let i = end - 3; i < end; i++) indices[n++] = i;
         break;
       case 2:
         for (let i = first, whole = end - (count % 3); i < whole; i++) indices[n++] = i;

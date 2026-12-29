@@ -146,18 +146,20 @@ void main() {
 }`;
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
- *  gx/picture.ts. Of the formats for depth, only 6 and 11 are known from games.
+ *  gx/picture.ts. For depth, not all of them exist.
  *  Brightness goes from 16 to 235, as on television, not from 0 to 255.
+ *  `light` is what to multiply colours with, and then to raise them to the power of.
  *  スクリーンの色のどの成分をどこに入れるかを、フォーマットごとに決める。輝度
  *  なら 16、深度なら 32、スクリーンにアルファがあれば 64 が加わる。
- *  gx/picture.ts の copy()を参照。深度のフォーマットのうち、ゲームで使われて
- *  いるのが確認できているのは 6 と 11 だけ。輝度の範囲は 0〜255 ではなく、テレビと
- *  同じ 16〜235。 */
+ *  gx/picture.ts の copy()を参照。深度には、一部のフォーマットしかない。輝度の
+ *  範囲は 0〜255 ではなく、テレビと同じ 16〜235。`light` は、色に掛ける値と、その後のべき乗の指数。 */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
-uniform sampler2D screen, far; uniform int format; in vec2 at; out vec4 result;
+uniform sampler2D screen, far; uniform int format; uniform vec2 light; in vec2 at; out vec4 result;
+// What remains of a colour in so many bits. / 決まったビット数に減らしたあとの色。
+vec4 only(vec4 c, vec4 bits) { return floor(floor(c * 255.0 + 0.5) / exp2(8.0 - bits)) / (exp2(bits) - 1.0); }
 void main() {
   int f = format & 15;
   if ((format & 32) != 0) {
@@ -167,15 +169,25 @@ void main() {
     // 24 ビットなので、最も遠い深度が 1 つ増え、ここでは 0 になってしまう。）
     int z = int(round(texture(far, at).r * 16777215.0));
     vec4 c = vec4(ivec4(z >> 16, z >> 8, z, 255) & 255) / 255.0;
-    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.bbbg : c;
+    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : c;
+    if (f == 0) result = only(result, vec4(4));
     return;
   }
   vec4 c = texture(screen, at);
   if ((format & 64) == 0) c.a = 1.0;
+  if (light != vec2(1)) c.rgb = pow(min(c.rgb * light.x, 1.0), vec3(light.y));
   if ((format & 16) != 0) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
   result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 2 || f == 3 ? c.rrra : f == 7 ? c.aaaa :
     f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : f == 4 ? vec4(c.rgb, 1) : c;
+  if (f == 0 || f == 2) result = only(result, vec4(4));
+  else if (f == 4) result = only(result, vec4(5, 6, 5, 1));
+  else if (f == 5) result = result.a >= 224.0 / 255.0 ? only(result, vec4(5, 5, 5, 1)) : only(result, vec4(4, 4, 4, 3));
 }`;
+
+/** By how much to brighten a copy, by the two bits for it. They stand for the
+ *  differences between kinds of televisions.
+ *  コピーを明るくする強さ。2 ビットの値で選ぶ。テレビの種類による違いに対応する。 */
+const GAMMA = [1, 1.7, 2.2, 2.2];
 
 export class Renderer {
   /** For measurements. `blocked`: milliseconds in which everything waited for
@@ -213,7 +225,7 @@ export class Renderer {
    *  ある。 */
   private readonly far: WebGLTexture;
   private readonly copyProgram: WebGLProgram;
-  private readonly copyPlaces: { part: WebGLUniformLocation | null; format: WebGLUniformLocation | null };
+  private readonly copyPlaces: Record<"part" | "format" | "light", WebGLUniformLocation | null>;
   /** For drawing without vertices from a buffer.
    *  バッファの頂点を使わずに描くためのもの。 */
   private readonly nothing: WebGLVertexArrayObject;
@@ -252,9 +264,10 @@ export class Renderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
 
     this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
-    this.copyPlaces = { part: gl.getUniformLocation(this.copyProgram, "part"), format: gl.getUniformLocation(this.copyProgram, "format") };
+    const place = (name: string): WebGLUniformLocation | null => gl.getUniformLocation(this.copyProgram, name);
+    this.copyPlaces = { part: place("part"), format: place("format"), light: place("light") };
     gl.useProgram(this.copyProgram);
-    gl.uniform1i(gl.getUniformLocation(this.copyProgram, "far"), 1);
+    gl.uniform1i(place("far"), 1);
 
     // Vertices, see gx/vertices.ts. For each part: how many numbers of which
     // type, if whole numbers become 0 to 1 (or -1 to 1), bytes per vertex, and
@@ -785,11 +798,19 @@ export class Renderer {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, image.target);
     gl.viewport(0, 0, width, height);
+    this.paint(r, at, r[at + C.format], false);
+  }
+  /** The triangle for that. `turned`: with the first row at the bottom.
+   *  そのための三角形を描く。`turned`: 先頭の行を一番下にする。 */
+  private paint(r: Int32Array, at: number, format: number, turned: boolean): void {
+    const { gl } = this;
     for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE]) gl.disable(x);
     gl.colorMask(true, true, true, true);
     gl.useProgram(this.copyProgram);
-    gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, r[at + C.y] / HEIGHT, r[at + C.width] / WIDTH, r[at + C.height] / HEIGHT);
-    gl.uniform1i(this.copyPlaces.format, r[at + C.format]);
+    const [top, height] = [r[at + C.y] / HEIGHT, r[at + C.height] / HEIGHT];
+    gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, turned ? top + height : top, r[at + C.width] / WIDTH, turned ? -height : height);
+    gl.uniform1i(this.copyPlaces.format, format);
+    gl.uniform2f(this.copyPlaces.light, r[at + C.sum] / 64, 1 / GAMMA[r[at + C.gamma]]);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
     gl.bindSampler(0, null);
@@ -807,6 +828,12 @@ export class Renderer {
    *  切っておく。 */
   private show(r: Int32Array, at: number): void {
     const { gl, scale, canvas } = this;
+    if (r[at + C.sum] !== 64 || r[at + C.gamma]) { // not as it is: format 6 is all colours
+                                                   // 明るさが変わる場合。形式 6 はすべての色
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      return this.paint(r, at, 6, true);
+    }
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.screen.target);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);

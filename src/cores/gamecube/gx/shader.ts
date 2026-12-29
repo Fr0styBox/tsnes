@@ -165,12 +165,14 @@ function channel(i: number, control: number, part: "rgb" | "a"): string {
 }
 
 /** Where a texture coordinate is made from: the position, the normal, or one of
- *  the vertex's own, which begin at 5.
+ *  the vertex's own, which begin at 5. If `three` isn't set (bit 2 of the register),
+ *  only two numbers of it count, and the third is 1.
  *  テクスチャ座標を何から作るか: 位置、法線、または頂点が持つテクスチャ座標。
- *  最後のものは 5 から始まる。 */
-function source(row: number): string {
-  if (row === 0) return "vec4(position, 1)";
-  if (row === 1) return "vec4(normal.xyz * NORMAL, 1)";
+ *  最後のものは 5 から始まる。`three`（レジスタのビット 2）が立っていなければ、
+ *  使うのは最初の 2 つの数だけで、3 つ目は 1 になる。 */
+function source(row: number, three: boolean): string {
+  if (row === 0) return three ? "vec4(position, 1)" : "vec4(position.xy, 1, 1)";
+  if (row === 1) return three ? "vec4(normal.xyz * NORMAL, 1)" : "vec4(normal.xy * NORMAL, 1, 1)";
   return `vec4(${row === 6 ? "uv1" : "uv0"}, 1, 1)`;
 }
 
@@ -191,6 +193,7 @@ function source(row: number): string {
  * 1040 + n says how, for coordinate n:
  *
  *   bit 1        three numbers, to be divided by the third for each pixel
+ *   bit 2        the input has three numbers, too
  *   bits 4-6     0 as described, 1 for bumps, 2 or 3 the first or second colour
  *   bits 7-11    the input, see source()
  *   bits 12-14   for bumps: which coordinate to begin with
@@ -209,6 +212,7 @@ function source(row: number): string {
  * ことをする。座標 n の作り方はレジスタ 1040 + n で決まる:
  *
  *   ビット 1      数値を 3 つ作り、ピクセルごとに 3 つ目で割る
+ *   ビット 2      入力も 3 つの数を使う
  *   ビット 4-6    0 上の説明のとおり、1 バンプ用、2 と 3 は 1 つ目、2 つ目の色
  *   ビット 7-11   入力。source() を参照
  *   ビット 12-14  バンプ用: どの座標から始めるか
@@ -284,7 +288,7 @@ void main() {
       text += `  at${i} = vec3(result${type === 3 ? 1 : 0}.rg, 1);\n`;
       return;
     }
-    text += `  { vec4 s = ${source((c >> 7) & 31)};
+    text += `  { vec4 s = ${source((c >> 7) & 31, (c & 4) !== 0)};
     vec3 q = vec3(dot(${matrix(0)}, s), dot(${matrix(1)}, s), ${c & 2 ? `dot(${matrix(2)}, s)` : "1.0"});\n`;
     if (second[i] >= 0) {
       if (second[i]) text += "    q = normalize(q);\n";
@@ -427,8 +431,8 @@ export function combine(e: number, alpha: boolean): string {
  * of them:
  *
  *   bits 0-1     which of the four
- *   bits 2-3     how many of the 8 bits to use: 8, 5, 4 or 3. The upper ones can
- *                serve as light instead ("bump alpha")
+ *   bits 2-3     how many of the 8 bits to use: 8, or the upper 5, 4 or 3. The
+ *                other ones can serve as light instead ("bump alpha")
  *   bits 4-6     for s, t and u: make them signed, by subtracting 128. With fewer
  *                than 8 bits, 1 is added instead
  *   bits 7-8     use s (1), t (2) or u (3) as light, for inputs 5 and 6 of a stage
@@ -451,8 +455,8 @@ export function combine(e: number, alpha: boolean): string {
  * する。
  *
  *   ビット 0-1    4 枚のうちのどれか
- *   ビット 2-3    8 ビットのうち何ビットを使うか。8、5、4、3 のどれか。残りの
- *                 上位ビットは、光の代わりに使える（バンプアルファ）
+ *   ビット 2-3    8 ビットのうち何ビットを使うか。全部か、上位の 5、4、3 ビッ
+ *                 ト。残りのビットは、光の代わりに使える（バンプアルファ）
  *   ビット 4-6    s、t、u を符号付きにする。8 ビットなら 128 を引き、それより
  *                 少なければ、代わりに 1 を足す
  *   ビット 7-8    s（1）、t（2）、u（3）を光として使う。ステージの入力 5 と 6
@@ -465,25 +469,20 @@ export function combine(e: number, alpha: boolean): string {
  *
  * ここでは座標を整数で表し、1 が 1 テクセルの 128 分の 1 になる。
  */
-const PARTS = [0xff, 0x1f, 0x0f, 0x07];
-const LIGHT_PARTS = [0xf8, 0xe0, 0xf0, 0xf8];
+/** How far to shift for that; and for the light, of which the upper 5 bits count.
+ *  そのためのシフト量と、光として使うときの式。光は上位 5 ビットだけが有効。 */
+const SHIFTS = [0, 3, 4, 5];
+const LIGHT = ["& 0xf8", "<< 5 & 0xe0", "<< 4 & 0xf0", "<< 3 & 0xf8"];
 
-/** Which coordinate each map is read with. If there are several, the last one: the
- *  sizes in block "Pixels" are made with that, too.
- *  各マップを読む座標の番号。複数あれば最後のもの。ブロック"Pixels"のサイズも、
- *  同じ決め方で作っている。 */
-function coordinateOf({ stages, indirect }: ProgramKey, map: number): number {
-  let found = 0;
-  for (let i = 0; i < stages.length; i += 4) if (stages[i + 2] & 64 && (stages[i + 2] & 7) === map) found = (stages[i + 2] >> 3) & 7;
-  for (let i = 0; indirect && i < indirect[0]; i++) if (((indirect[1] >> (6 * i)) & 7) === map) found = (indirect[1] >> (6 * i + 3)) & 7;
-  return found;
-}
+/** 1 divided by the size of a map, and the size that a coordinate counts in: see
+ *  pixelBlock() in picture.ts.
+ *  マップのサイズの逆数と、座標の単位になっているサイズ。picture.ts の
+ *  pixelBlock()を参照。 */
+const scaleOf = (map: number): string => `d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
+const sizeOf = (coordinate: number): string => `d.sizes[${coordinate >> 1}].${coordinate & 1 ? "zw" : "xy"}`;
 /** From 128ths of a texel to what WebGL wants, where 1 is the whole texture.
  *  128 分の 1 テクセル単位から、WebGL の座標（1 がテクスチャ全体）に直す。 */
-const toTexture = (key: ProgramKey, map: number, place: string): string => {
-  const coordinate = coordinateOf(key, map);
-  return `vec2(${place}) / 128.0 * d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"} / d.sizes[${coordinate >> 1}].${coordinate & 1 ? "zw" : "xy"}`;
-};
+const toTexture = (map: number, place: string): string => `vec2(${place}) / 128.0 * ${scaleOf(map)}`;
 /** What to add to the level of a texture that the graphics chip chooses.
  *  グラフィックスチップが選ぶミップマップのレベルに加える値。 */
 const levelBias = (map: number): string => `float(d.test.${map < 4 ? "z" : "w"} << ${24 - 8 * (map & 3)} >> 24) / 32.0`;
@@ -496,12 +495,12 @@ function indirectStart(key: ProgramKey): string {
   const [count, order, first, second] = key.indirect!;
   let text = `  ivec2 moved = ivec2(0); int bump = 0;
   ivec2 place[${Math.max(key.coordinates.length, 1)}];\n`;
-  key.coordinates.forEach((_, i) => (text += `  place[${i}] = ivec2(floor(at${i}.xy / at${i}.z * d.sizes[${i >> 1}].${i & 1 ? "zw" : "xy"} * 128.0));\n`));
+  key.coordinates.forEach((_, i) => (text += `  place[${i}] = ivec2(floor(at${i}.xy / at${i}.z * ${sizeOf(i)} * 128.0));\n`));
   for (let i = 0; i < count; i++) {
     const [map, coordinate] = [(order >> (6 * i)) & 7, (order >> (6 * i + 3)) & 7];
     const smaller = (i < 2 ? first : second) >> (8 * (i & 1));
     const place = coordinate < key.coordinates.length ? `place[${coordinate}] >> ivec2(${smaller & 15}, ${(smaller >> 4) & 15})` : "ivec2(0)";
-    text += `  ivec3 indirect${i} = ivec3(texture(map${map}, ${toTexture(key, map, place)}, ${levelBias(map)}).abg * 255.0 + 0.5);\n`;
+    text += `  ivec3 indirect${i} = ivec3(texture(map${map}, ${toTexture(map, place)}, ${levelBias(map)}).abg * 255.0 + 0.5);\n`;
   }
   return text;
 }
@@ -516,9 +515,9 @@ function indirect(key: ProgramKey, command: number, coordinate: number): string 
   if (bits(0, 2) < key.indirect![0]) {
     const [format, signed, light, matrix, how] = [bits(2, 2), bits(4, 3), bits(7, 2), bits(9, 2), bits(11, 2)];
     text += `    ivec3 v = indirect${bits(0, 2)};\n`;
-    if (light) text += `    bump = v.${"xyz"[light - 1]} & ${LIGHT_PARTS[format]};\n`;
+    if (light) text += `    bump = v.${"xyz"[light - 1]} ${LIGHT[format]};\n`;
     if (matrix) {
-      text += `    v = (v & ${PARTS[format]}) + ivec3(${[1, 2, 4].map((b) => (signed & b ? (format ? 1 : -128) : 0)).join(", ")});\n`;
+      text += `    v = (v >> ${SHIFTS[format]}) + ivec3(${[1, 2, 4].map((b) => (signed & b ? (format ? 1 : -128) : 0)).join(", ")});\n`;
       const rows = `d.moves[${2 * matrix - 2}]`;
       if (how) text += `    move = own * v.${how === 1 ? "x" : "y"} >> 8;\n`;
       else {
@@ -566,7 +565,7 @@ export function pixelShader(key: ProgramKey): string {
   const { coordinates, stages, swaps, alphaTest, fog, depth } = key;
   let text = `${HEAD}
 layout(std140) uniform Pixels {
-  ivec4 test; vec4 scale[4]; vec4 fogColour, fog; ivec4 depth;${key.indirect ? " ivec4 moves[6]; vec4 sizes[4];" : ""}
+  ivec4 test; vec4 scale[4]; vec4 fogColour, fog; ivec4 depth; vec4 sizes[4];${key.indirect ? " ivec4 moves[6];" : ""}
 } d;
 ${key.constantAlpha ? "uniform float constantAlpha; // below 0: none\n" : ""}${mapsOf(key).map((m) => `uniform sampler2D map${m};\n`).join("")}
 in vec4 light0, light1;
@@ -600,20 +599,19 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}${key.indirect ? indirectStart(k
     const command = key.indirect?.[4 + i / 4] ?? 0;
     if (key.indirect) text += indirect(key, command, coordinate);
     if (order & 64 && command) {
-      const from = toTexture(key, map, "moved");
+      const from = toTexture(map, "moved");
       // The level depends on how far apart the coordinates of neighbouring pixels
       // are. dFdx() is that distance, to the right.
       // レベルは、隣り合うピクセルの座標がどれだけ離れているかで決まる。dFdx()
       // は、右隣との差を表す。
-      const size = `at${coordinate}.xy / at${coordinate}.z * d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
+      const size = `at${coordinate}.xy / at${coordinate}.z * ${sizeOf(coordinate)} * ${scaleOf(map)}`;
       const read = (command >> 19) & 1 && coordinate < coordinates.length
         ? `textureGrad(map${map}, ${from}, dFdx(${size}), dFdy(${size}))` : `texture(map${map}, ${from}, ${levelBias(map)})`;
       text += `  tex = ivec4(${read} * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
       if (depth) text += "  texDepth = tex;\n";
     } else if (order & 64) {
       const at = coordinate < coordinates.length ? `at${coordinate}` : "vec3(0, 0, 1)";
-      const scale = `d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
-      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * ${scale}, ${levelBias(map)}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
+      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * (${sizeOf(coordinate)} * ${scaleOf(map)}), ${levelBias(map)}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
       if (depth) text += "  texDepth = tex;\n"; // of these, the last one counts
                                                 // この中で最後のものが使われる
     } else text += "  tex = ivec4(255);\n";

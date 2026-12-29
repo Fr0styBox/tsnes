@@ -318,9 +318,9 @@ describe("pictures", () => {
     expect(p.programs.map(({ key }) => key.indirect)).toEqual([[1, 2, 0, 0, 1 << 9], undefined]);
     expect([first, second, third].map((r) => r[R.program])).toEqual([0, 0, 1]);
     const at = first[R.pixels] >> 2;
-    expect([...new Int32Array(p.blocks).subarray(at + 32, at + 39)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
-    expect([...new Float32Array(p.blocks).subarray(at + 56, at + 58)]).toEqual([64, 32]); // the coordinate counts in these / 座標の単位になるサイズ
-    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 32]).toBe(256);
+    expect([...new Int32Array(p.blocks).subarray(at + 48, at + 55)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
+    expect([...new Float32Array(p.blocks).subarray(at + 32, at + 34)]).toEqual([64, 32]); // the coordinate counts in these / 座標の単位になるサイズ
+    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 48]).toBe(256);
     const text = pixelShader(p.programs[0].key);
     expect(text).toMatch(/uniform sampler2D map2/);
     expect(text).toMatch(/indirect0 = ivec3\(texture\(map2/);

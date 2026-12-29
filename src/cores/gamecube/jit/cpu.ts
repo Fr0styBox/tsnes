@@ -23,7 +23,7 @@
  * compiled function is active any more, and removing some is safe.
  */
 
-import { CODE, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, XER_SO, type GameCubeMemory } from "../memory";
+import { CODE, FPR, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, XER_SO, type GameCubeMemory } from "../memory";
 import type { Gekko } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
 import { buildModule, type Func, I32, Mem, Op } from "../../n64/jit/wasm";
@@ -90,11 +90,26 @@ export class CpuJit {
       },
       fres,
       frsqrte,
+      tidy: (first: number, second: number) => this.tidy(first, second),
     };
     const { dispatch, callUntil } = this.makeRuntime();
     this.dispatch = dispatch;
     this.imports.callUntil = callUntil;
     cpu.onCodeChange = (addr, length) => this.changed(addr, length);
+  }
+
+  /** Compiled code found that it may have stored some wrong NaNs. For each
+   *  half, a bit per register says that it was calculated (floats.ts). */
+  private tidy(first: number, second: number): void {
+    const { i32, f64 } = this.mem;
+    for (let i = 0; i < 32; i++) {
+      for (const [half, mask] of [[2 * i, first], [2 * i + 1, second]]) {
+        const at = FPR / 8 + half;
+        if (!((mask >>> i) & 1) || f64[at] === f64[at]) continue;
+        i32[2 * at] = 0;
+        i32[2 * at + 1] = 0x7ff80000;
+      }
+    }
   }
 
   /** Run until `cycles` have passed, and on to the next checkpoint. */

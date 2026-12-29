@@ -48,12 +48,16 @@
  * This is the "data-flow analysis" of compiler textbooks. What a segment
  * reads and writes is found by translating it twice: the first time into
  * the void, only taking notes.
+ *
+ * Floating point registers have a third question: in what format? See
+ * floats.ts.
  */
 
 import { rotateMask } from "../cpu/gekko";
 import { encodeHigh, encodeLow } from "../cpu/cr";
 import { CODE, CR, CTR, FPR, GPR, LEFT, LR, RAM, RAM_BASE, RAM_MASK, RAM_TEST, XER_CA } from "../memory";
 import { F32, F64, I32, I64, type ImportedFunc, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
+import { Floats } from "./floats";
 import { Flow } from "./flow";
 import { Code, Op2, Simd2 } from "./ops";
 
@@ -64,12 +68,14 @@ export const IMPORTS: readonly ImportedFunc[] = [
   { name: "fres", params: [F64], results: [F64] },
   { name: "frsqrte", params: [F64], results: [F64] },
   { name: "callUntil", params: [I32, I32, I32], results: [I32] }, // jit/cpu.ts
+  { name: "tidy", params: [I32, I32], results: [] }, // same place
 ];
 const READ = 0;
 const WRITE = 1;
 const FRES = 2;
 const FRSQRTE = 3;
 const CALL_UNTIL = 4;
+const TIDY = 5;
 /** Every module starts with a region, whose signature this is. */
 const REGION_TYPE = IMPORTS.length;
 
@@ -288,20 +294,27 @@ export function compileRegion(
 type Emit = () => void;
 
 const encoded = (v: number): bigint => (BigInt(encodeHigh(v) >>> 0) << 32n) | BigInt(encodeLow(v));
-const NAN_LANES = [0, 0, 0, 0x7ff8, 0, 0, 0, 0x7ff8];
 
 /** A compare whose operands are still around: a branch can do it over, in
  *  one instruction, instead of looking at the condition register. */
 interface Compare {
-  readonly type: "signed" | "unsigned" | "float";
+  readonly type: "signed" | "unsigned" | "single" | "double";
   readonly a: Emit;
   readonly b: Emit;
   /** General registers it depends on. */
   readonly regs: readonly number[];
 }
 
+/** Less, greater, equal. */
+const COMPARE = {
+  signed: [Op.i32_lt_s, Op.i32_gt_s, Op.i32_eq],
+  unsigned: [Op.i32_lt_u, Op.i32_gt_u, Op.i32_eq],
+  single: [Op.f32_lt, Op2.f32_gt, Op.f32_eq],
+  double: [Op.f64_lt, Op2.f64_gt, Op.f64_eq],
+} as const;
+
 class RegionCompiler {
-  private f = new Code([I32, I32], [I32]);
+  f = new Code([I32, I32], [I32]);
   private readonly entry = 0;
   private readonly depth = 1;
   private readonly left = this.f.local(I32);
@@ -311,11 +324,13 @@ class RegionCompiler {
   private readonly u = this.f.local(I32);
   private readonly w = this.f.local(I64);
   private readonly d = this.f.local(F64);
+  private readonly s = this.f.local(F32);
   private readonly x = this.f.local(F64); // operands of the last fcmp
   private readonly y = this.f.local(F64);
+  private readonly xs = this.f.local(F32); // the same, if they are singles
+  private readonly ys = this.f.local(F32);
   private readonly v = this.f.local(V128);
-  private readonly nan = this.f.local(V128);
-  private readonly main = this.f;
+  readonly main = this.f;
 
   private readonly locals = new Int32Array(ALL).fill(-1);
   private readonly index = new Map<number, number>();
@@ -352,9 +367,11 @@ class RegionCompiler {
    *  linear memory that is, is in a local for each, `places`. */
   private bases = new Map<number, number>();
   private readonly places = new Map<number, number>();
-  /** `bases` at the end of each segment, and which segment can take over
-   *  those of which other. */
-  private readonly basesAtEnd: Map<number, number>[] = [];
+  /** Where floating point registers are. */
+  private readonly floats: Floats;
+  /** `bases` and `floats` at the end of each segment, and which segment can
+   *  take over those of which other. */
+  private readonly atEnd: { bases: Map<number, number>; floats: ReturnType<Floats["snapshot"]> }[] = [];
   private inherits: number[] = [];
 
   constructor(
@@ -366,6 +383,7 @@ class RegionCompiler {
     private readonly careful: (pc: number) => boolean,
   ) {
     segments.forEach((s, i) => this.index.set(s.pc, i));
+    this.floats = new Floats(this, FPRS, TIDY, options.exactNaN);
   }
 
   entries(): { pc: number; entry: number }[] {
@@ -440,8 +458,8 @@ class RegionCompiler {
   compile(): Code {
     const { segments } = this;
     const jumps = segments.map((s) => this.jumps(s));
-    // If there is only one way to get to a segment, everything known about
-    // addresses at the end of the one before is still true.
+    // If there is only one way to get to a segment, everything known at the
+    // end of the one before is still true.
     const from = segments.map((): number[] => []);
     jumps.forEach((to, i) => to.forEach((j) => from[j].push(i)));
     this.inherits = segments.map((s, i) => (from[i].length === 1 && from[i][0] < i && !this.outside.has(s.pc) ? from[i][0] : -1));
@@ -460,7 +478,6 @@ class RegionCompiler {
     const rest = new RegSet();
     for (const i of ways) if (i !== top) rest.merge(this.live[i]);
     f.i32(0).mem(Mem.i32_load, LEFT).set(this.left);
-    if (this.options.exactNaN) f.v128(NAN_LANES).set(this.nan);
     if (ways.size > 1) {
       f.get(this.entry).i32(this.flow.numbers.get(top)!).op(Op.i32_eq).if_();
       this.load(this.live[top]);
@@ -475,7 +492,7 @@ class RegionCompiler {
 
   // ---- registers -------------------------------------------------------------------
 
-  private local(r: number): number {
+  local(r: number): number {
     if (this.locals[r] < 0) this.locals[r] = this.main.local(typeOf(r));
     return this.locals[r];
   }
@@ -491,19 +508,31 @@ class RegionCompiler {
     });
   }
 
-  private store(set: RegSet): void {
+  /** `rare`: this is a path that is hardly ever taken. */
+  private store(set: RegSet, rare = false): void {
     const { f } = this;
+    const floats: number[] = [];
     set.forEach((r) => {
-      f.i32(0).get(this.local(r));
-      const type = typeOf(r);
-      if (type === V128) f.vmem(Simd.v128_store, 4, placeOf(r));
-      else f.mem(type === I64 ? Mem.i64_store : Mem.i32_store, placeOf(r));
+      if (r >= FPRS) {
+        floats.push(r);
+        return;
+      }
+      f.i32(0).get(this.local(r)).mem(typeOf(r) === I64 ? Mem.i64_store : Mem.i32_store, placeOf(r));
     });
+    this.floats.store(floats, rare);
   }
 
-  /** Push what a register holds. */
-  private get(r: number): void {
+  used(r: number): void {
     if (this.noting && !this.noting.writes.has(r)) this.noting.reads.add(r);
+  }
+  changed(r: number): void {
+    this.noting?.writes.add(r);
+    this.written.add(r);
+  }
+
+  /** Push what a register holds. For floating point there is `floats`. */
+  private get(r: number): void {
+    this.used(r);
     const constant = this.known.get(r);
     if (constant !== undefined) this.f.i32(constant);
     else this.f.get(this.local(r));
@@ -511,8 +540,7 @@ class RegionCompiler {
 
   /** Pop into a register. */
   private set(r: number): void {
-    this.noting?.writes.add(r);
-    this.written.add(r);
+    this.changed(r);
     this.bases.delete(r);
     this.known.delete(r);
     if (r < CRS) {
@@ -536,9 +564,9 @@ class RegionCompiler {
   // ---- leaving, and going elsewhere ---------------------------------------------------
 
   /** Return from the region. `pc` pushes the address, with flags. */
-  private leave(pc: Emit): void {
+  private leave(pc: Emit, rare = false): void {
     const { f } = this;
-    if (!this.noting) this.store(this.dirty[this.i]);
+    if (!this.noting) this.store(this.dirty[this.i], rare);
     f.i32(0).get(this.left).mem(Mem.i32_store, LEFT);
     pc();
     f.op(Op.return_);
@@ -564,10 +592,20 @@ class RegionCompiler {
     }
     if (back) {
       f.get(this.left).i32(0).op(Op.i32_le_s).unlikely().if_();
-      this.leave(() => f.i32(target | STOP));
+      this.leave(() => f.i32(target | STOP), true);
       f.end();
     }
-    if (!this.noting) this.flow.goto(f, this.entry, j, behind && j === this.i + 1);
+    if (this.noting) return;
+    // Where paths meet, registers have to be in their real places. That is
+    // for this jump only: on the other path, if any, nothing has changed.
+    const before = this.floats.snapshot();
+    if (this.inherits[j] !== this.i) {
+      const needed: number[] = [];
+      this.live[j].forEach((r) => r >= FPRS && needed.push(r));
+      this.floats.settle(needed);
+    }
+    this.flow.goto(f, this.entry, j, behind && j === this.i + 1);
+    this.floats.restore(before);
   }
 
   /**
@@ -623,13 +661,15 @@ class RegionCompiler {
     const n = s.ops.length;
     const plain = s.end === End.Fall ? n : n - 1;
     this.written = new RegSet();
-    this.bases = new Map(this.inherits[i] >= 0 ? this.basesAtEnd[this.inherits[i]] : []);
+    const before = this.inherits[i] < 0 ? undefined : this.atEnd[this.inherits[i]];
+    this.bases = new Map(before?.bases);
+    this.floats.restore(before?.floats);
     for (let k = 0; k < plain; k++) {
       this.at = s.pc + 4 * k;
       this.spent = k;
       this.instruction(s.ops[k]);
     }
-    this.basesAtEnd[i] = this.bases;
+    this.atEnd[i] = { bases: this.bases, floats: this.floats.snapshot() };
     // The interpreter counts the instruction it does.
     const time = s.end === End.Interpret ? n - 1 : n;
     if (time) f.get(this.left).i32(time).op(Op.i32_sub).set(this.left);
@@ -705,22 +745,21 @@ class RegionCompiler {
     const c = this.compares.get(field);
     if (c) {
       if (which === 3) {
-        if (c.type !== "float") f.i32(0); // see CpuJit.run() about XER.SO
+        if (c.type === "signed" || c.type === "unsigned") f.i32(0); // see CpuJit.run() about XER.SO
         else {
+          const ne = c.type === "single" ? Op.f32_ne : Op.f64_ne;
           c.a();
           c.a();
-          f.op(Op.f64_ne);
+          f.op(ne);
           c.b();
           c.b();
-          f.op(Op.f64_ne, Op.i32_or);
+          f.op(ne, Op.i32_or);
         }
         return;
       }
       c.a();
       c.b();
-      const ops = c.type === "signed" ? [Op.i32_lt_s, Op.i32_gt_s, Op.i32_eq]
-        : c.type === "unsigned" ? [Op.i32_lt_u, Op.i32_gt_u, Op.i32_eq] : [Op.f64_lt, Op2.f64_gt, Op.f64_eq];
-      f.op(ops[which]);
+      f.op(COMPARE[c.type][which]);
       return;
     }
     // From the 64-bit form: see ../cpu/cr.ts.
@@ -780,19 +819,23 @@ class RegionCompiler {
     this.compares.set(0, { type: "signed", a: () => this.get(r), b: () => this.f.i32(0), regs: [r] });
   }
 
-  private compareFloat(field: number, a: Emit, b: Emit): void {
-    const { f, x, y } = this;
-    for (const [i, c] of this.compares) if (c.type === "float") this.compares.delete(i); // x and y are reused
-    a();
+  /** Compare one half of A with the same of B. */
+  private compareFloat(field: number, A: number, B: number, lane: number): void {
+    const { f, floats } = this;
+    const type = floats.isSingle(A, lane) && floats.isSingle(B, lane) ? "single" : "double";
+    const [x, y] = type === "single" ? [this.xs, this.ys] : [this.x, this.y];
+    for (const [i, c] of this.compares) if (c.type === type) this.compares.delete(i); // x and y are reused
+    floats[type](A, lane);
     f.set(x);
-    b();
+    floats[type](B, lane);
     f.set(y);
+    const [lt, gt, eq] = COMPARE[type];
     f.i64(encoded(8)).i64(encoded(4)).i64(encoded(2)).i64(encoded(1));
-    f.get(x).get(y).op(Op.f64_eq, Op.select);
-    f.get(x).get(y).op(Op2.f64_gt, Op.select);
-    f.get(x).get(y).op(Op.f64_lt, Op.select);
+    f.get(x).get(y).op(eq, Op.select);
+    f.get(x).get(y).op(gt, Op.select);
+    f.get(x).get(y).op(lt, Op.select);
     this.set(CRS + field);
-    this.compares.set(field, { type: "float", a: () => f.get(x), b: () => f.get(y), regs: [] });
+    this.compares.set(field, { type, a: () => f.get(x), b: () => f.get(y), regs: [] });
   }
 
   // ---- memory ----------------------------------------------------------------------
@@ -812,7 +855,7 @@ class RegionCompiler {
     const dirty = new RegSet();
     dirty.merge(this.dirtyIn[this.i]);
     dirty.merge(this.written);
-    this.store(dirty);
+    this.store(dirty, true);
     f.i32(0).get(this.left);
     if (this.spent) f.i32(this.spent).op(Op.i32_sub);
     f.mem(Mem.i32_store, LEFT);
@@ -914,7 +957,7 @@ class RegionCompiler {
 
   /** Numbered like Gekko.loadStore(). The address is in `addr`. */
   private loadStore(kind: number, d: number): void {
-    const { f } = this;
+    const { f, floats } = this;
     const F = FPRS + d;
     switch (kind) {
       case 0: this.access(4, I32, (at) => f.mem(Mem.i32_load, at), () => this.slowRead(4)); this.set(d); return;
@@ -929,31 +972,34 @@ class RegionCompiler {
       case 6: this.access(2, undefined, (at) => { this.get(d); f.mem(Mem.i32_store16, at); }, () => this.slowWrite(2, () => this.get(d)), 2); return;
       case 8: // lfs
         this.access(4, F32, (at) => f.mem(Mem.f32_load, at), () => { this.slowRead(4); f.op(Op.f32_reinterpret_i32); });
-        f.op(Op.f64_promote_f32);
-        this.sane();
-        f.simd(Simd2.f64x2_splat);
-        this.set(F);
+        floats.setSingle(F);
         return;
       case 9: // lfd: the first word is the upper half
-        this.get(F);
+        floats.keepSecond(F);
         this.access(4, I64, (at) => f.mem(Mem.i64_load, at).i64(32).op(Op.i64_rotl), () => {
           this.slowRead(4);
           f.op(Op.i64_extend_i32_u).i64(32).op(Op.i64_shl);
           this.slowRead(4, 4);
           f.op(Op.i64_extend_i32_u, Op.i64_or);
         });
-        f.op(Op.f64_reinterpret_i64).lane(Simd2.f64x2_replace_lane, 0);
-        this.set(F);
+        f.op(Op.f64_reinterpret_i64);
+        floats.setFirst(F, false);
         return;
-      case 10: { // stfs
-        this.half(F, 0);
-        this.saneSingle();
-        f.op(Op.i32_reinterpret_f32).set(this.t);
+      case 10: // stfs
+        if (this.sideExits()) {
+          const at = this.inRam(4, 0, 0);
+          f.set(this.place);
+          floats.rounded(F, 0);
+          floats.storeSingle(this.place, at, this.s, true);
+          return;
+        }
+        floats.rounded(F, 0);
+        floats.correctSingle(this.s);
+        f.set(this.t);
         this.access(4, undefined, (at) => f.get(this.t).mem(Mem.i32_store, at), () => this.slowWrite(4, () => f.get(this.t)));
         return;
-      }
       case 11: // stfd
-        this.half(F, 0);
+        floats.bits(F);
         f.op(Op.i64_reinterpret_f64).set(this.w);
         this.access(4, undefined, (at) => f.get(this.w).i64(32).op(Op.i64_rotl).mem(Mem.i64_store, at), () => {
           this.slowWrite(4, () => f.get(this.w).i64(32).op(Op.i64_shr_u, Op.i32_wrap_i64));
@@ -1012,7 +1058,7 @@ class RegionCompiler {
    * If it changes, CpuJit throws this region away.
    */
   private quantized(isStore: boolean, d: number, gqr: number, one: boolean): void {
-    const { f } = this;
+    const { f, floats } = this;
     this.gqrs.add(gqr);
     const format = isStore ? this.gqr(gqr) : this.gqr(gqr) >>> 16;
     const type = format & 7;
@@ -1021,9 +1067,20 @@ class RegionCompiler {
     const F = FPRS + d;
     if (type < 4) {
       if (isStore) {
-        this.get(F);
-        f.simd(Simd2.f32x4_demote_f64x2_zero);
-        this.saneSingles();
+        if (this.sideExits()) {
+          const at = this.inRam(4, 0, 0);
+          f.set(this.place);
+          if (one) {
+            floats.rounded(F, 0);
+            floats.storeSingle(this.place, at, this.s, true);
+          } else {
+            floats.bothRounded(F);
+            floats.storeSingles(this.place, at, this.v, true);
+          }
+          return;
+        }
+        floats.bothRounded(F);
+        floats.correctSingles(this.v);
         f.set(this.v);
         const word = (lane: number): void => {
           f.get(this.v).lane(Simd.i32x4_extract_lane, lane);
@@ -1039,7 +1096,7 @@ class RegionCompiler {
         });
         return;
       }
-      this.access(4, V128, (at) => f.vmem(one ? 0x5c : Simd.v128_load64_zero, 2, at), () => {
+      this.access(4, V128, (at) => f.vmem(one ? Simd2.v128_load32_zero : Simd.v128_load64_zero, 2, at), () => {
         this.slowRead(4);
         f.simd(Simd.i32x4_splat);
         if (!one) {
@@ -1047,10 +1104,8 @@ class RegionCompiler {
           f.lane(Simd.i32x4_replace_lane, 1);
         }
       });
-      f.simd(Simd2.f64x2_promote_low_f32x4);
-      this.saneVector();
-      if (one) f.double(1).lane(Simd2.f64x2_replace_lane, 1);
-      this.set(F);
+      if (one) f.float(1).lane(Simd2.f32x4_replace_lane, 1);
+      floats.setSingles(F);
       return;
     }
     // Integers of 8 or 16 bits, unsigned (4, 5) or signed (6, 7).
@@ -1059,9 +1114,9 @@ class RegionCompiler {
     if (isStore) {
       const [low, high] = [[0, 255], [0, 65535], [-128, 127], [-32768, 32767]][type - 4];
       for (const lane of one ? [0] : [0, 1]) {
-        this.half(F, lane);
-        f.op(Op.f32_demote_f64, Op.f64_promote_f32).double(scale).op(Op.f64_mul);
-        f.double(low).op(0xa5).double(high).op(0xa4).truncToI32(true).set(this.t); // f64.max, f64.min
+        floats.rounded(F, lane);
+        f.op(Op.f64_promote_f32).double(scale).op(Op.f64_mul);
+        f.double(low).op(Op2.f64_max).double(high).op(Op2.f64_min).truncToI32(true).set(this.t);
         this.access(size, undefined, (at) => f.get(this.t).mem(size === 1 ? Mem.i32_store8 : Mem.i32_store16, at),
           () => this.slowWrite(size, () => f.get(this.t), lane * size), flip, lane * size);
       }
@@ -1075,14 +1130,15 @@ class RegionCompiler {
         this.slowRead(size, lane * size);
         if (extend) f.op(extend);
       }, flip, lane * size);
-      f.op(Op.f64_convert_i32_s).double(scale).op(Op.f64_mul);
-      if (lane) f.lane(Simd2.f64x2_replace_lane, 1);
-      else f.simd(Simd2.f64x2_splat);
+      // 16 bits and a power of two: a single holds that exactly.
+      f.op(Op.f32_convert_i32_s).float(scale).op(Op.f32_mul);
+      if (lane) f.lane(Simd2.f32x4_replace_lane, 1);
+      else f.simd(Simd2.f32x4_splat);
       f.set(this.v);
     }
     f.get(this.v);
-    if (one) f.double(1).lane(Simd2.f64x2_replace_lane, 1);
-    this.set(F);
+    if (one) f.float(1).lane(Simd2.f32x4_replace_lane, 1);
+    floats.setSingles(F, false);
   }
 
   // ---- instructions ----------------------------------------------------------------
@@ -1373,145 +1429,188 @@ class RegionCompiler {
 
   // ---- floating point --------------------------------------------------------------
   //
-  // A register is a vector of two doubles. The single precision pairs are
-  // calculated as doubles too and then rounded: for one operation that gives
-  // the same result as calculating with singles, and multiply-add needs the
-  // room for an exact product.
+  // Which local has a value, and what to do about NaN, is up to `floats`.
+  // Here: which instruction to use. It's one for singles where all operands
+  // are known to be singles, and one for doubles otherwise, with the result
+  // rounded.
 
-  /** Push one half of a register, as f64. */
-  private half(F: number, lane: number): void {
-    this.get(F);
-    this.f.lane(Simd2.f64x2_extract_lane, lane);
-  }
-
-  // Replace a NaN on the stack by the one we always use: x == x is false
-  // only for NaN.
-  private sane(): void {
-    if (this.options.exactNaN) this.f.tee(this.d).double(NaN).get(this.d).get(this.d).op(Op.f64_eq, Op.select);
-  }
-  private saneVector(): void {
-    const { f, v } = this;
-    if (this.options.exactNaN) f.tee(v).get(this.nan).get(v).get(v).simd(Simd2.f64x2_eq).simd(Simd.v128_bitselect);
-  }
-  private saneSingle(): void { // and make it a single
-    const { f } = this;
-    f.op(Op.f32_demote_f64);
-    if (!this.options.exactNaN) return;
-    f.op(Op.i32_reinterpret_f32).tee(this.t).i32(0x7fc00000);
-    f.get(this.t).i32(0x7fffffff).op(Op.i32_and).i32(0x7f800000).op(Op.i32_le_u, Op.select, Op.f32_reinterpret_i32);
-  }
-  private saneSingles(): void {
-    const { f, v } = this;
-    if (!this.options.exactNaN) return;
-    f.tee(v).i32(0x7fc00000).simd(Simd.i32x4_splat).get(v).get(v).simd(Simd2.f32x4_eq).simd(Simd.v128_bitselect);
+  /** A op B for singles; pushes an f32. The operands are ps0. */
+  private singly(A: number, B: number, short: number, long: number): void {
+    const { f, floats } = this;
+    if (floats.isSingle(A, 0) && floats.isSingle(B, 0)) {
+      floats.single(A, 0);
+      floats.single(B, 0);
+      f.op(short);
+    } else {
+      floats.double(A, 0);
+      floats.double(B, 0);
+      f.op(long, Op.f32_demote_f64);
+    }
   }
 
-  /** a * c ± b, or its negative; the operands are pushed by functions. */
-  private multiplyAdd(low: number, a: Emit, c: Emit, b: Emit): void {
-    a();
-    c();
-    this.f.op(Op.f64_mul);
-    b();
-    this.f.op(low & 1 ? Op.f64_add : Op.f64_sub);
+  /** ±(A * C ± B), as Gekko numbers them, without the minus in front. */
+  private multiplyAdd(low: number, A: number, C: number, B: number): void {
+    const { f, floats } = this;
+    floats.double(A, 0);
+    floats.double(C, 0);
+    f.op(Op.f64_mul);
+    floats.double(B, 0);
+    f.op(low & 1 ? Op.f64_add : Op.f64_sub);
   }
 
   private single(op: number): void {
-    const { f } = this;
+    const { f, floats } = this;
     const low = (op >>> 1) & 31;
-    const a = (): void => this.half(FPRS + ((op >>> 16) & 31), 0);
-    const b = (): void => this.half(FPRS + ((op >>> 11) & 31), 0);
-    const c = (): void => this.half(FPRS + ((op >>> 6) & 31), 0);
+    const [D, A, B, C] = [21, 16, 11, 6].map((n) => FPRS + ((op >>> n) & 31));
     switch (low) {
-      case 18: a(); b(); f.op(Op.f64_div); break;
-      case 20: a(); b(); f.op(Op.f64_sub); break;
-      case 21: a(); b(); f.op(Op.f64_add); break;
-      case 24: b(); f.call(FRES); break;
-      case 25: a(); c(); f.op(Op.f64_mul); break;
-      default: this.multiplyAdd(low, a, c, b);
+      case 18: this.singly(A, B, Op.f32_div, Op.f64_div); break;
+      case 20: this.singly(A, B, Op.f32_sub, Op.f64_sub); break;
+      case 21: this.singly(A, B, Op.f32_add, Op.f64_add); break;
+      case 24: floats.double(B, 0); f.call(FRES).op(Op.f32_demote_f64); break;
+      case 25: this.singly(A, C, Op.f32_mul, Op.f64_mul); break;
+      default:
+        this.multiplyAdd(low, A, C, B);
+        f.op(Op.f32_demote_f64);
+        if (low >= 30) f.op(Op.f32_neg);
     }
-    f.op(Op.f32_demote_f64, Op.f64_promote_f32);
-    if (low >= 30) f.op(Op.f64_neg);
-    this.sane();
-    f.simd(Simd2.f64x2_splat);
-    this.set(FPRS + ((op >>> 21) & 31));
+    floats.setSingle(D);
   }
 
   private double(op: number): void {
-    const { f } = this;
+    const { f, floats } = this;
     const low = (op >>> 1) & 31;
-    const D = FPRS + ((op >>> 21) & 31);
-    const B = FPRS + ((op >>> 11) & 31);
-    const a = (): void => this.half(FPRS + ((op >>> 16) & 31), 0);
-    const b = (): void => this.half(B, 0);
-    const c = (): void => this.half(FPRS + ((op >>> 6) & 31), 0);
     const x = (op >>> 1) & 0x3ff;
+    const [D, A, B, C] = [21, 16, 11, 6].map((n) => FPRS + ((op >>> n) & 31));
     if (x === 0 || x === 32) {
-      this.compareFloat((op >>> 23) & 7, a, b);
+      this.compareFloat((op >>> 23) & 7, A, B, 0);
       return;
     }
     if (x === 12) { // frsp
-      b();
-      f.op(Op.f32_demote_f64, Op.f64_promote_f32);
-      this.sane();
-      f.simd(Simd2.f64x2_splat);
-      this.set(D);
+      floats.rounded(B, 0);
+      floats.setSingle(D);
       return;
     }
     // All others leave ps1 as it is.
-    this.get(D);
+    floats.keepSecond(D);
     switch (x) {
       case 14: case 15: // fctiw, fctiwz
-        b();
+        floats.double(B, 0);
         if (x === 14) f.op(Op.f64_nearest);
         f.tee(this.d).truncToI32(true).i32(-0x80000000).get(this.d).get(this.d).op(Op.f64_eq, Op.select);
         f.op(Op.i64_extend_i32_u).i64(0xfff80000n << 32n).op(Op.i64_or, Op.f64_reinterpret_i64);
-        break;
-      case 72: b(); break;
-      case 40: b(); f.op(Op.f64_neg); break;
-      case 136: b(); f.op(Op.f64_abs, Op.f64_neg); break;
-      case 264: b(); f.op(Op.f64_abs); break;
-      default:
-        switch (low) {
-          case 18: a(); b(); f.op(Op.f64_div); break;
-          case 20: a(); b(); f.op(Op.f64_sub); break;
-          case 21: a(); b(); f.op(Op.f64_add); break;
-          case 23: c(); b(); a(); f.double(0).op(Op2.f64_ge, Op.select); break; // fsel
-          case 25: a(); c(); f.op(Op.f64_mul); break;
-          case 26: b(); f.call(FRSQRTE); break;
-          default: this.multiplyAdd(low, a, c, b);
-        }
-        if (low >= 30) f.op(Op.f64_neg);
-        if (low !== 23) this.sane();
+        floats.setFirst(D, false);
+        return;
+      case 72: case 40: case 136: case 264: this.sign(x, D, B); return;
     }
-    f.lane(Simd2.f64x2_replace_lane, 0);
-    this.set(D);
+    switch (low) {
+      case 18: floats.double(A, 0); floats.double(B, 0); f.op(Op.f64_div); break;
+      case 20: floats.double(A, 0); floats.double(B, 0); f.op(Op.f64_sub); break;
+      case 21: floats.double(A, 0); floats.double(B, 0); f.op(Op.f64_add); break;
+      case 23: { // fsel: copies C or B, bit by bit
+        const zero = (): void => {
+          if (floats.isSingle(A, 0)) {
+            floats.single(A, 0);
+            f.float(0).op(Op2.f32_ge, Op.select);
+          } else {
+            floats.double(A, 0);
+            f.double(0).op(Op2.f64_ge, Op.select);
+          }
+        };
+        const nan = floats.mayBeNaN(B) || floats.mayBeNaN(C);
+        if (floats.isSingle(B, 0) && floats.isSingle(C, 0)) {
+          floats.single(C, 0);
+          floats.single(B, 0);
+          zero();
+          floats.setFirstSingle(D, nan);
+        } else if (floats.isNumber(B) && floats.isNumber(C)) {
+          floats.double(C, 0);
+          floats.double(B, 0);
+          zero();
+          floats.setFirst(D, nan);
+        } else {
+          floats.bits(C);
+          floats.bits(B);
+          zero();
+          floats.setFirst(D, false);
+        }
+        return;
+      }
+      case 25: floats.double(A, 0); floats.double(C, 0); f.op(Op.f64_mul); break;
+      case 26: floats.double(B, 0); f.call(FRSQRTE); break;
+      default: this.multiplyAdd(low, A, C, B);
+    }
+    if (low >= 30) f.op(Op.f64_neg);
+    floats.setFirst(D);
+  }
+
+  /** fmr, fneg, fnabs, fabs (72, 40, 136, 264): these copy bits and change
+   *  at most the sign, even if it's a NaN. */
+  private sign(x: number, D: number, B: number): void {
+    const { f, floats } = this;
+    if (x === 72 && floats.isNumber(B)) {
+      // It stays what it is, a calculated NaN included.
+      const nan = floats.mayBeNaN(B);
+      if (floats.isSingle(B, 0)) {
+        floats.single(B, 0);
+        floats.setFirstSingle(D, nan);
+      } else {
+        floats.double(B, 0);
+        floats.setFirst(D, nan);
+      }
+      return;
+    }
+    const isSingle = this.withoutNaN(B, false);
+    if (isSingle) floats.single(B, 0);
+    else floats.bits(B);
+    if (x === 136 || x === 264) f.op(isSingle ? Op.f32_abs : Op.f64_abs);
+    if (x === 136 || x === 40) f.op(isSingle ? Op.f32_neg : Op.f64_neg);
+    if (isSingle) floats.setFirstSingle(D, false);
+    else floats.setFirst(D, false);
+  }
+
+  /**
+   * The sign of a NaN depends on whether it's the right one. If this is a
+   * calculated number, leave in case it's NaN, as with addresses that aren't
+   * in RAM: the interpreter gets it right. True if this is a single now, or
+   * two of them (`both`), and not NaN.
+   */
+  private withoutNaN(B: number, both: boolean): boolean {
+    const { floats } = this;
+    if (!floats.isSingle(B, 0) || (both && !floats.isSingle(B, 1))) return false;
+    if (!floats.mayBeNaN(B)) return true;
+    if (!this.sideExits()) return false;
+    floats.anyNaN([B]);
+    this.exitIf();
+    floats.notNaN(B);
+    return true;
   }
 
   private paired(op: number): void {
-    const { f } = this;
+    const { f, floats } = this;
     const low = (op >>> 1) & 31;
     const x = (op >>> 1) & 0x3ff;
-    const D = FPRS + ((op >>> 21) & 31);
-    const [A, B, C] = [16, 11, 6].map((n) => FPRS + ((op >>> n) & 31));
-    const both = (lane: number) => (): void => { // the same number twice
-      this.half(C, lane);
-      f.simd(Simd2.f64x2_splat);
+    const [D, A, B, C] = [21, 16, 11, 6].map((n) => FPRS + ((op >>> n) & 31));
+    /** A op B, for both halves at once. */
+    const two = (Y: number, short: number, long: number): void => {
+      if (floats.areSingles(A, Y)) {
+        floats.singles(A);
+        floats.singles(Y);
+        f.simd(short);
+      } else {
+        floats.doubles(A);
+        floats.doubles(Y);
+        f.simd(long).simd(Simd2.f32x4_demote_f64x2_zero);
+      }
+      floats.setSingles(D);
     };
-    /** Take doubles from two vectors: 0 and 1 the first's, 2 and 3 the second's. */
-    const pick = (p: number, q: number): void =>
-      void f.shuffle([p, q].flatMap((n) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => 8 * n + i)));
-    const round = (negate = false): void => {
-      f.simd(Simd2.f32x4_demote_f64x2_zero).simd(Simd2.f64x2_promote_low_f32x4);
-      if (negate) f.simd(Simd2.f64x2_neg);
-      this.saneVector();
-      this.set(D);
-    };
-    const madd = (c: Emit, subtract: boolean): void => {
-      this.get(A);
+    const madd = (c: Emit): void => {
+      floats.doubles(A);
       c();
       f.simd(Simd2.f64x2_mul);
-      this.get(B);
-      f.simd(subtract ? Simd2.f64x2_sub : Simd2.f64x2_add);
+      floats.doubles(B);
+      f.simd(low === 28 || low === 30 ? Simd2.f64x2_sub : Simd2.f64x2_add).simd(Simd2.f32x4_demote_f64x2_zero);
+      if (low >= 30) f.simd(Simd2.f32x4_neg);
+      floats.setSingles(D);
     };
     switch (low) {
       case 6: case 7: { // psq_lx, psq_stx
@@ -1526,50 +1625,118 @@ class RegionCompiler {
         return;
       }
       case 10: case 11: // ps_sum0: (a0 + b1, c1), ps_sum1: (c0, a0 + b1)
-        this.get(C);
-        this.half(A, 0);
-        this.half(B, 1);
-        f.op(Op.f64_add).lane(Simd2.f64x2_replace_lane, low - 10);
-        round();
+        floats.bothRounded(C);
+        if (floats.isSingle(A, 0) && floats.isSingle(B, 1)) {
+          floats.single(A, 0);
+          floats.single(B, 1);
+          f.op(Op.f32_add);
+        } else {
+          floats.double(A, 0);
+          floats.double(B, 1);
+          f.op(Op.f64_add, Op.f32_demote_f64);
+        }
+        f.lane(Simd2.f32x4_replace_lane, low - 10);
+        floats.setSingles(D);
         return;
-      case 12: case 13: this.get(A); both(low - 12)(); f.simd(Simd2.f64x2_mul); round(); return;
-      case 14: case 15: madd(both(low - 14), false); round(); return;
-      case 18: this.get(A); this.get(B); f.simd(Simd2.f64x2_div); round(); return;
-      case 20: this.get(A); this.get(B); f.simd(Simd2.f64x2_sub); round(); return;
-      case 21: this.get(A); this.get(B); f.simd(Simd2.f64x2_add); round(); return;
+      case 12: case 13: // ps_muls: one half of C for both
+        if (floats.areSingles(A) && floats.isSingle(C, low - 12)) {
+          floats.singles(A);
+          floats.single(C, low - 12);
+          f.simd(Simd2.f32x4_splat).simd(Simd2.f32x4_mul);
+        } else {
+          floats.doubles(A);
+          floats.double(C, low - 12);
+          f.simd(Simd2.f64x2_splat).simd(Simd2.f64x2_mul).simd(Simd2.f32x4_demote_f64x2_zero);
+        }
+        floats.setSingles(D);
+        return;
+      case 14: case 15: // ps_madds
+        madd(() => {
+          floats.double(C, low - 14);
+          f.simd(Simd2.f64x2_splat);
+        });
+        return;
+      case 18: two(B, Simd2.f32x4_div, Simd2.f64x2_div); return;
+      case 20: two(B, Simd2.f32x4_sub, Simd2.f64x2_sub); return;
+      case 21: two(B, Simd2.f32x4_add, Simd2.f64x2_add); return;
+      case 25: two(C, Simd2.f32x4_mul, Simd2.f64x2_mul); return;
       case 23: // ps_sel
-        this.get(C);
-        this.get(B);
-        this.get(A);
+        if (floats.areSingles(A, B, C)) {
+          const nan = floats.mayBeNaN(B) || floats.mayBeNaN(C);
+          floats.singles(C);
+          floats.singles(B);
+          floats.singles(A);
+          f.float(0).simd(Simd2.f32x4_splat).simd(Simd2.f32x4_ge).simd(Simd.v128_bitselect);
+          floats.setSingles(D, nan);
+          return;
+        }
+        floats.exact(C);
+        floats.exact(B);
+        floats.doubles(A);
         f.double(0).simd(Simd2.f64x2_splat).simd(Simd2.f64x2_ge).simd(Simd.v128_bitselect);
-        this.set(D);
+        floats.setExact(D);
         return;
       case 24: case 26: // ps_res, ps_rsqrte
-        this.half(B, 0);
-        f.call(low === 24 ? FRES : FRSQRTE).simd(Simd2.f64x2_splat);
-        this.half(B, 1);
-        f.call(low === 24 ? FRES : FRSQRTE).lane(Simd2.f64x2_replace_lane, 1);
-        round();
+        for (const lane of [0, 1]) {
+          floats.double(B, lane);
+          f.call(low === 24 ? FRES : FRSQRTE).op(Op.f32_demote_f64);
+          if (lane) f.lane(Simd2.f32x4_replace_lane, 1);
+          else f.simd(Simd2.f32x4_splat);
+        }
+        floats.setSingles(D);
         return;
-      case 25: this.get(A); this.get(C); f.simd(Simd2.f64x2_mul); round(); return;
-      case 28: case 30: madd(() => this.get(C), true); round(low === 30); return;
-      case 29: case 31: madd(() => this.get(C), false); round(low === 31); return;
+      case 28: case 29: case 30: case 31: madd(() => floats.doubles(C)); return;
     }
     switch (x) {
-      case 0: case 32: case 64: case 96:
-        this.compareFloat((op >>> 23) & 7, () => this.half(A, x >> 6), () => this.half(B, x >> 6));
+      case 0: case 32: case 64: case 96: this.compareFloat((op >>> 23) & 7, A, B, x >> 6); return;
+      case 72: // ps_mr
+        if (floats.isOne(B)) {
+          const nan = floats.mayBeNaN(B);
+          floats.single(B, 0);
+          floats.setSingle(D, nan);
+        } else if (floats.areSingles(B)) {
+          const nan = floats.mayBeNaN(B);
+          floats.singles(B);
+          floats.setSingles(D, nan);
+        } else {
+          floats.exact(B);
+          floats.setExact(D);
+        }
         return;
-      case 72: this.get(B); break;
-      case 40: this.get(B); f.simd(Simd2.f64x2_neg); break;
-      case 136: this.get(B); f.simd(Simd2.f64x2_abs).simd(Simd2.f64x2_neg); break;
-      case 264: this.get(B); f.simd(Simd2.f64x2_abs); break;
-      default: { // ps_merge
-        const n = (x - 528) >> 5;
-        this.get(A);
-        this.get(B);
-        pick(n >> 1, 2 + (n & 1));
+      case 40: case 136: case 264: { // ps_neg, ps_nabs, ps_abs
+        const singles = this.withoutNaN(B, true);
+        if (singles) floats.singles(B);
+        else floats.exact(B);
+        if (x !== 40) f.simd(singles ? Simd2.f32x4_abs : Simd2.f64x2_abs);
+        if (x !== 264) f.simd(singles ? Simd2.f32x4_neg : Simd2.f64x2_neg);
+        if (singles) floats.setSingles(D, false);
+        else floats.setExact(D);
+        return;
       }
     }
-    this.set(D);
+    // ps_merge: one half of A, one of B.
+    const n = (x - 528) >> 5;
+    const [p, q] = [n >> 1, n & 1];
+    if (!floats.isSingle(A, p) || !floats.isSingle(B, q)) {
+      floats.exact(A);
+      floats.exact(B);
+      f.shuffle([p, 2 + q].flatMap((k) => [0, 1, 2, 3, 4, 5, 6, 7].map((i) => 8 * k + i)));
+      floats.setExact(D);
+      return;
+    }
+    const nan = floats.mayBeNaN(A) || floats.mayBeNaN(B);
+    if (p === q && floats.areSingles(A, B)) {
+      // There are instructions for taking the same place of each. The upper
+      // half isn't used, but has to be what those do.
+      floats.singles(A);
+      floats.singles(B);
+      f.shuffle((p ? [1, 5, 3, 7] : [0, 4, 1, 5]).flatMap((k) => [0, 1, 2, 3].map((i) => 4 * k + i)));
+    } else {
+      floats.single(A, p);
+      f.simd(Simd2.f32x4_splat);
+      floats.single(B, q);
+      f.lane(Simd2.f32x4_replace_lane, 1);
+    }
+    floats.setSingles(D, nan);
   }
 }

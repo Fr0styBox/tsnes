@@ -1,0 +1,356 @@
+/**
+ * Where the values of floating point registers are while a region runs, and
+ * in what format.
+ *
+ * A Gekko register is a pair of doubles, ps0 and ps1. Its instructions for
+ * single precision round the result to a single, widen it to a double, and
+ * put that in both halves. Doing exactly this for each instruction is
+ * correct and wasteful: most results are used once, by another instruction
+ * for singles, and that one doesn't care about the copy in ps1 or the
+ * widening. So a result stays as it was calculated, in a local of its own
+ * type, and the compiler keeps a note about it here, its "form". The real
+ * register is only put together when something needs it.
+ *
+ * It also allows better instructions: with two singles as operands, a sum
+ * can be calculated with singles right away, and gives the same result as
+ * calculating with doubles and rounding. (A double has more than twice as
+ * many digits as a single, which is enough to prove that for + - * and /.
+ * It isn't true for multiply-add, which needs the exact product.)
+ *
+ * == NaN ==
+ *
+ * NaN, "not a number", is the result of 0/0 and the like. There are many of
+ * them, 2^53 - 2 different patterns of bits, and WebAssembly leaves open
+ * which one a calculation returns, because processors differ. Programs can
+ * look at the bits, so for the emulator to do the same thing everywhere,
+ * each NaN that was calculated is replaced by the one that Gekko returns.
+ *
+ * Checking each result for this took a seventh of all instructions. But for
+ * calculating it doesn't matter which NaN it is, so the check can wait until
+ * the bits are used: when the register is stored, or copied as bits. Most
+ * results have been overwritten by then. And it needn't be a check for each:
+ * the sum of some numbers is NaN if one of them is. (Or if there are
+ * infinities of both signs. Then we look closely for nothing, no harm done.)
+ *
+ * NaNs that were loaded with lfd must be left alone, whatever their bits:
+ * programs use doubles to copy data that isn't numbers at all, and fctiw
+ * returns its integer in the lower half of a NaN. `nan` in a form tells one
+ * kind from the other.
+ */
+
+import { FPR } from "../memory";
+import { F32, F64, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
+import { type Code, Simd2 } from "./ops";
+
+interface Form {
+  /** F32: a single. F64: a double. V128: two singles, in the lower half of
+   *  an f32x4. Each register has a local for each type, if needed. */
+  readonly type: ValType;
+  /** This is only ps0, and ps1 is where it always was. If not, a single is
+   *  the value of both halves. */
+  readonly half: boolean;
+  /** It was calculated, and could be the wrong NaN. */
+  readonly nan: boolean;
+  /** The real register has been put together already. */
+  readonly settled: boolean;
+}
+
+/** What is needed of the compiler. */
+export interface Registers {
+  /** Where to write code, and the function that locals belong to. */
+  readonly f: Code;
+  readonly main: Code;
+  /** Take notes: a register is read, or changed. */
+  used(F: number): void;
+  changed(F: number): void;
+  /** The local with the real register: f64x2. */
+  local(F: number): number;
+}
+
+const NAN_64 = [0, 0, 0, 0x7ff8, 0, 0, 0, 0x7ff8]; // as f64x2
+const NAN_32 = 0x7fc00000;
+
+export class Floats {
+  /** Registers that aren't mentioned are in their real place only. Forms are
+   *  replaced, never modified, so a copy of the map is a snapshot. */
+  private forms = new Map<number, Form>();
+  private readonly own = new Map<number, number>(); // register, type -> local
+  private readonly sums = new Map<ValType, number>();
+
+  /** `first` is the number of register 0; `tidy` that of a function that
+   *  corrects registers in memory. */
+  constructor(
+    private readonly c: Registers, private readonly first: number, private readonly tidy: number,
+    private readonly exactNaN: boolean,
+  ) {}
+
+  snapshot(): ReadonlyMap<number, Form> {
+    return new Map(this.forms);
+  }
+  restore(forms: ReadonlyMap<number, Form> | undefined): void {
+    this.forms = new Map(forms);
+  }
+
+  private ownLocal(F: number, type: ValType): number {
+    const key = F * 256 + type;
+    let l = this.own.get(key);
+    if (l === undefined) this.own.set(key, (l = this.c.main.local(type)));
+    return l;
+  }
+
+  // ---- questions ---------------------------------------------------------------------
+
+  /** Is this half known to be a single? */
+  isSingle(F: number, lane: number): boolean {
+    const form = this.forms.get(F);
+    return form !== undefined && (form.type === V128 || (form.type === F32 && (lane === 0 || !form.half)));
+  }
+  areSingles(...registers: number[]): boolean {
+    return registers.every((F) => this.isSingle(F, 0) && this.isSingle(F, 1));
+  }
+  /** Both halves are the same single, and it's at hand. */
+  isOne(F: number): boolean {
+    const form = this.forms.get(F);
+    return form?.type === F32 && !form.half;
+  }
+  /** Could it be a wrong NaN? */
+  mayBeNaN(F: number): boolean {
+    return this.exactNaN && (this.forms.get(F)?.nan ?? false);
+  }
+  /** Is ps0 a number or a NaN that was calculated, and not data? */
+  isNumber(F: number): boolean {
+    return this.isSingle(F, 0) || (this.forms.get(F)?.nan ?? false);
+  }
+
+  // ---- reading, to calculate: if it's a NaN, it could be any ---------------------------
+
+  /** Push one half, as f32. Only if isSingle(). */
+  single(F: number, lane: number): void {
+    this.c.used(F);
+    const { f } = this.c;
+    if (this.forms.get(F)!.type === F32) f.get(this.ownLocal(F, F32));
+    else f.get(this.ownLocal(F, V128)).lane(Simd2.f32x4_extract_lane, lane);
+  }
+  /** Push one half, as f64. */
+  double(F: number, lane: number): void {
+    this.c.used(F);
+    const { f } = this.c;
+    if (this.isSingle(F, lane)) {
+      this.single(F, lane);
+      f.op(Op.f64_promote_f32);
+    } else if (lane === 0 && this.forms.get(F)?.type === F64) f.get(this.ownLocal(F, F64));
+    else f.get(this.c.local(F)).lane(Simd2.f64x2_extract_lane, lane);
+  }
+  /** Push one half, rounded to f32. */
+  rounded(F: number, lane: number): void {
+    if (this.isSingle(F, lane)) this.single(F, lane);
+    else {
+      this.double(F, lane);
+      this.c.f.op(Op.f32_demote_f64);
+    }
+  }
+  /** Push both halves, as f32x4. Only if areSingles(). */
+  singles(F: number): void {
+    this.c.used(F);
+    const { f } = this.c;
+    if (this.forms.get(F)!.type === V128) f.get(this.ownLocal(F, V128));
+    else f.get(this.ownLocal(F, F32)).simd(Simd2.f32x4_splat);
+  }
+  /** Push both halves, as f64x2. */
+  doubles(F: number): void {
+    this.c.used(F);
+    const { f } = this.c;
+    const form = this.forms.get(F);
+    if (!form || form.settled) f.get(this.c.local(F));
+    else if (form.half) {
+      f.get(this.c.local(F));
+      this.double(F, 0);
+      f.lane(Simd2.f64x2_replace_lane, 0);
+    } else if (form.type === V128) f.get(this.ownLocal(F, V128)).simd(Simd2.f64x2_promote_low_f32x4);
+    else f.get(this.ownLocal(F, F32)).op(Op.f64_promote_f32).simd(Simd2.f64x2_splat);
+  }
+  /** Push both halves, rounded, as f32x4. */
+  bothRounded(F: number): void {
+    if (this.areSingles(F)) this.singles(F);
+    else {
+      this.doubles(F);
+      this.c.f.simd(Simd2.f32x4_demote_f64x2_zero);
+    }
+  }
+
+  // ---- reading the bits ----------------------------------------------------------------
+
+  /** Push ps0 as f64, exactly as a GameCube would have it. */
+  bits(F: number): void {
+    const { f } = this.c;
+    const form = this.forms.get(F);
+    if (!form || form.settled) {
+      this.c.used(F);
+      f.get(this.c.local(F)).lane(Simd2.f64x2_extract_lane, 0);
+      return;
+    }
+    this.double(F, 0);
+    if (!this.mayBeNaN(F)) return;
+    const d = this.ownLocal(F, F64);
+    // (No harm in using that local, unless the form is F64: then it's the same value.)
+    f.tee(d).double(NaN).get(d).get(d).op(Op.f64_eq, Op.select);
+  }
+  /** Push both halves as f64x2, exactly. */
+  exact(F: number): void {
+    this.settle([F]);
+    this.c.used(F);
+    this.c.f.get(this.c.local(F));
+  }
+
+  /** Put the real registers together. */
+  settle(registers: readonly number[]): void {
+    const { f } = this.c;
+    const open = registers.filter((F) => this.forms.get(F)?.settled === false);
+    for (const F of open) {
+      this.doubles(F);
+      f.set(this.c.local(F));
+    }
+    const wrong = open.filter((F) => this.mayBeNaN(F));
+    if (wrong.length) {
+      this.anyNaN(wrong);
+      f.unlikely().if_();
+      for (const F of wrong) {
+        const l = this.c.local(F);
+        if (this.forms.get(F)!.half) {
+          f.get(l);
+          this.bits(F);
+          f.lane(Simd2.f64x2_replace_lane, 0).set(l);
+        } else f.get(l).v128(NAN_64).get(l).get(l).simd(Simd2.f64x2_eq).simd(Simd.v128_bitselect).set(l);
+      }
+      f.end();
+    }
+    for (const F of open) this.forms.set(F, { ...this.forms.get(F)!, settled: true });
+  }
+
+  /** Push a condition: true if there is a NaN among these registers, and
+   *  hardly ever otherwise. */
+  anyNaN(registers: readonly number[]): void {
+    const { f } = this.c;
+    let conditions = 0;
+    for (const [type, add] of [[F32, Op.f32_add], [F64, Op.f64_add], [V128, 0]] as const) {
+      const group = registers.filter((F) => this.forms.get(F)!.type === type);
+      if (group.length === 0) continue;
+      group.forEach((F, i) => {
+        f.get(this.ownLocal(F, type));
+        if (i === 0) return;
+        if (add) f.op(add);
+        else f.simd(Simd2.f32x4_add);
+      });
+      let sum = this.sums.get(type);
+      if (sum === undefined) this.sums.set(type, (sum = this.c.main.local(type)));
+      // Only a NaN isn't equal to itself.
+      f.tee(sum).get(sum);
+      if (type === F32) f.op(Op.f32_ne);
+      else if (type === F64) f.op(Op.f64_ne);
+      else f.simd(Simd2.f32x4_eq).lane(Simd2.i64x2_extract_lane, 0).i64(-1).op(Op.i64_ne);
+      if (conditions++) f.op(Op.i32_or);
+    }
+  }
+
+  /** It has been checked that this isn't NaN. */
+  notNaN(F: number): void {
+    this.forms.set(F, { ...this.forms.get(F)!, nan: false });
+  }
+
+  // ---- writing ---------------------------------------------------------------------------
+
+  private pop(F: number, type: ValType, half: boolean, nan: boolean): void {
+    this.c.changed(F);
+    this.c.f.set(this.ownLocal(F, type));
+    this.forms.set(F, { type, half, nan, settled: false });
+  }
+  /** Pop an f32 into both halves. */
+  setSingle(F: number, nan = true): void {
+    this.pop(F, F32, false, nan);
+  }
+  /** Pop an f32x4 whose first two are the halves. */
+  setSingles(F: number, nan = true): void {
+    this.pop(F, V128, false, nan);
+  }
+  /** Pop the exact register, f64x2. */
+  setExact(F: number): void {
+    this.c.changed(F);
+    this.c.f.set(this.c.local(F));
+    this.forms.delete(F);
+  }
+  /** Before pushing what is only for ps0: make sure ps1 isn't lost. */
+  keepSecond(F: number): void {
+    this.c.used(F);
+    if (this.forms.get(F)?.half === false) this.settle([F]);
+  }
+  /** Pop an f64 into ps0. */
+  setFirst(F: number, nan = true): void {
+    this.pop(F, F64, true, nan);
+  }
+  /** Pop an f32 into ps0. */
+  setFirstSingle(F: number, nan = true): void {
+    this.pop(F, F32, true, nan);
+  }
+
+  // ---- memory ----------------------------------------------------------------------------
+
+  /**
+   * Store registers where they belong between regions. First as they are;
+   * wrong NaNs are corrected there, by a function, so that this takes hardly
+   * any room here. `rare`: this is rarely executed, and small is better than
+   * fast.
+   */
+  store(registers: readonly number[], rare: boolean): void {
+    const { f } = this.c;
+    const wrong: number[] = [];
+    for (const F of registers) {
+      f.i32(0);
+      this.doubles(F);
+      f.vmem(Simd.v128_store, 4, FPR + 16 * (F - this.first));
+      if (this.forms.get(F)?.settled === false && this.mayBeNaN(F)) wrong.push(F);
+    }
+    if (wrong.length === 0) return;
+    if (!rare) {
+      this.anyNaN(wrong);
+      f.unlikely().if_();
+    }
+    const mask = (list: number[]): number => list.reduce((m, F) => m | (1 << (F - this.first)), 0);
+    f.i32(mask(wrong)).i32(mask(wrong.filter((F) => !this.forms.get(F)!.half))).call(this.tidy);
+    if (!rare) f.end();
+  }
+
+  /** Pop an f32 and store it in RAM. `place` has the address and `value`
+   *  is a local to use. */
+  storeSingle(place: number, offset: number, value: number, nan: boolean): void {
+    const { f } = this.c;
+    f.set(value).get(place).get(value).mem(Mem.f32_store, offset);
+    if (!nan || !this.exactNaN) return;
+    f.get(value).get(value).op(Op.f32_ne).unlikely().if_();
+    f.get(place).i32(NAN_32).mem(Mem.i32_store, offset).end();
+  }
+  /** The same for a pair of them. */
+  storeSingles(place: number, offset: number, value: number, nan: boolean): void {
+    const { f } = this.c;
+    const store = (): void => void f.vmem(Simd.v128_store64_lane, 2, offset).byte(0);
+    f.set(value).get(place).get(value);
+    store();
+    if (!nan || !this.exactNaN) return;
+    f.get(value).get(value).simd(Simd2.f32x4_eq).lane(Simd2.i64x2_extract_lane, 0).i64(-1).op(Op.i64_ne);
+    f.unlikely().if_();
+    f.get(place).get(value);
+    this.correctSingles(value);
+    store();
+    f.end();
+  }
+
+  /** Replace the f32 on the stack, as i32, if it's NaN. Without a jump. */
+  correctSingle(value: number): void {
+    const { f } = this.c;
+    if (this.exactNaN) f.tee(value).op(Op.i32_reinterpret_f32).i32(NAN_32).get(value).get(value).op(Op.f32_eq, Op.select);
+    else f.op(Op.i32_reinterpret_f32);
+  }
+  correctSingles(value: number): void {
+    if (!this.exactNaN) return;
+    this.c.f.tee(value).i32(NAN_32).simd(Simd.i32x4_splat).get(value).get(value).simd(Simd2.f32x4_eq).simd(Simd.v128_bitselect);
+  }
+}

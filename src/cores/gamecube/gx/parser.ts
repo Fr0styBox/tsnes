@@ -22,10 +22,11 @@
  * command.
  *
  * Commands may arrive in any number of pieces. What isn't complete yet
- * waits in `buffer`.
+ * waits until the rest is there.
  */
 
-import type { GameCubeMemory } from "../memory";
+import { type GameCubeMemory, RAM_MASK } from "../memory";
+import { COMMANDS, COMMANDS_SIZE, LIST, makeCopier } from "./vertices";
 
 /** What happens as a result. */
 export interface Listener {
@@ -39,8 +40,8 @@ export interface Drawing {
   cp(reg: number): void;
   xf(from: number, count: number): void;
   bp(reg: number, before: number): void;
-  /** Vertices: `count` of them, `size` bytes each, in `b` from `at` on. */
-  primitive(kind: number, format: number, count: number, b: Uint8Array, view: DataView, at: number, size: number): void;
+  /** Vertices: `count` of them, `size` bytes each, in memory from `at` on. */
+  primitive(kind: number, format: number, count: number, at: number, size: number): void;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. */
@@ -53,9 +54,11 @@ export class Parser {
   readonly xf = new Uint32Array(0x1100);
   readonly bp = new Uint32Array(256);
 
-  private buffer = new Uint8Array(0x20000);
-  private view = new DataView(this.buffer.buffer);
+  /** The commands, where `length` bytes from COMMANDS on are waiting. */
+  private readonly bytes: Uint8Array;
+  private readonly view: DataView;
   private length = 0;
+  private readonly copy: (from: number, to: number, bytes: number) => void;
   /** Sizes of vertices per format, or 0 if they have to be calculated. */
   private readonly sizes = new Uint16Array(8);
 
@@ -69,35 +72,27 @@ export class Parser {
   vertices = 0;
   lists = 0;
 
-  constructor(private readonly mem: GameCubeMemory, private readonly listener: Listener) {}
+  constructor(private readonly mem: GameCubeMemory, private readonly listener: Listener) {
+    this.bytes = mem.u8;
+    this.view = new DataView(mem.memory.buffer);
+    this.copy = makeCopier(mem);
+  }
 
-  /** More commands: `count` bytes from RAM. */
+  /** More commands: `count` bytes from RAM, both multiples of 32. */
   feed(at: number, count: number): void {
-    if (this.length + count > this.buffer.length) this.grow(this.length + count);
-    this.copy(at, count, this.buffer, this.length);
+    if (this.length + count > COMMANDS_SIZE) throw new Error("gx: a command is too long");
+    this.copy(at & RAM_MASK, COMMANDS + this.length, count);
     this.length += count;
-    const used = this.parse(this.buffer, this.view, this.length);
-    this.buffer.copyWithin(0, used, this.length);
+    const used = this.parse(COMMANDS, COMMANDS + this.length) - COMMANDS;
+    if (used && used < this.length) this.bytes.copyWithin(COMMANDS, COMMANDS + used, COMMANDS + this.length);
     this.length -= used;
   }
 
-  private grow(size: number): void {
-    const bigger = new Uint8Array(2 * size);
-    bigger.set(this.buffer);
-    this.buffer = bigger;
-    this.view = new DataView(bigger.buffer);
-  }
-
-  /** From RAM, a word at a time: `at` and `count` are multiples of 4, or of
-   *  32 as it is. */
-  private copy(at: number, count: number, to: Uint8Array, offset: number): void {
-    const view = new DataView(to.buffer);
-    for (let i = 0; i < count; i += 4) view.setUint32(offset + i, this.mem.readPhysical(at + i));
-  }
-
-  /** Execute what is complete. Returns how many bytes that was. */
-  private parse(b: Uint8Array, view: DataView, end: number): number {
-    let at = 0;
+  /** Execute what is complete between two places in memory. Returns where the
+   *  rest begins. */
+  private parse(from: number, end: number): number {
+    const { bytes: b, view } = this;
+    let at = from;
     while (at < end) {
       const op = b[at];
       const left = end - at;
@@ -140,19 +135,19 @@ export class Parser {
         if (left < 3 + size) break;
         this.draws++;
         this.vertices += count;
-        if (this.drawing && count) this.drawing.primitive((op >> 3) & 7, op & 7, count, b, view, at + 3, size / count);
+        if (this.drawing && count) this.drawing.primitive((op >> 3) & 7, op & 7, count, at + 3, size / count);
         at += 3 + size;
       } else throw new Error(`gx: unknown command ${op.toString(16)}`);
     }
     return at;
   }
 
-  private listBuffer = new Uint8Array(0x10000);
   private list(at: number, size: number): void {
     this.lists++;
-    if (size > this.listBuffer.length) this.listBuffer = new Uint8Array(2 * size);
-    this.copy(at, size, this.listBuffer, 0);
-    this.parse(this.listBuffer, new DataView(this.listBuffer.buffer), size);
+    if (size > COMMANDS_SIZE) throw new Error("gx: a display list is too long");
+    if (!size) return;
+    this.copy(at & RAM_MASK, LIST, size);
+    this.parse(LIST, LIST + size);
   }
 
   private setCp(reg: number, v: number): void {

@@ -11,9 +11,10 @@
  * (gl-bench.ts explains some of WebGL's peculiarities.)
  */
 
-import { C, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW, VERTEX_WORDS } from "../../cores/gamecube/gx/picture";
+import { C, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture } from "../../cores/gamecube/gx/texture";
+import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 
 const WIDTH = 640;
 const HEIGHT = 528;
@@ -97,7 +98,7 @@ export class Renderer {
     this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
     this.copyPlaces = { part: gl.getUniformLocation(this.copyProgram, "part"), format: gl.getUniformLocation(this.copyProgram, "format") };
 
-    // Vertices, see picture.ts. Three of everything: while the graphics chip
+    // Vertices, see gx/vertices.ts. Three of everything: while the graphics chip
     // reads one, the next can be filled.
     this.turns = Array.from({ length: TURNS }, () => {
       const [array, vertices, indices, blocks] = [gl.createVertexArray(), gl.createBuffer(), gl.createBuffer(), gl.createBuffer()];
@@ -156,6 +157,7 @@ export class Renderer {
     });
     for (const map of p.maps) gl.uniform1i(gl.getUniformLocation(p.program, `map${map}`), map);
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
+    gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
     for (const s of p.shaders) gl.deleteShader(s);
     this.stats.compiling += performance.now() - start;
   }
@@ -293,7 +295,7 @@ export class Renderer {
       gl.bindSampler(map, this.sampler(r[at + R.sampler + map]));
     }
     if (!this.setState(r, at)) return;
-    gl.drawElements(gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+    gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
     this.stats.draws++;
   }
 

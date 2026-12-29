@@ -27,26 +27,12 @@
  *   pixels      constants of the colour stages, sizes of textures, fog
  */
 
-import { type GameCubeMemory, RAM, RAM_MASK } from "../memory";
-import { COLOUR, type Drawing, NUMBER, type Parser } from "./parser";
+import { type GameCubeMemory, RAM_MASK } from "../memory";
+import type { Drawing, Parser } from "./parser";
 import { paletteSize, textureBytes } from "./texture";
+import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "./vertices";
 
 // ---- what a picture consists of ------------------------------------------------------
-
-/**
- * A vertex has 12 words:
- *
- *   0..2   position, floats, before any matrix
- *   3, 4   normal, three numbers of 16 bits; only its direction counts
- *   5, 6   two colours, red in the lowest byte
- *   7      its matrix in the table; for points (see below) also the corner
- *   8..11  two pairs of texture coordinates
- *
- * A point is drawn as a square: four vertices that are the same but for bits
- * 16 and 17 of word 7. Bit 18 says that it is one.
- */
-export const VERTEX_WORDS = 12;
-export const POINT = 1 << 18;
 
 /** Floats per entry in the table of matrices: 3 rows of 4 for positions, and
  *  the same for normals. */
@@ -60,11 +46,11 @@ export const DRAW = 0;
 export const COPY = 1;
 export const SHOW = 2;
 export const RECORD = 32;
-/** Words of a DRAW. From TEXTURE on: which texture for each of the 8 maps, -1
- *  for none, and from SAMPLER on, how it repeats and if it is smoothed. */
+/** Words of a DRAW. It consists of triangles or of points. From `texture` on: which texture for each of the 8 maps, -1
+ *  for none, and from `sampler` on, how it repeats and if it is smoothed. */
 export const R = {
   program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
-  depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, texture: 16, sampler: 24,
+  depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, texture: 16, sampler: 24,
 } as const;
 /** Words of a COPY from the screen to a texture, and of SHOW, the end. */
 export const C = {
@@ -165,14 +151,12 @@ export class PictureMaker implements Drawing {
   readonly missing = new Set<string>();
 
   private readonly xff: Float32Array;
-  private readonly i16: Int16Array;
+  private readonly decoders: Decoders;
   private changed = ALL;
   /** Number of this picture. */
   private n = 0;
 
-  private f32!: Float32Array;
-  private u32!: Uint32Array;
-  private out16!: Int16Array;
+  private vertices!: Float32Array;
   private vertexCount = 0;
   private indices!: Uint32Array;
   private indexCount = 0;
@@ -194,7 +178,9 @@ export class PictureMaker implements Drawing {
 
   constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser) {
     this.xff = new Float32Array(parser.xf.buffer);
-    this.i16 = new Int16Array(mem.memory.buffer);
+    this.slots = mem.i32.subarray(SLOTS >> 2, (SLOTS >> 2) + 64);
+    this.decoders = new Decoders(mem, (row) => this.addMatrix(row));
+    for (let i = 0; i < 6; i++) this.array(i);
     this.begin();
   }
 
@@ -203,7 +189,7 @@ export class PictureMaker implements Drawing {
       vertices: new ArrayBuffer(100_000 * 4 * VERTEX_WORDS), indices: new ArrayBuffer(1 << 20),
       matrices: new ArrayBuffer(3000 * 4 * MATRIX_FLOATS), blocks: new ArrayBuffer(1 << 20), records: new ArrayBuffer(2000 * 4 * RECORD),
     };
-    this.setVertices(b.vertices);
+    this.vertices = new Float32Array(b.vertices);
     this.indices = new Uint32Array(b.indices);
     this.matrices = new Float32Array(b.matrices);
     this.setBlocks(b.blocks);
@@ -215,11 +201,6 @@ export class PictureMaker implements Drawing {
     this.current = -1;
     this.n++;
   }
-  private setVertices(b: ArrayBuffer): void {
-    this.f32 = new Float32Array(b);
-    this.u32 = new Uint32Array(b);
-    this.out16 = new Int16Array(b);
-  }
   private setBlocks(b: ArrayBuffer): void {
     this.blocks = new Float32Array(b);
     this.blockBits = new Int32Array(b);
@@ -227,7 +208,15 @@ export class PictureMaker implements Drawing {
 
   // ---- what changes ------------------------------------------------------------------
 
-  cp(_reg: number): void {}
+  cp(reg: number): void {
+    if (reg >= 0xa0 && reg < 0xc0 && (reg & 15) < 6) this.array(reg & 15);
+  }
+  /** Tell the generated code where an array of vertex parts is. */
+  private array(i: number): void {
+    const { cp } = this.parser;
+    this.mem.u32[(ARRAYS >> 2) + 2 * i] = cp[0xa0 + i] & RAM_MASK;
+    this.mem.u32[(ARRAYS >> 2) + 2 * i + 1] = cp[0xb0 + i] & 0xff;
+  }
 
   xf(from: number, count: number): void {
     const end = from + count;
@@ -314,6 +303,7 @@ export class PictureMaker implements Drawing {
       r[at + R.depth] = bp[0x40];
       r[at + R.blend] = bp[0x41];
       r[at + R.cull] = (bp[0] >> 14) & 3;
+      r[at + R.points] = this.points ? 1 : 0;
       // Coordinates on the screen have 342 added, so that they are never
       // negative. Register 59 says how much, in halves.
       const [left, top] = [2 * (bp[0x59] & 0x3ff), 2 * ((bp[0x59] >> 10) & 0x3ff)];
@@ -334,37 +324,58 @@ export class PictureMaker implements Drawing {
     this.changed |= STATE; // so that there is a new one
   }
 
-  private readonly known = new Map<string, number>();
+  /** Programs by a check number of their settings, and the settings, to be
+   *  sure. */
+  private readonly known = new Map<number, { id: number; settings: Int32Array }[]>();
+  private programCount = 0;
+  private readonly settings = new Int32Array(128);
+
   private program(): number {
     const { bp, xf } = this.parser;
+    const s = this.settings;
     const stages = ((bp[0] >> 10) & 15) + 1;
     const channels = Math.min(xf[0x1009], 2);
-    const coordinates = bp[0] & 15;
-    const key: ProgramKey = {
-      channels,
-      control: [0, 1, 2, 3].map((i) => ((i & 1) < channels ? xf[0x100e + i] & 0x7fff : 0)),
-      coordinates: Array.from({ length: coordinates }, (_, i) => xf[0x1040 + i] & 0x3ffff),
-      second: Array.from({ length: coordinates }, (_, i) => (xf[0x1012] & 1 ? (xf[0x1050 + i] >> 8) & 1 : -1)),
-      stages: [],
-      swaps: Array.from({ length: 8 }, (_, i) => bp[0xf6 + i] & 15),
-      alphaTest: bp[0xf3] >> 16,
-      fog: (bp[0xf1] >> 20) & 15,
-    };
-    if (!(key.fog >> 1)) key.fog = 0;
+    const coordinates = Math.min(bp[0] & 15, 8);
+    let n = 0;
+    s[n++] = channels | (coordinates << 4) | (stages << 8);
+    for (let i = 0; i < 4; i++) s[n++] = (i & 1) < channels ? xf[0x100e + i] & 0x7fff : 0;
+    for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1040 + i] & 0x3ffff;
+    for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1012] & 1 ? (xf[0x1050 + i] >> 8) & 1 : -1;
     for (let i = 0; i < stages; i++) {
-      const constants = bp[0xf6 + (i >> 1)] >> (i & 1 ? 14 : 4);
-      key.stages.push(bp[0xc0 + 2 * i], bp[0xc1 + 2 * i], (bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0)) & 0x3ff, constants & 0x3ff);
+      s[n++] = bp[0xc0 + 2 * i];
+      s[n++] = bp[0xc1 + 2 * i];
+      s[n++] = (bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0)) & 0x3ff;
+      s[n++] = (bp[0xf6 + (i >> 1)] >> (i & 1 ? 14 : 4)) & 0x3ff;
     }
+    for (let i = 0; i < 8; i++) s[n++] = bp[0xf6 + i] & 15;
+    s[n++] = bp[0xf3] >> 16;
+    const fog = (bp[0xf1] >> 20) & 15;
+    s[n++] = fog >> 1 ? fog : 0;
+
+    let hash = n;
+    for (let i = 0; i < n; i++) hash = Math.imul(hash ^ s[i], 0x01000193) ^ (hash >>> 15);
+    let same = this.known.get(hash);
+    if (!same) this.known.set(hash, (same = []));
+    next: for (const { id, settings } of same) {
+      for (let i = 0; i < n; i++) if (settings[i] !== s[i]) continue next;
+      return id;
+    }
+
+    // A new one. In a form that is easier to read:
+    const settings = s.slice(0, n);
+    const id = this.programCount++;
+    same.push({ id, settings });
+    let at = 1;
+    const take = (count: number): number[] => Array.from(settings.subarray(at, (at += count)));
+    const key: ProgramKey = {
+      channels, control: take(4), coordinates: take(coordinates), second: take(coordinates), stages: take(4 * stages),
+      swaps: take(8), alphaTest: settings[at], fog: settings[at + 1],
+    };
+    this.programs.push({ id, key });
     if ((bp[0] >> 16) & 7) this.missing.add("indirect textures");
     if ((bp[0xf5] >> 2) & 3) this.missing.add("depth from textures");
     if (bp[0x42] & 0x100) this.missing.add("constant alpha");
     if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add(`logic operation ${(bp[0x41] >> 12) & 15}`);
-    const text = Object.values(key).join("|");
-    let id = this.known.get(text);
-    if (id === undefined) {
-      this.known.set(text, (id = this.known.size));
-      this.programs.push({ id, key });
-    }
     return id;
   }
 
@@ -396,7 +407,7 @@ export class PictureMaker implements Drawing {
     let at = byte >> 2;
     f.set(xff.subarray(0x1020, 0x1026), at);
     f[at + 6] = xf[0x1026] & 1;
-    f[at + 7] = ((bp[0x22] >> 8) & 255) / 12; // half of a point's size; the unit is a 6th of a pixel
+    f[at + 7] = ((bp[0x22] >> 8) & 255) / 6; // size of points
     f[at + 8] = xff[0x101a];
     f[at + 9] = xff[0x101b];
     f[at + 10] = xff[0x101d] - 2 * (bp[0x59] & 0x3ff);
@@ -608,10 +619,18 @@ export class PictureMaker implements Drawing {
     if (show) this.finish();
   }
 
+  /** A copy: the machine's memory can't be given away. */
+  private takeVertices(): ArrayBuffer {
+    const words = this.vertexCount * VERTEX_WORDS;
+    if (words > this.vertices.length) this.vertices = new Float32Array(Math.ceil(words * 1.2));
+    this.vertices.set(this.mem.f32.subarray(VERTICES >> 2, (VERTICES >> 2) + words));
+    return this.vertices.buffer as ArrayBuffer;
+  }
+
   private finish(): void {
     if (this.n % 64 === 0) this.sweep();
     this.onPicture({
-      vertices: this.f32.buffer as ArrayBuffer, vertexCount: this.vertexCount,
+      vertices: this.takeVertices(), vertexCount: this.vertexCount,
       indices: this.indices.buffer as ArrayBuffer, indexCount: this.indexCount,
       matrices: this.matrices.buffer as ArrayBuffer, matrixCount: this.matrixCount,
       blocks: this.blocks.buffer as ArrayBuffer, blockBytes: this.blockBytes,
@@ -624,12 +643,10 @@ export class PictureMaker implements Drawing {
   // ---- vertices ----------------------------------------------------------------------
 
   /** For each row of matrix memory: where the matrix that starts there is in
-   *  the picture's table, or -1. */
-  private readonly slots = new Int32Array(64);
+   *  the picture's table, or -1. In memory, for the generated code. */
+  private readonly slots: Int32Array;
 
-  private matrix(row: number): number {
-    const slot = this.slots[row];
-    if (slot >= 0) return slot;
+  private addMatrix(row: number): number {
     const n = this.matrixCount++;
     if (this.matrixCount * MATRIX_FLOATS > this.matrices.length) {
       const bigger = new Float32Array(this.matrices.length * 2);
@@ -646,48 +663,49 @@ export class PictureMaker implements Drawing {
     return (this.slots[row] = n);
   }
 
-  primitive(kind: number, format: number, count: number, b: Uint8Array, view: DataView, at: number, size: number): void {
+  /** The last DRAW is of points, not of triangles. */
+  private points = false;
+
+  primitive(kind: number, format: number, count: number, at: number, size: number): void {
     if (kind === 5 || kind === 6) {
       this.missing.add("lines");
       return;
     }
-    const { cp } = this.parser;
+    if (this.vertexCount + count > MOST_VERTICES) {
+      this.missing.add("too many vertices");
+      return;
+    }
+    const { cp, xf } = this.parser;
+    const parts = cp[0x50];
     // A texture matrix per vertex. Only the first vertex is asked.
-    if (cp[0x50] & 0x1fe || this.ownRow >= 0) {
-      const row = cp[0x50] & 2 ? b[at + (cp[0x50] & 1)] & 63 : -1;
+    if (parts & 0x1fe || this.ownRow >= 0) {
+      const row = parts & 2 ? this.mem.u8[at + (parts & 1)] & 63 : -1;
       if (row !== this.ownRow) this.changed |= TRANSFORM;
       this.ownRow = row;
-      if (cp[0x50] & 0x1fc) this.missing.add("more than one texture matrix per vertex");
+      if (parts & 0x1fc) this.missing.add("more than one texture matrix per vertex");
+    }
+    if (cp[0x60] >> 4) this.missing.add("more than two texture coordinates per vertex");
+    if (this.points !== (kind === 7)) {
+      this.points = !this.points;
+      this.changed |= STATE;
     }
     if (this.changed) this.update();
 
     const first = this.vertexCount;
-    const step = kind === 7 ? 4 : 1; // points become squares
-    this.vertexCount += count * step;
-    if (this.vertexCount * VERTEX_WORDS > this.f32.length) {
-      const bigger = new Float32Array(Math.max(this.f32.length * 2, this.vertexCount * VERTEX_WORDS));
-      bigger.set(this.f32);
-      this.setVertices(bigger.buffer);
-    }
-    this.decode(format, count, b, view, at, size, first * VERTEX_WORDS, step * VERTEX_WORDS);
-    if (kind === 7) {
-      for (let i = first; i < this.vertexCount; i += 4) {
-        const w = i * VERTEX_WORDS;
-        for (let k = 1; k < 4; k++) this.u32.copyWithin(w + k * VERTEX_WORDS, w, w + VERTEX_WORDS);
-        for (let k = 0; k < 4; k++) this.u32[w + k * VERTEX_WORDS + 7] |= POINT | (k << 16);
-      }
-    }
+    this.vertexCount += count;
+    const row = xf[0x1018] & 63;
+    const matrix = parts & 1 ? 0 : this.slots[row] >= 0 ? this.slots[row] : this.addMatrix(row);
+    this.decoder(format, size)(at, VERTICES + 4 * VERTEX_WORDS * first, count, matrix);
 
     // Triangles.
-    const most = 3 * count * (kind === 7 ? 2 : 1);
-    if (this.indexCount + most > this.indices.length) {
-      const bigger = new Uint32Array(this.indices.length * 2 + most);
+    if (this.indexCount + 3 * count > this.indices.length) {
+      const bigger = new Uint32Array(this.indices.length * 2 + 3 * count);
       bigger.set(this.indices);
       this.indices = bigger;
     }
     const { indices } = this;
     let n = this.indexCount;
-    const end = first + count * step;
+    const end = first + count;
     switch (kind) {
       case 0: case 1: // quadrangles
         for (let i = first; i + 3 < end; i += 4, n += 6) {
@@ -698,8 +716,7 @@ export class PictureMaker implements Drawing {
         }
         break;
       case 2:
-        for (let i = first; i + 2 < end; i++) indices[n++] = i;
-        while ((n - this.indexCount) % 3) indices[n++] = end - 1;
+        for (let i = first, whole = end - (count % 3); i < whole; i++) indices[n++] = i;
         break;
       case 3: // a strip: each vertex makes one with the two before. Every
         // second one would show its back, so two are exchanged.
@@ -717,142 +734,23 @@ export class PictureMaker implements Drawing {
           indices[n + 2] = i + 1;
         }
         break;
-      case 7: // corners 0 1 / 2 3
-        for (let i = first; i < end; i += 4, n += 6) {
-          indices[n] = i;
-          indices[n + 1] = indices[n + 3] = i + 1;
-          indices[n + 2] = indices[n + 5] = i + 2;
-          indices[n + 4] = i + 3;
-        }
+      case 7:
+        for (let i = first; i < end; i++) indices[n++] = i;
     }
     this.records[this.current + R.count] += n - this.indexCount;
     this.indexCount = n;
   }
 
-  /** Take `count` vertices apart, one part at a time for all of them. */
-  private decode(format: number, count: number, b: Uint8Array, view: DataView, at: number, size: number, to: number, step: number): void {
-    const { cp, xf } = this.parser;
-    const { u32, out16, mem } = this;
-    const [parts, textures] = [cp[0x50], cp[0x60]];
-    const [va, vb] = [cp[0x70 + format], cp[0x80 + format]];
-    let o = at;
-
-    if (parts & 1) {
-      for (let i = 0; i < count; i++) u32[to + i * step + 7] = this.matrix(b[o + i * size] & 63);
-      o++;
-    } else {
-      const m = this.matrix(xf[0x1018] & 63);
-      for (let i = 0; i < count; i++) u32[to + i * step + 7] = m;
-    }
-    for (let i = 1; i < 9; i++) o += (parts >> i) & 1;
-
-    // Position.
-    let kind = (parts >> 9) & 3;
-    let type = (va >> 1) & 7;
-    let numbers = va & 1 ? 3 : 2;
-    this.numbers(kind, 0xa0, type, (va >> 4) & 31, numbers, 3, count, b, view, o, size, to, step);
-    o += kind === 1 ? numbers * NUMBER[type] : kind ? kind - 1 : 0;
-
-    // Normal: only a direction, so its scale doesn't matter.
-    kind = (parts >> 11) & 3;
-    type = (va >> 10) & 7;
-    const three = (va >> 9) & 1; // with two tangents, which aren't used
-    if (kind) {
-      const bytes = NUMBER[type];
-      for (let i = 0; i < count; i++) {
-        const p = this.pointer(kind, 0xa1, b, o + i * size);
-        const w = 2 * (to + i * step + 3);
-        for (let k = 0; k < 3; k++) {
-          const q = p + k * bytes;
-          let v: number;
-          if (type === 1) v = (kind === 1 ? view.getInt8(q) : (mem.u8[q ^ 3] << 24) >> 24) * 256;
-          else if (type === 3) v = kind === 1 ? view.getInt16(q) : this.i16[(q ^ 2) >> 1];
-          else v = (kind === 1 ? view.getFloat32(q) : mem.f32[q >> 2]) * 16383;
-          out16[w + k] = v;
-        }
-      }
-      o += kind === 1 ? (three ? 9 : 3) * bytes : (kind - 1) * (three && va >>> 31 ? 3 : 1);
-    } else for (let i = 0; i < count; i++) u32[to + i * step + 3] = u32[to + i * step + 4] = 0;
-
-    // Colours. White if there are none.
-    for (let c = 0; c < 2; c++) {
-      kind = (parts >> (13 + 2 * c)) & 3;
-      type = (va >> (14 + 4 * c)) & 7;
-      if (kind) for (let i = 0; i < count; i++) u32[to + i * step + 5 + c] = this.colour(kind, type, this.pointer(kind, 0xa2 + c, b, o + i * size), b);
-      else for (let i = 0; i < count; i++) u32[to + i * step + 5 + c] = 0xffffffff;
-      o += kind === 1 ? COLOUR[type] : kind ? kind - 1 : 0;
-    }
-
-    // Texture coordinates.
-    for (let t = 0; t < 2; t++) {
-      kind = (textures >> (2 * t)) & 3;
-      const f = t ? vb : va >>> 21;
-      type = (f >> 1) & 7;
-      numbers = f & 1 ? 2 : 1;
-      this.numbers(kind, 0xa4 + t, type, (f >> 4) & 31, numbers, 2, count, b, view, o, size, to + 8 + 2 * t, step);
-      o += kind === 1 ? numbers * NUMBER[type] : kind ? kind - 1 : 0;
-    }
-    if (textures >> 4) this.missing.add("more than two texture coordinates per vertex");
-  }
-
-  /** Where a part of a vertex is: in the commands, or in RAM, where the array
-   *  is that CP register `array` points to. */
-  private pointer(kind: number, array: number, b: Uint8Array, at: number): number {
-    if (kind === 1) return at;
-    const index = kind === 2 ? b[at] : (b[at] << 8) | b[at + 1];
+  /** The last one used for each of the 8 formats, and for what. */
+  private readonly recent = Array.from({ length: 8 }, () => ({ parts: -1, textures: 0, a: 0, b: 0, decode: null as ReturnType<Decoders["get"]> | null }));
+  private decoder(format: number, size: number): ReturnType<Decoders["get"]> {
     const { cp } = this.parser;
-    return RAM + ((cp[array] + index * (cp[array + 16] & 0xff)) & RAM_MASK);
-  }
-
-  /** Read `have` numbers per vertex, write them as floats, and zeros up to
-   *  `want`. Whole numbers have `shift` bits behind the point. */
-  private numbers(
-    kind: number, array: number, type: number, shift: number, have: number, want: number,
-    count: number, b: Uint8Array, view: DataView, at: number, size: number, to: number, step: number,
-  ): void {
-    const { f32, i16 } = this;
-    const { mem } = this;
-    if (!kind) {
-      for (let i = 0; i < count; i++) for (let k = 0; k < want; k++) f32[to + i * step + k] = 0;
-      return;
+    const r = this.recent[format];
+    if (r.parts !== cp[0x50] || r.textures !== cp[0x60] || r.a !== cp[0x70 + format] || r.b !== cp[0x80 + format]) {
+      [r.parts, r.textures, r.a, r.b] = [cp[0x50], cp[0x60], cp[0x70 + format], cp[0x80 + format]];
+      r.decode = this.decoders.get(r, size);
     }
-    const scale = type < 4 ? 2 ** -shift : 1;
-    const bytes = NUMBER[type];
-    for (let i = 0; i < count; i++) {
-      let p = this.pointer(kind, array, b, at + i * size);
-      const w = to + i * step;
-      for (let k = 0; k < have; k++, p += bytes) {
-        let v: number;
-        if (kind === 1) {
-          v = type === 3 ? view.getInt16(p) : type >= 4 ? view.getFloat32(p) : type === 2 ? view.getUint16(p) : type === 1 ? view.getInt8(p) : b[p];
-        } else {
-          v = type === 3 ? i16[(p ^ 2) >> 1] : type >= 4 ? mem.f32[p >> 2] : type === 2 ? mem.u16[(p ^ 2) >> 1] :
-            type === 1 ? (mem.u8[p ^ 3] << 24) >> 24 : mem.u8[p ^ 3];
-        }
-        f32[w + k] = v * scale;
-      }
-      for (let k = have; k < want; k++) f32[w + k] = 0;
-    }
-  }
-
-  private colour(kind: number, type: number, p: number, b: Uint8Array): number {
-    const { u8 } = this.mem;
-    const byte = (i: number): number => (kind === 1 ? b[p + i] : u8[(p + i) ^ 3]);
-    const pack = (r: number, g: number, blue: number, a: number): number => r | (g << 8) | (blue << 16) | (a << 24);
-    switch (type) {
-      case 0: {
-        const v = (byte(0) << 8) | byte(1);
-        return pack(((v >> 11) * 527 + 23) >> 6, (((v >> 5) & 63) * 259 + 33) >> 6, ((v & 31) * 527 + 23) >> 6, 255);
-      }
-      case 1: case 2: return pack(byte(0), byte(1), byte(2), 255);
-      case 3: return pack((byte(0) >> 4) * 17, (byte(0) & 15) * 17, (byte(1) >> 4) * 17, (byte(1) & 15) * 17);
-      case 4: {
-        const v = (byte(0) << 16) | (byte(1) << 8) | byte(2);
-        const six = (shift: number): number => (((v >> shift) & 63) * 259 + 33) >> 6;
-        return pack(six(18), six(12), six(6), six(0));
-      }
-      default: return pack(byte(0), byte(1), byte(2), byte(3));
-    }
+    return r.decode!;
   }
 }
 

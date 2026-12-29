@@ -78,6 +78,7 @@ layout(std140) uniform Transform {
 struct Light { vec4 colour, angle, distance, position, direction; };
 layout(std140) uniform Lights { vec4 ambient[2], material[2]; Light lights[8]; } l;
 uniform sampler2D matrices;
+uniform float zoom; // pixels that we draw for one of the console's
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 normal;
@@ -93,7 +94,7 @@ const float NORMAL = 2.0; // 16 bits with 14 behind the point, but WebGL thinks 
 vec4 row(int n, int i) { return texelFetch(matrices, ivec2((n & 127) * 6 + i, n >> 7), 0); }
 
 void main() {
-  int m = int(which & 0xffffu);
+  int m = int(which);
   vec4 here = vec4(position, 1);
   vec3 p = vec3(dot(row(m, 0), here), dot(row(m, 1), here), dot(row(m, 2), here));
   vec3 n = vec3(dot(row(m, 3).xyz, normal.xyz), dot(row(m, 4).xyz, normal.xyz), dot(row(m, 5).xyz, normal.xyz));
@@ -106,8 +107,8 @@ void main() {
   vec2 xy = vec2(t.projection.x * p.x + t.projection.y * k, t.projection.z * p.y + t.projection.w * k);
   float z = t.projection2.x * p.z + t.projection2.y;
   xy = xy * t.size + w * t.origin;
-  if ((which & ${1 << 18}u) != 0u) xy += w * t.pointSize * vec2((which & 65536u) != 0u ? 1 : -1, (which & 131072u) != 0u ? 1 : -1);
   gl_Position = vec4(xy / vec2(320, 264) - w, 2.0 * (z * t.depthRange + w * t.depthFar) - w, w);
+  gl_PointSize = t.pointSize * zoom; // only used for points
 
   vec4 result0 = vec4(1), result1 = vec4(1);
 `;

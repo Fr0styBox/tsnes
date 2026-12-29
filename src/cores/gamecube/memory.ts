@@ -116,7 +116,12 @@ export const PIPE_SIZE = 0x8000;
  */
 export const CODE = LOCKED_CACHE + 0x10000;
 
-export const PAGES = (CODE + RAM_WINDOW) >>> 16;
+/** For the graphics commands: where they are taken apart, and what comes out
+ *  (gx/vertices.ts). */
+export const GRAPHICS = CODE + RAM_WINDOW;
+export const GRAPHICS_SIZE = 0xb00000;
+
+export const PAGES = (GRAPHICS + GRAPHICS_SIZE) >>> 16;
 
 export class GameCubeMemory {
   readonly memory: WebAssembly.Memory;

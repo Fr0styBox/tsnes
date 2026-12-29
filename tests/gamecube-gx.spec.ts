@@ -1,0 +1,221 @@
+/**
+ * The GameCube's graphics commands, as far as they can be tested without a
+ * graphics chip: taking vertices apart, texture formats, joining, and what
+ * a picture consists of.
+ */
+
+import { describe, expect, it } from "vitest";
+import { type Picture, PictureMaker, C, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
+import { Parser } from "../src/cores/gamecube/gx/parser";
+import { pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
+import { decodeTexture, textureBytes } from "../src/cores/gamecube/gx/texture";
+import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
+import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
+
+function random(seed: number): (below: number) => number {
+  let x = seed | 1;
+  return (below) => {
+    x ^= x << 13;
+    x ^= x >>> 17;
+    x ^= x << 5;
+    return (x >>> 0) % below;
+  };
+}
+
+describe("vertices", () => {
+  it("generated code does the same as decodeSlowly()", () => {
+    const mem = new GameCubeMemory();
+    const next = random(20261229);
+    for (let i = RAM >> 2; i < (RAM + 0x100000) >> 2; i++) mem.u32[i] = next(2 ** 32);
+    const find = (row: number): number => 1000 + row;
+    const decoders = new Decoders(mem, find);
+    const kinds = new Set<string>();
+    for (let round = 0; round < 1500; round++) {
+      const type = (): number => next(5); // 5 to 7 don't exist
+      const format = {
+        parts: next(2) | (next(4) === 0 ? next(256) << 1 : 0) | ((1 + next(3)) << 9) | (next(4) << 11) | (next(4) << 13) | (next(4) << 15),
+        textures: next(16),
+        a: (next(2) | (type() << 1) | (next(32) << 4) | (next(2) << 9) | (type() << 10) | (next(6) << 14) | (next(6) << 18) |
+          (next(2) << 21) | (type() << 22) | (next(32) << 25) | (next(2) << 31)) >>> 0,
+        b: next(2) | (type() << 1) | (next(32) << 4),
+      };
+      const parser = new Parser(mem, { pixel: () => {} });
+      parser.cp[0x50] = format.parts;
+      parser.cp[0x60] = format.textures;
+      parser.cp[0x70] = format.a;
+      parser.cp[0x80] = format.b;
+      const size = parser.vertexSize(0);
+      for (let i = 0; i < 6; i++) {
+        // Whole numbers of 16 bits and floats have to be where they belong.
+        mem.u32[(ARRAYS >> 2) + 2 * i] = next(0x1000) * 4;
+        mem.u32[(ARRAYS >> 2) + 2 * i + 1] = next(16) * 4;
+      }
+      for (let i = 0; i < 64; i++) mem.i32[(SLOTS >> 2) + i] = next(3) ? next(500) : -1;
+      const from = RAM + 0x80000 + next(4);
+      const count = 1 + next(5);
+      const words = count * VERTEX_WORDS;
+      const [a, b] = [VERTICES, VERTICES + 0x10000];
+      mem.u32.fill(0xdeadbeef, a >> 2, (a >> 2) + words + 1);
+      mem.u32.fill(0xdeadbeef, b >> 2, (b >> 2) + words + 1);
+      decodeSlowly(mem, format, from, a, count, size, 7, find);
+      decoders.get(format, size)(from, b, count, 7);
+      const result = (at: number): number[] => Array.from(mem.u32.subarray(at >> 2, (at >> 2) + words + 1), (v, i) => {
+        // Not every NaN is the same, and none of them matters.
+        const float = i % VERTEX_WORDS < 3 || i % VERTEX_WORDS > 7;
+        return float && (v & 0x7f800000) === 0x7f800000 && v & 0x7fffff ? NaN : v;
+      });
+      expect(result(b), JSON.stringify(format)).toEqual(result(a));
+      kinds.add(`${format.parts >> 9 & 3}${format.a >> 1 & 7}`);
+    }
+    expect(kinds.size).toBe(15); // every way to give a position, in every format
+  });
+});
+
+describe("textures", () => {
+  const bytes = (...b: number[]): Uint8Array => Uint8Array.from(b);
+  it("have the right size in RAM", () => {
+    expect(textureBytes(0, 8, 8)).toBe(32);
+    expect(textureBytes(0, 9, 8)).toBe(64); // a second tile
+    expect(textureBytes(6, 4, 4)).toBe(64);
+    expect(textureBytes(14, 256, 256)).toBe(32768);
+  });
+  it("of 16 bits: with alpha only if the first bit is 0", () => {
+    const b = new Uint8Array(32);
+    b.set([0xfc, 0x00, 0x7f, 0x00, 0x0f, 0x00]);
+    expect([...decodeTexture(5, 4, 4, b, null, 0).subarray(0, 3)]).toEqual([0xff0000ff, 0xff0000ff, 0x000000ff]);
+  });
+  it("RGBA8: alpha and red first, green and blue 32 bytes later", () => {
+    const b = new Uint8Array(64);
+    b.set([0x11, 0x22], 0);
+    b.set([0x33, 0x44], 32);
+    expect(decodeTexture(6, 4, 4, b, null, 0)[0]).toBe(0x11443322);
+  });
+  it("with palettes", () => {
+    const palette = new Uint16Array(256);
+    palette[5] = 0x07e0; // green in 565
+    const b = new Uint8Array(32);
+    b[1] = 5;
+    expect(decodeTexture(9, 8, 4, b, palette, 1)[1]).toBe(0xff00ff00);
+  });
+  it("compressed: four blocks to a tile, mixed 5 to 3", () => {
+    const b = new Uint8Array(32);
+    // White and black; in the second block, black comes first: then the
+    // fourth colour is transparent.
+    b.set(bytes(0xff, 0xff, 0, 0, 0b00011011, 0, 0, 0), 0);
+    b.set(bytes(0, 0, 0xff, 0xff, 0b00011011, 0, 0, 0), 8);
+    const out = decodeTexture(14, 8, 8, b, null, 0);
+    expect([...out.subarray(0, 8)]).toEqual([0xffffffff, 0xff000000, 0xff9f9f9f, 0xff5f5f5f, 0xff000000, 0xffffffff, 0xff7f7f7f, 0x007f7f7f]);
+  });
+});
+
+/** Writes commands into RAM and has them executed. */
+class Commands {
+  readonly mem = new GameCubeMemory();
+  readonly parser = new Parser(this.mem, { pixel: () => {} });
+  readonly maker = new PictureMaker(this.mem, this.parser);
+  readonly pictures: Picture[] = [];
+  private bytes: number[] = [];
+  constructor() {
+    this.parser.drawing = this.maker;
+    this.maker.onPicture = (p) => void this.pictures.push(p);
+  }
+  private word(v: number): void {
+    this.bytes.push(v >>> 24, (v >> 16) & 255, (v >> 8) & 255, v & 255);
+  }
+  cp(reg: number, v: number): this {
+    this.bytes.push(8, reg);
+    this.word(v);
+    return this;
+  }
+  bp(reg: number, v: number): this {
+    this.bytes.push(0x61);
+    this.word(((reg << 24) | v) >>> 0);
+    return this;
+  }
+  xf(reg: number, ...values: number[]): this {
+    this.bytes.push(0x10, 0, values.length - 1, reg >> 8, reg & 255);
+    values.forEach((v) => this.word(v));
+    return this;
+  }
+  /** Vertices with nothing but a position, three bytes. */
+  draw(kind: number, count: number): this {
+    this.bytes.push(0x80 | (kind << 3), 0, count);
+    for (let i = 0; i < 3 * count; i++) this.bytes.push(i);
+    return this;
+  }
+  /** In pieces of 32 bytes, as they come from the processor. */
+  run(): this {
+    while (this.bytes.length % 32) this.bytes.push(0);
+    this.mem.store(0x1000, Uint8Array.from(this.bytes));
+    for (let i = 0; i < this.bytes.length; i += 32) this.parser.feed(0x1000 + i, 32);
+    this.bytes = [];
+    return this;
+  }
+}
+const setup = (): Commands => new Commands().cp(0x50, 1 << 9).cp(0x70, 1);
+const recordsOf = (p: Picture): Int32Array[] =>
+  Array.from({ length: p.recordCount }, (_, i) => new Int32Array(p.records, 4 * RECORD * i, RECORD));
+
+describe("pictures", () => {
+  it("strips, fans, quadrangles and triangles become triangles, in one draw", () => {
+    const c = setup().draw(3, 5).draw(4, 4).draw(0, 4).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    const records = recordsOf(p);
+    expect(records.map((r) => r[0])).toEqual([DRAW, SHOW]);
+    expect(records[0][R.count]).toBe(3 * (3 + 2 + 2 + 1));
+    expect([...new Uint32Array(p.indices, 0, p.indexCount)]).toEqual([
+      0, 1, 2, 2, 1, 3, 2, 3, 4, // every second one turned around
+      5, 6, 7, 5, 7, 8,
+      9, 10, 11, 9, 11, 12,
+      13, 14, 15,
+    ]);
+  });
+  it("only a change separates them, and points are apart", () => {
+    const c = setup().draw(2, 3).bp(0x41, 8).draw(2, 3).bp(0x41, 8).draw(2, 3).draw(7, 2).bp(0x52, 0x4000).run();
+    const draws = recordsOf(c.pictures[0]).filter((r) => r[0] === DRAW);
+    expect(draws.map((r) => [r[R.count], r[R.points], r[R.blend]])).toEqual([[3, 0, 0], [6, 0, 8], [2, 1, 8]]);
+  });
+  it("matrices don't separate; each is in the table once per change", () => {
+    const one = 0x3f800000;
+    const c = setup().xf(0, one, 0, 0, 0).draw(2, 3).draw(2, 3).xf(0, one, one, 0, 0).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    expect(recordsOf(p).map((r) => r[0])).toEqual([DRAW, SHOW]);
+    const which = Array.from({ length: 9 }, (_, i) => new Uint32Array(p.vertices)[12 * i + 7]);
+    expect(which).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1]);
+    expect(new Float32Array(p.matrices)[24 + 1]).toBe(1);
+  });
+  it("BP register fe lets the next write change only some bits", () => {
+    const c = setup().bp(0x41, 0xff).bp(0xfe, 0x0f).bp(0x41, 0).run();
+    expect(c.parser.bp[0x41]).toBe(0xf0);
+    c.bp(0x41, 1).run();
+    expect(c.parser.bp[0x41]).toBe(1);
+  });
+  it("a texture that was copied from the screen comes from there, until its RAM changes", () => {
+    const c = setup();
+    const at = 0x200000;
+    c.bp(0x4a, 7 | (7 << 10)).bp(0x4b, at >> 5).bp(0x52, 0x0800); // 8 x 8, and clear
+    c.bp(0x28, 64).bp(0x88, 7 | (7 << 10)).bp(0x94, at >> 5).draw(2, 3).bp(0x52, 0x4000).run();
+    c.mem.writePhysical(at, 0x12345678);
+    c.draw(2, 3).bp(0x52, 0x4000).run();
+    const [first, second] = c.pictures.map(recordsOf);
+    expect(first[0][0]).toBe(COPY);
+    expect(first[0][C.clear]).toBe(1);
+    expect(first[1][R.texture]).toBe(first[0][C.texture]);
+    expect(c.pictures[0].textures).toEqual([]);
+    expect(second[0][R.texture]).not.toBe(first[0][C.texture]);
+    expect(c.pictures[1].textures.map((t) => t.bytes.length)).toEqual([32]);
+    expect(c.pictures[1].gone).toEqual([first[0][C.texture]]);
+  });
+  it("the same settings give the same program, and it is text", () => {
+    const c = setup().bp(0xc0, 0x8ffff).draw(2, 3).bp(0xc0, 0x8fff8).draw(2, 3).bp(0xc0, 0x8ffff).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    expect(recordsOf(p).slice(0, 3).map((r) => r[R.program])).toEqual([0, 1, 0]);
+    expect(p.programs.length).toBe(2);
+    for (const { key } of p.programs) for (const text of [vertexShader(key), pixelShader(key)]) expect(text).not.toMatch(/undefined|NaN|null/);
+  });
+  it("addresses beyond the end of RAM don't do harm", () => {
+    const c = setup();
+    c.bp(0x28, 64).bp(0x88, 0x3ff | (0x3ff << 10) | (6 << 20)).bp(0x94, RAM_SIZE >> 5).draw(2, 3).bp(0x52, 0x4000).run();
+    expect(c.pictures[0].textures[0].bytes.length).toBe(4 * 1024 * 1024);
+  });
+});

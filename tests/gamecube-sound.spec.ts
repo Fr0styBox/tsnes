@@ -1,6 +1,7 @@
 /**
  * The GameCube's sound (src/cores/gamecube/sound/), compared with what the
- * original program does. See ax_golden.ts for how that's known.
+ * original programs do. See ax_golden.ts and zelda_golden.ts for how that's
+ * known.
  */
 
 import { readFileSync } from "node:fs";
@@ -9,6 +10,7 @@ import { RateConverter } from "../src/cores/gamecube/sound/rate";
 import { Zelda } from "../src/cores/gamecube/sound/zelda";
 import type { ZeldaMixer } from "../src/cores/gamecube/sound/zelda-mixer";
 import { axGolden, playCases, soundOf, sumOf } from "./ax_golden";
+import * as zeldaCases from "./zelda_golden";
 
 const golden = axGolden();
 const file = readFileSync(new URL("./gamecube-ax-golden.bin", import.meta.url));
@@ -77,6 +79,15 @@ test("changing the rate keeps tones, and doesn't invent others", () => {
   }
 });
 
+test("the Zelda program plays voices exactly as the original", () => {
+  const golden = zeldaCases.zeldaGolden();
+  const file = readFileSync(new URL("./gamecube-zelda-golden.bin", import.meta.url));
+  expect(file.length).toBe(4 * golden.cases.length);
+  const results = zeldaCases.playCases(golden);
+  const wrong = golden.cases.filter((_, i) => zeldaCases.sumOf(results[i]) !== file.readUInt32LE(4 * i));
+  expect(wrong.map((c) => c.name)).toEqual([]);
+});
+
 test("the Zelda program takes turns with the main processor", () => {
   // Everything that it says, and when it wants to be called again.
   const said: string[] = [];
@@ -89,7 +100,7 @@ test("the Zelda program takes turns with the main processor", () => {
   const mixer = {
     voiceCount: 0,
     setUp(voices: number) { this.voiceCount = voices; },
-    begin() {}, beginFrame() {}, endFrame() {},
+    start() {}, begin() {}, beginFrame() {}, endFrame() {},
     play: (n: number) => played.push(n) > 0,
   };
   const zelda = new Zelda(voice, mixer as unknown as ZeldaMixer);

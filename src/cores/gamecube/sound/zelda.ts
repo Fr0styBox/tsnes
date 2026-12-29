@@ -90,6 +90,7 @@ export class Zelda implements Program {
   constructor(private readonly voice: Voice, private readonly mixer: ZeldaMixer) {}
 
   start(): void {
+    this.mixer.start();
     this.voice.say(0xdcd10000, true);
     this.voice.say(0xf3551111);
   }

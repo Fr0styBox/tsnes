@@ -12,8 +12,7 @@
  *
  * What runs on it is a small program for the main processor, which does what
  * a game does: put samples into ARAM, start the DSP, hand it the AX program,
- * and send one list after the other. The DSP's side of that conversation, and
- * its registers, are explained in src/cores/gamecube/hw/dsp.ts.
+ * and send one list after the other (dsp-talk.ts).
  */
 
 import { readFileSync, writeFileSync } from "node:fs";
@@ -22,6 +21,7 @@ import * as A from "../src/cores/gamecube/bench/asm";
 import { axGolden, CASE, CASES_AT, listAt, LISTS_PER_CASE, playCases, soundOf, sumOf } from "../tests/ax_golden";
 import { toDol } from "../tests/gekko_golden";
 import { runOnDolphin } from "./dolphin";
+import { bytes, Talk } from "./dsp-talk";
 
 /** Where things are in RAM: this program, where it writes DONE at the end, the AX
  *  program, and the samples. */
@@ -37,87 +37,24 @@ const [app, folder, axFile, output] = process.argv.slice(2);
 const golden = axGolden();
 const ax = readFileSync(axFile);
 
-/** The program, in the assembler of bench/asm.ts: each A.something() is one
- *  instruction. r30: the DSP's registers. */
+/** Mix all lists. */
 function program(): Uint8Array {
-  const code: number[] = [];
-  /** A number of 32 bits into a register, in two halves. */
-  const load = (r: number, v: number): void => void code.push(A.lis(r, v >>> 16), A.ori(r, r, v & 0xffff));
-  const [arg, tmp, dsp, list, count] = [3, 4, 30, 29, 28];
-  const andi = (a: number, s: number, v: number): number => A.dform(28, s, a, v);
-  /** Wait until a bit of a register is as wanted. */
-  const wait = (reg: number, bit: number, set: boolean): void => {
-    const top = code.length;
-    code.push(A.lhz(tmp, reg, dsp), andi(tmp, tmp, bit));
-    code.push((set ? A.bt : A.bf)(A.EQ, top - code.length));
-  };
-  /** Write 16 bits to a register of the DSP. */
-  const set = (reg: number, v: number): void => {
-    load(tmp, v);
-    code.push(A.sth(tmp, reg, dsp));
-  };
-  /** Mail to the DSP: what is in `arg`, once it has read the last one. The upper
-   *  half first; the lower one sends it. */
-  const send = (): void => {
-    wait(0x00, 0x8000, false);
-    code.push(A.rlwinm(tmp, arg, 16, 16, 31), A.sth(tmp, 0x00, dsp), A.sth(arg, 0x02, dsp));
-  };
-  const mail = (v: number): void => {
-    load(arg, v);
-    send();
-  };
-  /** Wait for mail from the DSP, and read it. What it says doesn't matter. */
-  const hear = (): void => {
-    wait(0x04, 0x8000, true);
-    code.push(A.lhz(tmp, 0x06, dsp));
-  };
-
-  load(dsp, 0xcc005000);
-  // Sounds to ARAM: from where in RAM, to where, how many bytes. The last one
-  // starts it, and bit 9 of 0a says that it's still going on.
-  const copy = (reg: number, v: number): void => {
-    set(reg, v >>> 16);
-    set(reg + 2, v & 0xffff);
-  };
-  copy(0x20, SOUNDS & 0x1ffffff);
-  copy(0x24, 0);
-  copy(0x28, golden.aram.length);
-  wait(0x0a, 0x0200, false);
-  // Start the DSP with its ROM. It asks for a program. The mails say, in pairs:
-  // where it is in RAM, where to put it, how long it is, that there are no data
-  // to load, and at which of its instructions to begin.
-  set(0x0a, 0x0801);
-  wait(0x0a, 0x0001, false);
-  set(0x0a, 0x0800);
-  hear();
-  const boot: [number, number][] = [[0x80f3a001, PROGRAM & 0x1ffffff], [0x80f3c002, 0], [0x80f3a002, ax.length], [0x80f3b002, 0], [0x80f3d001, 0x10]];
-  for (const [what, v] of boot) {
-    mail(what);
-    mail(v);
-  }
-  hear();
-  // All lists: say that one comes and where, wait until it's done, say to go on.
-  load(list, LISTS - 4);
-  load(count, golden.cases.length * LISTS_PER_CASE);
-  code.push(A.mtctr(count));
-  const top = code.length;
-  mail(0xbabe0100); // the list has 256 bytes
-  code.push(A.lwz(arg, 4, list), A.addi(list, list, 4));
-  send();
-  hear();
-  mail(0xcdd10003); // go on
-  code.push(A.bdnz(top - code.length));
-  load(arg, FLAG);
-  load(tmp, DONE);
-  code.push(A.stw(tmp, 0, arg), A.b(0));
-  return bytes(code);
+  const talk = new Talk();
+  const list = 29;
+  talk.fillAram(SOUNDS, golden.aram.length);
+  talk.boot(PROGRAM, ax.length, 0x10);
+  // For each: say that a list comes and where, wait until it's done, say to go
+  // on.
+  talk.load(list, LISTS);
+  talk.repeat(golden.cases.length * LISTS_PER_CASE, () => {
+    talk.mail(0xbabe0100); // the list has 256 bytes
+    talk.mailFrom(0, list);
+    talk.code.push(A.addi(list, list, 4));
+    talk.hear();
+    talk.mail(0xcdd10003); // go on
+  });
+  return talk.finish(FLAG, DONE);
 }
-/** Words as bytes, in the console's order. */
-const bytes = (words: number[]): Uint8Array => {
-  const out = Buffer.alloc(4 * words.length);
-  words.forEach((w, i) => out.writeUInt32BE(w >>> 0, 4 * i));
-  return out;
-};
 
 const lists = golden.cases.flatMap((_, i) => Array.from({ length: LISTS_PER_CASE }, (_, k) => listAt(i, k)));
 const all = new Uint8Array(golden.cases.length * CASE);

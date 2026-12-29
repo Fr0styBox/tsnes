@@ -23,10 +23,11 @@ picture.
 
 ### Sound is rebuilt, not emulated
 
-Nearly all games hand their sound to a second processor, with a program from
-Nintendo called AX. This core recognizes that program and does what it does,
-without executing it (high-level emulation). That takes 0.1 ms per picture on
-an M4.
+Games hand their sound to a second processor, with a program that is on their
+disc. Nearly all use one of two from Nintendo: AX, or what is known as the
+"Zelda" program, in Nintendo's own games. This core recognizes them and does what
+they do, without executing them (high-level emulation). That takes 0.1 ms per
+picture on an M4.
 
 ## Where things are
 
@@ -38,7 +39,7 @@ an M4.
 | [cpu/](cpu/) | Gekko, the processor: the interpreter, and which loops only wait |
 | [jit/](jit/) | The compiler. Start with [cpu-code.ts](jit/cpu-code.ts). |
 | [hw/](hw/) | Interrupts, video timing, disc drive, controllers, memory cards, clock |
-| [sound/](sound/) | What AX does. Start with [ax.ts](sound/ax.ts). |
+| [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
 | [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
@@ -92,7 +93,8 @@ All of this runs with `npm test`. Nothing has to be downloaded.
 |---|---|
 | 173 processor instructions with 120 random inputs each, against Dolphin's interpreter | 68 of 20,760 results differ, for known reasons (below) |
 | Compiled code against the interpreter, on random programs | identical |
-| Sound: every format, loop, pitch and volume ramp, against the original program on Dolphin's exact DSP | identical, except for voices that go through the pitch filters (below): there, the difference is below -30 dB |
+| AX: every format, loop, pitch and volume ramp, against the original program on Dolphin's exact DSP | identical, except for voices that go through the pitch filters (below): there, the difference is below -30 dB |
+| The Zelda program: the same, and its filters, echoes and chorus | identical |
 | Memory cards, disc, controllers, graphics commands | small programs of our own |
 
 These need a disc, and Dolphin for comparison, so they are run by hand:
@@ -140,7 +142,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   takes about as long as a real one. Memory cards are faster.
 - **Waiting loops are skipped.** A general rule finds most of them. Melee's is
   too complicated for it, so its address is in a list ([idle.ts](cpu/idle.ts)).
-- **The pitch filters** of the sound use a table from the console's ROM, which
+- **The pitch filters** of AX use a table from the console's ROM, which
   can't be included. [filters.ts](sound/filters.ts) calculates one of its own.
 - **Copies of the screen** stay on the graphics card. A game that looks at them
   with the processor would find something old in memory.
@@ -149,9 +151,9 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 
 - **Savestates, movies, cheats and picture filters**, and plugins can't read the
   game's memory.
-- **Sound programs** other than Melee's version of AX. A game with another one
-  stays silent, and the page says so. Among them is the one of Nintendo's
-  Zelda and Mario games. Music that streams from the disc isn't there either.
+- **Sound programs** other than Melee's version of AX and The Wind Waker's of the
+  Zelda program. A game with another one stays silent, and the page says so.
+  Music that the disc drive plays by itself isn't there either.
 - **Graphics**: indirect textures, more than two texture coordinates per vertex
   (Melee uses them, with little effect), more than one texture matrix per
   vertex, lines, logic operations, constant alpha, and reading the screen with

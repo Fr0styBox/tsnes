@@ -2,9 +2,8 @@
 
 English | [日本語](README.ja.md)
 
-**Experimental.** A GameCube that runs Super Smash Bros. Melee at full speed on
-a phone, and the beginning of The Legend of Zelda: The Wind Waker on a
-computer. It is made to run any game, but these two (both from the USA, Melee in
+**Experimental.** A GameCube that runs Super Smash Bros. Melee and the beginning
+of The Legend of Zelda: The Wind Waker at full speed on a phone. It is made to run any game, but these two (both from the USA, Melee in
 version 1.02) are the only ones that have been tried so far.
 
 ## Three decisions behind it
@@ -115,8 +114,8 @@ These need a disc, and Dolphin for comparison, so they are run by hand:
   of The Wind Waker.
 
 Melee has been played on a phone: matches, and Classic mode from start to end.
-The Wind Waker has been played on a computer, on the first island, with saving and
-loading.
+The Wind Waker has been played on a phone from the start to the first island, and
+on a computer also with saving and loading.
 
 ## Speed
 
@@ -129,8 +128,9 @@ Measured in December 2026.
 | Pixel 7a (2023), after the first minute | 12.0 | 15.5 |
 
 The Wind Waker needs more: on its first island, a field takes 3.7 on average on
-the M4. It shows a new picture every second field. It hasn't been measured on a
-phone yet.
+the M4. It shows a new picture every second field. The Pixel 7a runs it at about
+60 fields per second, with short pauses while something is compiled; the time per
+field hasn't been measured there.
 
 The first minute is slower, most of all when a game is started for the first
 time, because everything has to be compiled. **The browser must be allowed to

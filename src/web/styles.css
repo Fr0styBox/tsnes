@@ -186,6 +186,39 @@ canvas.smooth,
 .plugin-overlay canvas {
   position: absolute;
 }
+/* The performance monitor (monitor-view.tsx), over the picture as well.
+ * パフォーマンスモニター（monitor-view.tsx）。これも画像の上に重ねる。 */
+.monitor {
+  position: absolute;
+  padding: 2px 6px;
+  background: #000b;
+  color: var(--color-ink);
+  font-size: 0.7rem;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.monitor dl > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.monitor dt {
+  color: var(--color-ink-dim);
+}
+.monitor dl:first-child dt,
+.monitor .text-warn dt {
+  color: inherit;
+}
+.monitor canvas {
+  position: static;
+  display: block;
+  width: 180px;
+  height: 36px;
+  margin: 2px 0;
+  image-rendering: auto;
+}
 .phone-panel {
   display: none;
   overflow-y: auto;

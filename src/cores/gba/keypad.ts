@@ -43,6 +43,9 @@ export class Keypad {
   held = 0;
   /** KEYCNT. */
   private control = 0;
+  /** Times that KEYINPUT was read, for Gba.meters().
+   *  KEYINPUT が読まれた回数。Gba.meters()で使う。 */
+  reads = 0;
 
   constructor(private readonly irq: Interrupts) {}
 
@@ -61,7 +64,9 @@ export class Keypad {
   }
 
   read(address: number): number {
-    return address === 0x130 ? ~this.held & ALL : this.control;
+    if (address !== 0x130) return this.control;
+    this.reads++;
+    return ~this.held & ALL;
   }
 
   write(address: number, value: number, mask: number): void {

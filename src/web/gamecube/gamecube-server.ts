@@ -36,6 +36,7 @@
 import { newCard } from "../../cores/gamecube/card-files";
 import type { GameCube } from "../../cores/gamecube/gamecube";
 import { CARD_ID_BYTES } from "../../cores/gamecube/hw/settings";
+import type { Meters } from "../../cores/machine";
 import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "../storage";
 import type { DiscSource } from "./disc-file";
 import { optimizerWarning } from "./optimized";
@@ -68,6 +69,11 @@ export interface RunRequest {
   /** When it should have started (see Sent in render-worker.ts).
    *  始まるはずだった時刻（render-worker.ts の Sent を参照）。 */
   began: number;
+  /** Is somebody looking at the performance monitor? Then the answer comes with
+   *  the console's meters, and only then are its parts timed.
+   *  パフォーマンスモニターが表示されているか。表示されていれば、返事に本体の
+   *  累計（meters）を付ける。各部の時間を計るのも、そのときだけ。 */
+  meters: boolean;
 }
 
 /** A field is done. / フィールドが終わった。 */
@@ -87,6 +93,8 @@ export interface FieldReply {
   /** Which controllers are shaking, a bit each.
    *  振動しているコントローラー。1 台につき 1 ビット。 */
   rumble: number;
+  /** Null if not asked for. / 頼まれていなければ null。 */
+  meters: Meters | null;
 }
 
 /** The console once it's on. / 電源が入ったあとの本体の情報。 */
@@ -297,13 +305,17 @@ export class GameCubeServer {
     }
     for (let i = 0; i < 4; i++) gc.si.setPad(i, r.pads[2 * i], r.pads[2 * i + 1]);
     if (this.out) this.out.on = r.sound;
+    session.timed = r.meters;
     this.field(session);
     const sound = this.out?.take() ?? null;
     const now = performance.now();
     // Sometimes the file has to be read in the middle of a field after all.
     // それでもときどき、フィールドの途中でファイルを読むことになる。
     const ms = now - start - (file.waited - waited);
-    const reply: FieldReply = { type: "frame", count: this.count, ms, sound, fps: gc.vi.fieldsPerSecond, rumble: gc.si.rumble };
+    const reply: FieldReply = {
+      type: "frame", count: this.count, ms, sound, fps: gc.vi.fieldsPerSecond, rumble: gc.si.rumble,
+      meters: r.meters ? session.meters() : null,
+    };
     this.send(reply, sound ? [sound.buffer] : []);
     this.noticeChanges(gc);
     session.remember(now);

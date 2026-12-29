@@ -75,7 +75,18 @@ export function looksLikeDisc(head: Uint8Array): boolean {
  *  られる。 */
 export const HEAD_BYTES = CISO_HEADER + 0x440;
 
+/** Where nothing is, there are only zeros. / 何もない場所を読むと、0 だけになる。 */
+const EMPTY: ReadFile = (_, length) => new Uint8Array(length);
+
 export class Disc {
+  /** For a drive with no disc in it. / ディスクの入っていないドライブに使う。 */
+  static none(): Disc {
+    return new Disc(EMPTY);
+  }
+  get present(): boolean {
+    return this.file !== EMPTY;
+  }
+
   /** Of a CISO, in bytes. 0: it's a plain image.
    *  CISO のブロックの大きさ（バイト）。0 なら、普通のイメージ。 */
   private readonly blockSize: number = 0;
@@ -88,6 +99,7 @@ export class Disc {
    *  `ahead`: この範囲がもうすぐ必要になる、という知らせ。遅いファイルを読む側
    *  は、先に読み込みを始められる。 */
   constructor(private readonly file: ReadFile, private readonly ahead: (offset: number, length: number) => void = () => {}) {
+    if (file === EMPTY) return;
     const head = file(0, CISO_HEADER);
     if (text(head.subarray(0, 4)) === "CISO") {
       this.blockSize = new DataView(head.buffer, head.byteOffset).getUint32(4, true);

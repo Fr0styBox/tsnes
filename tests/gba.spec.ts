@@ -66,6 +66,7 @@ const NOT_SAVED: readonly RegExp[] = [
   /\.compositor\.(lines\.\d|mosaics\.\d|priority|spritesShown|windows|visible|bit|inside\.\d)$/,
   /\.apu\.(left|right)$/, // the same for each value of the sound / 音声の値ごとに、同じく計算し直す
   /\.cpu\.(unmixed|mixture)$/, // only used within one instruction / 1 命令の間だけ使うもの
+  /^(updates|keypad\.reads)$/, // counted for the performance monitor / パフォーマンスモニター用の回数
   /\.speaker\./, // sound that has been made already / もう作った音
 ];
 

@@ -68,6 +68,7 @@
  * 遅すぎる場合もここに表れる。
  */
 
+import type { Meters } from "../../cores/machine";
 import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/records";
 import { recall, remember } from "./remember";
 import { Renderer } from "./renderer";
@@ -108,9 +109,13 @@ export interface Sent {
    *  配列がコピーなので、返さなくてよい。 */
   small: boolean;
 }
-/** "drawing": how it goes now. "minute": a line for the report.
- *  "drawing": 現在の描画の様子。"minute": レポートに載せる 1 行。 */
-export type RenderMessage = { type: "drawing" | "minute" | "failed"; text: string };
+/** "drawing": how it goes now. "minute": a line for the report. `meters` is for
+ *  the performance monitor: pictures drawn so far, the milliseconds that this
+ *  thread needed for them, and how many were late.
+ *  "drawing": 現在の描画の様子。"minute": レポートに載せる 1 行。`meters` は
+ *  パフォーマンスモニター用で、これまでに描いた画像の数、このスレッドがそれに
+ *  かけたミリ秒、遅れた画像の数。 */
+export type RenderMessage = { type: "drawing" | "minute" | "failed"; text: string; meters?: Meters };
 
 const send = (m: RenderMessage): void => postMessage(m);
 
@@ -154,6 +159,11 @@ const LATER = 1.8 * FIELD;
 const FOLLOW = 0.05;
 const JUMP = 50;
 
+/** The screen's rhythm explains a delay of one refresh, and a bit more is
+ *  tolerated.
+ *  更新 1 回分までの遅れは、画面の周期で説明できる。そこから少しは許容する。 */
+const isLate = (delay: number, refresh: number): boolean => delay > refresh + FIELD / 4;
+
 /** Numbers for the report, about some time: the last second, the last minute, or
  *  all of it.
  *  ある期間についての、レポート用の数値。期間は直前の 1 秒、直前の 1 分、または
@@ -185,7 +195,7 @@ class Pace {
    *  `refresh`: 画面の更新の間隔。 */
   text(refresh: number): string {
     const { work, delays } = this;
-    const late = delays.filter((x) => x > refresh + FIELD / 4).length / delays.length;
+    const late = delays.filter((x) => isLate(x, refresh)).length / delays.length;
     if (!work.length) return "none in busy scenes";
     return `${(100 * late).toFixed(1)}% of ${work.length} late, the worst by ` +
       `${Math.max(...delays).toFixed(0)} ms; drawing ${below(work, 0.5).toFixed(1)} ms, slowest 5% from ${below(work, 0.95).toFixed(1)}`;
@@ -205,6 +215,7 @@ onmessage = (e: MessageEvent<Start>) => {
   }
   let [second, minute] = [new Pace(), new Pace()];
   const all = new Pace();
+  const totals = { drawn: 0, drawing: 0, late: 0 };
   /** Pictures that aren't drawn yet, oldest first. / まだ描いていない画像。古い順。 */
   const waiting: Sent[] = [];
   /** When field 0 would have been due. From that follows when each other is.
@@ -262,10 +273,13 @@ onmessage = (e: MessageEvent<Start>) => {
     // 知らせる。
     if (small) pictures.postMessage("drawn");
     else {
-      const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
+      const back: Buffers = { vertices: p.vertices, extras: p.extras, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
       pictures.postMessage(back, buffersOf(back));
     }
     const work = performance.now() - start;
+    totals.drawn++;
+    totals.drawing += work;
+    if (isLate(delay, refresh)) totals.late++;
     const { stats, problems } = renderer;
     for (const pace of [second, minute, all]) {
       if (pace !== second && stats.draws < BUSY) continue;
@@ -275,6 +289,7 @@ onmessage = (e: MessageEvent<Start>) => {
     if (second.age >= 1000) {
       send({
         type: "drawing",
+        meters: { ...totals },
         text: `${((1000 * second.work.length) / second.age).toFixed(1)} pictures per second, ${second.text(refresh)}; ${stats.draws} draws, ${stats.textures} textures; ${renderer.programCount} programs, ${stats.fresh} of them new` +
           `${renderer.parallel ? "" : " (this browser can't compile in the background)"}, the slowest ready after ${stats.slowest.toFixed(0)} ms, ` +
           `everything waited ${stats.blocked.toFixed(0)} ms for them, ${stats.left} draws left out` +
@@ -316,7 +331,7 @@ onmessage = (e: MessageEvent<Start>) => {
       for (const pace of [minute, all]) pace.gap(now - last.at - (field - last.field - 1) * FIELD);
       last = { at: now, field };
       draw(picture, delay, small);
-      if (delay > refresh + FIELD / 4) {
+      if (isLate(delay, refresh)) {
         lates++;
         least = Math.min(least, delay);
       } else [lates, least] = [0, Infinity];

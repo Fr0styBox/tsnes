@@ -90,6 +90,7 @@ import {
 import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
 import { download } from "./download";
+import { isMonitorMode, Monitor, type MonitorMode } from "./monitor";
 import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
 import type { FrameReply } from "./n64-server";
 import type { DiscSource } from "./gamecube/disc-file";
@@ -286,6 +287,14 @@ export class EmuHost {
    *  原因は別のところにある。 */
   frameMs = 0;
   private workMs = 0;
+  /** What the player can have shown over the game (monitor-view.tsx).
+   *  ゲームの上に表示できる計測値（monitor-view.tsx）。 */
+  readonly monitor = new Monitor();
+  /** For a console on this thread, what the page itself does with each frame,
+   *  in milliseconds. Totals, like a console's meters().
+   *  このスレッドで動くゲーム機の場合に、ページ自身がフレームごとに行う処理の時
+   *  間（ミリ秒）。ゲーム機の meters()と同じく累計。 */
+  private readonly pageTimes = { plugins: 0, drawing: 0 };
   /** Seconds the slowest recent frame took (see AUDIO_LOW).
    *  最近のフレームのうち、最も遅かったものにかかった秒数（AUDIO_LOW を参照）。 */
   private frameAllowance = 0;
@@ -364,6 +373,7 @@ export class EmuHost {
       overscan?: boolean;
       filter?: string;
       fastMode?: boolean;
+      monitor?: string;
     }>("prefs");
     if (!s) return;
     if (s.bindings) {
@@ -389,6 +399,7 @@ export class EmuHost {
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
     if (isFilterId(s.filter)) this.applyFilter(s.filter);
     this.fastMode = s.fastMode ?? false;
+    if (isMonitorMode(s.monitor)) this.applyMonitor(s.monitor);
     this.onChange();
   }
 
@@ -402,6 +413,7 @@ export class EmuHost {
       overscan: this.video.overscan,
       filter: this.video.filter,
       fastMode: this.fastMode,
+      monitor: this.monitor.mode,
     });
   }
 
@@ -409,6 +421,23 @@ export class EmuHost {
     this.fastMode = on;
     this.persistSettings();
     this.onChange();
+  }
+
+  setMonitor(mode: MonitorMode): void {
+    this.applyMonitor(mode);
+    this.persistSettings();
+    this.onChange();
+  }
+
+  /** Also needed for a new console. (One in a worker is told with each frame:
+   *  see orderFrame().)
+   *  新しいゲーム機にしたときも必要。（ワーカーで動くものには、フレームごとに伝
+   *  える。orderFrame()を参照。） */
+  private applyMonitor(mode = this.monitor.mode): void {
+    this.monitor.mode = mode;
+    this.monitor.restart();
+    const { local } = this;
+    if (local && "stopwatch" in local) local.stopwatch = mode === "full" ? () => performance.now() : null;
   }
 
   setFilter(filter: FilterId): void {
@@ -488,6 +517,7 @@ export class EmuHost {
     } else {
       this.local = machine;
     }
+    this.applyMonitor();
     this.connectAudio();
   }
 
@@ -1113,8 +1143,11 @@ export class EmuHost {
     const n = machine.drainSamples(this.drainBuf);
     if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n, machine.stereo === true);
     this.shake(machine);
+    const ready = performance.now();
     this.onPluginFrame();
-    this.allowFor(performance.now() - start);
+    const now = performance.now();
+    this.pageTimes.plugins += now - ready;
+    this.allowFor(now - start);
   }
 
   private shake(machine: MachineHandle): void {
@@ -1161,6 +1194,7 @@ export class EmuHost {
   private orderFrame(show: boolean): void {
     const remote = this.remote!;
     const sound = show && this.audio.running;
+    const meters = this.monitor.mode === "full";
     if (remote instanceof RemoteGameCube) {
       // When this frame should start: when the sound that is waiting has gone
       // down to its target. That's about now, but pictures follow it exactly.
@@ -1169,11 +1203,11 @@ export class EmuHost {
       const early = this.audioPaced ? this.audioLevel() - this.audioTarget : 0;
       const steady = this.state === "running" && this.speed === 1;
       this.prepareFrame();
-      remote.order({ sound, began: steady ? performance.now() + 1000 * early : null });
+      remote.order({ sound, began: steady ? performance.now() + 1000 * early : null, meters });
       return;
     }
     this.prepareFrame();
-    remote.order({ sound, picture: show, skip: this.picturesToSkip(), watched: this.pluginsActive() });
+    remote.order({ sound, picture: show, skip: this.picturesToSkip(), watched: this.pluginsActive(), meters });
   }
 
   /**
@@ -1230,6 +1264,7 @@ export class EmuHost {
   private frameDone(frame: FrameDone): void {
     this.frameCounter++;
     this.workMs += frame.ms;
+    this.monitor.frame(frame.ms);
     this.allowFor(frame.busy);
     if (frame.sound) this.audio.push(frame.sound, frame.sound.length, true);
     this.shake(this.remote!);
@@ -1300,6 +1335,7 @@ export class EmuHost {
       this.local = createMachine(this.romBytes!, this.romName, hardware, this.files);
       this.connectAudio();
     }
+    this.applyMonitor();
   }
 
   /**
@@ -1450,6 +1486,7 @@ export class EmuHost {
       this.fpsWindowStart = timeMs;
       this.frameCounter = 0;
       this.workMs = 0;
+      this.monitor.pause();
       return;
     }
 
@@ -1475,8 +1512,12 @@ export class EmuHost {
         // 音の高さが変わらない。
         this.runOneFrame(this.speed === 1 || i === frames);
       }
-      this.workMs += performance.now() - this.lastTick;
+      const done = performance.now();
+      const ms = done - this.lastTick;
+      this.workMs += ms;
+      for (let i = 0; i < frames; i++) this.monitor.frame(ms / frames);
       this.show();
+      this.pageTimes.drawing += performance.now() - done;
     }
 
     this.updateMeters(timeMs);
@@ -1486,15 +1527,28 @@ export class EmuHost {
    *  1 秒間のフレーム数などを、1 秒に 1 回更新する。 */
   private updateMeters(timeMs: number): void {
     if (timeMs - this.fpsWindowStart >= 1000) {
-      this.fps = Math.round(
-        (this.frameCounter * 1000) / (timeMs - this.fpsWindowStart),
-      );
+      const seconds = (timeMs - this.fpsWindowStart) / 1000;
+      this.fps = Math.round(this.frameCounter / seconds);
       this.frameMs = this.frameCounter ? this.workMs / this.frameCounter : 0;
       this.frameCounter = 0;
       this.workMs = 0;
       this.fpsWindowStart = timeMs;
       this.countGaps();
+      if (this.monitor.mode !== "off") this.readMeters(seconds);
       this.onChange();
     }
+  }
+
+  private readMeters(seconds: number): void {
+    const { audio, fps, local, monitor } = this;
+    const machine = this.machine!;
+    monitor.second({
+      system: machine.system,
+      nominalFps: machine.nominalFps(),
+      fps,
+      seconds,
+      meters: local ? { ...machine.meters(), ...this.pageTimes } : machine.meters(),
+      sound: audio.running ? { waiting: audio.bufferedSeconds(), gaps: this.soundGaps } : null,
+    });
   }
 }

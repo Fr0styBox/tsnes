@@ -20,6 +20,7 @@
 import { HIDDEN_BASE, type N64Memory, RDRAM_MASK } from "../memory";
 import * as S from "../rdp/setup";
 import { Span } from "../rdp/span";
+import { Times } from "../times";
 import * as C from "./rdp-code";
 import { buildModule, type Func } from "./wasm";
 
@@ -52,6 +53,9 @@ export class RdpJit {
    *  基準レンダラーがこのライン数を描いたらコンパイルする。 */
   hot = 64;
   readonly stats = { compiled: 0, reference: 0, drawn: 0 };
+  /** Shared by all of the console, once it has one: see bus.ts.
+   *  本体に組み込まれると、全体で 1 つのものを共有する。bus.ts を参照。 */
+  times = new Times();
 
   private readonly programs = new Map<string, Program>();
   private program: Program | null = null;
@@ -249,6 +253,7 @@ export class RdpJit {
   }
 
   private compile(v: Variant, kind: number): void {
+    const start = this.times.now();
     const { modes } = this;
     const tiles: C.Tiles = {
       traits0: kind & 0x1ff,
@@ -266,6 +271,7 @@ export class RdpJit {
     const instance = new WebAssembly.Instance(new WebAssembly.Module(buildModule([], { draw }, this.mem)), this.imports);
     v.draw = instance.exports.draw as () => void;
     this.stats.compiled++;
+    this.times.moduleDone(start);
   }
 
   /**

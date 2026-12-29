@@ -72,7 +72,7 @@
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK, RAM_SIZE } from "../memory";
-import { FARTHEST } from "./depth";
+import { FARTHEST } from "./peek";
 import type { Drawing, Parser } from "./parser";
 
 const MAGIC = 0x0d01f1f0; // how to recognize such a file / この形式のファイルを見分けるための値
@@ -131,15 +131,19 @@ export class LogWriter {
   /** RAM as it was when we last looked. / 前回調べたときの RAM の内容。 */
   private readonly seen = new Uint8Array(RAM_SIZE);
   private readonly seenWords = new Uint32Array(this.seen.buffer);
+  private first = true;
   private shown = false;
   /** Registers e0 to e7 have two values each: see picture.ts. The last of
    *  both kinds. The file only has room for one.
    *  レジスタ e0〜e7 は、それぞれ 2 つの値を持つ（picture.ts を参照）。ここには
    *  両方の種類の最後の値を残す。ファイルには片方の分の場所しかない。 */
   private readonly constants = new Uint32Array(16);
-  /** The parser's own feed(), which take() replaces.
-   *  パーサー本来の feed()。take()に差し替える。 */
+  /** The parser's own feed(), which take() replaces, and its run(), for pixels that the
+   *  processor writes (pokes.ts). In the file, they are commands like all others.
+   *  パーサー本来の feed()と run()。feed()は take()に差し替える。run()は、プロセッサが
+   *  書き込むピクセル用（pokes.ts）。ファイルの中では、ほかのコマンドと区別しない。 */
   private readonly feed: Parser["feed"];
+  private readonly run: Parser["run"];
   private readonly drawing: Drawing | null;
   /** The last line of commands. / 直前に届いたコマンドの 1 ライン。 */
   private last: Uint8Array = new Uint8Array(32);
@@ -147,8 +151,9 @@ export class LogWriter {
   /** `pictures`: how many. Attach it some pictures before `begin`.
    *  `pictures`: 記録する枚数。`begin` を true にするより画像数枚分は前に
    *  取り付けておくこと。 */
-  constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, private readonly pictures: number) {
+  constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, public pictures: number) {
     this.feed = parser.feed.bind(parser);
+    this.run = parser.run.bind(parser);
     // We hear of registers: 52 with bit 14 is the end of a picture, and bit 23 of
     // a constant is its kind. Whoever draws hears of everything, as before.
     // レジスタへの書き込みを知らせてもらう。52 への書き込みでビット 14 が 1 なら
@@ -160,6 +165,8 @@ export class LogWriter {
       xf: (from, count) => drawing?.xf(from, count),
       primitive: (kind, format, count, at, size) => drawing?.primitive(kind, format, count, at, size),
       depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
+      colourAt: (x, y) => drawing?.colourAt(x, y) ?? 0,
+      field: (shown) => drawing?.field(shown),
       bp: (reg, before) => {
         drawing?.bp(reg, before);
         const v = parser.bp[reg];
@@ -169,6 +176,10 @@ export class LogWriter {
     };
     parser.drawing = watch;
     parser.feed = (at, count) => this.take(at, count);
+    parser.run = (commands) => {
+      this.run(commands);
+      if (this.state && !this.done) this.add(commands.slice());
+    };
   }
 
   /** Set this to start with the next picture.
@@ -180,6 +191,7 @@ export class LogWriter {
   /** Give the parser back as it was. / パーサーを元に戻す。 */
   stop(): void {
     this.parser.feed = this.feed;
+    this.parser.run = this.run;
     this.parser.drawing = this.drawing;
   }
 
@@ -210,6 +222,7 @@ export class LogWriter {
    *  画像はこのラインのどこかで終わる。それより後は次の画像の分になる。どちらの
    *  側でも、相手の分は 0 で埋める。0 は何もしないコマンド。 */
   private finish(line: Uint8Array): void {
+    if (!this.state && !this.begin) return;
     // The command for the end is 61 52 and three more bytes, the middle one with
     // bit 14 of the value. It may begin in the line before. Look for it from the
     // back; its last byte is at end - 1.
@@ -227,10 +240,10 @@ export class LogWriter {
       const { commands } = this.frame;
       commands[commands.length - 1] = line.slice().fill(0, end);
       this.frames.push(this.frame);
-    } else if (this.begin) {
+    } else {
       const { bp, cp, xf } = this.parser;
       this.state = { bp: bp.slice(), cp: cp.slice(), xf: xf.slice() };
-    } else return;
+    }
     this.frame = { commands: [], updates: [] };
     this.position = 0;
     if (this.done) return;
@@ -252,10 +265,18 @@ export class LogWriter {
     this.add(line.slice().fill(0, 0, end));
   }
 
-  /** Lines of RAM that have changed; the first time, all that aren't empty.
-   *  RAM のうち変わったライン。初回は、空でないものすべて。 */
+  /** Lines of RAM that have changed; the first time, all of them. (Also those with
+   *  nothing but zeros: Dolphin's memory isn't empty when it begins to play.)
+   *  RAM のうち変わったライン。初回はすべて。（0 だけのラインも含める。Dolphin が再
+   *  生を始めるとき、メモリは空ではない。） */
   private addChanges(): void {
     const { mem, seen } = this;
+    if (this.first) {
+      this.first = false;
+      seen.set(mem.u8.subarray(RAM, RAM + RAM_SIZE));
+      this.frame.updates.push({ position: this.position, address: 0, bytes: mem.load(0, RAM_SIZE) });
+      return;
+    }
     let from = -1; // where the current run of changed lines begins / 変わったラインが続く範囲の先頭
     /** The run ends before `at`. / 範囲は `at` の手前で終わる。 */
     const end = (at: number): void => {

@@ -44,7 +44,7 @@
  * コンパイルする。
  */
 
-import type { ProgramKey } from "./records";
+import { type ProgramKey, readsExtras } from "./records";
 
 /** The first lines of all programs. "highp" is 32 bits for each number; for some
  *  kinds, phones would take half of that.
@@ -119,6 +119,10 @@ const lightsOf = (control: number): number[] => {
  * In the text, p is the vertex's place, n its normal. The product dot(n, to) is
  * 1 if the surface faces the light, and 0 if light only grazes it.
  *
+ * The last step is done with whole numbers from 0 to 255, as on the chip. It multiplies
+ * by up to 256 and divides by that, rounding down: full light leaves the material as it
+ * is, but half of 1 is 0. (GLSL's colours go from 0 to 1, hence all the 255s.)
+ *
  * 1 つのチャンネル、つまり色またはアルファを計算する。光を使わなければ、
  * マテリアル（素材の色）がそのまま結果になる。使う場合は、環境光から始めて光を
  * 足していき、その合計をマテリアルに掛ける。環境光とマテリアルは、それぞれ定数
@@ -134,6 +138,10 @@ const lightsOf = (control: number): number[] => {
  *
  * 生成するコードの中では、p が頂点の位置、n がその法線。内積 dot(n, to)は、面が
  * 光の方を向いていれば 1、光が面をかすめるだけなら 0 になる。
+ *
+ * 最後の計算は、チップと同じく 0〜255 の整数で行う。最大 256 を掛けて 256 で割り、端
+ * 数は切り捨てる。光が最大ならマテリアルの色はそのままだが、1 の半分は 0 になる。
+ * （GLSL の色は 0〜1 なので、255 が何度も出てくる。）
  */
 function channel(i: number, control: number, part: "rgb" | "a"): string {
   const type = part === "a" ? "float" : "vec3";
@@ -161,18 +169,60 @@ function channel(i: number, control: number, part: "rgb" | "a"): string {
     if (diffuse) text += `      weight *= ${diffuse === 2 ? "max(dot(n, to), 0.0)" : "dot(n, to)"};\n`;
     text += `      sum += weight * ${light}.colour.${part}; }\n`;
   }
-  return `${text}    result${i}.${part} = ${material} * clamp(sum, 0.0, 1.0); }\n`;
+  return `${text}    sum = floor(clamp(sum, 0.0, 1.0) * 255.0 + 0.5);
+    result${i}.${part} = floor(floor(${material} * 255.0 + 0.5) * (sum + floor(sum / 128.0)) / 256.0) / 255.0; }\n`;
 }
 
-/** Where a texture coordinate is made from: the position, the normal, or one of
- *  the vertex's own, which begin at 5.
- *  テクスチャ座標を何から作るか: 位置、法線、または頂点が持つテクスチャ座標。
- *  最後のものは 5 から始まる。 */
-function source(row: number): string {
-  if (row === 0) return "vec4(position, 1)";
-  if (row === 1) return "vec4(normal.xyz * NORMAL, 1)";
+/** The two tangents of a vertex, in its second table (EXTRA_WORDS in vertices.ts).
+ *  頂点の 2 つの接線。2 つ目の表にある（vertices.ts の EXTRA_WORDS）。 */
+const TANGENTS = ["intBitsToFloat(extra(4).xyz)", "vec3(intBitsToFloat(extra(4).w), intBitsToFloat(extra(5).xy))"];
+
+/** Where a texture coordinate is made from: the position, the normal, a tangent (3, 4),
+ *  or one of the vertex's own, which begin at 5. If `three` isn't set (bit 2 of the register),
+ *  only two numbers of it count, and the third is 1.
+ *  テクスチャ座標を何から作るか: 位置、法線、接線（3 と 4）、または頂点が持つ
+ *  テクスチャ座標。
+ *  最後のものは 5 から始まる。`three`（レジスタのビット 2）が立っていなければ、
+ *  使うのは最初の 2 つの数だけで、3 つ目は 1 になる。 */
+function source(row: number, three: boolean): string {
+  if (row === 3 || row === 4) return `vec4(${TANGENTS[row - 3]}, 1)`;
+  if (row > 6) return `vec4(intBitsToFloat(extra(${(row - 7) >> 1}).${row & 1 ? "xy" : "zw"}), 1, 1)`;
+  if (row === 0) return three ? "vec4(position, 1)" : "vec4(position.xy, 1, 1)";
+  if (row === 1) return three ? "vec4(normal.xyz * NORMAL, 1)" : "vec4(normal.xy * NORMAL, 1, 1)";
   return `vec4(${row === 6 ? "uv1" : "uv0"}, 1, 1)`;
 }
+
+/** Lines and points that are drawn as rectangles: move this corner of it away from the
+ *  middle, by half the width. See expand() in picture.ts, also for what is in the table.
+ *  A line isn't as wide in all directions: if it's rather flat, it's that high, else
+ *  that wide. `across` is 0 on one side and 1 on the other, for texture coordinates: a
+ *  point has both, but across a line, only the first one changes, however it lies.
+ *  長方形として描く線と点。この角を、幅の半分だけ中心から離す。表の内容も含めて、
+ *  picture.ts の expand()を参照。線の太さは、向きによって測り方が変わる。横に近い線
+ *  では高さが、縦に近い線では幅が、その太さになる。`across` は一方の側で 0、もう一方
+ *  で 1 になる値で、テクスチャ座標に使う。点では 2 つの座標が両方とも変わるが、線では
+ *  向きに関係なく、1 つ目の座標だけが変わる。 */
+const corner = (point: boolean): string => `  ivec4 end = extra(4);
+  int side = end.w >> 16;
+${point ? `  vec2 across = vec2(side & 1, side >> 1);
+  place.xy += (across - 0.5) * t.pointSize * place.w;` : `  // Its direction on the screen, without dividing by w, which may be 0 or negative.
+  // 画面の上での向き。w は 0 や負にもなるので、割らずに求める。
+  vec4 there = project(moved(end.w & 0xffff, vec4(intBitsToFloat(end.xyz), 1)));
+  vec2 along = abs(place.xy * there.w - there.xy * place.w);
+  vec2 across = vec2(side, 0);
+  place.xy += (along.x > along.y ? vec2(0, 1) : vec2(1, 0)) * (float(side) - 0.5) * t.pointSize * place.w;`}
+`;
+
+/** How far outside of the depths from 0 to 1 something may be. / 0〜1 の深度から、どれだけ外れてもよいか。 */
+export const HAIR = 0.000001;
+
+/** The place in a pixel, from its left and upper edge, that decides whether a triangle covers
+ *  it, and that its colours and texture coordinates are calculated for. Measured by Dolphin's
+ *  hardware test gxtest/rasterization, by drawing very narrow rectangles.
+ *  三角形がピクセルを覆うかどうかを判定する、ピクセル内の位置（左端と上端から測る）。色
+ *  とテクスチャ座標も、この位置について計算する。Dolphin のハードウェアテスト
+ *  gxtest/rasterization が、とても細い長方形を描いて測った値。 */
+export const SAMPLE = 7 / 12;
 
 /**
  * The vertex program.
@@ -191,9 +241,11 @@ function source(row: number): string {
  * 1040 + n says how, for coordinate n:
  *
  *   bit 1        three numbers, to be divided by the third for each pixel
+ *   bit 2        the input has three numbers, too
  *   bits 4-6     0 as described, 1 for bumps, 2 or 3 the first or second colour
  *   bits 7-11    the input, see source()
  *   bits 12-14   for bumps: which coordinate to begin with
+ *   bits 15-17   for bumps: which light
  *
  * 頂点プログラム。
  *
@@ -209,23 +261,27 @@ function source(row: number): string {
  * ことをする。座標 n の作り方はレジスタ 1040 + n で決まる:
  *
  *   ビット 1      数値を 3 つ作り、ピクセルごとに 3 つ目で割る
+ *   ビット 2      入力も 3 つの数を使う
  *   ビット 4-6    0 上の説明のとおり、1 バンプ用、2 と 3 は 1 つ目、2 つ目の色
  *   ビット 7-11   入力。source() を参照
  *   ビット 12-14  バンプ用: どの座標から始めるか
+ *   ビット 15-17  バンプ用: どの光源か
  */
 export function vertexShader(key: ProgramKey): string {
   const { channels, control, coordinates, second } = key;
+  const extra = key.extra ?? 0;
+  const extras = extra !== 0 || coordinates.some(readsExtras);
   let text = `${HEAD}
 layout(std140) uniform Transform {
   vec4 projection; vec2 projection2; float ortho, pointSize;
-  vec2 size, origin; float depthRange, depthFar, unused0, unused1;
+  vec2 size, origin; float depthRange, depthFar, offset, base;
   vec4 matrix[${6 * Math.max(coordinates.length, 1)}];
 } t;
 struct Light { vec4 colour, angle, distance, position, direction; };
 layout(std140) uniform Lights { vec4 ambient[2], material[2]; Light lights[8]; } l;
 uniform sampler2D matrices;
 uniform isampler2D colours;
-uniform float zoom; // pixels that we draw for one of the console's / 本体の 1 ピクセルを何ピクセルで描くか
+${extras ? "uniform isampler2D extras;\n" : ""}uniform float zoom; // pixels that we draw for one of the console's / 本体の 1 ピクセルを何ピクセルで描くか
 
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec4 normal;
@@ -241,24 +297,57 @@ const float NORMAL = 2.0; // 16 bits with 14 behind the point, but WebGL thinks 
 
 vec4 row(int n, int i) { return texelFetch(matrices, ivec2((n & 127) * 6 + i, n >> 7), 0); }
 ivec4 colour(int n, int i) { return texelFetch(colours, ivec2((n & 127) * 5 + i, n >> 7), 0); }
+${extras ? "ivec4 extra(int i) { int n = gl_VertexID - int(t.base); return texelFetch(extras, ivec2((n & 127) * 6 + i, n >> 7), 0); }\n" : ""}
+vec3 moved(int m, vec4 v) { return vec3(dot(row(m, 0), v), dot(row(m, 1), v), dot(row(m, 2), v)); }
+
+// Projection, and then to pixels. (Everything still has to be divided by w.)
+// 投影し、その後ピクセルに直す。（この時点では、どの値もまだ w で割る前。）
+vec4 project(vec3 p) {
+  bool level = mod(t.ortho, 2.0) != 0.0;
+  float w = level ? 1.0 : -p.z;
+  float k = level ? 1.0 : p.z;
+  vec2 xy = vec2(t.projection.x * p.x + t.projection.y * k, t.projection.z * p.y + t.projection.w * k);
+  float z = t.projection2.x * p.z + t.projection2.y;
+  return vec4(xy * t.size + w * t.origin, z * t.depthRange + w * t.depthFar, w);
+}
 
 void main() {
   int m = int(which & 0xffffu);
-  vec4 here = vec4(position, 1);
-  vec3 p = vec3(dot(row(m, 0), here), dot(row(m, 1), here), dot(row(m, 2), here));
+  vec3 p = moved(m, vec4(position, 1));
   vec3 n = vec3(dot(row(m, 3).xyz, normal.xyz), dot(row(m, 4).xyz, normal.xyz), dot(row(m, 5).xyz, normal.xyz));
   n = dot(n, n) > 0.0 ? normalize(n) : n;
 
-  // Projection. Then to pixels, and from there to what WebGL wants: -1 to 1
-  // for the whole screen. (Everything still has to be divided by w.)
-  // 投影。その後ピクセルに直し、さらに WebGL の座標（画面全体が -1〜1）に直す。
-  // （この時点では、どの値もまだ w で割る前。）
-  float w = t.ortho != 0.0 ? 1.0 : -p.z;
-  float k = t.ortho != 0.0 ? 1.0 : p.z;
-  vec2 xy = vec2(t.projection.x * p.x + t.projection.y * k, t.projection.z * p.y + t.projection.w * k);
-  float z = t.projection2.x * p.z + t.projection2.y;
-  xy = xy * t.size + w * t.origin;
-  gl_Position = vec4(xy / vec2(320, 264) - w, 2.0 * (z * t.depthRange + w * t.depthFar) - w, w);
+  vec4 place = project(p);
+  // What is nearer than allowed by a hair, or farther, counts as on the limit. The chip's
+  // numbers are less exact than ours, so it doesn't notice. But here, a picture that is
+  // drawn exactly on the limit would be cut off because of rounding.
+  // 描ける範囲より、ほんのわずかに手前か奥にあるものは、境界の上にあるとみなす。チップ
+  // の数値はここでの計算ほど正確ではないので、その差に気づかない。そのままでは、境界
+  // ちょうどに描かれた絵が、丸めのせいで切り取られてしまう。
+  float hair = place.w * ${HAIR};
+  if (place.z > place.w && place.z < place.w + hair) place.z = place.w;
+  if (place.z < 0.0 && place.z > -hair) place.z = 0.0;
+  // Games can switch this limit off. Then a triangle is drawn as a whole, unless all of it
+  // is beyond the limit. WebGL can't do that, so move corners from there to just behind the
+  // limit: nothing is left of a triangle that has all three there, and next to nothing is
+  // missing from others. (Depths in between are then not quite the same.) Dolphin's hardware
+  // test gxtest/clipping has both cases.
+  // ゲームは、この制限をなくすこともできる。すると三角形は、全体が範囲の外にない限り、
+  // 切り取られずに描かれる。WebGL にはその機能がないので、外にある角を、境界のすぐ外側に
+  // 移す。3 つとも外にある三角形は何も残らず、それ以外の三角形はほとんど欠けない。（そ
+  // のため、途中の深度は少し変わる。）どちらの場合も、Dolphin のハードウェアテスト
+  // gxtest/clipping にある。
+  if (t.ortho >= 2.0 && place.w > 0.0) place.z = clamp(place.z, -2.0 * hair, place.w + 2.0 * hair);
+${extra & 6 ? corner((extra & 4) !== 0) : ""}
+  // To decide whether a pixel is inside of a triangle, WebGL looks at its middle, and the
+  // chip at a place a little to the right and below: see SAMPLE. Move everything by the
+  // difference to the other side, and it comes out the same.
+  // ピクセルが三角形の内側にあるかどうかを、WebGL はピクセルの中央で判定するが、チップは
+  // それより少し右下で判定する（SAMPLE を参照）。その差の分だけ全体を逆向きに動かせば、同じ結果になる。
+  place.xy -= place.w * ${(SAMPLE - 0.5).toFixed(6)} / zoom;
+  // From pixels to what WebGL wants: -1 to 1 for the whole screen.
+  // ピクセルから、WebGL の座標（画面全体が -1〜1）に直す。
+  gl_Position = vec4(place.xy / vec2(320, 264) - place.w, 2.0 * place.z - place.w, place.w);
   gl_PointSize = t.pointSize * zoom; // only used for points / 点を描くときだけ使う
 
   vec4 result0 = vec4(1), result1 = vec4(1);
@@ -272,11 +361,23 @@ void main() {
   if (constants) text += "  constants = colour(int(which >> 16), 4);\n";
   coordinates.forEach((c, i) => {
     const type = (c >> 4) & 7;
-    const matrix = (k: number): string => `t.matrix[${6 * i + k}]`;
-    if (type === 1) { // for bumps, by moving a texture a little towards the light. Not moved here
-                      // バンプ（凹凸）用。本来はテクスチャを光の方へ少しずらす。ここではずらしていない
-      const from = (c >> 12) & 7;
-      text += `  at${i} = ${from < i ? `at${from}` : "vec3(uv0, 1)"};\n`;
+    // The matrix is the same for the whole draw, or each vertex says which of the big
+    // table it uses.
+    // 行列は、DRAW 全体で同じか、大きな表のどれを使うかを頂点ごとに指定する。
+    const matrix = (k: number): string => (extra & 1 && k < 3 ? `row(own, ${k})` : `t.matrix[${6 * i + k}]`);
+    if (type === 1) {
+      // For bumps. A texture has their heights, and is read twice, by two stages: the
+      // second time a little moved towards the light. The difference is large where
+      // the height changes in that direction. How far depends on how the light falls
+      // along the surface, for which there are the two tangents.
+      // バンプ（凹凸）用。高さを入れたテクスチャを、2 つのステージで 2 回読む。2 回目
+      // は、光の方へ少しずらして読む。その方向に高さが変わる場所では、2 つの差が
+      // 大きくなる。どれだけずらすかは、面に沿って光がどう当たるかで決まり、そのため
+      // に 2 つの接線がある。
+      const [from, light] = [(c >> 12) & 7, (c >> 15) & 7];
+      const along = (k: number): string => `dot(to, vec3(dot(row(m, 3).xyz, ${TANGENTS[k]}), dot(row(m, 4).xyz, ${TANGENTS[k]}), dot(row(m, 5).xyz, ${TANGENTS[k]})))`;
+      text += `  { vec3 to = normalize(l.lights[${light}].position.xyz - p);
+    at${i} = ${from < i ? `at${from}` : "vec3(uv0, 1)"} + vec3(${along(0)},\n      ${along(1)}, 0); }\n`;
       return;
     }
     if (type >= 2) { // a colour as a place in a texture: for cartoons
@@ -284,13 +385,18 @@ void main() {
       text += `  at${i} = vec3(result${type === 3 ? 1 : 0}.rg, 1);\n`;
       return;
     }
-    text += `  { vec4 s = ${source((c >> 7) & 31)};
+    text += `  { ${extra & 1 ? `int own = extra(3)[${i >> 1}] >> ${16 * (i & 1)} & 0xffff; ` : ""}vec4 s = ${source((c >> 7) & 31, (c & 4) !== 0)};
     vec3 q = vec3(dot(${matrix(0)}, s), dot(${matrix(1)}, s), ${c & 2 ? `dot(${matrix(2)}, s)` : "1.0"});\n`;
     if (second[i] >= 0) {
       if (second[i]) text += "    q = normalize(q);\n";
       text += `    q = vec3(dot(${matrix(3)}, vec4(q, 1)), dot(${matrix(4)}, vec4(q, 1)), dot(${matrix(5)}, vec4(q, 1)));\n`;
     }
     text += `    at${i} = q; }\n`;
+  });
+  // Across a line or a point, see offsets() in picture.ts.
+  // 線や点の端から端までの変化。picture.ts の offsets()を参照。
+  coordinates.forEach((_, i) => {
+    if ((extra >> (8 + i)) & 1) text += `  at${i}.xy += across * t.offset;\n`;
   });
   return `${text}}\n`;
 }
@@ -427,8 +533,8 @@ export function combine(e: number, alpha: boolean): string {
  * of them:
  *
  *   bits 0-1     which of the four
- *   bits 2-3     how many of the 8 bits to use: 8, 5, 4 or 3. The upper ones can
- *                serve as light instead ("bump alpha")
+ *   bits 2-3     how many of the 8 bits to use: 8, or the upper 5, 4 or 3. The
+ *                other ones can serve as light instead ("bump alpha")
  *   bits 4-6     for s, t and u: make them signed, by subtracting 128. With fewer
  *                than 8 bits, 1 is added instead
  *   bits 7-8     use s (1), t (2) or u (3) as light, for inputs 5 and 6 of a stage
@@ -451,8 +557,8 @@ export function combine(e: number, alpha: boolean): string {
  * する。
  *
  *   ビット 0-1    4 枚のうちのどれか
- *   ビット 2-3    8 ビットのうち何ビットを使うか。8、5、4、3 のどれか。残りの
- *                 上位ビットは、光の代わりに使える（バンプアルファ）
+ *   ビット 2-3    8 ビットのうち何ビットを使うか。全部か、上位の 5、4、3 ビッ
+ *                 ト。残りのビットは、光の代わりに使える（バンプアルファ）
  *   ビット 4-6    s、t、u を符号付きにする。8 ビットなら 128 を引き、それより
  *                 少なければ、代わりに 1 を足す
  *   ビット 7-8    s（1）、t（2）、u（3）を光として使う。ステージの入力 5 と 6
@@ -465,25 +571,20 @@ export function combine(e: number, alpha: boolean): string {
  *
  * ここでは座標を整数で表し、1 が 1 テクセルの 128 分の 1 になる。
  */
-const PARTS = [0xff, 0x1f, 0x0f, 0x07];
-const LIGHT_PARTS = [0xf8, 0xe0, 0xf0, 0xf8];
+/** How far to shift for that; and for the light, of which the upper 5 bits count.
+ *  そのためのシフト量と、光として使うときの式。光は上位 5 ビットだけが有効。 */
+const SHIFTS = [0, 3, 4, 5];
+const LIGHT = ["& 0xf8", "<< 5 & 0xe0", "<< 4 & 0xf0", "<< 3 & 0xf8"];
 
-/** Which coordinate each map is read with. If there are several, the last one: the
- *  sizes in block "Pixels" are made with that, too.
- *  各マップを読む座標の番号。複数あれば最後のもの。ブロック"Pixels"のサイズも、
- *  同じ決め方で作っている。 */
-function coordinateOf({ stages, indirect }: ProgramKey, map: number): number {
-  let found = 0;
-  for (let i = 0; i < stages.length; i += 4) if (stages[i + 2] & 64 && (stages[i + 2] & 7) === map) found = (stages[i + 2] >> 3) & 7;
-  for (let i = 0; indirect && i < indirect[0]; i++) if (((indirect[1] >> (6 * i)) & 7) === map) found = (indirect[1] >> (6 * i + 3)) & 7;
-  return found;
-}
+/** 1 divided by the size of a map, and the size that a coordinate counts in: see
+ *  pixelBlock() in picture.ts.
+ *  マップのサイズの逆数と、座標の単位になっているサイズ。picture.ts の
+ *  pixelBlock()を参照。 */
+const scaleOf = (map: number): string => `d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
+const sizeOf = (coordinate: number): string => `d.sizes[${coordinate >> 1}].${coordinate & 1 ? "zw" : "xy"}`;
 /** From 128ths of a texel to what WebGL wants, where 1 is the whole texture.
  *  128 分の 1 テクセル単位から、WebGL の座標（1 がテクスチャ全体）に直す。 */
-const toTexture = (key: ProgramKey, map: number, place: string): string => {
-  const coordinate = coordinateOf(key, map);
-  return `vec2(${place}) / 128.0 * d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"} / d.sizes[${coordinate >> 1}].${coordinate & 1 ? "zw" : "xy"}`;
-};
+const toTexture = (map: number, place: string): string => `vec2(${place}) / 128.0 * ${scaleOf(map)}`;
 /** What to add to the level of a texture that the graphics chip chooses.
  *  グラフィックスチップが選ぶミップマップのレベルに加える値。 */
 const levelBias = (map: number): string => `float(d.test.${map < 4 ? "z" : "w"} << ${24 - 8 * (map & 3)} >> 24) / 32.0`;
@@ -496,12 +597,12 @@ function indirectStart(key: ProgramKey): string {
   const [count, order, first, second] = key.indirect!;
   let text = `  ivec2 moved = ivec2(0); int bump = 0;
   ivec2 place[${Math.max(key.coordinates.length, 1)}];\n`;
-  key.coordinates.forEach((_, i) => (text += `  place[${i}] = ivec2(floor(at${i}.xy / at${i}.z * d.sizes[${i >> 1}].${i & 1 ? "zw" : "xy"} * 128.0));\n`));
+  key.coordinates.forEach((_, i) => (text += `  place[${i}] = ivec2(floor(at${i}.xy / at${i}.z * ${sizeOf(i)} * 128.0));\n`));
   for (let i = 0; i < count; i++) {
     const [map, coordinate] = [(order >> (6 * i)) & 7, (order >> (6 * i + 3)) & 7];
     const smaller = (i < 2 ? first : second) >> (8 * (i & 1));
     const place = coordinate < key.coordinates.length ? `place[${coordinate}] >> ivec2(${smaller & 15}, ${(smaller >> 4) & 15})` : "ivec2(0)";
-    text += `  ivec3 indirect${i} = ivec3(texture(map${map}, ${toTexture(key, map, place)}, ${levelBias(map)}).abg * 255.0 + 0.5);\n`;
+    text += `  ivec3 indirect${i} = ivec3(texture(map${map}, ${toTexture(map, place)}, ${levelBias(map)}).abg * 255.0 + 0.5);\n`;
   }
   return text;
 }
@@ -516,9 +617,9 @@ function indirect(key: ProgramKey, command: number, coordinate: number): string 
   if (bits(0, 2) < key.indirect![0]) {
     const [format, signed, light, matrix, how] = [bits(2, 2), bits(4, 3), bits(7, 2), bits(9, 2), bits(11, 2)];
     text += `    ivec3 v = indirect${bits(0, 2)};\n`;
-    if (light) text += `    bump = v.${"xyz"[light - 1]} & ${LIGHT_PARTS[format]};\n`;
+    if (light) text += `    bump = v.${"xyz"[light - 1]} ${LIGHT[format]};\n`;
     if (matrix) {
-      text += `    v = (v & ${PARTS[format]}) + ivec3(${[1, 2, 4].map((b) => (signed & b ? (format ? 1 : -128) : 0)).join(", ")});\n`;
+      text += `    v = (v >> ${SHIFTS[format]}) + ivec3(${[1, 2, 4].map((b) => (signed & b ? (format ? 1 : -128) : 0)).join(", ")});\n`;
       const rows = `d.moves[${2 * matrix - 2}]`;
       if (how) text += `    move = own * v.${how === 1 ? "x" : "y"} >> 8;\n`;
       else {
@@ -566,9 +667,9 @@ export function pixelShader(key: ProgramKey): string {
   const { coordinates, stages, swaps, alphaTest, fog, depth } = key;
   let text = `${HEAD}
 layout(std140) uniform Pixels {
-  ivec4 test; vec4 scale[4]; vec4 fogColour, fog; ivec4 depth;${key.indirect ? " ivec4 moves[6]; vec4 sizes[4];" : ""}
+  ivec4 test; vec4 scale[4]; vec4 fogColour, fog; ivec4 depth; vec4 sizes[4], range[3];${key.indirect ? " ivec4 moves[6];" : ""}
 } d;
-${key.constantAlpha ? "uniform float constantAlpha; // below 0: none\n" : ""}${mapsOf(key).map((m) => `uniform sampler2D map${m};\n`).join("")}
+${key.constantAlpha ? "uniform float constantAlpha; // below 0: none\n" : ""}${readsScreen(key) ? "uniform sampler2D behind;\n" : ""}${fog & 16 ? "uniform float zoom;\n" : ""}${mapsOf(key).map((m) => `uniform sampler2D map${m};\n`).join("")}
 in vec4 light0, light1;
 ${coordinates.map((_, i) => `in vec3 at${i};\n`).join("")}${passed(key, "in")}
 out vec4 result;
@@ -600,20 +701,19 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}${key.indirect ? indirectStart(k
     const command = key.indirect?.[4 + i / 4] ?? 0;
     if (key.indirect) text += indirect(key, command, coordinate);
     if (order & 64 && command) {
-      const from = toTexture(key, map, "moved");
+      const from = toTexture(map, "moved");
       // The level depends on how far apart the coordinates of neighbouring pixels
       // are. dFdx() is that distance, to the right.
       // レベルは、隣り合うピクセルの座標がどれだけ離れているかで決まる。dFdx()
       // は、右隣との差を表す。
-      const size = `at${coordinate}.xy / at${coordinate}.z * d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
+      const size = `at${coordinate}.xy / at${coordinate}.z * ${sizeOf(coordinate)} * ${scaleOf(map)}`;
       const read = (command >> 19) & 1 && coordinate < coordinates.length
         ? `textureGrad(map${map}, ${from}, dFdx(${size}), dFdy(${size}))` : `texture(map${map}, ${from}, ${levelBias(map)})`;
       text += `  tex = ivec4(${read} * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
       if (depth) text += "  texDepth = tex;\n";
     } else if (order & 64) {
       const at = coordinate < coordinates.length ? `at${coordinate}` : "vec3(0, 0, 1)";
-      const scale = `d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
-      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * ${scale}, ${levelBias(map)}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
+      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * (${sizeOf(coordinate)} * ${scaleOf(map)}), ${levelBias(map)}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
       if (depth) text += "  texDepth = tex;\n"; // of these, the last one counts
                                                 // この中で最後のものが使われる
     } else text += "  tex = ivec4(255);\n";
@@ -661,14 +761,51 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}${key.indirect ? indirectStart(k
     // で求める。距離に比例する場合（種類 2）と、4 つの曲線のどれかを使う場合
     // （4〜7）がある。
     text += `  float z = ${depth ? "gl_FragDepth" : "gl_FragCoord.z"};
-  float far = clamp(${fog & 1 ? "d.fog.x * z" : "d.fog.x / (d.fog.y - z * d.fog.w)"} - d.fog.z, 0.0, 1.0);\n`;
-    const type = fog >> 1;
+  float far = ${fog & 1 ? "d.fog.x * z" : "d.fog.x / (d.fog.y - z * d.fog.w)"};\n`;
+    // That is the distance to the plane of the screen. What is seen at the left or
+    // right is farther away than that. How much, is in a table with a factor for every
+    // 32 pixels from the middle (the first, for the middle itself, is always 1).
+    // ここまでの値は、画面の平面からの距離。左右の端に見えるものは、実際にはそれより
+    // 遠い。どれだけ遠いかは、中央から 32 ピクセルごとの倍率として表に入っている
+    // （先頭は中央の値で、常に 1）。
+    if (fog & 16) {
+      text += `  float column = min(abs(gl_FragCoord.x / zoom - d.range[0].x) / 32.0, 10.0);
+  int before = min(int(column), 9);
+  #define FACTOR(i) (i == 0 ? 1.0 : d.range[i >> 2][i & 3])
+  far *= mix(FACTOR(before), FACTOR((before + 1)), column - float(before));\n`;
+    }
+    text += "  far = clamp(far - d.fog.z, 0.0, 1.0);\n";
+    const type = (fog >> 1) & 7;
     if (type >= 4) text += `  far = ${["1.0 - exp2(-8.0 * far)", "1.0 - exp2(-8.0 * far * far)", "exp2(-8.0 * (1.0 - far))", "exp2(-8.0 * (1.0 - far) * (1.0 - far))"][type - 4]};\n`;
     text += "  result = vec4(mix(vec3(prev.rgb) / 255.0, d.fogColour.rgb, far), float(prev.a) / 255.0);\n";
   } else text += "  result = vec4(prev) / 255.0;\n";
+  if (key.logic) {
+    // Mixing the bits of the colours, instead of the colours: see LOGIC.
+    // 色ではなく、そのビットどうしを組み合わせる。LOGIC を参照。
+    text += `  { ivec4 s = ivec4(result * 255.0 + 0.5)${readsScreen(key) ? ", d = ivec4(texelFetch(behind, ivec2(gl_FragCoord.xy), 0) * 255.0 + 0.5)" : ""};
+    result = vec4(${LOGIC[key.logic - 1]} & 255) / 255.0; }\n`;
+  }
   if (key.constantAlpha) text += "  if (constantAlpha >= 0.0) result.a = constantAlpha;\n";
   return `${text}}\n`;
 }
+/** The 16 logic operations, by number: bits of the new colour (s) and of the one on the
+ *  screen (d, as in "destination"). Before it was easy to blend, an inverted cursor was
+ *  made with "xor", for example. Today's chips have this as well, but WebGL doesn't let
+ *  us use it, so the program does it.
+ *  16 種類の論理演算を番号順に並べたもの。新しい色のビット（s）と、画面にある色のビット
+ *  （d は "destination" の略）を組み合わせる。ブレンドが手軽になる前は、たとえば反転する
+ *  カーソルを "xor" で描いていた。今のチップにも同じ機能があるが、WebGL からは使えない
+ *  ので、プログラムで計算する。 */
+const LOGIC = [
+  "ivec4(0)", "(s & d)", "(s & ~d)", "s", "(~s & d)", "d", "(s ^ d)", "(s | d)",
+  "~(s | d)", "~(s ^ d)", "~d", "(s | ~d)", "~s", "(~s | d)", "~(s & d)", "ivec4(255)",
+];
+/** Does a program need to know what is on the screen? A program can't read what it draws
+ *  to, so it gets a copy (`behind`, see drawTriangles() in the renderer).
+ *  プログラムは、画面に今ある色を必要とするか。描いている先は読めないので、コピーを渡す
+ *  （`behind`。レンダラーの drawTriangles()を参照）。 */
+export const readsScreen = (key: ProgramKey): boolean => key.logic !== undefined && LOGIC[key.logic - 1].includes("d");
+
 /** Which of the 8 maps a program looks at. / プログラムが 8 つのマップのどれを読むか。 */
 export function mapsOf(key: ProgramKey): number[] {
   const maps = new Set<number>();

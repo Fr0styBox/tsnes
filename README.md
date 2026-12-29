@@ -17,7 +17,7 @@ entirely on your device.
 | [NES](src/cores/nes/README.md) | Cycle-accurate | Passes all 147 AccuracyCoin tests, nestest and blargg's suites. Runs six cartridge types, which cover most licensed games. |
 | [SNES](src/cores/snes/README.md) | Exact CPUs, picture drawn line by line | Both CPUs pass every SingleStepTests vector. No games with extra chips in the cartridge, no high-resolution modes. |
 | [N64](src/cores/n64/README.md) | Low-level, compiled to WebAssembly while it runs | Built for the whole standard cartridge library, without per-game hacks. Instruction timing is approximate. |
-| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee is playable at full speed on a phone. The beginning of The Wind Waker runs on a computer. No other game has been tried yet. |
+| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee and the beginning of The Wind Waker are playable at full speed on a phone. No other game has been tried yet. |
 | [Game Boy Advance](src/cores/gba/README.md) | Cycle-accurate, with a BIOS of our own | **New.** Passes nearly all of the test ROMs used here, for processor, timing and picture. No commercial game has been tried yet. |
 
 Each core has a README with what it covers, what it leaves out, and how it is
@@ -66,7 +66,8 @@ The GameCube's tests need no downloads.
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
 the NES, SNES, N64 and Game Boy Advance have all of them. The GameCube is new,
-and so far has only its in-game saves and the controllers.
+and so far has only its in-game saves, the controllers and the performance
+monitor.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -80,6 +81,9 @@ and so far has only its in-game saves and the controllers.
 - **Controllers**: keyboard and gamepads, all remappable. Two players (four on
   the N64 and GameCube, one on the Game Boy Advance), with rumble.
 - **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
+- **Performance monitor**: frames per second, time per frame with a graph, and
+  what each part of the console takes, in the corner of the picture. Off by
+  default. Choose *small* or *full* in Settings or the phone menu.
 - **Plugins**: small TypeScript programs that read the game's memory, press
   buttons, draw over the game, and have a panel next to the screen. Four
   examples are included, among them an auto-tracker for the A Link to the Past

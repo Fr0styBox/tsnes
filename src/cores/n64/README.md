@@ -52,6 +52,7 @@ test ROMs that measure exact cycle counts are left out for that reason.
 | [vi.ts](vi.ts), [ai.ts](ai.ts) | Picture and sound output |
 | [pif.ts](pif.ts) | Controllers, Controller Pak, Rumble Pak, EEPROM, the security chip's challenge |
 | [cart.ts](cart.ts), [library.ts](library.ts) | ROM, SRAM and FlashRAM, and the list of which game has what |
+| [times.ts](times.ts) | How long each processor takes, for the performance monitor |
 | [jit/](jit/) | The compilers. [docs/WEBASSEMBLY.md](../../../docs/WEBASSEMBLY.md) explains them. |
 
 In the browser the core runs on a thread of its own:

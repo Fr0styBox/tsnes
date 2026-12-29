@@ -433,7 +433,10 @@ it("plugins draw on each picture, and hear of the states that the player loads",
   expect(events).toEqual(["state", "picture", "draw"]);
 });
 
-it("a console in a worker: plugins are only told while it stands still", async () => {
+/** Workers that live in this thread. Returns what they are told.
+ *  このスレッドの中で動くワーカー。受け取ったメッセージの一覧を返す。 */
+function fakeWorkers(): { type: string; meters?: boolean }[] {
+  const told: { type: string; meters?: boolean }[] = [];
   vi.stubGlobal("crossOriginIsolated", false);
   vi.stubGlobal("Worker", class {
     onmessage: (e: { data: unknown }) => void = () => {};
@@ -443,11 +446,17 @@ it("a console in a worker: plugins are only told while it stands still", async (
       this.queue = this.queue.then(() => this.onmessage({ data }));
     });
     postMessage(message: Parameters<typeof this.server.handle>[0], transfer: ArrayBuffer[]): void {
+      told.push(message);
       const data = structuredClone(message, { transfer });
       this.queue = this.queue.then(async () => void (await this.server.handle(data)));
     }
     terminate(): void {}
   });
+  return told;
+}
+
+it("a console in a worker: plugins are only told while it stands still", async () => {
+  fakeWorkers();
   const { host } = await n64Playing("N??E", true);
   const remote = host.machine as unknown as { inFlight: number };
   expect(remote.inFlight).toBe(0); // it is one in a worker / ワーカーで動くほうになっている
@@ -486,4 +495,42 @@ it("a console in a worker: plugins are only told while it stands still", async (
   await vi.advanceTimersByTimeAsync(0);
   expect(told()).toEqual(["state", "draw"]);
   expect(busy.every((n) => n === 0)).toBe(true);
+});
+
+it("the performance monitor is remembered, and follows the game", async () => {
+  const host = await playing();
+  expect(host.monitor.mode).toBe("off");
+  host.setMonitor("full");
+  await vi.advanceTimersByTimeAsync(0);
+  const next = await playing(); // the page is opened again / ページを開き直した
+  expect(next.monitor.mode).toBe("full");
+  for (let i = 0; i < 130; i++) {
+    vi.advanceTimersByTime(20);
+    refresh(performance.now());
+  }
+  expect(next.monitor.summary).toMatch(/^60 fps/);
+  const lines = (): string[] => next.monitor.lines.map(({ label }) => label);
+  expect(lines()).toEqual(["game", "lag frames", "console", "drawing", "sound"]);
+  await next.loadRom(batteryRom(2), "other.nes");
+  expect(lines()).toEqual([]);
+});
+
+it("a console in a worker is only measured if everything is to be shown", async () => {
+  const told = fakeWorkers();
+  const { host } = await n64Playing("N??E", true);
+  const asked = async (): Promise<Set<boolean | undefined>> => {
+    told.length = 0;
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(20);
+      refresh(performance.now());
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    return new Set(told.filter(({ type }) => type === "run").map(({ meters }) => meters));
+  };
+  expect(await asked()).toEqual(new Set([false]));
+  host.setMonitor("small");
+  expect(await asked()).toEqual(new Set([false]));
+  host.setMonitor("full");
+  expect(await asked()).toEqual(new Set([true]));
+  expect(host.machine!.meters()).toHaveProperty("rsp");
 });

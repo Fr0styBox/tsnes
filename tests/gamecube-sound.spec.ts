@@ -103,6 +103,8 @@ test("the Zelda program takes turns with the main processor", () => {
   const voice = {
     say: (mail: number, interrupt = false) => void said.push(mail.toString(16) + (interrupt ? "!" : "")),
     later: () => void (waiting = true),
+    interrupt: () => {},
+    unread: false,
   };
   const played: number[] = [];
   const mixer = {

@@ -2,12 +2,12 @@
  * The registers of the DSP, a second processor that mixes the sound; of ARAM,
  * 16 MB of slow memory for samples; and of the DMA that plays sound.
  *
- * == The program is known ==
+ * == Its programs ==
  *
- * The DSP's instructions are not emulated. Instead, what its programs do is
- * written anew: ../sound/ax.ts says why. Processor and DSP talk through two
- * mailboxes of 32 bits, and games wait for the answers. This is how a game gets
- * its sound going:
+ * What the usual programs do is written anew here, which takes far less time than
+ * executing them: ../sound/ax.ts says why. All others run instruction by instruction
+ * (../dsp/). Processor and DSP talk through two mailboxes of 32 bits, and games wait
+ * for the answers. This is how a game gets its sound going:
  *
  *   1. On power on, the operating system starts a tiny program, which says
  *      0x80544348 ("TCH").
@@ -17,8 +17,7 @@
  *      is. There are two families: AX, which most games use (../sound/ax.ts),
  *      and "Zelda" in games by Nintendo itself (../sound/zelda.ts).
  *
- * Programs are recognized by a checksum. One that isn't known gets the same
- * answers as if it were AX, but makes no sound.
+ * Programs are recognized by a checksum.
  *
  * The DSP can also change its program while the game runs. When one has nothing
  * to do, it asks the main processor whether it may go on. The answer can be
@@ -42,12 +41,13 @@
  * DSP、ARAM、音を再生する DMA のレジスタ。DSP は音を混ぜるための 2 つ目の
  * プロセッサで、ARAM はサンプルを置く 16 MB の遅いメモリ。
  *
- * == プログラムは既知のもの ==
+ * == DSP のプログラム ==
  *
- * DSP の命令はエミュレートしない。代わりに、DSP のプログラムと同じ処理をする
- * コードを新しく書いている（理由は../sound/ax.ts を参照）。プロセッサと DSP は
- * 32 ビットのメールボックス 2 つを通してやりとりし、ゲームは返事を待つ。ゲーム
- * の音が鳴り始めるまでの流れは次のとおり。
+ * よく使われるプログラムについては、同じ処理をするコードを新しく書いている。命令を
+ * 実行するより、はるかに速い（理由は../sound/ax.ts を参照）。それ以外のプログラム
+ * は、1 命令ずつ実行する（../dsp/）。プロセッサと DSP は 32 ビットのメールボックス
+ * 2 つを通してやりとりし、ゲームは返事を待つ。ゲームの音が鳴り始めるまでの流れは次
+ * のとおり。
  *
  *   1. 電源投入時に、OS が DSP で小さなプログラムを動かす。これが
  *      0x80544348（"TCH"）を送ってくる。
@@ -58,8 +58,7 @@
  *      （../sound/ax.ts）を、任天堂自身のゲームは「Zelda」
  *      （../sound/zelda.ts）を使う。
  *
- * プログラムはチェックサムで見分ける。未知のプログラムにも AX と同じ返事をする
- * が、音は出ない。
+ * プログラムはチェックサムで見分ける。
  *
  * DSP は、ゲームの実行中にプログラムを切り替えることもある。することがなくなっ
  * たプログラムは、続けてよいかをメインプロセッサに尋ねる。返事が 0xCDD10001 な
@@ -82,6 +81,7 @@
  */
 
 import { DMA_SLOW, type AudioInterface } from "./ai";
+import { type Load, RunningProgram } from "../dsp/running";
 import { Ax } from "../sound/ax";
 import { AxProgram, type Program, type Voice } from "../sound/program";
 import { Zelda } from "../sound/zelda";
@@ -118,6 +118,8 @@ const ARAM_BUSY = 0x200;
 const FROM_ROM = 0x800; //  after a reset, start with the boot ROM / リセット後、ブート ROM から始める
 
 const ARAM_SIZE = 16 * 1024 * 1024;
+
+const NOTHING: Load = { from: 0, length: 0, to: 0, entry: 0, data: 0, dataLength: 0, dataTo: 0 };
 
 /** Programs that work as sound/ax.ts and sound/zelda.ts say, by checksum.
  *  sound/ax.ts と sound/zelda.ts のとおりに動くプログラム。チェックサムで表す。 */
@@ -165,10 +167,9 @@ export class Dsp implements Device {
    *  を表すかを示す。0 は「なし」。 */
   private booting = 0;
   private fresh = true; // hasn't run since the last reset / 前回のリセットからまだ動いていない
-  /** Where the program for the DSP is in RAM, and its length.
-   *  DSP 用プログラムの RAM 上の場所と、その長さ。 */
-  private address = 0;
-  private length = 0;
+  /** What the ROM has been told about the program so far.
+   *  プログラムについて、ROM がこれまでに受け取った情報。 */
+  private told: Load = NOTHING;
   /** The mails about a change of programs, or null if there is none.
    *  プログラムの切り替えについて届いたメール。切り替え中でなければ null。 */
   private change: number[] | null = null;
@@ -180,9 +181,13 @@ export class Dsp implements Device {
   readonly ax: Ax;
   readonly zelda: Zelda;
   private readonly axProgram: AxProgram;
-  private readonly unknown: AxProgram;
-  /** Told about sound programs, or parts of them, that aren't built.
-   *  未対応のサウンドプログラムや、プログラムの中の未実装の部分を知らせる先。 */
+  /** For all programs that aren't known. / 知らないプログラムのすべてに使う。 */
+  readonly running: RunningProgram;
+  /** Run the known ones like that, too. For comparing.
+   *  知っているプログラムも、同じように実行する。比較用。 */
+  runAll = false;
+  /** Told about parts of sound programs that aren't built.
+   *  サウンドプログラムの中の、未対応の部分を知らせる先。 */
   onUnknown: (what: string) => void = () => {};
 
   /** Told what the speakers get, a piece of a few milliseconds at a time.
@@ -196,13 +201,20 @@ export class Dsp implements Device {
 
   constructor(private readonly m: Machine, private readonly ai: AudioInterface) {
     this.ax = new Ax(m.mem, this.aram);
+    const { mails } = this;
     const voice: Voice = {
       say: (mail, interrupt) => this.say(mail, interrupt),
       later: (cycles) => m.events.at(Event.Dsp, m.now + cycles),
+      interrupt: () => this.interrupt(),
+      get unread() { return mails.length > 0; },
     };
     this.zelda = new Zelda(voice, new ZeldaMixer(m.mem, this.aram));
     this.axProgram = new AxProgram(voice, this.ax);
-    this.unknown = new AxProgram(voice, null);
+    this.running = new RunningProgram(m.mem, this.aram, voice, {
+      takeOver: (load) => this.takeOver(load),
+      restart: () => this.startRom(),
+      unknown: (what) => this.onUnknown(what),
+    });
     this.ax.onUnknown = this.zelda.onUnknown = (what) => this.onUnknown(what);
     m.events.handle(Event.Aram, () => {
       this.control = (this.control & ~ARAM_BUSY) | ARAM_IRQ;
@@ -219,11 +231,14 @@ export class Dsp implements Device {
       // メールボックスのビット 31 は、まだ読まれていないメールがあることを
       // 示す。（DSP からのメールでは、もともと必ず 1 になっている。）下位半分を
       // 読むと、メールを受け取ったことになる。
-      case TO_DSP: return this.high & 0x7fff; // it has always been read already / 常に読み取り済み
+      // Our own programs read every mail at once.
+      // 作り直したプログラムは、メールをすぐに読む。
+      case TO_DSP: return (this.high & 0x7fff) | (this.program?.unread ? 0x8000 : 0);
       case FROM_DSP: return this.mails.length ? this.mails[0].mail >>> 16 : 0;
       case FROM_DSP + 2: {
         const read = this.mails.shift();
         if (this.mails.length) this.arrive();
+        else if (read) this.program?.taken?.();
         return read ? read.mail & 0xffff : 0;
       }
       case CONTROL: return this.control;
@@ -281,7 +296,8 @@ export class Dsp implements Device {
     if (this.fresh && !(v & HALT)) { // it starts to run: the boot ROM, or what is in its memory
                                      // 動き始める。ブート ROM か、DSP のメモリにあるものから
       this.fresh = false;
-      this.say(v & FROM_ROM ? 0x8071feed : 0x80544348);
+      if (v & FROM_ROM) this.startRom();
+      else this.say(0x80544348);
     }
     if (v & NUDGE) this.program?.nudge();
     this.update();
@@ -289,7 +305,7 @@ export class Dsp implements Device {
 
   /** How often the game has asked for sound. / ゲームが音を要求した回数。 */
   get lists(): number {
-    return this.axProgram.lists + this.zelda.lists + this.unknown.lists;
+    return this.axProgram.lists + this.zelda.lists + this.running.lists;
   }
 
   /** A mail to the processor, with an interrupt or without.
@@ -300,53 +316,80 @@ export class Dsp implements Device {
   }
   /** A mail is in the mailbox now. / メールがメールボックスに入った。 */
   private arrive(): void {
-    if (!this.mails[0].interrupt) return;
+    if (this.mails[0].interrupt) this.interrupt();
+  }
+  private interrupt(): void {
     this.control |= DSP_IRQ;
     this.update();
+  }
+  /** The ROM is ready for a program. / ROM がプログラムを受け取る準備をする。 */
+  private startRom(): void {
+    this.program = null;
+    this.booting = 0;
+    this.told = NOTHING;
+    this.say(0x8071feed);
   }
 
   /** A mail from the processor. / プロセッサからのメール。 */
   private hear(mail: number): void {
-    if (this.change) this.changing(this.change, mail);
+    const { program } = this;
+    if (program?.takesAllMail) program.hear(mail);
+    else if (this.change) this.changing(this.change, mail);
     else if (mail === 0xcdd10001) this.change = [];
-    else if (this.program) this.program.hear(mail);
+    else if (program) program.hear(mail);
     else if (this.booting) {
-      // The other pairs say where in the DSP's memory the program goes, which
-      // doesn't matter here.
-      // ほかの組は、プログラムを DSP のメモリのどこに置くかを示すもので、ここ
-      // では必要ない。
-      if (this.booting === 0x80f3a001) this.address = mail;
-      else if (this.booting === 0x80f3a002) this.length = mail & 0xffff;
-      else if (this.booting === 0x80f3d001) this.load().start(); // where to start: go / 開始位置。これで動き出す
+      switch (this.booting) {
+        case 0x80f3a001: this.told = { ...this.told, from: mail }; break;
+        case 0x80f3a002: this.told = { ...this.told, length: mail & 0xffff }; break;
+        case 0x80f3c002: this.told = { ...this.told, to: mail & 0xffff }; break;
+        case 0x80f3d001: this.load({ ...this.told, entry: mail & 0xffff }); break; // where to start: go / 開始位置。これで動き出す
+        default: // 80f3b002: the length of its data, which is always 0 / データの長さ。常に 0
+      }
       this.booting = 0;
     } else if (mail >>> 16 === 0x80f3) this.booting = mail;
   }
 
-  /** Another program comes. / 別のプログラムに切り替わる。 */
+  /** Another program comes. The mails say where to save the old one's data, but ours
+   *  keep them.
+   *  別のプログラムに切り替わる。メールは古いほうのデータの保存先も伝えるが、作り直
+   *  したプログラムは、データを自分で持っている。 */
   private changing(mails: number[], mail: number): void {
     mails.push(mail);
     if (mails.length < 10) return;
     this.change = null;
-    this.address = mails[3];
-    this.length = mails[4] & 0xffff;
-    // One that has run before brings its data along, and goes on.
-    // 前に動いていたものは、自分のデータを持って戻り、続きから動く。
-    const before = mails[8] ? this.programs.get(this.address) : undefined;
-    if (before) {
-      this.program = before;
-      this.say(0xdcd10001, true);
-    } else this.load().start();
+    const [, , , from, length, to, entry, data, dataLength, dataTo] = mails;
+    const low = (v: number): number => v & 0xffff;
+    this.load({ from, length: low(length), to: low(to), entry: low(entry), data, dataLength: low(dataLength), dataTo: low(dataTo) });
   }
 
-  /** Which program is it? / どのプログラムか。 */
-  private load(): Program {
-    const sum = checksum(this.m.mem.load(this.address & 0x3ffffff, this.length));
-    const program = KNOWN_AX.has(sum) ? this.axProgram : KNOWN_ZELDA.has(sum) ? this.zelda : this.unknown;
-    if (program === this.unknown) {
-      this.onUnknown(`sound program ${sum.toString(16).padStart(8, "0")}, ${this.length} bytes`);
+  /** The program that is run as it is has loaded another. Is that one of ours?
+   *  そのまま実行しているプログラムが、別のものを読み込んだ。作り直してあるものか。 */
+  private takeOver(load: Load): boolean {
+    if (!this.known(load)) return false;
+    this.load(load);
+    return true;
+  }
+  /** Which of our own programs is it? By its checksum.
+   *  作り直したプログラムのどれか。チェックサムで見分ける。 */
+  private known({ from, length }: Load): Program | null {
+    if (this.runAll) return null;
+    const sum = checksum(this.m.mem.load(from & 0x3ffffff, length));
+    return KNOWN_AX.has(sum) ? this.axProgram : KNOWN_ZELDA.has(sum) ? this.zelda : null;
+  }
+  private load(load: Load): void {
+    const program = this.known(load);
+    if (!program) {
+      this.program = this.running;
+      this.running.begin(load);
+      return;
     }
-    this.programs.set(this.address, program);
-    return (this.program = program);
+    // One that has run before brings its data along, and goes on.
+    // 前に動いていたものは、自分のデータを持って戻り、続きから動く。
+    const goesOn = load.dataLength > 0 && this.programs.has(load.from);
+    this.programs.set(load.from, program);
+    this.program = program;
+    if (goesOn) this.say(0xdcd10001, true);
+    else program.start();
   }
 
   /** Copy between RAM and ARAM. Bit 31 of the count: from ARAM.

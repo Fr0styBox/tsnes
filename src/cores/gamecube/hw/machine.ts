@@ -78,7 +78,7 @@ export interface Device {
 
 /** Things that can ask for an interrupt: their bits in PI's registers.
  *  割り込みを要求できるもの。値は、PI のレジスタでのビット番号。 */
-export const enum Irq { Reset = 1, Disc = 2, Serial = 3, Exi = 4, Audio = 5, Dsp = 6, Memory = 7, Video = 8, Token = 9, Finish = 10, Command = 11 }
+export const enum Irq { Error, Reset, Disc, Serial, Exi, Audio, Dsp, Memory, Video, Token, Finish, Command }
 
 /** Things that happen at a certain time. (Count isn't one: it's how many there
  *  are.)

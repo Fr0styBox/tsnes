@@ -41,7 +41,7 @@
  * 読む。
  */
 
-import type { Machine } from "../machine";
+import type { Machine, Meters } from "../machine";
 import { type Cheat, CheatEngine } from "../shared/cheats";
 import { StateReader, StateWriter } from "../shared/serialize";
 import { Apu } from "./apu/apu";
@@ -147,6 +147,13 @@ export class Gba implements Machine {
     write: (address, value, size) => this.bus.poke(address, value, size),
     patch: (address, value) => this.cart.patch(address, value),
   });
+  /** Frames in which the game read the buttons. Most games do that once each
+   *  time they have worked out what happens next, so a frame without it is one
+   *  that the game needed more time for: a "lag frame".
+   *  ゲームがボタンを読んだフレームの数。たいていのゲームは、次の動きを計算し終える
+   *  たびに 1 回読む。読まなかったフレームは、ゲームの処理が間に合わなかった
+   *  フレームで、「ラグフレーム」と呼ばれる。 */
+  private updates = 0;
   /** A savestate from the moment the console was switched on.
    *  電源が入った瞬間のステートセーブ。 */
   private readonly atPowerOn: Uint8Array;
@@ -186,6 +193,10 @@ export class Gba implements Machine {
     return this.ppu.frame;
   }
 
+  meters(): Meters {
+    return { updates: this.updates };
+  }
+
   nominalFps(): number {
     return CLOCK / CYCLES_PER_FRAME; // 59.7275
   }
@@ -198,7 +209,11 @@ export class Gba implements Machine {
     const { ppu } = this;
     const { frame } = ppu;
     this.cheatDevice.patchRom(this.cheats.cheats);
+    // Plugins and cheats look at registers, too, but not in here.
+    // プラグインやチートもレジスタを読むが、この間には読まない。
+    const { reads } = this.keypad;
     while (ppu.frame === frame) this.step();
+    if (this.keypad.reads !== reads) this.updates++;
     this.cheatDevice.run(this.cheats.cheats);
   }
 

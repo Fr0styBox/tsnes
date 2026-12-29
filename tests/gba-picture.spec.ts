@@ -173,7 +173,7 @@ describe("catching up", () => {
 
     for (let next = 0, compared = 0; compared < 3; ) {
       both((gba) => gba.step());
-      eager.ppu.busy(0x07000000);
+      eager.ppu.write(0x56, 0, 0); // changes nothing / 何も変えない書き込み
       expect(eager.time.now).toBe(lazy.time.now);
       if (lazy.ppu.frame > compared) {
         compared++;
@@ -185,7 +185,6 @@ describe("catching up", () => {
       // Now and then, look inside: are both at the same point in everything?
       // ときどき内部も見る。両者はすべてにおいて同じところまで進んでいるか。
       if (random() % 64 === 0) {
-        lazy.ppu.busy(0x07000000);
         expect(Buffer.compare(lazy.saveState(), eager.saveState()), `at cycle ${lazy.time.now}`).toBe(0);
       }
       const where = random();

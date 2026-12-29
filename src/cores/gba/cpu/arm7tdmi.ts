@@ -304,7 +304,10 @@ export class Arm7tdmi {
     } else {
       pipeline[1] = this.bus.fetch32(r[15] & ~3, this.nextFetch);
       this.nextFetch = Access.Sequential;
-      if (this.condition(instruction >>> 28)) {
+      // Most instructions have no condition ("always"), so ask for that first.
+      // ほとんどの命令には条件がない（「いつも」）ので、先にそれを調べる。
+      const condition = instruction >>> 28;
+      if (condition === 0xe || this.condition(condition)) {
         ARM_INSTRUCTIONS[((instruction >>> 16) & 0xff0) | ((instruction >>> 4) & 0xf)](this, instruction);
       }
       if (!this.jumped) r[15] += 4;

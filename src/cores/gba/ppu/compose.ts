@@ -78,7 +78,7 @@
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
-import { type Backgrounds, DIRECT, MARGIN, MOSAIC } from "./background";
+import { type Backgrounds, DIRECT, LAYER, MARGIN, MOSAIC } from "./background";
 import type { PictureMemory } from "./memory";
 import { Layer, PIXEL, type Registers, SCREEN_HEIGHT, SCREEN_WIDTH } from "./registers";
 import { BLENDS, IN_MOSAIC, LOWEST_PRIORITY, PRIORITY_SHIFT, type Sprites, WINDOW } from "./sprites";
@@ -119,6 +119,15 @@ const enum Effect {
 const EFFECTS = 0x20;
 const EVERYTHING = 0x3f;
 
+const BACKDROP = Layer.Backdrop << LAYER;
+
+function layerOf(value: number): number {
+  return value & DIRECT ? 2 : (value >>> LAYER) & 7;
+}
+
+/** A line without anything on it. / 何もないライン。 */
+const NOTHING = new Uint16Array(MARGIN + SCREEN_WIDTH);
+
 /** The number of the first of the sprites' colors.
  *  スプライト用の最初の色の番号。 */
 const SPRITE_COLORS = 0x100;
@@ -144,34 +153,39 @@ export class Compositor {
    *  左端と右端の間か、上端と下端の間か。それぞれ 1 ビット。 */
   private betweenX = 0;
   private betweenY = 0;
-  /** The same for each pixel, both together.
-   *  同じことを両方合わせて、ピクセルごとに。 */
-  private readonly inside = new Uint8Array(WINDOW_WIDTH);
+  /** For each window, which pixels are inside: 1 or 0.
+   *  ウィンドウごとに、各ピクセルが中にあるか。1 か 0。 */
+  private readonly inside = [new Uint8Array(WINDOW_WIDTH), new Uint8Array(WINDOW_WIDTH)] as const;
 
-  // The backgrounds that are there, from the front to the back.
-  // 表示されている背景。手前から順に。
-  private count = 0;
-  private readonly order = new Uint8Array(4);
+  // The backgrounds that are there, from the front to the back. If there are fewer
+  // than four, the rest are empty.
+  // 表示されている背景。手前から順に。4 枚より少なければ、残りは空。
+  private readonly lines: Uint16Array[] = [NOTHING, NOTHING, NOTHING, NOTHING];
   private readonly priority = new Uint8Array(4);
-  /** Width of the mosaic's blocks, for each.
-   *  それぞれの、モザイクのブロックの幅。 */
-  private readonly block = new Uint8Array(4);
+  /** Their bits in the windows' registers.
+   *  ウィンドウのレジスタでのビット。 */
+  private readonly bit = new Uint8Array(4);
+  /** Lines with the mosaic. / モザイクをかけたライン。 */
+  private readonly mosaics = [0, 1, 2, 3].map(() => new Uint16Array(MARGIN + SCREEN_WIDTH));
   private spritesShown = false;
   private windows = 0;
 
-  // The pixel that is being worked on. / 処理中のピクセル。
-  /** The first color has been read, but the pixel isn't finished.
-   *  1 つ目の色は読んだが、ピクセルはまだできていない。 */
+  // The line as it is being put together. / 重ねている途中のライン。
+  /** For each pixel, the two layers that are in front: the first in the lower 16
+   *  bits, the one behind it in the upper. What the bits mean is in background.ts.
+   *  各ピクセルの、手前の 2 つのレイヤー。下位 16 ビットがいちばん手前、上位が
+   *  その後ろ。ビットの意味は background.ts にある。 */
+  private readonly layers = new Uint32Array(SCREEN_WIDTH);
+  /** The sprites' pixels, with the mosaic.
+   *  スプライトのピクセル。モザイク処理の後のもの。 */
+  private readonly sprite = new Uint16Array(SCREEN_WIDTH);
+  /** Which layers may be seen, and whether effects are allowed.
+   *  見えてよいレイヤーと、効果が許されているかどうか。 */
+  private readonly visible = new Uint8Array(SCREEN_WIDTH).fill(EVERYTHING);
+  private readonly effect = new Uint8Array(SCREEN_WIDTH);
+  /** The first color of a pixel has been read, but the second hasn't.
+   *  あるピクセルの 1 つ目の色は読んだが、2 つ目はまだ。 */
   private half = false;
-  /** What is in front, and what is behind it: numbers of colors, or colors.
-   *  手前のものと、その後ろのもの。色の番号、または色。 */
-  private front = 0;
-  private behind = 0;
-  private effect = Effect.None;
-  private frontColor = 0;
-  /** The sprites' pixel that is repeated by the mosaic.
-   *  モザイクで繰り返している、スプライトのピクセル。 */
-  private held = 0;
 
   constructor(
     private readonly registers: Registers,
@@ -199,25 +213,20 @@ export class Compositor {
     const end = pixelAt(to, FIRST_PIXEL);
     if (begin < WINDOW_WIDTH) this.runWindows(begin, Math.min(end, WINDOW_WIDTH));
 
-    const finished = pixelAt(to, FIRST_PIXEL + SECOND_COLOR);
-    if (this.half && finished >= begin) this.finish(begin - 1);
-    if (begin < Math.min(end, SCREEN_WIDTH)) {
-      this.prepare();
-      const { colors } = this;
-      const last = Math.min(finished, SCREEN_WIDTH);
+    const finished = Math.min(pixelAt(to, FIRST_PIXEL + SECOND_COLOR), SCREEN_WIDTH);
+    if (this.half && finished >= begin) {
+      this.half = false;
+      this.applyEffects(begin - 1, begin);
+    }
+    const last = Math.min(end, SCREEN_WIDTH);
+    if (begin < last) {
       if (this.registers.blank) {
-        colors.fill(0x7fff, begin, Math.min(end, SCREEN_WIDTH));
+        this.colors.fill(0x7fff, begin, last);
       } else {
-        for (let x = begin; x < last; x++) {
-          this.choose(x);
-          this.frontColor = this.color(this.front);
-          this.finish(x);
-        }
-        if (end > last && last < SCREEN_WIDTH) {
-          this.choose(last);
-          this.frontColor = this.color(this.front);
-          this.half = true;
-        }
+        const effects = this.stack(begin, last);
+        this.readColors(begin, last);
+        if (effects) this.applyEffects(begin, finished);
+        this.half = finished < last;
       }
     }
     this.output(pixelAt(from, FIRST_PIXEL + OUTPUT), pixelAt(to, FIRST_PIXEL + OUTPUT));
@@ -228,20 +237,19 @@ export class Compositor {
   reads(cycle: number): boolean {
     const since = cycle - FIRST_PIXEL;
     if (since < 0 || since >= PIXEL * SCREEN_WIDTH || since & 1 || this.registers.blank) return false;
-    if (since & 2) return this.half && this.effect === Effect.Alpha && (this.behind & DIRECT) === 0;
     const x = since >> 2;
+    if (since & 2) return this.half && this.effect[x] === Effect.Alpha && ((this.layers[x] >>> 16) & DIRECT) === 0;
     this.runWindows(x, x + 1);
-    this.prepare();
-    this.choose(x);
-    return (this.front & DIRECT) === 0;
+    this.stack(x, x + 1);
+    return (this.layers[x] & DIRECT) === 0;
   }
 
   // ---- windows / ウィンドウ --------------------------------------------------------
 
   private runWindows(from: number, to: number): void {
     const { raw } = this.registers;
-    const { inside } = this;
     for (let n = 0; n < 2; n++) {
+      const inside = this.inside[n];
       const bit = 1 << n;
       const left = raw[0x40 / 2 + n] >>> 8;
       const right = raw[0x40 / 2 + n] & 0xff;
@@ -254,117 +262,134 @@ export class Compositor {
         let until = to;
         if (left > x && left < until) until = left;
         if (right > x && right < until) until = right;
-        const value = between && seen ? bit : 0;
-        for (; x < until; x++) inside[x] = (inside[x] & ~bit) | value;
+        inside.fill(between && seen ? 1 : 0, x, until);
+        x = until;
       }
       this.betweenX = between ? this.betweenX | bit : this.betweenX & ~bit;
     }
   }
 
-  /** Which layers are visible at a pixel, and whether effects are allowed.
-   *  このピクセルで見えるレイヤーと、効果が許されているかどうか。 */
-  private visible(x: number): number {
-    const { raw } = this.registers;
-    const inside = this.inside[x] & (this.windows >>> 5);
-    if (inside & 1) return raw[0x48 / 2] & 0x3f;
-    if (inside & 2) return (raw[0x48 / 2] >>> 8) & 0x3f;
-    if (this.windows & SPRITE_WINDOW && this.spritesShown && this.sprites.shown[x] & WINDOW) {
-      return (raw[0x4a / 2] >>> 8) & 0x3f;
+  /** Which layers are visible at each pixel, and whether effects are allowed.
+   *  Window 0 comes first, then window 1, then the sprites' window.
+   *  各ピクセルで見えるレイヤーと、効果が許されているかどうか。ウィンドウ 0、
+   *  ウィンドウ 1、スプライトのウィンドウの順に優先される。 */
+  private lookThroughWindows(from: number, to: number): void {
+    const { visible, windows } = this;
+    if (windows === 0) {
+      visible.fill(EVERYTHING, from, to);
+      return;
     }
-    return raw[0x4a / 2] & 0x3f;
+    const { raw } = this.registers;
+    const { shown } = this.sprites;
+    const [inside0, inside1] = this.inside;
+    const [use0, use1] = [windows & 0x20, windows & 0x40];
+    const useSprites = windows & SPRITE_WINDOW && this.spritesShown;
+    const [in0, in1] = [raw[0x48 / 2] & 0x3f, (raw[0x48 / 2] >>> 8) & 0x3f];
+    const [outside, inSprites] = [raw[0x4a / 2] & 0x3f, (raw[0x4a / 2] >>> 8) & 0x3f];
+    for (let x = from; x < to; x++) {
+      if (use0 && inside0[x]) visible[x] = in0;
+      else if (use1 && inside1[x]) visible[x] = in1;
+      else visible[x] = useSprites && shown[x] & WINDOW ? inSprites : outside;
+    }
   }
 
-  // ---- what is in front / どれが手前か ---------------------------------------------
+  // ---- one on top of the other / 重ねる --------------------------------------------
 
-  /** What stays the same while nobody writes to the registers.
-   *  誰もレジスタに書かないかぎり、変わらないもの。 */
-  private prepare(): void {
-    const { registers, order, priority, block } = this;
+  /** Sort the backgrounds. This stays the same while nobody writes to the
+   *  registers.
+   *  背景を並べる。誰もレジスタに書かないかぎり、変わらない。 */
+  private prepare(from: number, to: number): void {
+    const { registers, lines, priority, bit } = this;
     const { shown, raw } = registers;
     const width = (raw[0x4c / 2] & 15) + 1;
-    this.count = 0;
+    let count = 0;
     for (let level = 0; level < 4; level++) {
       for (let n = 0; n < 4; n++) {
         if (((shown >>> n) & 1) === 0 || (registers.control(n) & 3) !== level) continue;
-        order[this.count] = n;
-        priority[this.count] = level;
-        block[this.count] = registers.control(n) & MOSAIC ? width : 1;
-        this.count++;
+        const mosaic = width > 1 && (registers.control(n) & MOSAIC) !== 0;
+        lines[count] = mosaic ? this.inBlocks(n, width, from, to) : this.backgrounds.pixels[n];
+        priority[count] = level;
+        bit[count] = 1 << n;
+        count++;
       }
     }
+    lines.fill(NOTHING, count);
+    priority.fill(3, count);
     this.spritesShown = ((shown >>> Layer.Sprites) & 1) !== 0;
     this.windows = (raw[0] >>> 8) & ANY_WINDOW;
   }
 
-  /** Find the layer in front, the one behind it, and what to do with them.
-   *  手前のレイヤーとその後ろのレイヤーを探し、どう処理するかを決める。 */
-  private choose(x: number): void {
-    const { order, priority, block } = this;
-    const { pixels } = this.backgrounds;
-    const visible = this.windows === 0 ? EVERYTHING : this.visible(x);
-
-    let sprite = 0;
-    let spritePriority = 4;
-    if (this.spritesShown) {
-      sprite = this.spriteAt(x);
-      if ((sprite & 0xff) !== 0 && (visible >>> Layer.Sprites) & 1) spritePriority = (sprite >>> PRIORITY_SHIFT) & 3;
-    }
-
-    const effects = this.registers.raw[0x50 / 2];
-    // The layer behind only matters for blending.
-    // 後ろのレイヤーが必要なのは、ブレンドのときだけ。
-    const both = ((effects >>> 6) & 3) === Effect.Alpha || (sprite & BLENDS) !== 0;
-    let front = 0;
-    let behind = 0;
-    let frontLayer = Layer.Backdrop as number;
-    let behindLayer = Layer.Backdrop as number;
-    let found = 0;
-    for (let i = 0; i <= this.count; i++) {
-      // The sprites come before the first background with the same priority.
-      // 同じ優先順位なら、スプライトは最初の背景より先に来る。
-      if (spritePriority < 4 && (i === this.count || spritePriority <= priority[i])) {
-        spritePriority = 4;
-        const color = SPRITE_COLORS | (sprite & 0xff);
-        if (found++ === 0) {
-          front = color;
-          frontLayer = Layer.Sprites;
-          if (!both) break;
-        } else {
-          behind = color;
-          behindLayer = Layer.Sprites;
-          break;
-        }
-      }
-      if (i === this.count) break;
-      const n = order[i];
-      if (((visible >>> n) & 1) === 0) continue;
-      const color = pixels[n][MARGIN + (block[i] === 1 ? x : x - (x % block[i]))];
-      if (color === 0) continue;
-      if (found++ === 0) {
-        front = color;
-        frontLayer = n;
-        if (!both) break;
-      } else {
-        behind = color;
-        behindLayer = n;
-        break;
-      }
-    }
-    this.front = front;
-    this.behind = behind;
-
-    const second = ((effects >>> (8 + behindLayer)) & 1) !== 0;
-    this.effect = Effect.None;
-    if (frontLayer === Layer.Sprites && sprite & BLENDS && second) {
-      this.effect = Effect.Alpha;
-    } else if (visible & EFFECTS && (effects >>> frontLayer) & 1) {
-      const effect = (effects >>> 6) & 3;
-      if (effect !== Effect.Alpha || second) this.effect = effect;
-    }
+  /** With the mosaic, all pixels of a block are the same as its first one.
+   *  モザイクでは、ブロックのすべてのピクセルが最初のピクセルと同じになる。 */
+  private inBlocks(n: number, width: number, from: number, to: number): Uint16Array {
+    const mosaic = this.mosaics[n];
+    const pixels = this.backgrounds.pixels[n];
+    for (let x = from; x < to; x++) mosaic[MARGIN + x] = pixels[MARGIN + x - (x % width)];
+    return mosaic;
   }
 
   /**
-   * The sprites' pixel, with the mosaic. The blocks don't belong to a sprite, but
+   * Put the layers on top of each other, and find out what to do with the two that
+   * are in front in the end. Returns false if there is nothing to do.
+   *
+   * The chip looks from the front, and stops when it has found what it needs. Here
+   * it goes from the back to the front, as if painting: whatever isn't transparent
+   * pushes what was in front so far to the back. The result is the same, and there
+   * is less to decide, which makes it faster.
+   *
+   * レイヤーを順に重ね、最後に手前に残った 2 つをどう処理するかを決める。何もしなくて
+   * よければ false を返す。
+   *
+   * チップは手前から見て、必要なものが見つかったところで止まる。ここでは絵を描く
+   * ように、奥から手前へ進む。透明でないものは、それまで手前にあったものを後ろへ
+   * 押しやる。結果は同じで、判断することが少ない分、速くなる。
+   */
+  private stack(from: number, to: number): boolean {
+    this.prepare(from, to);
+    this.lookThroughWindows(from, to);
+    const blending = this.spritesShown && this.prepareSprites(from, to);
+
+    const { layers, sprite, visible, spritesShown } = this;
+    const [line0, line1, line2, line3] = this.lines;
+    const [bit0, bit1, bit2, bit3] = this.bit;
+    const [priority0, priority1, priority2, priority3] = this.priority;
+    for (let x = from; x < to; x++) {
+      const seen = visible[x];
+      let object = 0;
+      let place = 0;
+      if (spritesShown && sprite[x] & 0xff && (seen >>> Layer.Sprites) & 1) {
+        object = (Layer.Sprites << LAYER) | SPRITE_COLORS | (sprite[x] & 0xff);
+        place = (sprite[x] >>> PRIORITY_SHIFT) & 3;
+      }
+      let front = BACKDROP;
+      let behind = BACKDROP;
+
+      // A sprite comes right behind the backgrounds whose priority is better.
+      // スプライトは、自分より優先順位が上の背景の、すぐ後ろに入る。
+      if (place > priority3) { behind = front; front = object; object = place = 0; }
+      const pixel3 = line3[MARGIN + x];
+      if (pixel3 !== 0 && seen & bit3) { behind = front; front = pixel3; }
+
+      if (place > priority2) { behind = front; front = object; object = place = 0; }
+      const pixel2 = line2[MARGIN + x];
+      if (pixel2 !== 0 && seen & bit2) { behind = front; front = pixel2; }
+
+      if (place > priority1) { behind = front; front = object; object = place = 0; }
+      const pixel1 = line1[MARGIN + x];
+      if (pixel1 !== 0 && seen & bit1) { behind = front; front = pixel1; }
+
+      if (place > priority0) { behind = front; front = object; object = place = 0; }
+      const pixel0 = line0[MARGIN + x];
+      if (pixel0 !== 0 && seen & bit0) { behind = front; front = pixel0; }
+
+      if (object !== 0) { behind = front; front = object; }
+      layers[x] = (behind << 16) | front;
+    }
+    return this.chooseEffects(from, to, blending);
+  }
+
+  /**
+   * The sprites' pixels, with the mosaic. The blocks don't belong to a sprite, but
    * to the screen: a new one begins every so many pixels. One also begins where
    * there is a pixel without mosaic, or behind such a pixel, or if a pixel has
    * a better priority than the block. (Test ROM: hw-test's ppu/sprite-hmosaic.)
@@ -374,48 +399,73 @@ export class Compositor {
    * 新しくなる。モザイクのないピクセルや、その次のピクセル、ブロックより
    * 優先順位が上のピクセルでも、新しいブロックが始まる。（テスト ROM: hw-test
    * の ppu/sprite-hmosaic）
+   *
+   * Returns whether any of them asks for blending.
+   * ブレンドを求めるものがあるかどうかを返す。
    */
-  private spriteAt(x: number): number {
-    const pixel = this.sprites.shown[x];
-    const { held } = this;
+  private prepareSprites(from: number, to: number): boolean {
+    const { sprite } = this;
+    const { shown } = this.sprites;
     const width = ((this.registers.raw[0x4c / 2] >>> 8) & 15) + 1;
-    if (width === 1 || x % width === 0 || (pixel & held & IN_MOSAIC) === 0 ||
-        (pixel & LOWEST_PRIORITY) < (held & LOWEST_PRIORITY)) {
-      this.held = pixel;
+    let blending = 0;
+    for (let x = from; x < to; x++) {
+      let pixel = shown[x];
+      const held = width === 1 || x % width === 0 ? 0 : sprite[x - 1];
+      const goesOn = (pixel & held & IN_MOSAIC) !== 0 && (pixel & LOWEST_PRIORITY) >= (held & LOWEST_PRIORITY);
+      if (goesOn) pixel = held;
+      sprite[x] = pixel;
+      blending |= pixel & BLENDS;
     }
-    return this.held;
+    return blending !== 0;
   }
 
-  // ---- colors / 色 -----------------------------------------------------------------
+  // ---- effects / 効果 --------------------------------------------------------------
+
+  private chooseEffects(from: number, to: number, someBlend: boolean): boolean {
+    const { layers, sprite, visible, effect } = this;
+    const effects = this.registers.raw[0x50 / 2];
+    const chosen = (effects >>> 6) & 3;
+    if (chosen === Effect.None && !someBlend) {
+      effect.fill(Effect.None, from, to);
+      return false;
+    }
+    for (let x = from; x < to; x++) {
+      const layer = layerOf(layers[x]);
+      const second = ((effects >>> (8 + layerOf(layers[x] >>> 16))) & 1) !== 0;
+      if (layer === Layer.Sprites && sprite[x] & BLENDS && second) effect[x] = Effect.Alpha;
+      else if ((visible[x] & EFFECTS) === 0 || ((effects >>> layer) & 1) === 0) effect[x] = Effect.None;
+      else effect[x] = chosen === Effect.Alpha && !second ? Effect.None : chosen;
+    }
+    return true;
+  }
 
   private color(value: number): number {
-    return (value & DIRECT ? value : this.memory.palette16[value]) & 0x7fff;
+    return (value & DIRECT ? value : this.memory.palette16[value & 0x1ff]) & 0x7fff;
   }
 
-  private finish(x: number): void {
-    this.half = false;
+  private readColors(from: number, to: number): void {
+    const { colors, layers } = this;
+    for (let x = from; x < to; x++) colors[x] = this.color(layers[x]);
+  }
+
+  /** The second half of a pixel's work: change the color that was read.
+   *  ピクセルの処理の後半。読んだ色を変える。 */
+  private applyEffects(from: number, to: number): void {
+    const { colors, effect, layers } = this;
     const { raw } = this.registers;
-    let color = this.frontColor;
-    switch (this.effect) {
-      case Effect.None: break;
-      case Effect.Alpha: {
-        const share = raw[0x52 / 2];
-        color = mix(color, sixteenths(share), this.color(this.behind), sixteenths(share >>> 8));
-        break;
-      }
-      case Effect.Brighter: {
-        const share = sixteenths(raw[0x54 / 2]);
-        color = mix(color, 16 - share, 0x7fff, share);
-        break;
-      }
-      case Effect.Darker: {
-        const share = sixteenths(raw[0x54 / 2]);
-        color = mix(color, 16 - share, 0, 0);
-        break;
+    const share = raw[0x52 / 2];
+    const [first, second] = [sixteenths(share), sixteenths(share >>> 8)];
+    const fade = sixteenths(raw[0x54 / 2]);
+    for (let x = from; x < to; x++) {
+      switch (effect[x]) {
+        case Effect.Alpha: colors[x] = mix(colors[x], first, this.color(layers[x] >>> 16), second); break;
+        case Effect.Brighter: colors[x] = mix(colors[x], 16 - fade, 0x7fff, fade); break;
+        case Effect.Darker: colors[x] = mix(colors[x], 16 - fade, 0, 0); break;
       }
     }
-    this.colors[x] = color;
   }
+
+  // ---- to the screen / 画面へ ------------------------------------------------------
 
   /** Pixels leave for the screen. / ピクセルを画面へ送る。 */
   private output(from: number, to: number): void {
@@ -435,28 +485,26 @@ export class Compositor {
 
   saveState(w: StateWriter): void {
     for (const color of this.colors) w.u16(color);
-    w.bytes(this.inside);
     w.u8(this.betweenX);
     w.u8(this.betweenY);
+    // What `stack` leaves behind is only needed for a pixel that is half done, and
+    // the sprites' for the block of the mosaic.
+    // `stack` の結果が後で必要になるのは、途中のピクセルだけ。スプライトのものは、
+    // モザイクのブロックにも必要。
     w.bool(this.half);
-    w.u16(this.front);
-    w.u16(this.behind);
-    w.u8(this.effect);
-    w.u16(this.frontColor);
-    w.u16(this.held);
+    for (const value of this.layers) w.u32(value);
+    w.bytes(this.effect);
+    for (const pixel of this.sprite) w.u16(pixel);
   }
 
   loadState(r: StateReader): void {
     for (let x = 0; x < SCREEN_WIDTH; x++) this.colors[x] = r.u16();
-    r.bytes(this.inside);
     this.betweenX = r.u8();
     this.betweenY = r.u8();
     this.half = r.bool();
-    this.front = r.u16();
-    this.behind = r.u16();
-    this.effect = r.u8();
-    this.frontColor = r.u16();
-    this.held = r.u16();
+    for (let x = 0; x < SCREEN_WIDTH; x++) this.layers[x] = r.u32();
+    r.bytes(this.effect);
+    for (let x = 0; x < SCREEN_WIDTH; x++) this.sprite[x] = r.u16();
   }
 }
 

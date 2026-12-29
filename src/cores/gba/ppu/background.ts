@@ -166,19 +166,38 @@ const REPEAT = 0x2000;
 const MIRROR_X = 0x400;
 const MIRROR_Y = 0x800;
 
-/** Marks a pixel that is a color already, not a number in the palette.
- *  パレットの番号ではなく、すでに色になっているピクセルの印。 */
+/**
+ * What a layer shows at a pixel, in 16 bits. 0 is nothing: transparent. Otherwise:
+ *
+ *   bits 0-8    number of a color in the palette
+ *   bits 9-11   number of the layer (`LAYER`)
+ *   bit  15     DIRECT: bits 0-14 are a color already, not a number. Only the
+ *               bitmaps of background 2 have this, so the layer is known.
+ *
+ * あるピクセルにレイヤーが出すものを、16 ビットで表す。0 は何もない（透明）。
+ * それ以外は次のとおり。
+ *
+ *   ビット 0〜8    パレットの色の番号
+ *   ビット 9〜11   レイヤーの番号（`LAYER`）
+ *   ビット 15      DIRECT。ビット 0〜14 は番号ではなく、すでに色になっている。
+ *                  これがあるのは背景 2 のビットマップだけなので、レイヤーも
+ *                  わかる。
+ */
+export const LAYER = 9;
 export const DIRECT = 0x8000;
+
+/** `layer` is already in its place. / `layer` は、すでに正しい位置にある。 */
+function pixelOf(layer: number, color: number): number {
+  return color === 0 ? 0 : layer | color;
+}
 
 /** Tiles can begin to the left of the screen.
  *  タイルは、画面の左端より左から始まることがある。 */
 export const MARGIN = 8;
 
 export class Backgrounds {
-  /** The current line of each background, from pixel -8. 0 is transparent; the
-   *  others are numbers of colors in the palette, or colors with DIRECT.
-   *  各背景の今のライン。ピクセル -8 から始まる。0 は透明。ほかはパレットの
-   *  色の番号か、DIRECT の付いた色。 */
+  /** The current line of each background, from pixel -8. See `LAYER`.
+   *  各背景の今のライン。ピクセル -8 から始まる。`LAYER` を参照。 */
   readonly pixels = [0, 1, 2, 3].map(() => new Uint16Array(MARGIN + SCREEN_WIDTH + 8));
 
   // A tile that is being read, for each background that scrolls.
@@ -259,12 +278,16 @@ export class Backgrounds {
   // ---- backgrounds that scroll / スクロールする背景 --------------------------------
 
   private scrolling(n: number, from: number, to: number): void {
+    const { registers } = this;
     const first = FIRST_FETCH + n;
+    const control = registers.control(n);
+    let line = registers.line + registers.scrollY(n);
+    if (control & MOSAIC) line -= registers.mosaicLine;
     // The next tile begins where the screen's position plus the scrolling is a
     // multiple of 8.
     // 次のタイルは、画面の位置とスクロールの和が 8 の倍数になるところから
     // 始まる。
-    const scroll = this.registers.scrollX(n);
+    const scroll = registers.scrollX(n);
     let x = Math.max((from - first + PIXEL - 1) >> 2, -(scroll & 7));
     x += -(x + scroll) & 7;
     // If the program changes the scrolling in the middle of a tile, the next one
@@ -273,34 +296,32 @@ export class Backgrounds {
     // タイルの途中でプログラムがスクロールを変えると、読み終わる前に次の
     // タイルが始まることがある。その場合、残りは読まれないものとしている。
     // これを確かめるテスト ROM はない。
-    if (this.fetched[n] > 0) this.tile(n, Math.min(to, first + PIXEL * x));
+    if (this.fetched[n] > 0) this.tile(n, control, line, scroll, Math.min(to, first + PIXEL * x));
     for (; x < SCREEN_WIDTH && first + PIXEL * x < to; x += 8) {
       this.fetched[n] = 0;
       this.tileX[n] = x;
-      this.tile(n, to);
+      this.tile(n, control, line, scroll, to);
     }
   }
 
-  /** Read a tile, or go on with one, as far as possible before cycle `to`.
+  /** Read a tile, or go on with one, as far as possible before cycle `to`. `line`
+   *  is counted from the top of the background.
    *  サイクル `to` の前まで、できるだけタイルを読む。途中のタイルがあれば、その
-   *  続きから。 */
-  private tile(n: number, to: number): void {
+   *  続きから。`line` は、背景の上端から数えたライン。 */
+  private tile(n: number, control: number, line: number, scroll: number, to: number): void {
     const { vram16, vram32 } = this.memory;
-    const { registers } = this;
-    const control = registers.control(n);
     const x = this.tileX[n];
     const begin = FIRST_FETCH + n + PIXEL * x;
-    let line = registers.line + registers.scrollY(n);
-    if (control & MOSAIC) line -= registers.mosaicLine;
 
     let done = this.fetched[n];
     if (done === 0) {
-      this.entry[n] = this.mapEntry(control, (x + registers.scrollX(n)) >> 3, line >> 3);
+      this.entry[n] = this.mapEntry(control, (x + scroll) >> 3, line >> 3);
       done = 1;
     }
     const entry = this.entry[n];
     const row = entry & MIRROR_Y ? 7 - (line & 7) : line & 7;
     const pixels = this.pixels[n];
+    const layer = n << LAYER;
     const at = MARGIN + x;
     const tiles = (control & 0x0c) << 12; // 16 KB each / それぞれ 16 KB
 
@@ -311,15 +332,16 @@ export class Backgrounds {
         const i = 2 * (done - 1);
         if (address >= SPRITE_TILES) continue; // the sprites' part is out of reach / スプライトの領域には届かない
         const pair = vram16[(address + (i ^ mirror)) >>> 1];
-        pixels[at + (i ^ (mirror & 1))] = pair & 0xff;
-        pixels[at + (i ^ (mirror & 1) ^ 1)] = pair >>> 8;
+        const left = i ^ (mirror & 1);
+        pixels[at + left] = pixelOf(layer, pair & 0xff);
+        pixels[at + (left ^ 1)] = pixelOf(layer, pair >>> 8);
       }
       this.fetched[n] = done === 5 ? 0 : done;
       return;
     }
 
     const address = tiles + 32 * (entry & 0x3ff) + 4 * row;
-    const palette = (entry >>> 8) & 0xf0;
+    const palette = layer | ((entry >>> 8) & 0xf0);
     if (address >= SPRITE_TILES) {
       this.fetched[n] = 0;
     } else if (done === 1 && begin + FETCHES_16_COLORS[2] < to) {
@@ -440,11 +462,14 @@ export class Backgrounds {
       if (on) {
         const { vram } = this.memory;
         const pixels = this.pixels[n];
+        const layer = n << LAYER;
         const tiles = (control & 0x0c) << 12;
         for (let at = MARGIN + begin; at < MARGIN + end; at++) {
           const tile = early[i] >= 0 ? early[i] : this.mapByte(control, x, y);
           early[i] = -1;
-          if (tile !== OUTSIDE) pixels[at] = vram[tiles + 64 * tile + ((y >> 5) & 0x38) + ((x >> 8) & 7)];
+          if (tile !== OUTSIDE) {
+            pixels[at] = pixelOf(layer, vram[tiles + 64 * tile + ((y >> 5) & 0x38) + ((x >> 8) & 7)]);
+          }
           x += stepX;
           y += stepY;
         }
@@ -503,7 +528,7 @@ export class Backgrounds {
         const row = y >> 8;
         if (column >= 0 && column < width && row >= 0 && row < height) {
           const i = row * width + column;
-          pixels[at] = mode === 4 ? vram[start + i] : vram16[(start >>> 1) + i] | DIRECT;
+          pixels[at] = mode === 4 ? pixelOf(2 << LAYER, vram[start + i]) : DIRECT | vram16[(start >>> 1) + i];
         }
         x += stepX;
         y += stepY;

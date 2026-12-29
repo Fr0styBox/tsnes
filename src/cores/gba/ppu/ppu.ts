@@ -44,6 +44,7 @@
  *   - when the CPU or a DMA wants to use one of these memories, and may have to
  *     wait because the chip is using it in the same cycle
  *   - at the end of a line
+ *   - before a savestate is made
  *
  * The parts of the chip all have a function `run(from, to)` for this. It does
  * what the hardware does in those cycles, however many they are: background.ts
@@ -95,6 +96,7 @@
  *   - CPU や DMA がこれらのメモリを使おうとするとき。同じサイクルにチップが
  *     使っていれば、待たされるかもしれない
  *   - ラインの終わり
+ *   - ステートセーブを作る前
  *
  * そのための関数 `run(from, to)` が、チップの各部分にある。何サイクル分でも、
  * その間にハードウェアがすることをする。background.ts と sprites.ts がタイルを
@@ -293,21 +295,27 @@ export class Ppu {
    *
    * VRAM は、背景用とスプライト用の別々の部品でできている。そのため、背景が
    * 読まれている間でも、CPU はスプライトの新しいタイルを書き込める。
+   *
+   * (When backgrounds are read is a fixed pattern. For the other two, it depends on
+   * what has been drawn so far, so they have to catch up first. But they only read
+   * in even cycles.)
+   * （背景を読むサイクルは決まったパターンになる。ほかの 2 つは、そこまでに何を
+   * 描いたかで変わるので、先に追いつく必要がある。ただし、読むのは偶数サイクル
+   * だけ）
    */
   busy(address: number): boolean {
     if (!this.drawsSprites) return false;
     const { line, mode } = this.registers;
     const cycle = this.time.now - this.lineStart;
-    this.drawUntil(cycle);
-    switch (address >>> 24) {
-      case 5: return line < SCREEN_HEIGHT && this.compositor.reads(cycle);
-      case 6: {
-        const sprites = mode >= 3 ? SPRITE_TILES_BITMAP : SPRITE_TILES;
-        if ((address & 0x1ffff) >= sprites) return this.sprites.readsVram(cycle);
-        return line < SCREEN_HEIGHT && this.backgrounds.reads(cycle);
-      }
-      default: return this.sprites.readsOam(cycle);
+    const region = address >>> 24;
+    if (region === 6 && (address & 0x1ffff) < (mode >= 3 ? SPRITE_TILES_BITMAP : SPRITE_TILES)) {
+      if (this.drawn < LATCH && cycle >= LATCH) this.drawUntil(LATCH);
+      return line < SCREEN_HEIGHT && this.backgrounds.reads(cycle);
     }
+    if (cycle & 1) return false;
+    this.drawUntil(cycle);
+    if (region === 5) return line < SCREEN_HEIGHT && this.compositor.reads(cycle);
+    return region === 6 ? this.sprites.readsVram(cycle) : this.sprites.readsOam(cycle);
   }
 
   // ---- registers / レジスタ --------------------------------------------------------
@@ -445,6 +453,7 @@ export class Ppu {
   // ---- savestates / ステートセーブ -------------------------------------------------
 
   saveState(w: StateWriter): void {
+    this.catchUp();
     w.bytes(this.memory.palette);
     w.bytes(this.memory.vram);
     w.bytes(this.memory.oam);

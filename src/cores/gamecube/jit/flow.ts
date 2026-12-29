@@ -34,8 +34,8 @@ export class Flow {
   private readonly groups: Group[] = [];
 
   /** `next[i]`: where node i can jump to. `outside`: nodes that can be
-   *  entered from outside. */
-  constructor(next: readonly (readonly number[])[], outside: ReadonlySet<number>) {
+   *  entered from outside. `top` is the most important one: number 1. */
+  constructor(next: readonly (readonly number[])[], outside: ReadonlySet<number>, top: number) {
     const n = next.length;
     const ends = new Int32Array(n).fill(-1); // last node of the loop starting here
     next.forEach((to, i) => to.forEach((j) => {
@@ -67,6 +67,7 @@ export class Flow {
     const number = (i: number): void => {
       if (!this.numbers.has(i)) this.numbers.set(i, this.numbers.size + 1);
     };
+    number(top);
     for (let i = 0; i < n; i++) {
       if (outside.has(i)) number(i);
       for (const j of next[i]) for (let h = 0; h < j; h++) if (ends[h] >= j && (i < h || i > ends[h])) number(j);

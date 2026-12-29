@@ -55,10 +55,11 @@
 
 import { rotateMask } from "../cpu/gekko";
 import { encodeHigh, encodeLow } from "../cpu/cr";
-import { CODE, CR, CTR, FPR, GPR, LEFT, LR, RAM, RAM_BASE, RAM_MASK, RAM_TEST, XER_CA } from "../memory";
+import { CODE, CR, CTR, FPR, GPR, LR, RAM, RAM_BASE, RAM_MASK, RAM_TEST, XER_CA } from "../memory";
 import { F32, F64, I32, I64, type ImportedFunc, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
 import { Floats, type Forms, meetForms } from "./floats";
 import { Flow } from "./flow";
+import { REGION_PARAMS, REGION_RESULTS, REGION_TYPE } from "./module";
 import { Code, Op2, Simd2 } from "./ops";
 
 /** What generated code can call. */
@@ -67,7 +68,7 @@ export const IMPORTS: readonly ImportedFunc[] = [
   { name: "write", params: [I32, I32, I32], results: [] }, // address, size, value
   { name: "fres", params: [F64], results: [F64] },
   { name: "frsqrte", params: [F64], results: [F64] },
-  { name: "callUntil", params: [I32, I32, I32], results: [I32] }, // jit/cpu.ts
+  { name: "callUntil", params: [I32, I32, I32, I32], results: [I32, I32] }, // cpu.ts
   { name: "tidy", params: [I32, I32], results: [] }, // same place
 ];
 const READ = 0;
@@ -76,15 +77,18 @@ const FRES = 2;
 const FRSQRTE = 3;
 const CALL_UNTIL = 4;
 const TIDY = 5;
-/** Every module starts with a region, whose signature this is. */
-const REGION_TYPE = IMPORTS.length;
 
 /**
- * A region is a function (entry, depth) → where to go on. Instructions are at
- * multiples of 4, which leaves two bits to say how:
+ * A region is a function (entry, depth, left) → (pc, left), see module.ts.
+ * `pc` is where to go on. Instructions are at multiples of 4, which leaves
+ * two bits to say how:
  */
 export const STOP = 1; // at a checkpoint, and the time is up
 export const INTERPRET = 2; // the instruction there can't be compiled
+/** Not an address: a function that was called isn't compiled. */
+export const NOWHERE = -4;
+/** The `entry` for the address that a region was made for. */
+export const TOP = 1;
 
 /** Number of a function in the table, and entry, in a word of CODE. */
 export const ENTRY_BITS = 10;
@@ -106,6 +110,8 @@ export interface Options {
 }
 
 export interface Region {
+  /** The address it was made for, where it starts if `entry` is TOP. */
+  readonly root: number;
   readonly func: Code;
   readonly entries: readonly { pc: number; entry: number }[];
   /** Every instruction it was made from. */
@@ -232,13 +238,16 @@ const targetOf = (op: number, pc: number): number => {
  * Compile what can be reached from `roots`. `fetch` returns the instruction
  * at an address, or -1 if there is none. `gqr` reads a quantization register.
  * `careful` says if the instruction at an address is known to use hardware.
+ * `slotOf` is the place in the table of functions where code for an address
+ * is or will be, or 0.
  */
 export function compileRegion(
   roots: readonly number[],
   fetch: (pc: number) => number,
   gqr: (n: number) => number,
   options: Options,
-  careful: (pc: number) => boolean = () => false,
+  careful: (pc: number) => boolean,
+  slotOf: (pc: number) => number,
 ): Region | null {
   const code = new Map<number, number>();
   const labels = new Set<number>();
@@ -286,9 +295,9 @@ export function compileRegion(
       return { pc: start, ops, end, target, after: pc + 4, conditional: end !== End.Interpret && !isAlways(op) };
     }
   });
-  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful);
+  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful, slotOf);
   const func = compiler.compile();
-  return { func, entries: compiler.entries(), code, gqrs: compiler.gqrs };
+  return { root: roots[0], func, entries: compiler.entries(), code, gqrs: compiler.gqrs };
 }
 
 type Emit = () => void;
@@ -350,10 +359,10 @@ function meet(paths: readonly Knowledge[]): Knowledge {
 }
 
 class RegionCompiler {
-  f = new Code([I32, I32], [I32]);
+  f = new Code(REGION_PARAMS, REGION_RESULTS);
   private readonly entry = 0;
   private readonly depth = 1;
-  private readonly left = this.f.local(I32);
+  private readonly left = 2;
   private readonly addr = this.f.local(I32);
   private readonly place = this.f.local(I32); // the same, in RAM
   private readonly t = this.f.local(I32);
@@ -414,6 +423,7 @@ class RegionCompiler {
     private readonly gqr: (n: number) => number,
     private readonly options: Options,
     private readonly careful: (pc: number) => boolean,
+    private readonly slotOf: (pc: number) => number,
   ) {
     segments.forEach((s, i) => this.index.set(s.pc, i));
     this.floats = new Floats(this, FPRS, TIDY, options.exactNaN);
@@ -503,17 +513,16 @@ class RegionCompiler {
       return back === undefined ? jumps[i] : [...jumps[i], back];
     });
     const ways = new Set([...this.outside].map((pc) => this.index.get(pc)).filter((i) => i !== undefined));
-    this.flow = new Flow(all, ways);
+    const top = this.index.get(this.root)!;
+    this.flow = new Flow(all, ways, top);
     const { f } = this;
 
     // Most of the time it is entered at the top. The other entrances are for
     // coming back after an interruption, and share one list of registers.
-    const top = this.index.get(this.root)!;
     const rest = new RegSet();
     for (const i of ways) if (i !== top) rest.merge(this.live[i]);
-    f.i32(0).mem(Mem.i32_load, LEFT).set(this.left);
     if (ways.size > 1) {
-      f.get(this.entry).i32(this.flow.numbers.get(top)!).op(Op.i32_eq).if_();
+      f.get(this.entry).i32(TOP).op(Op.i32_eq).if_();
       this.load(this.live[top]);
       f.else_();
       this.load(rest);
@@ -603,9 +612,8 @@ class RegionCompiler {
   private leave(pc: Emit, rare = false): void {
     const { f } = this;
     if (!this.noting) this.store(this.dirty[this.i], rare);
-    f.i32(0).get(this.left).mem(Mem.i32_store, LEFT);
     pc();
-    f.op(Op.return_);
+    f.get(this.left).op(Op.return_);
   }
 
   /** Add the STOP flag if the time is up. */
@@ -665,25 +673,31 @@ class RegionCompiler {
     target();
     f.set(t);
     this.store(this.dirty[this.i]);
-    f.i32(0).get(this.left).mem(Mem.i32_store, LEFT);
     // Out of time, or too deep?
     f.get(this.left).i32(0).op(Op.i32_le_s).unlikely().if_();
-    f.get(t).i32(STOP).op(Op.i32_or, Op.return_).end();
+    f.get(t).i32(STOP).op(Op.i32_or).get(this.left).op(Op.return_).end();
     f.get(this.depth).i32(MAX_DEPTH).op(Op.i32_ge_s).unlikely().if_();
-    f.get(t).op(Op.return_).end();
-    if (constant !== null) f.i32(constant & RAM_MASK);
-    else f.get(t).i32(RAM_MASK).op(Op.i32_and);
-    f.mem(Mem.i32_load, CODE).tee(u).op(Op.i32_eqz).unlikely().if_();
-    f.get(t).op(Op.return_).end();
-    f.get(u).i32((1 << ENTRY_BITS) - 1).op(Op.i32_and).get(this.depth).i32(1).op(Op.i32_add);
-    f.get(u).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(REGION_TYPE).tee(t);
-    f.i32(after | 0).op(Op.i32_ne).unlikely().if_();
+    f.get(t).get(this.left).op(Op.return_).end();
+    const slot = constant === null ? 0 : this.slotOf(constant);
+    if (slot) {
+      // Always the same function: its place in the table is known.
+      f.i32(TOP).get(this.depth).i32(1).op(Op.i32_add).get(this.left);
+      f.i32(slot).callIndirect(REGION_TYPE);
+    } else {
+      if (constant !== null) f.i32(constant & RAM_MASK);
+      else f.get(t).i32(RAM_MASK).op(Op.i32_and);
+      f.mem(Mem.i32_load, CODE).tee(u).op(Op.i32_eqz).unlikely().if_();
+      f.get(t).get(this.left).op(Op.return_).end();
+      f.get(u).i32((1 << ENTRY_BITS) - 1).op(Op.i32_and).get(this.depth).i32(1).op(Op.i32_add).get(this.left);
+      f.get(u).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(REGION_TYPE);
+    }
+    f.set(this.left).tee(t).i32(after | 0).op(Op.i32_ne).unlikely().if_();
+    if (slot) f.i32(constant! | 0).get(t).get(t).i32(NOWHERE).op(Op.i32_eq, Op.select).set(t);
     // Perhaps it went on to another function that will return here.
-    f.get(t).i32(after | 0).get(this.depth).call(CALL_UNTIL).tee(t);
-    f.i32(after | 0).op(Op.i32_ne).unlikely().if_();
-    f.get(t).op(Op.return_).end();
+    f.get(t).i32(after | 0).get(this.depth).get(this.left).call(CALL_UNTIL);
+    f.set(this.left).tee(t).i32(after | 0).op(Op.i32_ne).unlikely().if_();
+    f.get(t).get(this.left).op(Op.return_).end();
     f.end();
-    f.i32(0).mem(Mem.i32_load, LEFT).set(this.left);
     this.load(this.live[back]);
     this.flow.goto(f, this.entry, back, back === this.i + 1);
   }
@@ -899,10 +913,9 @@ class RegionCompiler {
     dirty.merge(this.dirtyIn[this.i]);
     dirty.merge(this.written);
     this.store(dirty, true);
-    f.i32(0).get(this.left);
+    f.i32(this.at | INTERPRET).get(this.left);
     if (this.spent) f.i32(this.spent).op(Op.i32_sub);
-    f.mem(Mem.i32_store, LEFT);
-    f.i32(this.at | INTERPRET).op(Op.return_).end();
+    f.op(Op.return_).end();
   }
 
   /** Leave if this address isn't in RAM? Otherwise, be careful. */

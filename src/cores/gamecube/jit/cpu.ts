@@ -9,9 +9,15 @@
  *
  * == Finding compiled code ==
  *
- * CODE has one word per instruction in RAM. The dispatcher, itself a small
- * piece of generated Wasm, looks up the next address there and calls what it
- * finds, over and over, until the time is up or there is nothing.
+ * Every address that something was compiled for, or that compiled code calls,
+ * has a slot of its own in the table of functions (module.ts). So a call to a
+ * known address needs no search. The slot holds a function that says
+ * "nowhere" until there is a better one.
+ *
+ * For all other jumps, CODE has one word per instruction in RAM. The
+ * dispatcher, itself a small piece of generated Wasm, looks up the next
+ * address there and calls what it finds, over and over, until the time is up
+ * or there is nothing.
  *
  * == Code that changes ==
  *
@@ -26,9 +32,10 @@
 import { CODE, FPR, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, XER_SO, type GameCubeMemory } from "../memory";
 import type { Gekko } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
-import { buildModule, type Func, I32, Mem, Op } from "../../n64/jit/wasm";
-import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, type Options, type Region, STOP } from "./cpu-code";
-import { addHints, Code } from "./ops";
+import { I32, Mem, Op } from "../../n64/jit/wasm";
+import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, NOWHERE, type Options, type Region, STOP } from "./cpu-code";
+import { buildModule, REGION_PARAMS, REGION_RESULTS, REGION_TYPE, SLOTS } from "./module";
+import { Code } from "./ops";
 
 /** How far back to look for the start of a function, in instructions. */
 const LOOK_BACK = 1024;
@@ -60,9 +67,11 @@ export class CpuJit {
   };
   clock: (() => number) | null = null;
 
-  private readonly table = new WebAssembly.Table({ initial: 1024, element: "anyfunc" });
-  private readonly free: number[] = [];
-  private slots = 1; // 0 stays empty
+  private readonly table: WebAssembly.Table;
+  private readonly nowhere: () => number;
+  /** Slots by address, and what is in them. 0 isn't used. */
+  private readonly slots = new Map<number, number>();
+  private readonly owners: (Compiled | undefined)[] = [];
   private readonly imports: WebAssembly.ModuleImports;
   private readonly dispatch: (pc: number) => number;
 
@@ -80,7 +89,6 @@ export class CpuJit {
   constructor(private readonly cpu: Gekko, private readonly mem: GameCubeMemory) {
     this.imports = {
       memory: mem.memory,
-      table: this.table,
       read: (addr: number, size: number) =>
         size === 4 ? cpu.read32(addr) : size === 2 ? cpu.read16(addr) : cpu.read8(addr),
       write: (addr: number, size: number, v: number) => {
@@ -92,9 +100,11 @@ export class CpuJit {
       frsqrte,
       tidy: (first: number, second: number) => this.tidy(first, second),
     };
-    const { dispatch, callUntil } = this.makeRuntime();
+    const { dispatch, callUntil, nowhere, table } = this.makeRuntime();
     this.dispatch = dispatch;
-    this.imports.callUntil = callUntil;
+    this.nowhere = nowhere;
+    this.table = table;
+    Object.assign(this.imports, { callUntil, table });
     cpu.onCodeChange = (addr, length) => this.changed(addr, length);
   }
 
@@ -193,6 +203,7 @@ export class CpuJit {
     const start = this.clock?.() ?? 0;
     const { u32 } = this.mem;
     const code = CODE >> 2;
+    if (this.slots.size > SLOTS / 2) this.startOver();
     const regions: Region[] = [];
     const roots = new Set<number>();
     const fetch = (at: number): number =>
@@ -207,19 +218,17 @@ export class CpuJit {
         this.heat[w] = 0;
         continue;
       }
-      const first = this.functionStart(pc, fetch);
+      const first = this.slots.has(pc) ? pc : this.functionStart(pc, fetch);
       const from = first === pc ? [pc] : [first, pc];
-      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at));
+      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at), (at) => this.slotOf(at));
       if (!region) continue;
       for (const r of from) roots.add(r);
       regions.push(region);
       for (const at of region.code.keys()) this.inside[(at & RAM_MASK) >> 2] ||= 1;
     }
     if (regions.length === 0) return;
-    const funcs: Record<string, Func> = {};
-    regions.forEach((r, i) => (funcs[`f${i}`] = r.func));
-    let bytes = buildModule(IMPORTS, funcs, this.mem, true);
-    if (this.options.hints) bytes = addHints(bytes, regions.map((r) => r.func), IMPORTS.length);
+    const funcs = Object.fromEntries(regions.map((r, i) => [`f${i}`, r.func]));
+    const bytes = buildModule({ imports: IMPORTS, funcs, memory: this.mem, hints: this.options.hints });
     const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: this.imports });
     regions.forEach((r, i) => this.install(r, exports[`f${i}`] as () => number, roots));
     this.stats.modules++;
@@ -244,10 +253,36 @@ export class CpuJit {
     return pc;
   }
 
+  /** The slot for code that starts at `pc`, or 0 if it can't have one. */
+  private slotOf(pc: number): number {
+    if (((pc ^ RAM_BASE) & (RAM_TEST | 3)) !== 0 || (pc & RAM_MASK) >= RAM_SIZE) return 0;
+    let slot = this.slots.get(pc);
+    if (slot !== undefined) return slot;
+    if (this.slots.size >= SLOTS - 1) return 0;
+    this.slots.set(pc, (slot = this.slots.size + 1));
+    // Until now, some region may have had this address inside. That can't be
+    // called through a slot, so it has to earn a region of its own.
+    const w = (pc & RAM_MASK) >> 2;
+    if (this.inside[w]) {
+      this.inside[w] = 2;
+      this.heat[w] = 0;
+      this.mem.u32[(CODE >> 2) + w] = 0;
+    }
+    return slot;
+  }
+
+  /** Forget everything. A game would have to load a lot of code for this. */
+  private startOver(): void {
+    for (const c of this.owners) if (c) this.drop(c);
+    this.slots.clear();
+    this.owners.length = 0;
+  }
+
   private install(region: Region, run: () => number, roots: ReadonlySet<number>): void {
     const { u32 } = this.mem;
-    const slot = this.free.pop() ?? this.slots++;
-    if (slot >= this.table.length) this.table.grow(1024);
+    const slot = this.slotOf(region.root);
+    const before = this.owners[slot];
+    if (before) this.drop(before);
     this.table.set(slot, run);
     const links: Compiled["links"] = [];
     for (const { pc, entry } of region.entries) {
@@ -259,6 +294,7 @@ export class CpuJit {
     }
     const words = Uint32Array.from(region.code.keys(), (pc) => (pc & RAM_MASK) >>> 2);
     const compiled: Compiled = { slot, links, words, gqrs: region.gqrs };
+    this.owners[slot] = compiled;
     for (const w of words) {
       const page = w >> 10;
       let here = this.byPage.get(page);
@@ -273,18 +309,22 @@ export class CpuJit {
    * The parts that are the same for all regions. In TypeScript:
    *
    *   dispatch(pc) {
-   *     for (;;) {
-   *       if (!isRam(pc) || !CODE[pc]) return pc;
-   *       pc = functions[CODE[pc] >>> 10](CODE[pc] & 1023, 0);
-   *       if (pc & 3) return pc;       // time is up, or needs interpreting
+   *     let left = LEFT;
+   *     while (isRam(pc) && CODE[pc]) {
+   *       [pc, left] = table[CODE[pc] >>> 10](CODE[pc] & 1023, 0, left);
+   *       if (pc & 3) break;           // time is up, or needs interpreting
    *     }
+   *     LEFT = left;
+   *     return pc;
    *   }
    *
-   * and callUntil(pc, back, depth), which does the same but also returns when
-   * it gets to `back`: the rest of a guest call, see RegionCompiler.call().
+   * and callUntil(pc, back, depth, left), which does the same but also stops
+   * when it gets to `back`: the rest of a guest call, RegionCompiler.call().
    */
-  private makeRuntime(): Record<"dispatch" | "callUntil", (...a: number[]) => number> {
-    const follow = (f: Code, depth: (() => void), back: number | null): Code => {
+  private makeRuntime(): {
+    dispatch: (pc: number) => number; callUntil: () => number; nowhere: () => number; table: WebAssembly.Table;
+  } {
+    const follow = (f: Code, left: number, depth: () => void, back: number | null): void => {
       const pc = 0;
       const found = f.local(I32);
       const done = f.block();
@@ -293,23 +333,21 @@ export class CpuJit {
       f.get(found).mem(Mem.i32_load, CODE).tee(found).op(Op.i32_eqz).brIf(done);
       f.get(found).i32((1 << ENTRY_BITS) - 1).op(Op.i32_and);
       depth();
-      f.get(found).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(0).set(pc);
+      f.get(left).get(found).i32(ENTRY_BITS).op(Op.i32_shr_u).callIndirect(REGION_TYPE).set(left).set(pc);
       if (back !== null) f.get(pc).get(back).op(Op.i32_eq).brIf(done);
-      f.br(again).end().end().get(pc);
-      return f;
+      f.br(again).end().end();
     };
-    // The first function's type is what callIndirect(0) refers to.
-    const type = new Code([I32, I32], [I32]);
-    type.i32(0);
-    const outer = new Code([I32], [I32]);
-    const inner = new Code([I32, I32, I32], [I32]);
-    const funcs = {
-      type,
-      dispatch: follow(outer, () => outer.i32(0), null),
-      callUntil: follow(inner, () => inner.get(2).i32(1).op(Op.i32_add), 1),
-    };
-    const module = new WebAssembly.Module(buildModule([], funcs, this.mem, true));
-    return new WebAssembly.Instance(module, { env: this.imports }).exports as never;
+    const dispatch = new Code([I32], [I32]);
+    const left = dispatch.local(I32);
+    dispatch.i32(0).mem(Mem.i32_load, LEFT).set(left);
+    follow(dispatch, left, () => dispatch.i32(0), null);
+    dispatch.i32(0).get(left).mem(Mem.i32_store, LEFT).get(0);
+    const callUntil = new Code([I32, I32, I32, I32], [I32, I32]);
+    follow(callUntil, 3, () => callUntil.get(2).i32(1).op(Op.i32_add), 1);
+    callUntil.get(0).get(3);
+    const nowhere = new Code(REGION_PARAMS, REGION_RESULTS).i32(NOWHERE).get(2);
+    const bytes = buildModule({ imports: [], funcs: { dispatch, callUntil, nowhere }, memory: this.mem, makeTable: "nowhere" });
+    return new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: this.imports }).exports as never;
   }
 
   // ---- what compiled code depends on -----------------------------------------------
@@ -343,7 +381,7 @@ export class CpuJit {
   }
 
   private drop(c: Compiled): void {
-    if (this.table.get(c.slot) === null) return; // done already
+    if (this.owners[c.slot] !== c) return; // done already
     const { u32 } = this.mem;
     for (const { at, value } of c.links) {
       if (u32[at] === value) u32[at] = 0;
@@ -354,8 +392,8 @@ export class CpuJit {
       this.inside[w] = 0;
       this.byPage.get(w >> 10)?.delete(c);
     }
-    this.table.set(c.slot, null);
-    this.free.push(c.slot);
+    this.table.set(c.slot, this.nowhere);
+    this.owners[c.slot] = undefined;
     this.stats.dropped++;
   }
 }

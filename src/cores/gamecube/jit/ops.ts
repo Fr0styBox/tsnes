@@ -29,6 +29,17 @@ export class Code extends Func {
   /** Positions of the jumps marked with unlikely(). */
   readonly rare: number[] = [];
 
+  get size(): number {
+    return this["len"];
+  }
+  get content(): Uint8Array {
+    return this["bytes"]();
+  }
+  append(bytes: Uint8Array): this {
+    for (const b of bytes) this.byte(b);
+    return this;
+  }
+
   /** Push an f64. Stored as it is: eight bytes, lowest first. */
   double(v: number): this {
     this.byte(0x44);
@@ -43,62 +54,10 @@ export class Code extends Func {
     return this;
   }
 
-  /** The condition of the `if` or `br_if` that follows is hardly ever true. */
+  /** The condition of the `if` or `br_if` that follows is hardly ever true.
+   *  What that is good for: see branchHints() in module.ts. */
   unlikely(): this {
-    this.rare.push(this["len"]);
+    this.rare.push(this.size);
     return this;
   }
-}
-
-/**
- * Add branch hints to a module.
- *
- * The browser's compiler puts code in memory in the order it was written,
- * and the processor reads it ahead in that order. Special cases in between
- * cost room in the instruction cache even if they never happen. With a hint,
- * the compiler moves them behind the end of the function.
- *
- * Hints are in a "custom section", which is how WebAssembly is extended:
- * whoever doesn't know its name skips it. It must come before the code
- * (section 10), and lists for each function the position of each jump, from
- * the start of the function's body, and 0 for unlikely or 1 for likely.
- *
- * `imported` is how many functions the module imports; they come first in
- * the numbering.
- */
-export function addHints(module: Uint8Array, funcs: readonly Code[], imported: number): Uint8Array<ArrayBuffer> {
-  const hinted = funcs.map((f, i) => ({ f, i })).filter(({ f }) => f.rare.length > 0);
-  const body = new Code([], []);
-  const name = new TextEncoder().encode("metadata.code.branch_hint");
-  body.u(name.length).op(...name).u(hinted.length);
-  for (const { f, i } of hinted) {
-    // A body is: size, declarations of locals, code, end.
-    const all = f.encode();
-    let size = 1;
-    while (all[size - 1] & 0x80) size++;
-    const locals = all.length - size - f["len"] - 1;
-    body.u(imported + i).u(f.rare.length);
-    for (const at of f.rare) body.u(locals + at).u(1).byte(0);
-  }
-  const content = body["bytes"]();
-  const head = new Code([], []).byte(0).u(content.length)["bytes"]();
-  // Find the code section, from one section to the next.
-  let at = 8;
-  while (module[at] !== 10) {
-    let size = 0;
-    let shift = 0;
-    let p = at + 1;
-    for (; ; p++) {
-      size |= (module[p] & 0x7f) << shift;
-      shift += 7;
-      if (!(module[p] & 0x80)) break;
-    }
-    at = p + 1 + size;
-  }
-  const out = new Uint8Array(module.length + head.length + content.length);
-  out.set(module.subarray(0, at));
-  out.set(head, at);
-  out.set(content, at + head.length);
-  out.set(module.subarray(at), at + head.length + content.length);
-  return out;
 }

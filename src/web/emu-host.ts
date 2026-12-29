@@ -89,6 +89,13 @@ export class EmuHost {
   speed = 1;
   /** Transient status line for the UI ("State 2 saved", ...). */
   notice = "";
+  /**
+   * Is the console's save memory the player's own, to be put in storage?
+   * Not once it was switched on for a movie: that starts with empty save
+   * memory, and storing it would erase the player's saves. It stays that way
+   * after the movie, until the game is opened again.
+   */
+  savesKept = true;
   // Writes save RAM to storage every few seconds.
   private batteryTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -299,6 +306,7 @@ export class EmuHost {
     const battery = machine.batteryRam();
 
     this.install(machine);
+    this.savesKept = true;
     this.input.setSystem(machine.system);
     this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
     this.romBytes = bytes;
@@ -356,7 +364,7 @@ export class EmuHost {
 
   async flushBattery(): Promise<void> {
     const battery = this.machine?.batteryRam();
-    if (battery && this.romHash) {
+    if (battery && this.romHash && this.savesKept) {
       await Storage.saveBattery(this.romHash, battery);
     }
   }
@@ -369,6 +377,7 @@ export class EmuHost {
 
   private async snapshotSession(): Promise<void> {
     if (!this.rememberSession || !this.machine || this.movieSession.mode !== "idle") return;
+    if (!this.savesKept) return; // states contain save memory, too
     const { romHash } = this;
     await Storage.saveState(romHash, 0, await this.machine.saveState());
   }
@@ -586,7 +595,7 @@ export class EmuHost {
       } else {
         // Movie over: the player seizes the controls seamlessly.
         session.stop();
-        this.setNotice("movie finished");
+        this.noticeMovieEnd("movie finished");
       }
     }
 
@@ -699,6 +708,10 @@ export class EmuHost {
 
   /** A fresh console with the same game, and empty save memory. */
   private powerCycle(): void {
+    // The last few seconds may not be stored yet. (Reads the save memory
+    // right away; only the writing takes a while.)
+    void this.flushBattery();
+    this.savesKept = false;
     this.restartPacing();
     if (this.remote) {
       void this.remote.powerOn().catch((e) => this.crashed(String(e)));
@@ -723,7 +736,13 @@ export class EmuHost {
 
   stopMovie(): void {
     this.movieSession.stop();
-    this.setNotice("movie session stopped");
+    this.noticeMovieEnd("movie session stopped");
+  }
+
+  /** The player can carry on from here, but should know about savesKept. */
+  private noticeMovieEnd(text: string): void {
+    const saves = !this.savesKept && this.machine?.batteryRam() ? " · reopen the game to save in it" : "";
+    this.setNotice(text + saves);
   }
 
   exportMovie(): void {

@@ -584,7 +584,7 @@ export function App() {
           <>
             <span class="text-ink">{host.romName}</span>
             <span>{host.machine.statusText()}</span>
-            {host.machine.batteryRam() && <span title="battery save">🔋</span>}
+            {host.savesKept && host.machine.batteryRam() && <span title="battery save">🔋</span>}
             <span class={host.fps >= 59 ? "text-ok" : "text-warn"}>
               {host.fps} fps
             </span>

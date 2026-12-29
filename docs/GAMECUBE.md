@@ -7,7 +7,7 @@ about making a complete system of it, in this order:
 |---|---|---|
 | 1 | Sound in Melee | **built**, equal to the original program; to be heard on a phone |
 | 2 | In the app: disc, controls, touch, rumble | **built**; to be played on a phone |
-| 3 | Memory cards, missing graphics, a smooth first minute; then live | memory cards **built** |
+| 3 | Memory cards, missing graphics, a smooth first minute; then live | memory cards, mipmaps, shorter pauses **built** |
 | 4 | Wind Waker | |
 | 5 | Save states, movies, cheats | |
 
@@ -184,15 +184,30 @@ the compiler learned `dcbz` (clears 32 bytes; 14,000 per field) and `stfiwx`
 
 ## Pauses in the first minute
 
-Found while looking for gaps in the sound; to be fixed in step 3. Times are
-for an M4, on which a field may take 48 ms before it's heard.
+From the second start on, the hot code of the last time is compiled before the
+game begins (`compileAhead` in `jit/cpu.ts`). There were long pauses all the
+same, for two reasons:
 
-- Field 327 of Melee: the game changes a number format (GQR), and all code
-  that relies on it is compiled again: 90 ms, and 60 ms two fields later.
-- Field 1100, when the first fight begins: 23 thousand instructions are
-  compiled in one field: 70 ms.
+- V8, the engine in Chrome, translates a WebAssembly function only when it's
+  called for the first time. When the first fight began, that happened to
+  hundreds of them at once. Now each is called once ahead of time, in a way
+  that does nothing.
+- At field 326, Melee changes a number format (GQR), and all code that relied on
+  it was thrown away. Now such code is set aside for when the format returns,
+  and the version for the format that comes later is also made ahead.
 
-Both also happen when code is compiled ahead.
+The first 3,000 fields of a second start, on an M4 in node:
+
+| | Before | Now |
+|---|---|---|
+| Longest field | 105 ms | 29 ms |
+| Fields above 16 ms | 11 | 5 |
+| Preparation | 0.6 s | 1.0 s |
+
+What is left are the first pictures of the opening movie (fields 326 to 350),
+until V8 has optimized what they need. The very first start of a game has
+nothing to go by, and still has 47 fields above 16 ms, up to 82 ms after the
+first one. How it is on a phone hasn't been measured yet.
 
 ## Tools
 

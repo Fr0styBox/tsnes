@@ -202,6 +202,71 @@ describe("compiling ahead", () => {
   });
 });
 
+describe("code for other number formats", () => {
+  /** A loop reads numbers in two formats in turn. After 8 rounds, one of its
+   *  instructions is replaced, and there are 4 more. */
+  const GQR7 = 919;
+  const SUM = 0x3100;
+  const [add, subtract] = [A.aform(59, 2, 2, 1, 0, 21), A.aform(59, 2, 2, 1, 0, 20)];
+  const program = [
+    A.lis(6, 0x8000), A.lis(20, 4), A.lis(21, 5), // bytes; 16 bits
+    A.lis(9, subtract >>> 16), A.ori(9, 9, subtract & 0xffff), A.li(23, 2), A.li(24, 8), A.addi(7, 6, 0x3000),
+    // 8: again
+    A.addi(4, 24, 0),
+    // 9: round
+    A.mtspr(GQR7, 20), A.li(5, 50),
+    // 11: the loop
+    A.psq_l(1, 0, 7, 0, 7), add, A.addi(5, 5, -1), A.cmpwi(5, 0), A.bc(4, 2, -4),
+    A.addi(22, 20, 0), A.addi(20, 21, 0), A.addi(21, 22, 0),
+    A.addi(4, 4, -1), A.cmpwi(4, 0), A.bc(4, 2, -12),
+    // 22
+    A.stw(9, 0x4000 + 4 * 12, 6), A.addi(10, 6, 0x4000 + 4 * 12), A.icbi(0, 10), A.li(24, 4),
+    A.addi(23, 23, -1), A.cmpwi(23, 0), A.bc(4, 2, -20),
+    A.stfs(2, SUM, 6),
+    0x48000000,
+  ];
+  const make = (compiled: boolean): { gc: GameCube; jit: CpuJit } => {
+    const gc = new GameCube(discOf(image(0x1000)));
+    program.forEach((op, i) => gc.mem.writePhysical(START + 4 * i, op));
+    gc.mem.writePhysical(0x3000, 0x01020304);
+    gc.mem.i32[MSR >> 2] = MSR_FP;
+    gc.cpu.pc = START;
+    const jit = new CpuJit(gc.cpu, gc.mem);
+    [jit.hot, jit.batch] = [5, 1];
+    if (compiled) gc.runner = jit;
+    return { gc, jit };
+  };
+  const sum = (gc: GameCube): number => new Float32Array(Uint32Array.of(gc.mem.readPhysical(SUM)).buffer)[0];
+  // The number is 1 as a byte, and 0x102 with 16 bits. Each is added in 4
+  // rounds of 50, and subtracted in 2.
+  const RESULT = (4 - 2) * 50 * (1 + 0x102);
+  const TIME = 100_000;
+
+  it("comes back when the format does, but not if the program has changed", () => {
+    const [slow, fast] = [make(false), make(true)];
+    for (const { gc } of [slow, fast]) gc.run(TIME);
+    expect(sum(slow.gc)).toBe(RESULT);
+    expect(sum(fast.gc)).toBe(RESULT);
+    expect(gpr(fast.gc)).toEqual(gpr(slow.gc));
+    expect(fast.jit.stats.returned).toBeGreaterThan(5);
+  });
+  it("is there before the format is, if it was needed the last time", () => {
+    const [first, second] = [make(true), make(true)];
+    first.gc.run(TIME);
+    const { learned } = first.jit;
+    const formats = [0, 0, 0, 0, 0, 0, 0, 4 << 16];
+    for (const _ of second.jit.compileAhead({ ...learned, formats }));
+    const { regions } = second.jit.stats;
+    expect(second.jit.stats.returned).toBe(0);
+    second.gc.run(200); // into the first round, which has 250 instructions
+    expect(second.jit.stats.returned).toBeGreaterThan(0);
+    expect(second.jit.stats.regions).toBe(regions);
+    second.gc.run(TIME);
+    expect(sum(second.gc)).toBe(RESULT);
+    expect(gpr(second.gc)).toEqual(gpr(first.gc));
+  });
+});
+
 describe("the disc drive", () => {
   it("needs time to move its head, but not for what comes next on the disc", () => {
     const gc = new GameCube(discOf(image(0x100000)));

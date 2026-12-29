@@ -27,6 +27,23 @@
  * Everything else that compiled code relies on also changes only through
  * instructions that are left to the interpreter. By the time it runs, no
  * compiled function is active any more, and removing some is safe.
+ *
+ * == Number formats that change ==
+ *
+ * Some instructions read numbers in a format that a register gives, and code
+ * is compiled for what is in there. Games set most of these registers once,
+ * but use others for whatever comes along. So when one changes, code that
+ * relies on it isn't thrown away but SET ASIDE. If the old format comes back,
+ * so does the code.
+ *
+ * == Compiled, or not quite ==
+ *
+ * What happens to a WebAssembly function is up to the browser. V8 (Chrome)
+ * waits until it's called for the first time, and only then translates it to
+ * the processor's language. So code compiled ahead of time was only half
+ * ready, and in the first fight, when hundreds of functions were called for
+ * the first time, the game stood still for a tenth of a second on a fast PC.
+ * That's why each is called once when it's made ahead: wake().
  */
 
 import { CODE, FPR, GQR0, LEFT, MSR, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, TOUCHED, XER_SO, type GameCubeMemory } from "../memory";
@@ -34,7 +51,7 @@ import { type Gekko, MSR_FP, usesFloats } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
 import { singleBits } from "../cpu/single";
 import { I32, Mem, Op } from "../../n64/jit/wasm";
-import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, NOWHERE, type Options, type Region, STOP } from "./cpu-code";
+import { ASLEEP, compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, NOWHERE, type Options, type Region, STOP } from "./cpu-code";
 import { buildModule, REGION_PARAMS, REGION_RESULTS, REGION_TYPE, SLOTS } from "./module";
 import { Code } from "./ops";
 
@@ -44,13 +61,26 @@ const BLR = 0x4e800020;
 /** Side exits an instruction may take before it is compiled differently. */
 const MOST_EXITS = 3;
 
-interface Compiled {
+/** A region that has been compiled, whether it's in use or not. */
+interface Made {
+  readonly region: Omit<Region, "func">;
+  /** What was asked for: see compileQueue(). */
+  readonly from: readonly number[];
+  readonly run: () => number;
+  /** All number formats at that time. It relies on some of them. */
+  readonly formats: ArrayLike<number>;
+}
+/** ... and one that is in use. */
+interface Compiled extends Made {
   readonly slot: number;
   readonly links: { at: number; value: number }[];
   /** The instructions it was made from, by RAM word. */
   readonly words: Uint32Array;
-  readonly gqrs: ReadonlySet<number>;
 }
+/** One that is translated, but not a function yet. */
+type Plan = Pick<Made, "from" | "formats"> & { readonly region: Region };
+/** Regions that may be set aside at most. */
+const SHELF = 4096;
 
 /** What a run found out that helps the next one of the same game. */
 export interface Learned {
@@ -70,6 +100,8 @@ export class CpuJit {
   options: Options = { nested: true, exactNaN: true, hints: true, sideExits: true, limit: 800, inline: 24 };
   readonly stats = {
     regions: 0, inlined: 0, instructions: 0, modules: 0, bytes: 0, dropped: 0,
+    /** Set aside, and used again later. */
+    returned: 0,
     /** Milliseconds spent compiling, in total and at most at a time. Only
      *  measured if there is a `clock`: the core itself must not look. */
     time: 0, longest: 0,
@@ -83,6 +115,8 @@ export class CpuJit {
   /** Slots by address, and what is in them. 0 isn't used. */
   private readonly slots = new Map<number, number>();
   private readonly owners: (Compiled | undefined)[] = [];
+  /** Regions for other number formats than the current ones. */
+  private readonly shelf = new Map<string, Made>();
   private readonly imports: WebAssembly.ModuleImports;
   private readonly dispatch: (pc: number) => number;
 
@@ -195,6 +229,7 @@ export class CpuJit {
       this.careful.add(pc);
       const w = (pc & RAM_MASK) >> 2;
       for (const c of [...(this.byPage.get(w >> 10) ?? [])]) if (c.words.includes(w)) this.drop(c);
+      for (const [name, { region }] of this.shelf) if (region.code.has(pc)) this.shelf.delete(name);
     }
     return true;
   }
@@ -219,7 +254,7 @@ export class CpuJit {
    * depend on it: interpreted and compiled code do the same. It takes a while,
    * so it's done in steps; each returns how much is done, from 0 to 1.
    */
-  *compileAhead({ places, careful }: Learned): Generator<number> {
+  *compileAhead({ places, careful, formats }: Learned): Generator<number> {
     for (const pc of careful) this.careful.add(pc);
     const word = (pc: number): number => (pc & RAM_MASK) >> 2;
     for (const pc of places) this.heat[word(pc)] = this.hot;
@@ -228,12 +263,40 @@ export class CpuJit {
       // It was given a region of its own, although it's inside another one.
       for (const pc of some) if (this.inside[word(pc)] === 1) this.inside[word(pc)] = 2;
       this.queue.push(...some);
+      const before = new Set(this.owners);
       this.flush();
+      for (const c of this.owners) if (c && !before.has(c)) this.wake(c);
       yield Math.min(i + this.batch, places.length) / places.length;
     }
+    yield* this.prepareFor(formats);
     // There may be no code yet at some places, or something else. They have
     // to get hot like all others.
     for (const pc of places) if (!this.mem.u32[(CODE >> 2) + word(pc)]) this.heat[word(pc)] = 0;
+  }
+
+  /** The game will change to these formats later. Make another version of
+   *  everything that relies on them, and set it aside until then. */
+  private *prepareFor(formats: readonly number[]): Generator<number> {
+    const others = this.owners.filter((c) => c && [...c.region.gqrs].some((n) => c.formats[n] !== formats[n])) as Compiled[];
+    for (let i = 0; i < others.length; i += this.batch) {
+      this.timed(() => {
+        const plans: Plan[] = [];
+        for (const { from } of others.slice(i, i + this.batch)) {
+          const region = this.translate(from, formats);
+          if (region) plans.push({ region, from, formats });
+        }
+        for (const made of this.build(plans)) {
+          this.wake(made);
+          this.setAside(made);
+        }
+      });
+      yield 1;
+    }
+  }
+
+  /** Have the browser finish it now. */
+  private wake({ run }: Made): void {
+    (run as (entry: number, depth: number, left: number) => unknown)(ASLEEP, 0, 0);
   }
 
   /** Compile what is waiting. Call it between frames. */
@@ -256,17 +319,56 @@ export class CpuJit {
 
   // ---- compiling -----------------------------------------------------------------
 
-  private compileQueue(): void {
+  /** The instruction at an address, or -1. */
+  private readonly fetch = (at: number): number =>
+    ((at ^ RAM_BASE) & (RAM_TEST | 3)) === 0 && (at & RAM_MASK) < RAM_SIZE ? this.mem.u32[(RAM + (at & RAM_MASK)) >> 2] : -1;
+
+  private translate(from: readonly number[], formats: ArrayLike<number>): Region | null {
+    return compileRegion(
+      from, this.fetch, (n) => formats[n], this.options, (at) => this.careful.has(at), (at) => this.slotOf(at), this.cpu.idleJumps,
+    );
+  }
+
+  /** Make functions of them, all in one module. */
+  private build(plans: readonly Plan[]): Made[] {
+    if (!plans.length) return [];
+    const funcs = Object.fromEntries(plans.map(({ region }, i) => [`f${i}`, region.func]));
+    const bytes = buildModule({ imports: IMPORTS, funcs, memory: this.mem, hints: this.options.hints });
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: this.imports });
+    this.stats.modules++;
+    this.stats.bytes += bytes.length;
+    this.stats.regions += plans.length;
+    return plans.map(({ region: { root, entries, code, gqrs, inlined }, from, formats }, i) => {
+      this.stats.inlined += inlined;
+      this.stats.instructions += code.size;
+      return { region: { root, entries, code, gqrs, inlined }, from, formats, run: exports[`f${i}`] as () => number };
+    });
+  }
+
+  private timed(work: () => void): void {
     const start = this.clock?.() ?? 0;
+    work();
+    const time = (this.clock?.() ?? 0) - start;
+    this.stats.time += time;
+    this.stats.longest = Math.max(this.stats.longest, time);
+  }
+
+  private compileQueue(): void {
+    this.timed(() => {
+      if (this.slots.size > SLOTS / 2) this.startOver();
+      const roots = new Set<number>();
+      for (const made of this.build(this.takeQueue(roots))) this.install(made, roots);
+    });
+  }
+
+  /** The next few places in the queue, translated. Adds them to `roots`. */
+  private takeQueue(roots: Set<number>): Plan[] {
     const { u32 } = this.mem;
+    const { fetch } = this;
     const code = CODE >> 2;
-    if (this.slots.size > SLOTS / 2) this.startOver();
-    const regions: Region[] = [];
-    const roots = new Set<number>();
-    const fetch = (at: number): number =>
-      ((at ^ RAM_BASE) & (RAM_TEST | 3)) === 0 && (at & RAM_MASK) < RAM_SIZE ? u32[(RAM + (at & RAM_MASK)) >> 2] : -1;
-    const gqr = (n: number): number => u32[(SPR >> 2) + GQR0 + n];
-    while (this.queue.length && regions.length < this.batch) {
+    const plans: Plan[] = [];
+    const formats = u32.slice((SPR >> 2) + GQR0, (SPR >> 2) + GQR0 + 8);
+    while (this.queue.length && plans.length < this.batch) {
       const pc = this.queue.shift()!;
       if (u32[code + ((pc & RAM_MASK) >> 2)] || roots.has(pc)) continue;
       const w = (pc & RAM_MASK) >> 2;
@@ -277,23 +379,14 @@ export class CpuJit {
       }
       const first = this.slots.has(pc) ? pc : this.functionStart(pc, fetch);
       const from = first === pc ? [pc] : [first, pc];
-      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at), (at) => this.slotOf(at), this.cpu.idleJumps);
+      const region = this.translate(from, formats);
       if (!region) continue;
       this.places.add(pc);
       for (const r of from) roots.add(r);
-      regions.push(region);
+      plans.push({ region, from, formats });
       for (const at of region.code.keys()) this.inside[(at & RAM_MASK) >> 2] ||= 1;
     }
-    if (regions.length === 0) return;
-    const funcs = Object.fromEntries(regions.map((r, i) => [`f${i}`, r.func]));
-    const bytes = buildModule({ imports: IMPORTS, funcs, memory: this.mem, hints: this.options.hints });
-    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env: this.imports });
-    regions.forEach((r, i) => this.install(r, exports[`f${i}`] as () => number, roots));
-    this.stats.modules++;
-    this.stats.bytes += bytes.length;
-    const time = (this.clock?.() ?? 0) - start;
-    this.stats.time += time;
-    this.stats.longest = Math.max(this.stats.longest, time);
+    return plans;
   }
 
   /** A loop gets hot before the function it is in. Compile from the start
@@ -332,11 +425,13 @@ export class CpuJit {
   /** Forget everything. A game would have to load a lot of code for this. */
   private startOver(): void {
     for (const c of this.owners) if (c) this.drop(c);
+    this.shelf.clear(); // its calls go to slots, which will be others
     this.slots.clear();
     this.owners.length = 0;
   }
 
-  private install(region: Region, run: () => number, roots: ReadonlySet<number>): void {
+  private install(made: Made, roots: ReadonlySet<number>): void {
+    const { region, run } = made;
     const { u32 } = this.mem;
     const slot = this.slotOf(region.root);
     const before = this.owners[slot];
@@ -351,7 +446,7 @@ export class CpuJit {
       links.push({ at, value });
     }
     const words = Uint32Array.from(region.code.keys(), (pc) => (pc & RAM_MASK) >>> 2);
-    const compiled: Compiled = { slot, links, words, gqrs: region.gqrs };
+    const compiled: Compiled = { ...made, slot, links, words };
     this.owners[slot] = compiled;
     for (const w of words) {
       const page = w >> 10;
@@ -359,9 +454,6 @@ export class CpuJit {
       if (!here) this.byPage.set(page, (here = new Set()));
       here.add(compiled);
     }
-    this.stats.regions++;
-    this.stats.inlined += region.inlined;
-    this.stats.instructions += words.length;
   }
 
   /**
@@ -427,16 +519,46 @@ export class CpuJit {
     }
   }
 
-  /** The number formats that regions were made for. */
+  /** The number formats that regions in use were made for. */
   private readonly formats = new Uint32Array(8);
   private checkGqrs(): void {
     const at = (SPR >> 2) + GQR0;
+    let changed = false;
     for (let i = 0; i < 8; i++) {
       const now = this.mem.u32[at + i];
       if (now === this.formats[i]) continue;
       this.formats[i] = now;
-      for (const here of [...this.byPage.values()]) for (const c of [...here]) if (c.gqrs.has(i)) this.drop(c);
+      changed = true;
     }
+    if (!changed) return;
+    const fits = ({ region, formats }: Made): boolean => {
+      for (const n of region.gqrs) if (formats[n] !== this.formats[n]) return false;
+      return true;
+    };
+    for (const c of this.owners) {
+      if (!c || fits(c)) continue;
+      this.drop(c);
+      this.setAside(c);
+    }
+    for (const [name, made] of this.shelf) {
+      if (!fits(made)) continue;
+      this.shelf.delete(name);
+      this.putBack(made);
+    }
+  }
+
+  private setAside({ region, from, run, formats }: Made): void {
+    if (this.shelf.size >= SHELF) this.shelf.clear();
+    // Of two for the same formats, the newer one is as good.
+    this.shelf.set([region.root, ...Array.from(region.gqrs, (n) => formats[n])].join(), { region, from, run, formats });
+  }
+
+  private putBack(made: Made): void {
+    // Nobody has told the shelf if code has changed since.
+    for (const [pc, op] of made.region.code) if (this.fetch(pc) !== op) return;
+    this.install(made, new Set(made.from));
+    for (const pc of made.region.code.keys()) this.inside[(pc & RAM_MASK) >> 2] ||= 1;
+    this.stats.returned++;
   }
 
   private drop(c: Compiled): void {

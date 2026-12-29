@@ -117,6 +117,8 @@ export const INTERPRET = 2; // the instruction there can't be compiled
 export const NOWHERE = -4;
 /** The `entry` for the address that a region was made for. */
 export const TOP = 1;
+/** And for doing nothing at all: see CpuJit.wake(). */
+export const ASLEEP = 0;
 
 /** Number of a function in the table, and entry, in a word of CODE. */
 export const ENTRY_BITS = 10;
@@ -633,13 +635,21 @@ class RegionCompiler {
     // coming back after an interruption, and share one list of registers.
     const rest = new RegSet();
     for (const i of ways) if (i !== top) rest.merge(this.live[i]);
+    const sleepers = (): void => {
+      f.get(this.entry).i32(ASLEEP).op(Op.i32_eq).unlikely().if_();
+      f.i32(NOWHERE).get(this.left).op(Op.return_).end();
+    };
     if (ways.size > 1) {
       f.get(this.entry).i32(TOP).op(Op.i32_eq).if_();
       this.load(this.live[top]);
       f.else_();
+      sleepers();
       this.load(rest);
       f.end();
-    } else this.load(this.live[top]);
+    } else {
+      sleepers();
+      this.load(this.live[top]);
+    }
     this.flow.write(f, this.entry, (i) => this.segment(i));
     f.op(Op.unreachable);
     return f;

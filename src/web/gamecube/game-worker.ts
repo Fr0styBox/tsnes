@@ -9,6 +9,7 @@ import { boot } from "../../cores/gamecube/boot";
 import { Disc, type ReadFile } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
 import { CpuJit } from "../../cores/gamecube/jit/cpu";
+import { optimizerWarning } from "./optimized";
 
 export type Message =
   | { type: "now"; text: string }
@@ -74,6 +75,8 @@ async function test(source: File | string, minutes: number): Promise<void> {
   const jit = new CpuJit(gc.cpu, gc.mem);
   gc.runner = jit;
   boot(gc);
+  const warning = optimizerWarning();
+  if (warning) send({ type: "line", text: warning });
   send({ type: "line", text: `${gc.disc.id}. Times are per field (60 per second), of fields with many draw calls only.` });
   const bench = new GameBench(gc, jit, () => performance.now(), () => waited);
   const start = performance.now();

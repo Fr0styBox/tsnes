@@ -1,12 +1,13 @@
 /**
- * webgpu.html: before the third stage of the GameCube feasibility study. Does
- * WebGPU work in a worker on this device, and is it fast enough for as much
- * drawing as Melee does? (gpu-bench.ts) If it doesn't work in a worker, the
- * same is tried on the page itself.
+ * webgpu.html: before the third stage of the GameCube feasibility study. Do
+ * WebGPU and WebGL 2 work in a worker on this device, and are they fast
+ * enough for as much drawing as Melee does? (gpu-scene.ts) What doesn't work
+ * in a worker is tried on the page itself.
  */
 
+import { glBench } from "./gl-bench";
 import { gpuBench } from "./gpu-bench";
-import type { Message } from "./gpu-worker";
+import type { Kind, Message } from "./gpu-worker";
 import { KeepAwake } from "./keep-awake";
 
 const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
@@ -28,7 +29,7 @@ function newCanvas(): HTMLCanvasElement {
 }
 
 /** Returns what went wrong, or null. */
-function inWorker(): Promise<string | null> {
+function inWorker(kind: Kind): Promise<string | null> {
   return new Promise((resolve) => {
     const worker = new Worker(new URL("./gpu-worker.ts", import.meta.url), { type: "module" });
     const finish = (problem: string | null): void => {
@@ -43,7 +44,7 @@ function inWorker(): Promise<string | null> {
     };
     worker.onerror = (e) => finish(e.message);
     const canvas = newCanvas().transferControlToOffscreen();
-    worker.postMessage(canvas, [canvas]);
+    worker.postMessage({ canvas, kind }, [canvas]);
   });
 }
 
@@ -56,11 +57,16 @@ start.onclick = async () => {
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
-  line("In a worker:");
-  const problem = await inWorker().catch(String);
-  if (problem) {
-    line(`failed: ${problem}\n\nOn the page:`);
-    await gpuBench(newCanvas(), { now: (text) => void (now.textContent = text), line }).catch((e: unknown) => line(`failed: ${String(e)}`));
+  for (const [kind, bench] of [["WebGPU", gpuBench], ["WebGL 2", glBench]] as const) {
+    if (kind === "WebGPU" && !isSecureContext) {
+      line("WebGPU: not tried, as this page isn't secure.");
+      continue;
+    }
+    line(`\n${kind}, in a worker:`);
+    const problem = await inWorker(kind).catch(String);
+    if (!problem) continue;
+    line(`failed: ${problem}\n\n${kind}, on the page:`);
+    await bench(newCanvas(), { now: (text) => void (now.textContent = text), line }).catch((e: unknown) => line(`failed: ${String(e)}`));
   }
   if (hidden) line("\nThe page was in the background for a while: please repeat.");
   now.textContent = "Done.";
@@ -72,11 +78,11 @@ start.onclick = async () => {
 // Browsers have WebGPU only for secure pages. "localhost" counts as one, an
 // address in the local network doesn't.
 if (!isSecureContext) {
-  start.hidden = true;
-  now.textContent = "This page isn't secure, so the browser doesn't offer WebGPU. Open it as http://localhost:… (see docs/GAMECUBE-POC.md).";
+  now.textContent = "This page isn't secure, so only WebGL 2 can be tested. For WebGPU too, open it as http://localhost:… (see docs/GAMECUBE-POC.md).";
 }
 
 copy.onclick = () => {
   const select = (): void => getSelection()?.selectAllChildren(report);
-  navigator.clipboard.writeText(report.textContent ?? "").then(() => (copy.textContent = "Copied"), select);
+  if (navigator.clipboard) navigator.clipboard.writeText(report.textContent ?? "").then(() => (copy.textContent = "Copied"), select);
+  else select(); // also only for secure pages
 };

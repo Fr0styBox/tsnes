@@ -10,6 +10,7 @@
 import { Bench } from "../../cores/gamecube/bench/measure";
 import { PROGRAMS } from "../../cores/gamecube/bench/programs";
 import type { Options } from "../../cores/gamecube/jit/cpu-code";
+import { optimizerWarning } from "./optimized";
 
 export type Message =
   | { type: "now"; text: string }
@@ -35,6 +36,8 @@ const VARIANTS: [string, Partial<Options>][] = [
 
 async function test(full: boolean): Promise<void> {
   const clock = (): number => performance.now();
+  const warning = optimizerWarning();
+  if (warning) send({ type: "line", text: warning });
   send({ type: "line", text: "ns per instruction:  median (fastest tenth)" });
   for (const name of ["matrix", "copy", "branches", "small"]) {
     send({ type: "now", text: `Small program: ${name}` });

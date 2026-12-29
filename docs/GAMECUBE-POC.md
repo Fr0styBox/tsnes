@@ -8,7 +8,7 @@ measuring. Nothing of it is in the app yet.
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
-| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | testing if the phone can draw as much as Melee does |
+| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | measuring if a phone can draw as much as Melee does; an M4 can, with WebGPU and WebGL 2 |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
@@ -39,7 +39,7 @@ on the machine disturbed all of them alike.
 
 The page itself, which is what decides:
 
-| | Pixel 7a, Chrome 159, full test | M4, Chromium 158, quick test |
+| | Pixel 7a, Vanadium 159, full test | M4, Chromium 158, quick test |
 |---|---|---|
 | matrix, copy, branches, small | 0.65, 0.23, 0.36, 0.25 | 0.39, 0.12, 0.53, 0.18 |
 | medium | 0.98 | 0.54 |
@@ -166,8 +166,8 @@ The plan assumed 4 million instructions: about right, on the low side.
 
 ### On a phone
 
-Pixel 7a (a mid-range phone of 2023), Chrome 159, 12 minutes at normal speed,
-busy scenes only:
+Pixel 7a (a mid-range phone of 2023) with GrapheneOS and its browser Vanadium
+159, 12 minutes at normal speed, busy scenes only:
 
 | | Pixel 7a | Limit |
 |---|---|---|
@@ -243,30 +243,47 @@ WebGPU, in a worker of its own.
 
 ### First: is it possible at all?
 
-`webgpu.html` answers two questions before anything real is written: does
-WebGPU work inside a worker on the phone, and can the phone draw as much as
+`webgpu.html` answers two questions before anything real is written: can a
+worker on the phone use the graphics chip, and can the phone draw as much as
 Melee sends? It draws a made-up picture with the numbers counted above: 850
 batches or 4,250 single draw commands, 68,000 vertices, 60,000 triangles, 90
 pipelines, 190 textures, 6 passes with a copy after each but the last. One
 number is an assumption: that every pixel is drawn over 6 times.
 
-On an M4 (Brave, in a worker), times per picture:
+It does so with WebGPU and with WebGL 2, because not every browser has WebGPU.
+On the Pixel 7a used here, `requestAdapter()` returns null: Vanadium, the
+browser of GrapheneOS, turns WebGPU off on purpose, for security
+([its list of features](https://grapheneos.org/features)). That says nothing
+about the phone's graphics chip, and nothing about flagships with Chrome.
+Vanadium also turns the optimizing compiler of JavaScript and WebAssembly off,
+unless it is allowed for a site; the speed pages now say so when it is off.
 
-| | Writing the commands | Graphics chip | Flat out |
-|---|---|---|---|
-| Joined, 640 x 528 | 1.6 ms | 1.3 ms | 295 per second |
-| Joined, 1280 x 1056 | 1.8 ms | 3.3 ms | 239 per second |
-| Not joined, 640 x 528 | 2.1 ms | 1.4 ms | 160 per second |
+On an M4 (Brave, in a worker), at 60 pictures per second, none missed. Median
+times per picture:
 
-Compiling is the weak spot: 4.3 seconds for the 90 pipelines, the first time.
-Without precautions, a new one in the middle of a fight is a visible stutter.
-But there aren't many: the first two fights need 128 different pairs of vertex
-and pixel shader, 79 of them in the first fight. That is if settings of unused
-stages are ignored; else it looks like thousands. Blending and depth settings
-make a few more pipelines out of them; those weren't counted.
+| | WebGPU: our commands | graphics chip | WebGL 2: our commands | graphics chip |
+|---|---|---|---|---|
+| Joined, 640 x 528 | 1.8 ms | 1.3 ms | 0.5 ms | 2.4 ms |
+| Joined, 1280 x 1056 | 1.6 ms | 3.4 ms | 0.5 ms | 4.9 ms |
+| Not joined, 640 x 528 | 1.7 ms | 1.4 ms | 0.6 ms | 2.4 ms |
+| As fast as possible, joined, 640 x 528 | 531 per second | | 188 per second | |
+| Compiling 90 | 1.8 s | | 1.0 s | |
 
-Browsers offer WebGPU only to secure pages. An address in the local network
-isn't one, but `localhost` is. So a phone needs a cable, and USB debugging:
+"Our commands" looks better for WebGL than it is: the browser checks and
+translates them later, in a process of its own. How much that costs only
+shows in how many pictures are possible at most. The numbers of the last two
+rows varied by a factor of two between runs, as other programs were running.
+
+Compiling is the weak spot. Without precautions, a new shader in the middle of
+a fight is a visible stutter. But there aren't many: the first two fights need
+128 different pairs of vertex and pixel shader, 79 of them in the first fight.
+That is if settings of unused stages are ignored; else it looks like
+thousands. Blending and depth settings make a few more WebGPU pipelines out of
+them; those weren't counted.
+
+WebGL 2 works on any page. Browsers offer WebGPU only to secure pages: an
+address in the local network isn't one, but `localhost` is. So for WebGPU, a
+phone needs a cable, and USB debugging:
 
 ```sh
 npm run build && npx vite preview --host

@@ -126,25 +126,27 @@ export interface PluginApi {
 
   mem: {
     /** Side-effect-free CPU-bus read (NES: 16-bit address; SNES:
-     *  24-bit, e.g. 0x7E0010 = WRAM). 0 before a ROM loads. */
+     *  24-bit, e.g. 0x7E0010 = WRAM; Game Boy: 16-bit, with a bank in front
+     *  if you like, e.g. 0x3D123). 0 before a ROM loads. */
     read(addr: number): number;
     /** Little-endian 16-bit convenience (pointers, scores). */
     read16(addr: number): number;
     readRange(addr: number, length: number): Uint8Array;
-    /** Write RAM ($0000-$1FFF) or PRG-RAM ($6000-$7FFF). Registers and
-     *  ROM are intentionally not writable — use cheats for patches. */
+    /** Write the console's RAM or the cartridge's (on the NES $0000-$1FFF
+     *  and $6000-$7FFF). Registers and ROM are intentionally not writable;
+     *  use cheats for patches. */
     write(addr: number, value: number): void;
   };
 
   input: {
     /** Live (keyboard|gamepad merged) state of a pad, post-override.
-     *  Players count from 0; only the N64 has more than two. */
+     *  Players count from 0; the N64 has four, the Game Boy one. */
     get(player: Player): number;
     /** Override the NEXT frame's input for a pad (one-shot; re-assert
      *  every onFrame to hold). Recorded into movies when recording. */
     setNext(player: Player, buttons: number): void;
-    /** This system's button-name → bit table (NES: A..Right; SNES adds
-     *  X, Y, L, R). Empty before a ROM loads. */
+    /** This system's button-name → bit table (NES and Game Boy: A..Right,
+     *  with different bits; SNES adds X, Y, L, R). Empty before a ROM loads. */
     readonly BUTTON: Readonly<Record<string, number>>;
   };
 
@@ -152,7 +154,7 @@ export interface PluginApi {
    * Read-only PPU graphics memory — the tiles and palette the game
    * itself decompressed. Lets a tracker draw the game's own art
    * (icons ripped from VRAM) instead of bundling assets. `available`
-   * is false on the NES and before a ROM loads; reads then return 0.
+   * is true only for SNES games; otherwise reads return 0.
    */
   gfx: {
     readonly available: boolean;

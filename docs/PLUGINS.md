@@ -49,12 +49,18 @@ api.mem.write(addr, value)    // RAM / battery SRAM only
 Addresses are whatever the system's CPU sees: 16-bit on NES, 24-bit on
 SNES (`0x7E0010` is WRAM, `0x7EF340` is ALTTP's save mirror), 32-bit on
 N64 — KSEG0/KSEG1 virtual addresses straight off a GameShark list
-(`0x8033B21E`) are accepted and mapped to RDRAM. Reads use
-the same peek path as the debugger: polling $2002 from a plugin will
-never clear a vblank flag, reading $4016 won't clock the controller.
-Writes are confined to work RAM and cartridge save RAM (NES: $0000-
-$1FFF and $6000-$7FFF; SNES: WRAM and SRAM; N64: RDRAM) — registers and
-ROM are deliberately untouchable from here; use cheats for patches.
+(`0x8033B21E`) are accepted and mapped to RDRAM. The Game Boy has 16 bits.
+The Color has more RAM than fits, in banks, so you may put the number of a bank
+in front: `0x3D123` is `$D123` in bank 3 of work RAM, and `0x18000` is the
+beginning of the second bank of video memory. A plain `0xD123` is what the game
+sees at the moment.
+
+Reads use the same peek path as the debugger: polling $2002 from a plugin
+will never clear a vblank flag, reading $4016 won't clock the controller.
+Writes are confined to work RAM and cartridge save RAM (NES: $0000-$1FFF and
+$6000-$7FFF; SNES: WRAM and SRAM; N64: RDRAM; Game Boy: work RAM, HRAM and the
+cartridge's RAM). Registers and ROM are deliberately untouchable from here;
+use cheats for patches.
 
 **On the N64**, which runs on a thread of its own, the console stands still
 while your `onFrame` runs, and reads are as immediate as anywhere. Changes
@@ -69,9 +75,10 @@ api.input.setNext(0, B.Right | B.A)       // one-shot: applies to the NEXT frame
 const B = api.input.BUTTON                // A,B,Select,Start,Up,Down,Left,Right bits
 ```
 `setNext` is consumed once; re-assert it every `onFrame` to hold. The first
-argument is the player, counted from 0: two of them, or four on the N64. Its
-pad words have the analog stick in the upper half, as signed bytes (x in bits
-16-23, y in 24-31, up is positive, about 84 is full tilt).
+argument is the player, counted from 0: two of them, four on the N64, or one on
+the Game Boy. On the N64, pad words have the analog stick in the upper half, as
+signed bytes (x in bits 16-23, y in 24-31, up is positive, about 84 is full
+tilt).
 Overrides are applied **before movie recording**, so a bot driving the
 game while you record produces a legitimate .fm2.
 
@@ -83,8 +90,9 @@ api.gfx.cgram(index)        // a CGRAM palette entry (BGR555)
 ```
 Read-only views into the PPU's live VRAM and CGRAM. Because the game
 decompresses its own tiles into VRAM, a tracker can render the game's
-real art — see the icon recipe below. `available` is false on the NES
-(no equivalent), so guard on it and fall back to text.
+real art — see the icon recipe below. `available` is false on the
+other consoles, so guard on it and fall back to text. On the Game Boy,
+`api.mem.read` reaches video memory anyway, from `$8000` to `$9FFF`.
 
 ### TAS
 ```js
@@ -107,6 +115,7 @@ measure RAM, load, repeat — the movie stays consistent throughout.
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie or "AAAA:VV" / "AAAA?CC:VV"
 api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark, one code or several
+api.cheats.add("0109A2C0");                    // Game Boy: GameShark, or Game Genie "ABC-DEF-GHI"
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

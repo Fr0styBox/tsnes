@@ -133,13 +133,14 @@ flip), MMC3 (fine banking + the A12 scanline counter).
 - [n64-server.ts](../src/web/n64-server.ts) and
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
-  delivers them; each order carries its input, so movies stay exact. NES and
-  SNES need so little time that they run on the page.
+  delivers them; each order carries its input, so movies stay exact. The other
+  consoles need so little time that they run on the page.
 - [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
   already ImageData's memory layout — presenting is one copy.
-- [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
-  Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
-  default; chosen in Settings or the phone menu.
+- [filters.ts](../src/web/filters.ts): optional picture filters as
+  WebGL2 shaders over the finished frame: Smooth and Soft for all, Scanlines
+  and CRT for consoles on a TV set, LCD for the Game Boys. Off by default;
+  chosen in Settings or the phone menu.
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
   feed the same per-frame controller word as keyboard and gamepads.
 - [movie.ts](../src/cores/shared/movie.ts): TAS recording = one number per
@@ -147,7 +148,9 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   the other consoles.
 - [input.ts](../src/web/input.ts) and [rumble.ts](../src/web/rumble.ts):
   keyboard, gamepads and touch become one pad word per player, and the N64's
-  Rumble Pak shakes whatever can.
+  Rumble Pak or a Game Boy cartridge with a motor shakes whatever can.
+- [hardware.tsx](../src/web/hardware.tsx): what a player can choose per game,
+  such as the N64's save chip, or on which Game Boy it runs.
 - [cheats.ts](../src/cores/nes/cheats.ts): the Game Genie's bit-transposed
   letter cipher and its read-intercept model, plus RAM freezes.
 
@@ -173,9 +176,10 @@ by breaking them — are the curriculum.
 
 This tour covers the NES core; the same philosophy — deterministic,
 serializable, DOM-free, comments-at-the-hardware-site — carries the
-[SNES core](../src/cores/snes/README.md) and the
-[N64 core](../src/cores/n64/README.md). Two shapes worth knowing before
-reading them:
+[SNES core](../src/cores/snes/README.md), the
+[N64 core](../src/cores/n64/README.md) and the
+[Game Boy core](../src/cores/gameboy/README.md). Three shapes worth knowing
+before reading them:
 
 - **SNES**: same timing atom (one CPU memory access), but accesses map
   to 6/8/12 master clocks and the APU is a second computer synced by a
@@ -188,3 +192,6 @@ reading them:
   the certification battery. Its processors are compiled to WebAssembly
   while the game runs: [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and
   WebAssembly itself.
+- **Game Boy**: the closest relative of the NES core, and as exact. The timing
+  atom is a machine cycle of the CPU, with or without an access.
+  [GAMEBOY.md](GAMEBOY.md) is a tour like this one.

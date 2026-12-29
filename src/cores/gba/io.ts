@@ -9,8 +9,9 @@
  *   060-0A7  sound          apu/apu.ts
  *   0B0-0DF  DMA            dma.ts
  *   100-10F  timers         timers.ts
- *   120-15B  link cable, except
+ *   120-12B  link cable     serial.ts
  *   130-133  buttons        keypad.ts
+ *   134-15B  link cable     serial.ts
  *   200-209  interrupts     irq.ts
  *   204      WAITCNT, speed of the cartridge        bus.ts
  *   300      POSTFLG and HALTCNT, below
@@ -31,8 +32,9 @@
  *   060-0A7  音声           apu/apu.ts
  *   0B0-0DF  DMA            dma.ts
  *   100-10F  タイマー       timers.ts
- *   120-15B  通信ケーブル。ただし、
- *   130-133  はボタン       keypad.ts
+ *   120-12B  通信ケーブル   serial.ts
+ *   130-133  ボタン         keypad.ts
+ *   134-15B  通信ケーブル   serial.ts
  *   200-209  割り込み       irq.ts
  *   204      WAITCNT。カートリッジの速さ            bus.ts
  *   300      POSTFLG と HALTCNT。この下
@@ -50,6 +52,7 @@ import type { Dma } from "./dma";
 import type { Interrupts } from "./irq";
 import type { Keypad } from "./keypad";
 import type { Ppu } from "./ppu/ppu";
+import type { Serial } from "./serial";
 import type { Timers } from "./timers";
 
 /** What `read` returns for registers that can only be written, or don't
@@ -72,6 +75,7 @@ export class Io {
     private readonly timers: Timers,
     private readonly keypad: Keypad,
     private readonly irq: Interrupts,
+    private readonly serial: Serial,
   ) {}
 
   connect(bus: Bus): void {
@@ -91,7 +95,7 @@ export class Io {
       case 0x208: return this.irq.read(address);
       case 0x204: return this.bus.waitControl;
       case 0x300: return this.started;
-      default: return UNREADABLE;
+      default: return address >= 0x120 && address < 0x15c ? this.serial.read(address) : UNREADABLE;
     }
   }
 
@@ -119,6 +123,7 @@ export class Io {
           // 上位バイトは HALTCNT。何を書いても CPU は眠る。
           if (mask & 0xff00) this.irq.halt();
           break;
+        default: if (address >= 0x120 && address < 0x15c) this.serial.write(address, value, mask);
       }
     }
   }

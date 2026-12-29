@@ -104,14 +104,8 @@ const SUITES = [
  * この ROM では、2 回目の Halt のあとに、コンパイラが 1 回目より 3 つ多い命令を
  * 入れている。そのため、その間の時間が 1 ライン（4D0h）になることは、どの
  * 本体でもありえない。
- *
- * The three registers that can't be read here lie between those of the link cable,
- * which isn't connected to anything.
- * 読めない 3 つのレジスタは、通信ケーブルのレジスタの間にある。ケーブルの機能は
- * まだない。
  */
 const KNOWN_FAILURES: Record<string, string[]> = {
-  "I/O read tests": ["INVALID (136)", "INVALID (142)", "INVALID (15A)"],
   "Misc. edge case tests": ["Hblank", "Flip 1", "Flip 2", "Flip 3", "Flip 4", "Flip 6"],
 };
 
@@ -119,7 +113,8 @@ describe.skipIf(!haveGbaTests("mgba"))("mGBA's test suite", () => {
   it.each([
     ["Memory tests", 1552], ["I/O read tests", 130], ["Timing tests", 2020], ["Timer count-up tests", 936], ["Timer IRQ tests", 90],
     ["Shifter tests", 140], ["Carry tests", 93], ["Multiply long tests", 72], ["BIOS math tests", 615],
-    ["DMA tests", 1244],
+    // Four more timing tests need a cable. / 時間のテストには、ケーブルが必要なものがほかに 4 つある。
+    ["DMA tests", 1244], ["SIO register R/W tests", 90], ["SIO timing tests", 4],
     ["Misc. edge case tests", 12],
   ])("%s", (suite, count) => {
     const gba = loadGba("mgba/suite.gba");

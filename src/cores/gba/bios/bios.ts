@@ -127,6 +127,8 @@ export function start(cpu: Arm7tdmi): boolean {
   prepareStacks(cpu);
   cpu.bus.write16(SOUNDBIAS, 0x0200, Access.NonSequential); // the middle, for the logo's sound
                                                             // 出力の真ん中。ロゴの音のため
+  // The link cable's lines are general inputs. / 通信ケーブルの線は、普通の入力にしておく。
+  cpu.bus.write16(0x04000134, 0x8000, Access.NonSequential);
   cpu.jump(ROM);
   return true;
 }

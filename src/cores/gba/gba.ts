@@ -59,6 +59,7 @@ import { Interrupts } from "./irq";
 import { GbaButton, Keypad } from "./keypad";
 import { CYCLES_PER_FRAME, Ppu } from "./ppu/ppu";
 import { SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/registers";
+import { Serial } from "./serial";
 import { Timers } from "./timers";
 
 /** 2^24 cycles per second. / 1 秒に 2^24 サイクル。 */
@@ -126,7 +127,8 @@ export class Gba implements Machine {
   readonly keypad = new Keypad(this.irq);
   readonly ppu = new Ppu(this.time, this.irq, this.dma);
   readonly apu = new Apu(this.time, this.dma, CLOCK);
-  readonly io = new Io(this.ppu, this.apu, this.dma, this.timers, this.keypad, this.irq);
+  readonly serial = new Serial(this.time, this.irq);
+  readonly io = new Io(this.ppu, this.apu, this.dma, this.timers, this.keypad, this.irq, this.serial);
   readonly cart: Cart;
   readonly bus: Bus;
   readonly cpu: Arm7tdmi;
@@ -334,6 +336,7 @@ export class Gba implements Machine {
     this.dma.saveState(w);
     this.timers.saveState(w);
     this.keypad.saveState(w);
+    this.serial.saveState(w);
     this.ppu.saveState(w);
     this.apu.saveState(w);
     this.io.saveState(w);
@@ -353,6 +356,7 @@ export class Gba implements Machine {
     this.dma.loadState(r);
     this.timers.loadState(r);
     this.keypad.loadState(r);
+    this.serial.loadState(r);
     this.ppu.loadState(r);
     this.apu.loadState(r);
     this.io.loadState(r);

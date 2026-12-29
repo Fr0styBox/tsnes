@@ -70,6 +70,9 @@ export const enum Event {
   DmaStart1,
   DmaStart2,
   DmaStart3,
+  /** The last bit has been sent. (serial.ts)
+   *  最後のビットを送り終えた。（serial.ts） */
+  SerialDone,
   Count,
 }
 

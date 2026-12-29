@@ -4,6 +4,12 @@
  *
  * gekko_golden.ts explains the program and its table. To record again after
  * changing it, see scripts/record-gekko-golden.ts.
+ *
+ * ゲームキューブの CPU インタプリタを Dolphin と比較する。ランダムなオペランド
+ * を与えた何千もの命令を 1 つずつ実行し、Dolphin での結果と照合する。
+ *
+ * プログラムと、それが使う表については gekko_golden.ts で説明している。変更した
+ * 後に記録し直す方法は scripts/record-gekko-golden.ts を参照。
  */
 
 import { readFileSync } from "node:fs";
@@ -16,7 +22,8 @@ const file = readFileSync(new URL("./gekko-golden.bin", import.meta.url));
 const recorded = new Uint32Array(file.buffer.slice(file.byteOffset, file.byteOffset + file.length));
 const golden = goldenProgram(recorded.length / INSTRUCTIONS.length);
 
-/** Check numbers of what this core makes of the program. */
+/** Check numbers of what this core makes of the program.
+ *  このコアでプログラムを実行した結果から求めた、照合用の数。 */
 function calculate(): Uint32Array {
   const mem = new GameCubeMemory();
   for (const [address, bytes] of golden.parts) {
@@ -26,6 +33,7 @@ function calculate(): Uint32Array {
   cpu.pc = golden.entry;
   const word = (address: number): number => mem.u32[(RAM + (address & RAM_MASK)) >> 2];
   cpu.run(200 * golden.lines); // it takes about 170 instructions per line, and then waits
+                               // 1 行に約 170 命令かかり、最後は待ち続ける
   expect(word(FLAG)).toBe(DONE);
   return summaries(golden, (at) => word(RESULTS + at));
 }

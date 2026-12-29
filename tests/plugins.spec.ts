@@ -1,7 +1,11 @@
 /**
- * Plugin API contract tests — everything DOM-free, against a real Nes.
- * (Panel/manager behavior is browser-land; the API semantics that
- * plugins build logic on are what must never drift.)
+ * Tests of the plugin API, for everything that works without a DOM, with a real
+ * Nes. (The panel and the plugin manager need a browser. What plugins build
+ * their logic on is tested here, because it must not change.)
+ *
+ * プラグイン API のテスト。DOM なしで動くものをすべて、本物の Nes を使って
+ * 確かめる。（パネルとプラグインマネージャーにはブラウザが必要。ここで調べるの
+ * は、プラグインのロジックが頼りにしている部分で、変わってはならない。）
  */
 
 import { describe, expect, it } from "vitest";
@@ -58,21 +62,25 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
     expect(nes.mapper.prgRam[0]).toBe(0x99);
 
     // Register space must be untouchable (a tracker can't strobe pads).
+    // レジスタの領域には書き込めてはならない（トラッカーがコントローラーの
+    // ストローブに触れてはいけない）。
     api.mem.write(0x4016, 1);
     api.mem.write(0x2000, 0xff);
-    expect(api.mem.read(0x0020)).toBe(0x42); // and nothing exploded
+    expect(api.mem.read(0x0020)).toBe(0x42); // and nothing broke / 何も壊れていない
   });
 
   it("input: setNext is a one-shot override", () => {
     const o = new InputOverrides();
-    expect(o.consume(0, 0x05)).toBe(0x05); // no override: live passes
+    expect(o.consume(0, 0x05)).toBe(0x05); // no override: live passes / 上書きなし。実際の入力を通す
     o.setNext(0, Button.Right | Button.A);
     expect(o.consume(0, 0x05)).toBe(Button.Right | Button.A);
-    expect(o.consume(0, 0x05)).toBe(0x05); // consumed: back to live
+    expect(o.consume(0, 0x05)).toBe(0x05); // consumed: back to live / 使い終わったので実際の入力に戻る
     o.setNext(1, 0xff);
-    expect(o.consume(0, 0)).toBe(0); // per-player isolation
+    expect(o.consume(0, 0)).toBe(0); // per-player isolation / プレイヤーごとに独立
     expect(o.consume(1, 0)).toBe(0xff);
     // N64 words use all 32 bits (stick Y's sign is bit 31).
+    // N64 のワードは 32 ビットをすべて使う（スティックの Y の符号がビット
+    // 31）。
     o.setNext(0, 0xac548000);
     expect(o.consume(0, 0)).toBe(0xac548000);
   });
@@ -112,11 +120,12 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
 
     api.state.load(handle);
     expect(session.frameIndex).toBe(30);
-    expect(session.movie.length).toBe(30); // future truncated
+    expect(session.movie.length).toBe(30); // future truncated / 以降の入力は切り捨てられる
     expect(session.movie.meta.rerecordCount).toBe(1);
 
     // And the machine state actually rewound: re-running produces the
     // same snapshot bytes.
+    // 本体の状態も本当に戻っている。もう一度保存すると、同じバイト列になる。
     const again = api.state.save();
     const bytes = (h: StateHandle): Buffer => Buffer.from(h.data as Uint8Array);
     expect(bytes(again).equals(bytes(handle))).toBe(true);

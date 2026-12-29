@@ -13,6 +13,23 @@
  * measurements. If the two are far apart, something else kept the device busy.
  * The first seconds of "wide" are slow, as nothing is compiled yet, and each
  * place is interpreted until it has turned out to be worth it (jit/cpu.ts).
+ *
+ * 速度テストの本体（bench-page.ts を参照）。ワーカーで動かすのは、実際のゲーム
+ * 機のエミュレーションもワーカーで動くからで、ページの反応が鈍くならないという
+ * 利点もある。
+ *
+ * 重要なのは、5 分後の"wide"プログラムの値。なぜ"wide"なのかは
+ * bench/programs.ts に書いてある。5 分後の値を見るのは、スマートフォンは最初の
+ * うちだけ速く、そのままでは熱くなりすぎるので、その速さを保てないため。
+ *
+ * == 結果の読み方 ==
+ *
+ * 値はすべて PowerPC の 1 命令あたりのナノ秒で、小さいほどよい。プログラムごと
+ * に短い測定を何度もくり返し、その中央値と、速いほうから 10 分の 1 の位置の値を
+ * 示す。2 つが大きく離れていれば、端末がほかの処理で忙しかったということ。
+ * "wide"の最初の数秒が遅いのは、まだ何もコンパイルされていないため。どの部分
+ * も、コンパイルする価値があるとわかるまではインタプリタで実行する
+ * （jit/cpu.ts）。
  */
 
 import { Bench } from "../../cores/gamecube/bench/measure";
@@ -21,23 +38,29 @@ import type { Options } from "../../cores/gamecube/jit/cpu-code";
 import { optimizerWarning } from "./optimized";
 
 export type Message =
-  /** What it's doing at the moment. */
+  /** What it's doing at the moment. / いま何をしているか。 */
   | { type: "now"; text: string }
-  /** For the report. */
+  /** For the report. / レポートに載せる 1 行。 */
   | { type: "line"; text: string }
-  /** The end; `ns` is the wide program's median at the end. */
+  /** The end; `ns` is the wide program's median at the end.
+   *  終了。`ns` は、最後の時点での"wide"プログラムの中央値。 */
   | { type: "done"; ns: number; sustained: boolean };
 
 const send = (m: Message): void => postMessage(m);
 /** Give the browser a turn, between two measurements: while a function runs, a
- *  worker does nothing else. */
+ *  worker does nothing else.
+ *  測定と測定の間で、ブラウザに処理の機会を渡す。関数の実行中、ワーカーはほかの
+ *  ことを何もしない。 */
 const breathe = (): Promise<void> => new Promise((resolve) => setTimeout(resolve));
 
 const named = (name: string): (typeof PROGRAMS)[number] => PROGRAMS.find((p) => p.name === name)!;
 
 /** What is each of the compiler's tricks worth on this device? The same
  *  program again, each time with one of them switched off or changed. See
- *  Options in jit/cpu-code.ts. */
+ *  Options in jit/cpu-code.ts.
+ *  コンパイラの工夫のそれぞれが、この端末でどれだけ役に立っているか。同じ
+ *  プログラムを、工夫を 1 つずつ無効にしたり変えたりしながら実行する。
+ *  jit/cpu-code.ts の Options を参照。 */
 const VARIANTS: [string, Partial<Options>][] = [
   ["as it is", {}],
   ["calls not nested", { nested: false }],
@@ -48,7 +71,8 @@ const VARIANTS: [string, Partial<Options>][] = [
   ["inlining more", { inline: 48 }],
 ];
 
-/** All measurements, 2 minutes or, if `full`, 7. */
+/** All measurements, 2 minutes or, if `full`, 7.
+ *  すべての測定。2 分、`full` なら 7 分かかる。 */
 async function test(full: boolean): Promise<void> {
   const clock = (): number => performance.now();
   const warning = optimizerWarning();
@@ -59,12 +83,15 @@ async function test(full: boolean): Promise<void> {
     await breathe();
     const bench = new Bench(named(name), clock);
     bench.run(1000); // to get everything compiled; doesn't count
+                     // 全体をコンパイルさせるため。結果には含めない
     const r = bench.run(1500);
     send({ type: "line", text: `${name.padEnd(18)} ${r.median.toFixed(2)} (${r.best.toFixed(2)})` });
   }
 
   // The same amount of time for each, on a program small enough to be
   // compiled completely by then.
+  // どれも同じ時間だけ測る。プログラムは、それまでに全体のコンパイルが終わる
+  // 程度の小さなもの。
   for (const [name, options] of VARIANTS) {
     send({ type: "now", text: `Medium program, ${name}` });
     await breathe();

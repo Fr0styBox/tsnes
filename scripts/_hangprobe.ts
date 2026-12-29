@@ -1,4 +1,6 @@
-/* Where does a hanging AccuracyCoin test spin? Run it, then histogram PCs. */
+/* Where does a hanging AccuracyCoin test spin? Run it, then histogram PCs.
+   AccuracyCoin のテストが終わらないとき、どこで回り続けているのか。テストを実行
+   し、PC の値を集計して調べる。 */
 import { Button } from "../src/cores/nes/controller";
 import { loadNes } from "../tests/helpers";
 import { PAGE_OF_SUITE, TESTS } from "../tests/accuracycoin_table";
@@ -27,6 +29,7 @@ for (let i = 0; i <= testIndex; i++) press(Button.Down);
 press(Button.A);
 
 // Give it 20 seconds of emulated time, then histogram the PC.
+// エミュレーション内の時間で 20 秒待ってから、PC を集計する。
 for (let f = 0; f < 60 * 20; f++) {
   nes.runFrame();
   const b = nes.bus.peek(t.addr) & 3;
@@ -35,7 +38,10 @@ for (let f = 0; f < 60 * 20; f++) {
     process.exit(0);
   }
 }
-// Re-run from scratch with a PC ring buffer to catch the derail.
+// Run it again from scratch and keep the last PCs in a ring buffer, to see
+// where it goes off course.
+// 最初から実行し直し、直前までの PC をリングバッファに残して、どこで道を外れ
+// たかを調べる。
 {
   const nes2 = loadNes("AccuracyCoin.nes");
   const press2 = (b: number) => {
@@ -77,6 +83,7 @@ for (let f = 0; f < 60 * 20; f++) {
     nes2.cpu.sp.toString(16),
   );
   // Print the trail, deduping tight loops.
+  // 通ってきた道筋を出力する。短いループの繰り返しは 1 つにまとめる。
   const trail = ring
     .map((p) => p.toString(16))
     .join(" ")

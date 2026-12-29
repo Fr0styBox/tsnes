@@ -1,5 +1,7 @@
 # GameCube core
 
+English | [日本語](README.ja.md)
+
 **Experimental.** A GameCube that runs Super Smash Bros. Melee at full speed on
 a phone. It is made to run any game, but Melee (USA, 1.02) is the only one that
 has been tried so far.
@@ -21,12 +23,12 @@ graphics chip is translated for WebGL 2. The picture therefore depends a little
 on the device. The rest of the machine doesn't, because it never sees the
 picture.
 
-### Sound is rebuilt, not emulated
+### The sound program is recognized instead of executed
 
 Nearly all games hand their sound to a second processor, with a program from
-Nintendo called AX. This core recognizes that program and does what it does,
-without executing it (high-level emulation). That takes 0.1 ms per picture on
-an M4.
+Nintendo called AX. This core recognizes that program and does the same work
+itself, without executing it (high-level emulation). That takes 0.1 ms per
+picture on an M4.
 
 ## Where things are
 
@@ -131,8 +133,8 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 
 - **Processor.** Multiply-add rounds twice, so in rare cases the last bit
   differs. Numbers below 2^-126 aren't made zero. Doing it right would cost
-  much time, and no game is known to notice. Results are always rounded to the nearest number, and arithmetic doesn't
-  report anything in FPSCR.
+  much time, and no game is known to notice. Results are always rounded to the
+  nearest number, and arithmetic doesn't report anything in FPSCR.
 - **Addresses** are translated in the one fixed way that games use. There are no
   page tables.
 - **Timing.** Every instruction counts as one cycle: the real processor
@@ -155,7 +157,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 - **Graphics**: indirect textures, more than two texture coordinates per vertex
   (Melee uses them, with little effect), more than one texture matrix per
   vertex, lines, logic operations, constant alpha, and reading the screen with
-  the processor. The report of `gamecube.html` lists what a game asked for in
-  vain.
+  the processor. The report of `gamecube.html` lists which missing features a
+  game asked for.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

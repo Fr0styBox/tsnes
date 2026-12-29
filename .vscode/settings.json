@@ -1,5 +1,7 @@
 {
   // Tailwind v4 at-rules (@theme, @apply, …) are handled by the Vite plugin;
   // the built-in CSS language server doesn't know them.
+  // Tailwind v4 の @ 規則（@theme、@apply など）は Vite のプラグインが処理する。
+  // VS Code の CSS 言語サーバーは、これらを知らない。
   "css.lint.unknownAtRules": "ignore"
 }

@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
-# SingleStepTests SPC700 vectors — same deal as the 65816 set.
+# Downloads the SingleStepTests vectors for the SPC700, the SNES's sound CPU.
+# They work like those for the 65816 (see download-65816-tests.sh).
+# SNES の音源 CPU である SPC700 用の、SingleStepTests のテストベクタをダウンロード
+# する。しくみは 65816 用と同じ（download-65816-tests.sh を参照）。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p roms/spc700/v1

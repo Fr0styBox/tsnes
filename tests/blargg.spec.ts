@@ -1,9 +1,11 @@
 /**
- * blargg test-ROM suites, run headless via the $6000 status protocol.
+ * blargg's test ROMs, run without a screen. Most suites report their result
+ * through a status byte at $6000; the older ones that only print it are read
+ * off the screen.
  *
- * The matrix grows with the milestones: M1 runs the CPU suites whose
- * single-test ROMs are mapper-0; the MMC1-based combined ROMs and the
- * PPU/APU/mapper suites join as their hardware lands (M2-M5).
+ * blargg のテスト ROM を画面なしで実行する。ほとんどのスイートは、$6000 の状態
+ * バイトで結果を知らせる。画面に表示するだけの古いスイートでは、画面の文字を
+ * 読み取る。
  */
 
 import { describe, expect, it } from "vitest";
@@ -11,7 +13,8 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { loadNes, romPath, runBlargg, runScreenTest } from "./helpers";
 
-/** Collect the .nes files of a suite directory, in order. */
+/** Collect the .nes files of a suite directory, in order.
+ *  スイートのフォルダにある.nes ファイルを順に集める。 */
 function suiteRoms(dir: string): string[] {
   const abs = romPath(dir);
   if (!existsSync(abs)) return [];
@@ -42,7 +45,8 @@ function runSuite(
   });
 }
 
-/** Suites that render their verdict as text instead of writing $6000. */
+/** Suites that render their verdict as text instead of writing $6000.
+ *  結果を $6000 に書かず、文字で画面に表示するスイート。 */
 function runScreenSuite(title: string, dir: string) {
   const roms = suiteRoms(dir);
   describe.skipIf(roms.length === 0)(title, () => {
@@ -54,14 +58,14 @@ function runScreenSuite(title: string, dir: string) {
   });
 }
 
-// ---- M1: CPU correctness & timing (all mapper-0 singles) -------------------
+// ---- CPU correctness & timing (single ROMs, mapper 0) / CPU の正しさとタイミング（単体の ROM、マッパー 0） ---
 
 runSuite("instr_test-v5 (singles)", "nes-test-roms/instr_test-v5/rom_singles");
 runSuite("instr_timing (singles)", "nes-test-roms/instr_timing/rom_singles", {
   maxSeconds: 60,
 });
 
-// ---- M4: mapper-dependent CPU suites (MMC1 combined ROMs) + MMC3 ------------
+// ---- CPU suites that need the MMC1 (combined ROMs), and MMC3 / MMC1 が必要な CPU のスイート（統合 ROM）と MMC3 ---
 
 runSuite("instr_test-v5 (combined)", "nes-test-roms/instr_test-v5", {
   maxSeconds: 300,
@@ -71,15 +75,20 @@ runSuite(
   "cpu_interrupts_v2 (singles)",
   "nes-test-roms/cpu_interrupts_v2/rom_singles",
 );
-// 6-MMC6.nes targets the MMC6 chip (StarTropics' RAM-protect variant),
-// which we don't implement — sibling hardware, not an accuracy gap.
+// 6-MMC6.nes is for the MMC6, a related chip used by StarTropics that protects
+// its RAM differently. We don't implement it, so failing this test says nothing
+// about the MMC3.
+// 6-MMC6.nes は、StarTropics が使っている MMC6 用。MMC3 に近いチップだが、RAM
+// の保護のしかたが違う。MMC6 は実装していないので、このテストに失敗しても MMC3
+// が不正確だということにはならない。
 runSuite("mmc3_test", "nes-test-roms/mmc3_test", {
   exclude: /6-MMC6/,
 });
 
-// ---- M5: hardening sweep ------------------------------------------------------
+// ---- More of the CPU, PPU and APU / CPU、PPU、APU のそのほかのテスト ----------
 
-// cpu_dummy_reads predates the $6000 protocol — it reports on screen.
+// cpu_dummy_reads is older than the $6000 protocol and reports on the screen.
+// cpu_dummy_reads は $6000 の方式より古く、結果を画面に表示する。
 runScreenSuite("cpu_dummy_reads", "nes-test-roms/cpu_dummy_reads");
 runSuite("cpu_dummy_writes", "nes-test-roms/cpu_dummy_writes");
 runSuite("cpu_exec_space", "nes-test-roms/cpu_exec_space");
@@ -91,7 +100,7 @@ runScreenSuite("branch_timing_tests", "nes-test-roms/branch_timing_tests");
 runScreenSuite("cpu_timing_test6", "nes-test-roms/cpu_timing_test6");
 runScreenSuite("vbl_nmi_timing (2005)", "nes-test-roms/vbl_nmi_timing");
 
-// ---- M2: PPU ----------------------------------------------------------------
+// ---- PPU, and APU basics / PPU と、APU の基本 -------------------------------
 
 runSuite("ppu_vbl_nmi (singles)", "nes-test-roms/ppu_vbl_nmi/rom_singles");
 runSuite("apu_test (singles)", "nes-test-roms/apu_test/rom_singles");

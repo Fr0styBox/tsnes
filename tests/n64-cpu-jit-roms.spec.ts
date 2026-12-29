@@ -3,6 +3,11 @@
  * n64-cpu-jit.spec.ts for what has to be equal and why. Halfway through,
  * the compiled machine continues from the interpreter's savestate: a
  * state made with one has to work with the other.
+ *
+ * krom の CPU テスト ROM で、CPU の再コンパイラをインタプリタと比較する。何が、
+ * なぜ同じでなければならないかは n64-cpu-jit.spec.ts を参照。途中で、コンパイル
+ * 側の本体はインタプリタ側のステートセーブから続きを始める。片方で作った
+ * ステートは、もう片方でも使えなければならない。
  */
 
 import { readdirSync } from "node:fs";
@@ -18,7 +23,7 @@ function romsIn(dir: string): string[] {
       .map((f) => join(dir, f))
       .sort();
   } catch {
-    return []; // not downloaded
+    return []; // not downloaded / ダウンロードされていない
   }
 }
 

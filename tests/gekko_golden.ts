@@ -1,13 +1,12 @@
 /**
  * A GameCube program that tries out the processor: is the interpreter right?
  *
- * tests/gekko-jit.spec.ts shows that compiler and interpreter agree. That
- * says nothing about a mistake in both. So here is a program that can run
- * anywhere, on Dolphin or on a real console: it loads registers from a
- * table, executes ONE instruction, stores all registers, and goes on to the
- * next line of the table. scripts/record-gekko-golden.ts runs it on Dolphin
- * and keeps the results; gekko-golden.spec.ts runs it on the interpreter
- * and compares.
+ * tests/gekko-jit.spec.ts shows that compiler and interpreter agree. That says
+ * nothing about a mistake in both. So here is a program that can run anywhere,
+ * on Dolphin or on a real console: it loads registers from a table, executes
+ * one instruction, stores all registers, and goes on to the next line of the
+ * table. scripts/record-gekko-golden.ts runs it on Dolphin and keeps the
+ * results; gekko-golden.spec.ts runs it on the interpreter and compares.
  *
  * A line of the table is 256 bytes, and so is one of the results:
  *
@@ -18,6 +17,26 @@
  *    60  FPSCR
  *    64  64 bytes of memory for loads and stores
  *   128  f1 to f8, two doubles each
+ *
+ * プロセッサを試すゲームキューブ用のプログラム。インタプリタが正しいかどうかを
+ * 調べる。
+ *
+ * tests/gekko-jit.spec.ts で分かるのは、コンパイラとインタプリタが一致すること
+ * までで、両方にある誤りは見つからない。そこで、Dolphin でも実機でも動く
+ * プログラムを用意した。表からレジスタに値を読み込み、命令を 1 つ実行し、すべて
+ * のレジスタを保存して、表の次の行へ進む。scripts/record-gekko-golden.ts が
+ * Dolphin で動かして結果を保存し、gekko-golden.spec.ts がインタプリタで動かして
+ * 比較する。
+ *
+ * 表の 1 行は 256 バイトで、結果の 1 行も同じ。
+ *
+ *     0  命令
+ *     4  CR、XER、CTR
+ *    16  r3〜r12
+ *    56  GQR0。結果では `mffs` の上位半分
+ *    60  FPSCR
+ *    64  ロードとストアに使う 64 バイトのメモリ
+ *   128  f1〜f8、それぞれ倍精度の数 2 つ
  */
 
 import * as A from "../src/cores/gamecube/bench/asm";
@@ -27,17 +46,19 @@ export const LINE = 256;
 const CODE = 0x80004000;
 export const TABLE = 0x80100000;
 export const RESULTS = 0x80800000;
-/** Becomes DONE when all is finished. */
+/** Becomes DONE when all is finished. / すべて終わると DONE になる。 */
 export const FLAG = 0x80003f00;
 export const DONE = 0x600d600d;
-/** The memory that instructions under test work on. */
+/** The memory that instructions under test work on. / テスト対象の命令が使うメモリ。 */
 const PLAYGROUND = 0x80003f40;
 
 const GQR0 = 912;
-/** The usual shape: major opcode, three registers, second opcode. */
+/** The usual shape: major opcode, three registers, second opcode.
+ *  一般的な形式: 主オペコード、レジスタ 3 つ、拡張オペコード。 */
 const f = (op: number, d: number, a: number, b: number, x: number): number => A.xform(op, d, a, b, x);
 
-/** The program. Registers of its own are r26 and up, r0 and f0. */
+/** The program. Registers of its own are r26 and up, r0 and f0.
+ *  プログラム本体。自分のために使うレジスタは、r26 以上、r0、f0。 */
 function program(lines: number): number[] {
   const [input, output, count, slot, play] = [28, 29, 30, 31, 27];
   const code: number[] = [];
@@ -46,18 +67,23 @@ function program(lines: number): number[] {
   address(output, RESULTS);
   address(count, lines);
   address(play, PLAYGROUND);
-  address(slot, 0); // filled in below, once it's known where that is
+  address(slot, 0); // filled in below, once it's known where that is / 場所が決まってから下で埋める
   const fix = code.length - 2;
   const top = code.length;
   // Put the instruction where it will be executed. The processor may have
   // the old one in its instruction cache, and the new one is still in the
   // data cache: write that back, drop the other, and wait for both. (dcbst,
   // sync, icbi, sync, isync.)
+  // 命令を実行する場所に置く。プロセッサの命令キャッシュには前の命令が残って
+  // いるかもしれず、新しい命令はまだデータキャッシュの中にある。そこで、新しい
+  // ほうを書き戻し、前のほうを捨て、両方が終わるのを待つ。（dcbst、sync、icbi、
+  // sync、isync）
   code.push(A.lwz(0, 0, input), A.stw(0, 0, slot), f(31, 0, 0, slot, 54), 0x7c0004ac, A.icbi(0, slot), 0x7c0004ac, 0x4c00012c);
   for (let i = 0; i < 64; i += 4) code.push(A.lwz(0, 64 + i, input), A.stw(0, i, play));
   for (let i = 0; i < 8; i++) {
     const at = 128 + 16 * i;
     code.push(A.dform(50, 1 + i, input, at), A.dform(50, 0, input, at + 8)); // lfd: ps0, and what becomes ps1
+                                                                             // lfd: ps0 と、ps1 になる値
     code.push(f(4, 1 + i, 1 + i, 0, 528)); // ps_merge00
   }
   code.push(A.dform(50, 0, input, 56), ((63 << 26) | (0xff << 17) | (711 << 1)) >>> 0); // mtfsf
@@ -87,16 +113,19 @@ function program(lines: number): number[] {
   return code;
 }
 
-// ---- instructions ------------------------------------------------------------------
+// ---- instructions / 命令 -----------------------------------------------------------
 
 type Make = (r: Rng) => number;
 const g = (r: Rng): number => 3 + r.below(8); //  a general register, not the two for addresses
-const p = (r: Rng): number => 1 + r.below(8); //  a floating point register
+                                              //  汎用レジスタ。アドレス用の 2 つは除く
+const p = (r: Rng): number => 1 + r.below(8); //  a floating point register / 浮動小数点レジスタ
 const BASE = 11;
 const INDEX = 12;
 
 /** Everything the interpreter knows, except jumps (which the program itself
- *  and gekko-jit.spec.ts are full of) and privileged instructions. */
+ *  and gekko-jit.spec.ts are full of) and privileged instructions.
+ *  インタプリタが扱う命令すべて。ただし、ジャンプ（このプログラム自体と
+ *  gekko-jit.spec.ts に多数ある）と特権命令は除く。 */
 export const INSTRUCTIONS: readonly (readonly [name: string, make: Make])[] = (() => {
   const all: [string, Make][] = [];
   const add = (name: string, make: Make): void => void all.push([name, make]);
@@ -133,6 +162,7 @@ export const INSTRUCTIONS: readonly (readonly [name: string, make: Make])[] = ((
   add("mtxer", (r) => A.mtspr(1, g(r)));
 
   // Memory. BASE points into the playground, and offsets are small.
+  // メモリ。BASE は PLAYGROUND の中を指し、オフセットは小さい。
   const near = (r: Rng, align: number): number => (r.below(40 / align) * align - 16) & 0xffff;
   const loads: [string, number, number][] = [["lwz", 32, 1], ["lbz", 34, 1], ["stw", 36, 1], ["stb", 38, 1], ["lhz", 40, 1], ["lha", 42, 1], ["sth", 44, 1]];
   for (const [name, op, align] of loads) {
@@ -152,6 +182,7 @@ export const INSTRUCTIONS: readonly (readonly [name: string, make: Make])[] = ((
   for (const [name, op] of [["psq_l", 56], ["psq_lu", 57], ["psq_st", 60], ["psq_stu", 61]] as const) add(name, quantized(op));
 
   // Floating point. (A-form: D, A, B, C.)
+  // 浮動小数点。（A 形式: D、A、B、C）
   const fp = (op: number, x: number, b: boolean, c: boolean) => (r: Rng): number => A.aform(op, p(r), p(r), b ? p(r) : 0, c ? p(r) : 0, x);
   const alone = (op: number, x: number) => (r: Rng): number => f(op, p(r), 0, p(r), x);
   for (const [op, end] of [[59, "s"], [63, ""]] as const) {
@@ -181,32 +212,39 @@ export const INSTRUCTIONS: readonly (readonly [name: string, make: Make])[] = ((
   return all;
 })();
 
-// ---- the table -----------------------------------------------------------------------
+// ---- the table / 表 ------------------------------------------------------------------
 
 // Numbers where behavior changes: around zero, the limits of 8, 16 and 32
 // bits, and shifts by a whole register.
+// 動作が変わる境目の数。0 の周辺、8、16、32 ビットの限界、レジスタの幅と同じ量
+// のシフト。
 const INTEGERS = [0, 1, 2, 31, 32, 33, 63, 0x7f, 0x80, 0xff, 0x7fff, 0x8000, 0xffff, 0x7fffffff, 0x80000000, 0x80000001, 0xfffffffe, 0xffffffff];
 const FLOATS = [
   0, -0, 1, -1, 0.5, -0.5, 1.5, 2.5, -2.5, 3, 255.5, 65535, -32768.5, 2147483647, -2147483648, 2147483648, 4294967296, 1e10, 3.4028234663852886e38,
   1.1754943508222875e-38, 1.401298464324817e-45, 1e-40, Infinity, -Infinity,
   // where the estimate of 1/x stops being an ordinary number, on both sides
+  // 1/x の推定値が普通の数ではなくなる境目。大きい側と小さい側の両方
   2 ** 125, 1.5 * 2 ** 125, 2 ** 126, 1.5 * 2 ** 126, -(2 ** 127), 2 ** -127, 1.5 * 2 ** -128, 2 ** -128, -1.5 * 2 ** -129, 2 ** -129,
 ];
-/** Words that are no numbers when loaded as floats, but may well be data. */
+/** Words that are no numbers when loaded as floats, but may well be data.
+ *  float として読み込むと数にならないが、データとしては十分ありうるワード。 */
 const NANS = [0x7fc00000, 0xffc00000, 0x7fc12345, 0xffffffff, 0x7f800001, 0xffa00000];
 const DOUBLES = [1e300, -1e300, 2.2250738585072014e-308, 5e-324, 1.7976931348623157e308, 3.5e38, 1.0000000000000002];
 
 export interface Golden {
-  /** What to load where, as (address, bytes). */
+  /** What to load where, as (address, bytes).
+   *  何をどこに読み込むか。（アドレス、バイト列）の組。 */
   readonly parts: readonly (readonly [number, Uint8Array])[];
   readonly entry: number;
   readonly lines: number;
-  /** Name of the instruction in each line. */
+  /** Name of the instruction in each line. / 各行の命令の名前。 */
   readonly names: readonly string[];
 }
 
 /** `each`: lines per instruction. `fpscr`: what to put there first; 0 is
- *  round to nearest, no exceptions. 4 is "non-IEEE mode", see gekko.ts. */
+ *  round to nearest, no exceptions. 4 is "non-IEEE mode", see gekko.ts.
+ *  `each`: 命令 1 つあたりの行数。`fpscr`: 最初に設定する値。0 は最近接丸め、
+ *  例外なし。4 は「non-IEEE モード」で、gekko.ts を参照。 */
 export function goldenProgram(each: number, fpscr = 0): Golden {
   const lines = each * INSTRUCTIONS.length;
   const table = new DataView(new ArrayBuffer(lines * LINE));
@@ -247,6 +285,8 @@ export function goldenProgram(each: number, fpscr = 0): Golden {
     }
     // Doubles only for instructions that are made for them, and for stores
     // of singles, which have to do something with the bits that don't fit.
+    // 倍精度の値は、倍精度用の命令と、単精度のストアにだけ使う。単精度のストア
+    // は、収まらないビットを何らかの形で処理しなければならない。
     const wide = op >>> 26 === 63 || ((op >>> 26 | 1) === 53 || (op >>> 26 | 1) === 61) && r.below(2) === 1;
     for (let k = 0; k < 16; k++) table.setFloat64(at + 128 + 8 * k, wide && k % 2 === 0 ? double() : single());
   }
@@ -260,6 +300,10 @@ export function goldenProgram(each: number, fpscr = 0): Golden {
  * The same as a DOL, the GameCube's format for programs: where in the file
  * up to 7 pieces of code and 11 of data are, where they go in memory, how
  * long they are, and where to start. Everything in big-endian words.
+ *
+ * 同じ内容を DOL にしたもの。DOL はゲームキューブのプログラムの形式で、最大 7
+ * 個のコードと 11 個のデータについて、ファイル内の位置、メモリでの置き場所、長
+ * さを記録し、開始アドレスも持つ。すべてビッグエンディアンのワード。
  */
 export function toDol({ parts, entry }: Golden): Uint8Array {
   const size = 0x100 + parts.reduce((n, [, b]) => n + ((b.length + 31) & ~31), 0);
@@ -267,7 +311,7 @@ export function toDol({ parts, entry }: Golden): Uint8Array {
   const header = new DataView(out.buffer);
   let at = 0x100;
   parts.forEach(([address, bytes], i) => {
-    const place = i === 0 ? 0 : 7 + i - 1; // the first is code
+    const place = i === 0 ? 0 : 7 + i - 1; // the first is code / 1 つ目がコード
     header.setUint32(4 * place, at);
     header.setUint32(0x48 + 4 * place, address);
     header.setUint32(0x90 + 4 * place, (bytes.length + 31) & ~31);
@@ -278,16 +322,21 @@ export function toDol({ parts, entry }: Golden): Uint8Array {
   return out;
 }
 
-// ---- comparing -------------------------------------------------------------------------
+// ---- comparing / 比較 ------------------------------------------------------------------
 
 /** Instructions with a known gap (see gekko.ts) that shows now and then:
- *  multiply-add rounds twice, and psq_st doesn't make tiny numbers zero. */
+ *  multiply-add rounds twice, and psq_st doesn't make tiny numbers zero.
+ *  違いがあると分かっている命令（gekko.ts を参照）。違いはときどきしか現れ
+ *  ない。積和演算は 2 回丸められ、psq_st はごく小さい数を 0 にしない。 */
 export const SOMETIMES_DIFFERENT = /^(fn?m(add|sub)s?|ps_n?m(add|sub)|ps_madds[01]|psq_stu?)$/;
 
 /**
  * One number per line of results, to keep instead of 256 bytes. Left out are
  * FPSCR and what is known to be different: `word` gets the results, one
  * 32-bit number at a time.
+ *
+ * 結果の 1 行を表す 1 つの数。256 バイトの代わりにこれを保存する。FPSCR と、
+ * 違うことが分かっているものは含めない。`word` は結果を 32 ビットずつ取り出す。
  */
 export function summaries({ lines, names }: Golden, word: (at: number) => number): Uint32Array {
   const out = new Uint32Array(lines);
@@ -299,8 +348,11 @@ export function summaries({ lines, names }: Golden, word: (at: number) => number
       if (at >= 128) {
         // An integer that was negative and rounded to 0 is marked in the
         // unused upper half. Dolphin's own recompiler doesn't do that either.
+        // 負の数が 0 に丸められてできた整数には、使われない上位半分に印が付く。
+        // これは Dolphin 自身の再コンパイラもしていない。
         if (names[i].startsWith("fctiw") && v === 0xfff80001) v = 0xfff80000;
         // Loading a NaN keeps its bits; here there is only one NaN.
+        // NaN をロードしてもビットは変わらない。このコアの NaN は 1 種類だけ。
         if (/^(lfs|psq_l)/.test(names[i])) {
           const high = word(i * LINE + (at & ~7)) & 0x7fffffff;
           if (high >= 0x7ff00000 && (high > 0x7ff00000 || word(i * LINE + (at | 4)) !== 0)) v = at & 4 ? 0 : 0x7ff80000;

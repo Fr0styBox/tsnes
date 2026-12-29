@@ -1,4 +1,4 @@
-/** See n64_systemtest.ts. */
+/** See n64_systemtest.ts. / n64_systemtest.ts を参照。 */
 
 import { describe, it } from "vitest";
 import { haveSystemTest, runSystemTest } from "./n64_systemtest";

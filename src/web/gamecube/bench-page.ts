@@ -5,6 +5,13 @@
  *
  * It needs no game, as it runs programs of its own (bench/programs.ts in the
  * core). bench-worker.ts says how to read the results.
+ *
+ * gekko.html: この端末がゲームキューブのプロセッサを動かせるほど速いかどうかを
+ * 調べるページ。ページ自体はワーカーを起動し、報告された内容を表示するだけ。
+ * アプリからはリンクしていない。
+ *
+ * ゲームは必要ない。専用のプログラム（コアの bench/programs.ts）を実行する。
+ * 結果の読み方は bench-worker.ts に書いてある。
  */
 
 import type { Message } from "./bench-worker";
@@ -22,6 +29,12 @@ const buttons = [find<HTMLButtonElement>("quick"), find<HTMLButtonElement>("full
  * instructions, that makes 2 to 3 ns for each. A game with 30 pictures per
  * second has twice the time for each picture. `sustained`: it was the full
  * test, long enough for the device to get hot.
+ *
+ * 結果の意味。1 フィールド（60 分の 1 秒）は 16.7 ms。このうち 12 ms を
+ * プロセッサに使え、重いゲームが 400 万〜600 万命令を実行するとすれば、1 命令
+ * あたり 2〜3 ns になる。毎秒 30 枚の画像を出すゲームなら、1 枚に使える時間は 2
+ * 倍になる。`sustained` は、端末が熱くなるまで続く長いほうのテストだったか
+ * どうか。
  */
 function verdict(ns: number, sustained: boolean): string {
   if (Number.isNaN(ns)) return "No result.";
@@ -39,6 +52,7 @@ function start(full: boolean): void {
     if (!method) report.textContent += "This browser can't keep the screen on. Please touch it now and then.\n";
   });
   // Browsers slow down pages that nobody sees, which spoils the result.
+  // 誰も見ていないページはブラウザが遅くするので、測定結果が正しくなくなる。
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
@@ -66,6 +80,8 @@ function start(full: boolean): void {
 buttons.forEach((b, i) => (b.onclick = () => start(i === 1)));
 copy.onclick = () => {
   // The clipboard API needs a secure page; selecting the text always works.
+  // クリップボード API はセキュアなページでしか使えない。文字列を選択するだけ
+  // なら、いつでもできる。
   const select = (): void => getSelection()?.selectAllChildren(report);
   if (navigator.clipboard) navigator.clipboard.writeText(report.textContent ?? "").then(() => (copy.textContent = "Copied"), select);
   else select();

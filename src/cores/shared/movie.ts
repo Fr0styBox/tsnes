@@ -1,38 +1,71 @@
 /**
- * TAS movies: input recording, deterministic playback, re-records.
+ * TAS movies: recording input, playing it back deterministically, and
+ * re-recording.
  *
- * == The model ==
+ * == How it works ==
  *
- * A movie is breathtakingly simple: the power-on state is implied by the
- * ROM (the core is deterministic — see nes.ts), so a recording is just
- * ONE BYTE PER CONTROLLER PER FRAME plus the occasional console command
- * (reset press). Replaying those bytes against a fresh console replays
- * the run bit-for-bit. Everything TAS-y is built on that:
+ * The ROM alone determines the power-on state, because the core is
+ * deterministic (see nes.ts). So a recording only consists of the buttons of
+ * each controller for each frame (one byte on the NES), plus an occasional
+ * console command such as a reset. Feeding those to a fresh console repeats the
+ * run bit for bit. The TAS features build on that:
  *
- *  - frame advance — run exactly one frame while paused, tweak input;
- *  - savestates while recording — bookmark a frame, try something, and
- *    on load the movie TRUNCATES back to that frame ("re-record"; the
- *    rerecord counter is the badge of suffering on published TASes);
- *  - playback that can be taken over at any point ("playing back your
- *    own past, then seizing the controls").
+ * - frame advance: while paused, change the input and run a single frame;
+ * - savestates while recording: save at some frame and try something out.
+ *   Loading the state cuts the movie back to that frame. This is a "re-record",
+ *   and published TASes say how many of them they took;
+ * - playback that can be taken over at any point, to continue from there
+ *   yourself.
  *
  * == FM2 ==
  *
- * We import/export FCEUX's .fm2 text format, the lingua franca of NES
- * TASing. Header is key-value lines; each input record is
+ * We import and export .fm2, the text format of FCEUX, which is the common
+ * format for NES TASes. The header consists of key-value lines. Each input
+ * record is
  *
  *   |commands|RLDUTSBA|RLDUTSBA||
  *
- * one line per frame: commands is a bit field (1 = soft reset, 2 =
- * power), then one 8-char field per port in Right/Left/Down/Up/
- * sTart/Select/B/A order, '.' meaning released. Our internal button
- * byte is A=1..Right=128 (controller.ts), so the two layouts are
- * exact bit-reverses of each other.
+ * one line per frame. commands is a bit field (1 = soft reset, 2 = power). Then
+ * comes one 8-character field per port, in the order
+ * Right/Left/Down/Up/sTart/Select/B/A, where '.' means released. Our own button
+ * byte is A=1..Right=128 (controller.ts), so the two layouts have their bits in
+ * opposite order.
+ *
+ * TAS（ツールアシストスピードラン）のムービー: 入力の記録、決定的な再生、録り
+ * 直し。
+ *
+ * == しくみ ==
+ *
+ * コアは決定的なので（nes.ts を参照）、電源投入時の状態は ROM だけで決まる。
+ * だから、記録するのは、フレームごとの各コントローラーのボタン（NES
+ * （ファミコン）なら 1 バイト）と、ときどき入るリセットなどの操作だけでよい。
+ * それを電源投入直後の本体に順に与えれば、1 ビットも違わず同じプレイが再現さ
+ * れる。TAS の機能は、すべてこの上に作られている。
+ *
+ * - コマ送り: 一時停止したまま入力を変え、1 フレームだけ進める
+ * - 記録中のステートセーブ: あるフレームで保存し、いろいろ試す。ステートを
+ *   読み込むと、ムービーはそのフレームまで切り詰められる。これが「録り直し」
+ *   （re-record）で、公開される TAS にはその回数が載る
+ * - 再生の引き継ぎ: 再生中の好きなところから、自分で操作を続けられる
+ *
+ * == FM2 ==
+ *
+ * FCEUX のテキスト形式（.fm2）を読み書きできる。NES の TAS で広く使われている
+ * 形式。ヘッダには「キー 値」の行が並ぶ。入力の記録は次の形で、
+ *
+ *   |commands|RLDUTSBA|RLDUTSBA||
+ *
+ * 1 フレームが 1 行になる。commands はビットの組（1 = ソフトリセット、2 = 電源
+ * の入れ直し）。その後に、ポートごとに 8 文字の欄が続く。順番は右(R)/左(L)/下
+ * (D)/上(U)/スタート(T)/セレクト(S)/B/A で、「.」は押されていないことを表す。
+ * このエミュレーターのボタンのバイトは、A=1 から Right=128 まで
+ * （controller.ts）なので、ビットの並びはちょうど逆になる。
  */
 
 import { md5 } from "./util/md5";
 
-/** Console commands attachable to a frame (FM2 bit values). */
+/** Console commands attachable to a frame (FM2 bit values).
+ *  フレームに付けられる、本体への操作（値は FM2 のビット）。 */
 export const enum MovieCommand {
   None = 0,
   SoftReset = 1,
@@ -41,21 +74,28 @@ export const enum MovieCommand {
 
 export interface MovieMeta {
   romFilename: string;
-  /** MD5 of the ROM file, FM2-style ("base64:..." when exported). */
+  /** MD5 of the ROM file, FM2-style ("base64:..." when exported).
+   *  ROM ファイルの MD5。FM2 の形式（書き出すときは"base64:..."）。 */
   romChecksumMd5: string;
   rerecordCount: number;
   author: string;
   /** N64: save memory and paks it was recorded with, as describeHardware()
-   *  puts it. A game behaves differently with another one. */
+   *  puts it. A game behaves differently with another one.
+   *  N64: 記録したときのセーブメモリとパック。describeHardware()が返す形で
+   *  入れる。構成が違うと、ゲームの動作も変わる。 */
   hardware?: string;
 }
 
 export class Movie {
   /** Per-frame pad words, exactly as setButtons takes them: 8 bits on
    *  the NES, 12 on the SNES, 32 on the N64 (buttons + analog stick). One
-   *  list for each of four players; on most consoles two stay at 0. */
+   *  list for each of four players; on most consoles two stay at 0.
+   *  フレームごとのパッドの値。setButtons に渡すものと同じで、NES は 8 ビット、
+   *  SNES（スーパーファミコン）は 12 ビット、N64 は 32 ビット（ボタンと 3D
+   *  スティック）。4 人分のリストがあり、ほとんどの機種では 2 つが 0 のまま。 */
   readonly pads: readonly number[][] = [[], [], [], []];
-  /** Sparse frame → command map (resets mid-movie). */
+  /** Sparse frame → command map (resets mid-movie).
+   *  フレーム → 操作。操作のあるフレームだけが入る（途中のリセットなど）。 */
   commands = new Map<number, number>();
   meta: MovieMeta = {
     romFilename: "",
@@ -68,15 +108,19 @@ export class Movie {
     return this.pads[0].length;
   }
 
-  /** `words`: one per player. Missing ones count as 0. */
+  /** `words`: one per player. Missing ones count as 0.
+   *  `words`: プレイヤーごとに 1 つ。足りない分は 0 とみなす。 */
   setFrame(frame: number, words: readonly number[], cmd = MovieCommand.None): void {
     // Unsigned, full width: the N64's stick Y sign sits in bit 31.
+    // 符号なしで、全ビットを残す。N64 のスティックの Y 方向の符号は、ビット 31
+    // にある。
     this.pads.forEach((pad, player) => (pad[frame] = (words[player] ?? 0) >>> 0));
     if (cmd !== MovieCommand.None) this.commands.set(frame, cmd);
     else this.commands.delete(frame);
   }
 
-  /** Drop everything from `frame` on — the re-record primitive. */
+  /** Drop everything from `frame` on. This is what a re-record does.
+   *  `frame` 以降をすべて捨てる。録り直しのときに使う。 */
   truncateFrom(frame: number): void {
     for (const pad of this.pads) pad.length = Math.min(pad.length, frame);
     for (const f of [...this.commands.keys()]) {
@@ -85,11 +129,12 @@ export class Movie {
   }
 }
 
-// ---- FM2 serialization -------------------------------------------------------
+// ---- FM2 serialization / FM2 の読み書き --------------------------------------
 
-/** FM2 button-column order, leftmost first. */
+/** FM2 button-column order, leftmost first. / FM2 のボタンの列の順番。左端から。 */
 const FM2_ORDER = "RLDUTSBA";
-/** Bit value (our layout) for each FM2 column. R=0x80 ... A=0x01. */
+/** Bit value (our layout) for each FM2 column. R=0x80 ... A=0x01.
+ *  FM2 の各列に対応する、このエミュレーターでのビット値。R=0x80 ... A=0x01。 */
 const FM2_BITS = [0x80, 0x40, 0x20, 0x10, 0x08, 0x04, 0x02, 0x01];
 
 function buttonsToFm2(b: number): string {
@@ -104,6 +149,7 @@ function fm2ToButtons(field: string): number {
   let b = 0;
   for (let i = 0; i < 8 && i < field.length; i++) {
     // FCEUX treats anything but '.' and ' ' as pressed.
+    // FCEUX は、'.'と' '以外の文字をすべて「押されている」とみなす。
     if (field[i] !== "." && field[i] !== " ") b |= FM2_BITS[i];
   }
   return b;
@@ -113,12 +159,14 @@ function toBase64(bytes: Uint8Array): string {
   let bin = "";
   for (const b of bytes) bin += String.fromCharCode(b);
   // btoa exists in browsers; Buffer in node. Support both hosts.
+  // btoa はブラウザに、Buffer は node にある。どちらでも動くようにする。
   return typeof btoa === "function"
     ? btoa(bin)
     : Buffer.from(bytes).toString("base64");
 }
 
-/** Compute the FM2 romChecksum field for a ROM file's bytes. */
+/** Compute the FM2 romChecksum field for a ROM file's bytes.
+ *  ROM ファイルのバイト列から、FM2 の romChecksum の値を計算する。 */
 export function fm2Checksum(romBytes: Uint8Array): string {
   return `base64:${toBase64(md5(romBytes))}`;
 }
@@ -135,7 +183,7 @@ export function exportFm2(movie: Movie): string {
     `guid ${pseudoGuid(movie)}`,
     "fourscore 0",
     "microphone 0",
-    "port0 1", // 1 = standard gamepad
+    "port0 1", // 1 = standard gamepad / 1 = 標準のパッド
     "port1 1",
     "port2 0",
     "FDS 0",
@@ -152,9 +200,13 @@ export function exportFm2(movie: Movie): string {
 }
 
 /**
- * GUID derived from the movie content. Real FCEUX generates a random
- * one; the core is deterministic by contract (no Math.random), and a
- * content hash is actually more useful — identical movies collide.
+ * A GUID derived from the content of the movie. The real FCEUX generates a
+ * random one, but the core has to be deterministic (no Math.random). A hash of
+ * the content is also more useful, because identical movies get the same GUID.
+ *
+ * ムービーの内容から作る GUID。本物の FCEUX は乱数で作るが、コアは決定的
+ * でなければならない（Math.random は使わない）。内容のハッシュなら、同じ
+ * ムービーは同じ GUID になるので、そのほうが便利でもある。
  */
 function pseudoGuid(movie: Movie): string {
   const bytes = new Uint8Array(movie.length * 2 + 16);
@@ -188,7 +240,7 @@ export function importFm2(text: string): Movie {
   return movie;
 }
 
-// ---- Recording / playback session ---------------------------------------------
+// ---- Recording / playback session / 記録と再生のセッション --------------------
 
 export type MovieMode = "idle" | "recording" | "playing";
 
@@ -201,6 +253,15 @@ export type MovieMode = "idle" | "recording" | "playing";
  *
  * Savestate integration: the host stores `frameIndex` with any state
  * saved while recording, and calls `rewindTo(frame)` after loading one.
+ *
+ * ムービーを、ホストのフレームごとのループにつなぐ。ホストは、エミュレートする
+ * 1 フレームごとに、次のどちらか 1 つを呼ぶ。
+ *
+ *   記録中:  movieSession.record(live)  その時の入力を渡す
+ *   再生中:  movieSession.play()        → 使うべき入力が返る
+ *
+ * ステートセーブとの連携: ホストは、記録中に保存するステートに `frameIndex` を
+ * 添えておき、読み込んだ後に `rewindTo(frame)` を呼ぶ。
  */
 export class MovieSession {
   mode: MovieMode = "idle";
@@ -224,14 +285,17 @@ export class MovieSession {
     this.mode = "idle";
   }
 
-  /** Recording: persist this frame's live inputs and advance. */
+  /** Recording: persist this frame's live inputs and advance.
+   *  記録中: このフレームの入力を保存して、次へ進む。 */
   record(pads: readonly number[], cmd = MovieCommand.None): void {
     this.movie.setFrame(this.frameIndex, pads, cmd);
     this.frameIndex++;
   }
 
   /** Playback: produce the recorded inputs for the next frame, or null
-   *  when the movie ends (host then hands control back to the player). */
+   *  when the movie ends (host then hands control back to the player).
+   *  再生中: 次のフレームの、記録された入力を返す。ムービーが終わっていれば
+   *  null（ホストはプレイヤーに操作を返す）。 */
   play(): { pads: number[]; cmd: number } | null {
     if (this.frameIndex >= this.movie.length) return null;
     const f = this.frameIndex++;
@@ -239,9 +303,12 @@ export class MovieSession {
   }
 
   /**
-   * A savestate was loaded mid-session. While recording this is a
-   * re-record: history past the bookmark is abandoned. During playback
-   * it's just a seek.
+   * A savestate was loaded during a session. While recording, this is a
+   * re-record: everything after the saved frame is dropped. During playback it
+   * only moves the position.
+   *
+   * セッションの途中でステートが読み込まれた。記録中なら録り直しで、保存した
+   * フレームより後の記録は捨てる。再生中なら、再生位置が移るだけ。
    */
   rewindTo(frame: number): void {
     this.frameIndex = frame;
@@ -252,10 +319,10 @@ export class MovieSession {
   }
 }
 
-// ---- The native .tsm movie format ------------------------------------------
-//
-// FM2 carries NES interop; for other systems (and as a self-describing
-// archival format) we use a similar text shape with the pads in hex:
+// ---- The native .tsm movie format / 独自のムービー形式（.tsm） -------------
+// FM2 is for exchanging NES movies with other programs. For the other systems
+// (and as a format for archiving that describes itself) we use similar text,
+// with the pads in hex:
 //
 //   tsm 1
 //   system snes
@@ -266,6 +333,22 @@ export class MovieSession {
 // One line per frame: |commands|p1hex|p2hex|, and |p3hex|p4hex| behind that if
 // anybody used the third or fourth controller. N64 movies also have a line
 // about the hardware, unless they are from before there was a choice:
+//
+//   hardware save=sram paks=rumble,none,none,none
+//
+// FM2 は、NES のムービーをほかのプログラムとやり取りするためのもの。ほかの機種
+// では（また、それだけで内容がわかる保存用の形式としても）、パッドの値を 16
+// 進数で書く、似た形のテキストを使う。
+//
+//   tsm 1
+//   system snes
+//   rerecordCount 12
+//   romFilename smw
+//   |0|0080|0000|
+//
+// 1 フレームが 1 行: |commands|p1hex|p2hex|。3 つ目か 4 つ目のコントローラーが
+// 使われていれば、その後に|p3hex|p4hex|が続く。N64 のムービーには、ハードウェア
+// の構成を表す行もある（構成を選べなかった頃のものにはない）。
 //
 //   hardware save=sram paks=rumble,none,none,none
 

@@ -1,7 +1,11 @@
 /**
- * TAS movie verification: a recorded session — including a mid-stream
- * re-record — must replay bit-identically from power-on, and the FM2
- * text round-trip must be lossless.
+ * Tests for TAS movies. A recorded session, with a re-record in the middle,
+ * must replay identically from power-on, bit for bit, and nothing may get lost
+ * when it is written as FM2 text and read back.
+ *
+ * TAS ムービーのテスト。途中に録り直しを含む記録を電源投入から再生し、1 ビット
+ * の違いもなく同じ結果になることを確かめる。FM2 形式の文字列に書き出して読み戻
+ * しても、何も失われてはならない。
  */
 
 import { describe, expect, it } from "vitest";
@@ -31,7 +35,7 @@ function liveInput(frame: number): number {
 
 describe.skipIf(!haveRom(ROM))("TAS movies", () => {
   it("records (with a re-record) and replays bit-identically", () => {
-    // ---- record a session the way the host does ----
+    // ---- record a session the way the host does / ホストと同じ方法で記録する ---
     const rec = loadNes(ROM);
     const session = new MovieSession();
     session.startRecording({ romFilename: "test" });
@@ -47,8 +51,10 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
     };
     for (let f = 0; f < 60; f++) record(liveInput(f));
 
-    // Bookmark, push on 30 more frames, then re-record from the bookmark
-    // with different input — exactly the TAS workflow.
+    // Make a savestate, record 30 more frames, then go back to the savestate
+    // and record again with different input, as one does when making a TAS.
+    // ステートセーブを作り、さらに 30 フレーム記録してからそこに戻り、違う入力
+    // で録り直す。TAS を作るときの普通の手順。
     const bookmark = { state: rec.saveState(), frame: session.frameIndex };
     for (let f = 60; f < 90; f++) record(liveInput(f));
 
@@ -63,7 +69,7 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
     const movie = session.movie;
     expect(movie.length).toBe(150);
 
-    // ---- replay against a brand-new console ----
+    // ---- replay against a brand-new console / 新しい本体で再生する ---
     const play = loadNes(ROM);
     const playback = new MovieSession();
     playback.startPlayback(movie);

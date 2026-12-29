@@ -5,6 +5,13 @@
  *
  * The app uses WebGL 2, in a worker. WebGPU is the newer interface, but fewer
  * browsers have it, and many small draw commands slow it down more.
+ *
+ * webgpu.html: この端末では WebGPU と WebGL 2 がワーカーの中で動くか、また、
+ * スマブラ DX と同じ量の描画（gpu-scene.ts）をこなせる速さがあるかを調べる
+ * ページ。ワーカーで動かないものは、ページ自体で試す。
+ *
+ * アプリはワーカーの中で WebGL 2 を使っている。WebGPU のほうが新しいが、対応
+ * するブラウザは少なく、小さな描画コマンドが多いと遅くなりやすい。
  */
 
 import { glBench } from "./gl-bench";
@@ -21,16 +28,20 @@ const copy = find<HTMLButtonElement>("copy");
 const line = (text: string): void => void (report.textContent += `${text}\n`);
 
 /** A canvas that was given to a worker can't be taken back, so each try gets
- *  a new one. */
+ *  a new one.
+ *  ワーカーに渡したキャンバスは取り戻せないので、試すたびに新しく作る。 */
 function newCanvas(): HTMLCanvasElement {
   const canvas = document.createElement("canvas");
   canvas.width = 640; // as big as the memory that a GameCube draws into
+                      // ゲームキューブが描画するメモリと同じ大きさ
   canvas.height = 528;
   find("picture").replaceChildren(canvas);
   return canvas;
 }
 
-/** Try it in a worker (gpu-worker.ts). Returns what went wrong, or null. */
+/** Try it in a worker (gpu-worker.ts). Returns what went wrong, or null.
+ *  ワーカー（gpu-worker.ts）で試す。問題があればその内容を、なければ null を
+ *  返す。 */
 function inWorker(kind: Kind): Promise<string | null> {
   return new Promise((resolve) => {
     const worker = new Worker(new URL("./gpu-worker.ts", import.meta.url), { type: "module" });
@@ -57,6 +68,7 @@ start.onclick = async () => {
   const awake = new KeepAwake();
   void awake.start();
   // Browsers slow down pages that nobody sees, which spoils the result.
+  // 誰も見ていないページはブラウザが遅くするので、測定結果が正しくなくなる。
   let hidden = document.hidden;
   const watch = (): void => void (hidden ||= document.hidden);
   document.addEventListener("visibilitychange", watch);
@@ -80,6 +92,8 @@ start.onclick = async () => {
 
 // Browsers have WebGPU only for secure pages. "localhost" counts as one, an
 // address in the local network doesn't.
+// ブラウザは、セキュアなページでしか WebGPU を使わせない。"localhost"はセキュア
+// とみなされるが、ローカルネットワークのアドレスはそうではない。
 if (!isSecureContext) {
   now.textContent = "This page isn't secure, so only WebGL 2 can be tested. For WebGPU too, open it as http://localhost:… (through a USB cable: adb reverse tcp:4173 tcp:4173).";
 }
@@ -87,5 +101,5 @@ if (!isSecureContext) {
 copy.onclick = () => {
   const select = (): void => getSelection()?.selectAllChildren(report);
   if (navigator.clipboard) navigator.clipboard.writeText(report.textContent ?? "").then(() => (copy.textContent = "Copied"), select);
-  else select(); // also only for secure pages
+  else select(); // also only for secure pages / これもセキュアなページだけ
 };

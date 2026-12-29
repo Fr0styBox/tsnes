@@ -1,5 +1,7 @@
 /** Keyboard, gamepads and rumble, without a browser: the few things of it
- *  that are needed are made up here. */
+ *  that are needed are made up here.
+ *  キーボード、ゲームパッド、振動を、ブラウザなしで試す。ブラウザの機能のうち
+ *  必要なものだけを、ここで作る。 */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as Gc from "../src/cores/gamecube/pad";
@@ -7,7 +9,8 @@ import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
 import { type AllBindings, DEFAULT_BINDINGS, GcKey, Input, restoreBindings, StickKey } from "../src/web/input";
 import { Rumble } from "../src/web/rumble";
 
-/** An Input that listens to `press` and `release`. */
+/** An Input that listens to `press` and `release`.
+ *  `press` と `release` を受け取る Input。 */
 function keyboard(system: "nes" | "snes" | "n64" | "gamecube") {
   const input = new Input();
   input.setSystem(system);
@@ -19,7 +22,8 @@ function keyboard(system: "nes" | "snes" | "n64" | "gamecube") {
 
 const stick = (word: number): [number, number] => [padStickX(word), padStickY(word)];
 
-/** `triggers`: how far the two of them are pressed, 0 to 1. */
+/** `triggers`: how far the two of them are pressed, 0 to 1.
+ *  `triggers`: 2 つのトリガーをどこまで押しているか（0〜1）。 */
 function gamepads(...pads: { buttons?: number[]; axes?: number[]; triggers?: [number, number] }[]): void {
   const list = pads.map(({ buttons = [], axes = [0, 0, 0, 0], triggers = [0, 0] }, index) => ({
     index, axes,
@@ -39,8 +43,8 @@ describe("keyboard on the N64", () => {
     expect(input.poll(0)).toBe(packPad(0, 0, 84));
     press("ArrowLeft");
     press("KeyX");
-    expect(input.poll(0)).toBe(packPad(N64Button.A, -70, 70)); // the corner of the hole
-    press("ArrowRight"); // left and right cancel out
+    expect(input.poll(0)).toBe(packPad(N64Button.A, -70, 70)); // the corner of the hole / スティックの穴の角
+    press("ArrowRight"); // left and right cancel out / 左と右は打ち消し合う
     expect(stick(input.poll(0))).toEqual([0, 84]);
     release("ArrowLeft");
     release("ArrowRight");
@@ -67,16 +71,18 @@ describe("keyboard on the N64", () => {
       old.n64[code] = { player: 0, button: N64Button[name] };
     }
     for (const code of ["KeyT", "KeyG", "KeyF", "KeyH", "ShiftLeft", "KeyB"]) delete old.n64[code];
-    old.n64.KeyG = { player: 0, button: N64Button.Z }; // the player's own choice
+    old.n64.KeyG = { player: 0, button: N64Button.Z }; // the player's own choice / プレイヤー自身が選んだもの
     const now = restoreBindings(structuredClone(old));
     expect(now.n64.ArrowUp.button).toBe(StickKey.Up);
     expect(now.n64.KeyT.button).toBe(N64Button.Up);
     expect(now.n64.KeyG.button).toBe(N64Button.Z);
     expect(now.nes).toEqual(old.nes);
     // Whoever puts the D-pad back on the arrows keeps it there.
+    // 十字ボタンを矢印キーに戻した人の設定は、そのまま残す。
     now.n64.ArrowUp = { player: 0, button: N64Button.Up };
     expect(restoreBindings(structuredClone(now))).toEqual(now);
     // From before there was an N64.
+    // N64 に対応する前の設定。
     const { nes, snes } = old;
     expect(restoreBindings({ nes, snes } as Partial<AllBindings>).n64).toEqual(DEFAULT_BINDINGS.n64);
   });
@@ -103,7 +109,7 @@ describe("gamepads", () => {
       return stick(input.poll(0));
     };
     expect(at(0.06, -0.07)).toEqual([0, 0]);
-    expect(at(0.11, 0)).toEqual([1, 0]); // no jump behind it
+    expect(at(0.11, 0)).toEqual([1, 0]); // no jump behind it / 遊びの範囲を出ても、急に大きくならない
     expect(at(0, -1)).toEqual([0, 84]);
     expect(at(-1, 0)).toEqual([-84, 0]);
     const [x, y] = at(0.75, 0.75);
@@ -122,7 +128,8 @@ describe("gamepads", () => {
 });
 
 describe("GameCube controllers", () => {
-  /** Both numbers taken apart: buttons, stick, C stick, shoulders. */
+  /** Both numbers taken apart: buttons, stick, C stick, shoulders.
+   *  2 つの数を分解したもの: ボタン、スティック、C スティック、L/R ボタン。 */
   const pad = (input: Input, player: 0 | 1 | 2 | 3 = 0): unknown[] => {
     const [first, more] = [input.poll(player), input.pollMore(player)];
     return [
@@ -148,7 +155,8 @@ describe("GameCube controllers", () => {
     gamepads({ buttons: [1, 5], axes: [1, 0, 0, -1], triggers: [0.5, 0.95] });
     input.pollGamepads();
     expect(pad(input)).toEqual([(GcButton.X | GcButton.Z | GcButton.R) >>> 16, [100, 0], [0, 100], [128, 255]]);
-    press("ArrowDown"); // less than the gamepad's, or as much: the gamepad's
+    press("ArrowDown"); // tilted as far as the gamepad's: then the keyboard counts
+                        // ゲームパッドと同じだけ傾いているときは、キーボードを使う
     press("KeyQ");
     expect(pad(input)).toEqual([(GcButton.X | GcButton.Z | GcButton.R | GcButton.L) >>> 16, [0, -100], [0, 100], [255, 255]]);
   });
@@ -168,7 +176,8 @@ describe("GameCube controllers", () => {
 });
 
 describe("rumble", () => {
-  /** Frames of a motor, and the effects that a gamepad got. */
+  /** Frames of a motor, and the effects that a gamepad got.
+   *  モーターを動かすフレームと、ゲームパッドに届いた振動の指示。 */
   function play(motor: (frame: number) => boolean, frames = 60): { at: number; strength: number }[] {
     const effects: { at: number; strength: number }[] = [];
     let now = 1000;
@@ -188,11 +197,13 @@ describe("rumble", () => {
     const full = play(() => true);
     expect(full.at(-1)!.strength).toBeCloseTo(1, 2);
     // Not a message per frame.
+    // フレームごとに指示を送るわけではない。
     expect(full.length).toBeGreaterThan(8);
     expect(full.length).toBeLessThan(14);
     const third = play((f) => f % 3 === 0);
     for (const { strength } of third.slice(3)) expect(Math.abs(strength - 1 / 3)).toBeLessThan(0.17);
     // It ends soon after the motor.
+    // モーターが止まると、振動もすぐに終わる。
     expect(play((f) => f < 30).at(-1)!.at).toBeLessThan(1000 + 40 * (1000 / 60));
   });
 

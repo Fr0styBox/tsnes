@@ -1,11 +1,20 @@
 /**
  * GameCube discs on the page: what to do with one that was just picked, those
- * that are kept on this device, and the wait before a game starts. The same
- * for desktop and phone. gamecube/discs.ts does the actual work.
+ * that are kept on this device, and the wait before a game starts. The same for
+ * desktop and phone. gamecube/discs.ts does the actual work.
  *
- * A ROM just starts when it's picked. A disc is too big for that: the player
+ * A ROM starts as soon as it's picked. A disc is too big for that: the player
  * decides whether to keep a copy, copying can take more than half a minute, and
  * even without it, a game needs some seconds to get ready.
+ *
+ * ページに表示するゲームキューブのディスク関連の画面。選んだばかりのディスクを
+ * どうするか、この端末に保存してあるディスクの一覧、ゲームが始まるまでの
+ * 待ち時間を扱う。デスクトップとスマートフォンで共通。実際の処理は
+ * gamecube/discs.ts にある。
+ *
+ * ROM は選べばすぐに始まるが、ディスクは大きいのでそうはいかない。コピーを保存
+ * するかどうかをプレイヤーが決める必要があり、コピーには 30 秒以上かかることも
+ * ある。コピーしない場合でも、ゲームの準備に数秒かかる。
  */
 
 import { useEffect, useState } from "preact/hooks";
@@ -14,7 +23,8 @@ import { type DiscInfo, forgetDisc, freeSpace, keepDisc, keptDiscs } from "./gam
 
 const gigabytes = (bytes: number): string => `${(bytes / 1e9).toFixed(1)} GB`;
 
-/** A disc that was picked and isn't running yet. */
+/** A disc that was picked and isn't running yet.
+ *  選ばれたが、まだ動いていないディスク。 */
 export interface Picked {
   file: File;
   info: DiscInfo;
@@ -23,18 +33,25 @@ export interface Picked {
 /**
  * Covers the screen while there is something to decide or to wait for.
  * `onDone`: the game is running, or the player doesn't want it after all.
+ *
+ * 決めることや待つことがある間、画面全体を覆う。
+ *
+ * `onDone`: ゲームが動き始めたか、プレイヤーがやめた。
  */
 export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone: (error?: string) => void }) {
   const { host, picked } = props;
-  /** The box is ticked. */
+  /** The box is ticked. / チェックボックスにチェックが入っている。 */
   const [keep, setKeep] = useState(false);
-  /** There is a copy already. */
+  /** There is a copy already. / コピーがすでにある。 */
   const [kept, setKept] = useState(false);
-  /** Bytes that can still be stored; null if the browser doesn't say. */
+  /** Bytes that can still be stored; null if the browser doesn't say.
+   *  あと何バイト保存できるか。ブラウザが教えてくれない場合は null。 */
   const [free, setFree] = useState<number | null>(null);
-  /** How much of the disc is copied, 0 to 1; null: nothing is being copied. */
+  /** How much of the disc is copied, 0 to 1; null: nothing is being copied.
+   *  ディスクのコピーがどこまで進んだか。0〜1 の値。null ならコピー中ではない。 */
   const [copied, setCopied] = useState<number | null>(null);
-  /** Who does that, to be able to stop it. */
+  /** Who does that, to be able to stop it.
+   *  コピーを担当しているワーカー。途中で止めるために持っておく。 */
   const [worker, setWorker] = useState<Worker | null>(null);
 
   useEffect(() => {
@@ -77,7 +94,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
           class="phone-btn"
           onClick={() => {
             worker?.terminate();
-            void forgetDisc(info.key); // what there is of it
+            void forgetDisc(info.key); // what there is of it / 途中までコピーした分を消す
             props.onDone();
           }}
         >
@@ -90,6 +107,8 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
   const play = async (): Promise<void> => {
     // Now, as part of the tap: a while later, the browser wouldn't let us
     // switch the sound on.
+    // タップの処理の中で、今すぐ呼ぶ。時間がたつと、ブラウザが音を出すことを
+    // 許可しなくなる。
     void host.audio.init();
     try {
       if (keep && !kept) {
@@ -141,15 +160,17 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
   );
 }
 
-/** Covers the screen, for anything that needs an answer before the game goes on. */
+/** Covers the screen, for anything that needs an answer before the game goes on.
+ *  画面全体を覆う枠。ゲームを続ける前に返事が必要なもの全般に使う。 */
 export function Sheet({ children }: { children: preact.ComponentChildren }) {
   return <div class="phone-sheet phone-start bg-bg! z-10">{children}</div>;
 }
 
-/** The discs kept on this device, to play or to throw away. */
+/** The discs kept on this device, to play or to throw away.
+ *  この端末に保存してあるディスク。遊ぶか、削除するかを選べる。 */
 export function KeptDiscs({ host, onError }: { host: EmuHost; onError: (error: string) => void }) {
   const [discs, setDiscs] = useState<DiscInfo[]>([]);
-  /** Tapped once on "Remove": which one. */
+  /** Tapped once on "Remove": which one. / 「Remove」を 1 回タップしたディスク。 */
   const [removing, setRemoving] = useState("");
   const refresh = (): void => void keptDiscs().then(setDiscs, () => {});
   useEffect(refresh, []);

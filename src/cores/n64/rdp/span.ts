@@ -13,33 +13,51 @@
  *
  * Rectangles go through the same machinery, as triangles with vertical
  * edges.
+ *
+ * プリミティブのエッジを、1 走査線ずつスパンに変える。
+ *
+ * RDP は、両側のエッジを 1/4 ラインずつ画面の下へたどる。1 走査線につき 4 か所
+ * で、プリミティブの始まりと終わりの位置が 1/8 ピクセル単位でわかる。そこから、
+ * ピクセルに 8 個あるサンプル点のうち、どれが内側にあるかを調べる。これが
+ * カバレッジ。サンプル点は市松模様に並ぶ。
+ *
+ *     1/4 ライン 0   x . . . x . . .      ビット 0, 1
+ *     1/4 ライン 1   . . x . . . x .      ビット 2, 3
+ *     1/4 ライン 2   x . . . x . . .      ビット 4, 5
+ *     1/4 ライン 3   . . x . . . x .      ビット 6, 7
+ *
+ * 矩形も、エッジが垂直な三角形として、同じ仕組みで処理する。
  */
 
 import type { N64Memory } from "../memory";
 import * as S from "./setup";
 
-/** Quarter lines outside the primitive: nothing is right of this... */
+/** Quarter lines outside the primitive: nothing is right of this...
+ *  プリミティブの外にある 1/4 ライン: この値より右には何もなく... */
 const NOWHERE_LEFT = 0xffff;
-/** ...or left of this. */
+/** ...or left of this. / ...この値より左にも何もない。 */
 const NOWHERE_RIGHT = 0;
 
 export class Span {
-  /** False if no pixel of this line is drawn. */
+  /** False if no pixel of this line is drawn.
+   *  このラインに描くピクセルがなければ false。 */
   valid = false;
-  /** Extent of the span at each quarter line, 1/8 pixels. */
+  /** Extent of the span at each quarter line, 1/8 pixels.
+   *  1/4 ラインごとのスパンの範囲。1/8 ピクセル単位。 */
   readonly left = new Int32Array(4);
   readonly right = new Int32Array(4);
-  /** First and last pixel touched. */
+  /** First and last pixel touched. / 少しでもかかる最初と最後のピクセル。 */
   start = 0;
   end = 0;
-  /** The pixel where the attributes below apply. */
+  /** The pixel where the attributes below apply. / 下の属性の値に対応するピクセル。 */
   baseX = 0;
   readonly rgba = new Int32Array(4);
   readonly stwz = new Int32Array(4);
 
   constructor(private readonly mem: N64Memory) {}
 
-  /** `copy`: copy mode ignores where in the pixel the edge falls. */
+  /** `copy`: copy mode ignores where in the pixel the edge falls.
+   *  `copy`: コピーモードでは、エッジがピクセルの中のどこにあるかを無視する。 */
   compute(y: number, copy: boolean): void {
     const { i32 } = this.mem;
     this.edges(y);
@@ -48,6 +66,7 @@ export class Span {
 
     // Attributes at the major edge. They were given for the scanline that
     // contains YH.
+    // 主エッジでの属性。渡された値は、YH を含む走査線でのもの。
     const lines = y - (i32[S.YH] >> 2);
     const slope = i32[S.DXHDY];
     const last = i32[S.LAST_QUARTER];
@@ -67,6 +86,7 @@ export class Span {
     const x1 = i32[S.CLIP_X1] << 1;
     const yh = i32[S.YH] & ~3;
     // An edge change above the first line is never noticed.
+    // 最初のラインより上でエッジが切り替わっても、認識されない。
     const ym = i32[S.YM] < yh ? 0x7fff : i32[S.YM];
     let valid = false;
     let allOver = true;
@@ -111,6 +131,8 @@ export class Span {
       if (last) {
         // Three quarters of a line further down the edge, but not down
         // the screen: that part is left to the per-pixel correction.
+        // エッジに沿って、さらに 3/4 ライン下の値にする。ただし、画面を真下へ
+        // 進む分は含めず、ピクセルごとの補正に任せる。
         const e = de & ~0x1ff;
         const d = i32[base + 12 + i] & ~0x1ff;
         v += e - (e >> 2) - d + (d >> 2);
@@ -119,7 +141,8 @@ export class Span {
     }
   }
 
-  /** Which of the pixel's eight sample points are inside. */
+  /** Which of the pixel's eight sample points are inside.
+   *  ピクセルの 8 個のサンプル点のうち、内側にあるもの。 */
   coverage(x: number): number {
     const { left, right } = this;
     let bits = 0;
@@ -133,7 +156,9 @@ export class Span {
 }
 
 /** An edge position in 1/8 pixels. The last bit is sticky: set if the
- *  position isn't exact. Edges wrap at 27 bits. */
+ *  position isn't exact. Edges wrap at 27 bits.
+ *  エッジの位置を 1/8 ピクセル単位で返す。最後のビットはスティッキービットで、
+ *  位置に端数があれば 1 になる。エッジの位置は 27 ビットで折り返す。 */
 function eighths(x: number): number {
   const v = (x << 5) >> 5;
   return (v >> 12) | (v & 0xfff ? 1 : 0);

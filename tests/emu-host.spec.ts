@@ -2,6 +2,10 @@
  * The host decides which console's save memory goes to storage. Movies start
  * from power-on with empty save memory, which must never replace the
  * player's. Everything around the host (screen, sound, database) is faked.
+ *
+ * どの本体のセーブメモリを保存するかは、ホストが決める。ムービーは電源投入から
+ * 始まり、そのときのセーブメモリは空なので、プレイヤーのセーブを上書きしてはい
+ * けない。ホストのまわりのもの（画面、音、データベース）はすべて偽物を使う。
  */
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -12,6 +16,7 @@ const settings = new Map<string, unknown>();
 
 vi.mock("../src/web/storage", () => ({
   // Test cartridges carry a number in a byte that is never used.
+  // テスト用のカートリッジには、使われることのないバイトに番号を入れてある。
   sha256Hex: async (rom: Uint8Array) => (rom[100] ? `hash${rom[100]}` : "hash"),
   Storage: {
     loadSetting: async (name: string) => settings.get(name),
@@ -50,7 +55,9 @@ const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
 type N64 = import("../src/cores/n64/n64").N64;
 
-/** A cartridge with 8KB of battery RAM whose program is an endless loop. */
+/** A cartridge with 8KB of battery RAM whose program is an endless loop.
+ *  バッテリーバックアップ付き RAM が 8KB あり、プログラムは無限ループだけの
+ *  カートリッジ。 */
 function batteryRom(number = 0): Uint8Array {
   const rom = new Uint8Array(16 + 16384 + 8192);
   rom.set([0x4e, 0x45, 0x53, 0x1a, 1, 1, 0x02]);
@@ -99,25 +106,28 @@ it("stores what the game saves, every few seconds", async () => {
 it.each(["recording", "playing"])("%s a movie leaves the stored save alone", async (mode) => {
   stored.set("hash", new Uint8Array(8192).fill(7));
   const host = await playing();
-  host.rememberSession = true; // the phone's automatic snapshot
-  host.machine!.batteryRam()![0] = 9; // saved in the game just before
+  host.rememberSession = true; // the phone's automatic snapshot / スマートフォンでの自動スナップショット
+  host.machine!.batteryRam()![0] = 9; // saved in the game just before / 直前にゲームがセーブした内容
   if (mode === "recording") host.startRecording();
   else host.playMovie(new Movie());
   expect(host.machine!.batteryRam()![0]).toBe(0);
   await vi.advanceTimersByTimeAsync(6000);
-  expect(first()).toBe(9); // that one still counts
+  expect(first()).toBe(9); // that one still counts / これはまだ有効
   expect(host.savesKept).toBe(false);
 
   // Nor afterwards: the console still started without the player's save.
+  // ムービーのあとも同じ。本体は、プレイヤーのセーブがない状態で始まったままに
+  // なっている。
   host.stopMovie();
   await vi.advanceTimersByTimeAsync(6000);
   (document as unknown as { hidden: boolean }).hidden = true;
   hide();
   await vi.advanceTimersByTimeAsync(100);
-  host.startRecording(); // a second movie in a row
+  host.startRecording(); // a second movie in a row / 続けて 2 本目のムービー
   await vi.advanceTimersByTimeAsync(6000);
   expect(first()).toBe(9);
   expect(states.has("hash:0")).toBe(false); // continuing from it would bring the empty save back
+                                            // ここから再開すると、空のセーブが戻ってしまう
 
   await host.loadRom(batteryRom(), "game.nes");
   expect(host.savesKept).toBe(true);
@@ -129,6 +139,7 @@ it("opening another game doesn't lose what was just saved", async () => {
   host.machine!.batteryRam()![0] = 5;
   const opening = host.loadRom(batteryRom(2), "other.nes");
   host.machine!.batteryRam()![1] = 6; // the old game runs until the new one is ready
+                                      // 新しいゲームの準備ができるまで、前のゲームは動き続ける
   await opening;
   expect(host.machine!.batteryRam()![0]).toBe(0);
   await vi.advanceTimersByTimeAsync(100);
@@ -160,7 +171,7 @@ it("counts sound gaps while playing, across pauses, and says for how long", asyn
     }
   };
   play(0.5);
-  sound.gaps++; // right at the start: heard like any other
+  sound.gaps++; // right at the start: heard like any other / 開始直後でも、普通に聞こえる音切れ
   play(2.5);
   host.togglePause();
   expect([host.soundGaps, Math.round(host.soundSeconds)]).toEqual([1, 3]);
@@ -168,18 +179,18 @@ it("counts sound gaps while playing, across pauses, and says for how long", asyn
   host.togglePause();
   play(0.4);
   sound.gaps++;
-  host.togglePause(); // before the once-a-second update
+  host.togglePause(); // before the once-a-second update / 1 秒ごとの更新より前
   expect(host.soundGaps).toBe(2);
   expect(host.soundSeconds).toBeCloseTo(3.4);
 
   host.togglePause();
-  host.setSpeed(3); // fast-forward cuts sound up anyway
+  host.setSpeed(3); // fast-forward cuts sound up anyway / 早送りではどのみち音が途切れる
   sound.gaps += 10;
   play(2);
   host.setSpeed(1);
   (document as unknown as { hidden: boolean }).hidden = true;
   hide();
-  sound.gaps++; // the page is hidden, and nothing runs
+  sound.gaps++; // the page is hidden, and nothing runs / ページは隠れていて、何も動いていない
   vi.advanceTimersByTime(60_000);
   (document as unknown as { hidden: boolean }).hidden = false;
   (host.audio as unknown as { resume: () => void }).resume = () => {};
@@ -202,14 +213,14 @@ it("waits while its speed is measured, and then goes on by itself", async () => 
   };
   const frames = (): number => host.machine!.frameCount();
   tick();
-  host.togglePause(); // the phone's menu
+  host.togglePause(); // the phone's menu / スマートフォンのメニュー
   const before = frames();
   const seconds = host.soundSeconds;
   const measuring = host.measureSpeed();
-  host.togglePause(); // closed again before the result is there
+  host.togglePause(); // closed again before the result is there / 結果が出る前に閉じる
   expect([host.state, host.measuring]).toEqual(["running", true]);
   for (let i = 0; i < 5; i++) tick();
-  sound.gaps++; // silence that isn't the game's fault
+  sound.gaps++; // silence that isn't the game's fault / ゲームのせいではない無音
   expect(frames()).toBe(before);
   await vi.runOnlyPendingTimersAsync();
   while (host.measuring) await vi.advanceTimersByTimeAsync(20);
@@ -235,12 +246,13 @@ it("opening another game doesn't wait for the measurement", async () => {
   expect(host.machine!.frameCount()).toBeGreaterThan(before);
   for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(20);
   await measuring;
-  expect(host.speedReport).toBe(""); // those figures were the old game's
+  expect(host.speedReport).toBe(""); // those figures were the old game's / その数値は前のゲームのもの
 });
 
-/** An N64 game that does nothing, with this code in its header. */
+/** An N64 game that does nothing, with this code in its header.
+ *  何もしない N64 のゲーム。ヘッダにこのコードを入れる。 */
 async function n64Playing(code: string): Promise<{ host: InstanceType<typeof EmuHost>; console64: () => N64 }> {
-  vi.stubGlobal("location", { search: "?threads=off" }); // there are no workers here
+  vi.stubGlobal("location", { search: "?threads=off" }); // there are no workers here / ここにはワーカーがない
   const rom = new Uint8Array(0x2000);
   rom.set([0x80, 0x37, 0x12, 0x40, 0, 0, 0, 0, 0x80, 0x00, 0x04, 0x00]);
   rom.set([...code].map((c) => c.charCodeAt(0)), 0x3b);
@@ -251,7 +263,7 @@ async function n64Playing(code: string): Promise<{ host: InstanceType<typeof Emu
 }
 
 it("N64: save memory that the player chose has a place of its own", async () => {
-  const { host, console64 } = await n64Playing("N??E"); // not on the list
+  const { host, console64 } = await n64Playing("N??E"); // not on the list / リストにない
   expect(console64().hardware.save).toBe("eeprom4k");
   console64().batteryRam()![0] = 1;
   await host.setHardware({ save: "sram" });
@@ -261,6 +273,7 @@ it("N64: save memory that the player chose has a place of its own", async () => 
   expect([stored.get("hash")!.length, stored.get("hash")![0]]).toEqual([512, 1]);
   expect([stored.get("hash:sram")!.length, stored.get("hash:sram")![0]]).toEqual([0x8000, 2]);
   await host.setHardware({ paks: ["rumble", null, null, null] }); // the usual memory again
+                                                                  // また普段のメモリに戻る
   expect(console64().batteryRam()![0]).toBe(1);
   expect(console64().hardware.paks[0]).toBe("rumble");
   await host.setHardware({ save: "sram" });
@@ -272,6 +285,7 @@ it("N64: a game that only saves to a Controller Pak is stored once it does", asy
   await vi.advanceTimersByTimeAsync(6000);
   expect(stored.size).toBe(0);
   console64().loadBattery(new Uint8Array(4 * 0x8000).fill(3)); // as if the game had
+                                                               // ゲームがセーブしたことにする
   await vi.advanceTimersByTimeAsync(6000);
   expect(stored.get("hash")).toHaveLength(4 * 0x8000);
   expect(first()).toBe(3);
@@ -289,10 +303,10 @@ it("N64: movies are played with the hardware they were recorded with", async () 
   movie.meta.hardware = "save=flash paks=none,controller,none,none";
   host.playMovie(movie);
   expect(console64().hardware).toEqual({ save: "flash", paks: ["none", "controller", "none", "none"] });
-  await host.setHardware({ save: "sram" }); // not in the middle of a movie
+  await host.setHardware({ save: "sram" }); // not in the middle of a movie / ムービーの途中では変わらない
   expect(console64().hardware.save).toBe("flash");
   await vi.advanceTimersByTimeAsync(6000);
-  expect([...stored.keys()]).toEqual(["hash"]); // from before the movie
-  host.playMovie(new Movie()); // an old one, which doesn't say
+  expect([...stored.keys()]).toEqual(["hash"]); // from before the movie / ムービーの前のもの
+  host.playMovie(new Movie()); // an old one, which doesn't say / 古いムービーで、ハードウェアの情報がない
   expect(console64().hardware.save).toBe("eeprom4k");
 });

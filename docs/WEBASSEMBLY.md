@@ -1,5 +1,7 @@
 # WebAssembly in tsnes: what it is for and how it is used
 
+English | [日本語](WEBASSEMBLY.ja.md)
+
 The NES and SNES cores are plain TypeScript, and fast enough. The N64 core
 isn't: its three processors do far more work per frame than an interpreter
 in JavaScript gets done in 1/60 of a second. So while a game runs, tsnes
@@ -15,7 +17,8 @@ An interpreter is a loop: fetch an instruction, work out what it is, do it.
 For `addiu a0, a0, 4` the doing is one addition. Around it are a load to
 fetch the instruction, some shifting and masking to take it apart, a jump
 through a big `switch`, a load and a store for the register, and the
-bookkeeping of the program counter. The addition is a small part of the bill.
+bookkeeping of the program counter. The addition is only a small part of the
+work.
 
 But programs spend their time in loops, and the same instruction means the
 same thing every time. So do the fetching and decoding once, and write down
@@ -46,7 +49,7 @@ f.end();
 f.end();
 f.get(sum);                              // what is on the stack is returned
 
-const bytes = buildModule([], { total: f }, 1);
+const bytes = buildModule([], { total: f }, { pages: 1, shared: false });
 ```
 
 and this runs it:
@@ -130,10 +133,10 @@ every place that can be jumped to.
 
 Calls between Wasm and JavaScript are cheap, but not free, and registers held
 in local variables have to go back to memory first if the other side needs
-them. So the rule in all of these compilers is: **common cases inside, rare
-ones outside.** A load from ordinary memory is a few instructions. A load
-from a hardware register calls JavaScript. An address that isn't aligned
-gives up altogether, and the interpreter finishes the block.
+them. So all of these compilers handle the common cases in Wasm and leave the
+rare ones to JavaScript. A load from ordinary memory is a few instructions. A
+load from a hardware register calls JavaScript. If an address isn't aligned,
+the compiled code gives up, and the interpreter finishes the block.
 
 Compiled functions also have to find each other, although each was compiled
 at a different time. For that there is `WebAssembly.Table`: an array of
@@ -144,7 +147,7 @@ made, and removed when the game overwrites the code they came from.
 
 The N64 runs in a Web Worker, a thread of its own, so that a slow frame
 doesn't freeze the page and a busy page doesn't make the sound stutter
-([n64-server.ts](../src/web/n64-server.ts) tells the whole story). Threads in
+([n64-server.ts](../src/web/n64-server.ts) explains this in detail). Threads in
 a browser normally share nothing: they send each other copies. Plugins on the
 page want to read the game's RAM after every frame, though, and that is 8 MB.
 
@@ -224,7 +227,7 @@ says at which offset and why, and `wasm-objdump` shows what is there.
 ## When not to bother
 
 Wasm isn't a faster JavaScript. Engines compile plain numeric JavaScript with
-typed arrays very well, and tsnes gets by with that for two of three
-consoles. It pays off if you need what JavaScript lacks (SIMD, 64-bit
+typed arrays very well, and tsnes uses nothing else for the NES and the
+SNES. It pays off if you need what JavaScript lacks (SIMD, 64-bit
 integers, exact types), or if the program you want to run isn't known until
 it runs.

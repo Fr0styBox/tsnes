@@ -29,8 +29,11 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { Disc } from "../src/cores/gamecube/disc";
+import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
-import { type Picture, PictureMaker, C, COLOUR_WORDS, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
+import { PictureMaker } from "../src/cores/gamecube/gx/picture";
+import { C, COLOUR_WORDS, COPY, DRAW, type Picture, R, RECORD, SHOW } from "../src/cores/gamecube/gx/records";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
 import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
@@ -187,6 +190,11 @@ class Commands {
     for (let i = 0; i < 3 * count; i++) this.bytes.push(i);
     return this;
   }
+  /** One triangle: x, y, z of each corner, as bytes. / 三角形を 1 つ。各頂点の x、y、z をバイトで。 */
+  triangle(...places: number[]): this {
+    this.bytes.push(0x90, 0, 3, ...places);
+    return this;
+  }
   /** In pieces of 32 bytes, as they come from the processor.
    *  プロセッサから届くときと同じように、32 バイトずつ渡す。 */
   run(): this {
@@ -200,8 +208,8 @@ class Commands {
 /** Vertices have nothing but a position, written directly: x, y, z as bytes.
  *  頂点には位置しかなく、x、y、z をそれぞれ 1 バイトで直接書く。 */
 const setup = (): Commands => new Commands().cp(0x50, 1 << 9).cp(0x70, 1);
-/** The records of a picture, see DRAW, COPY and SHOW in picture.ts.
- *  1 画面分のレコード。picture.ts の DRAW、COPY、SHOW を参照。 */
+/** The records of a picture, see DRAW, COPY and SHOW in records.ts.
+ *  1 画面分のレコード。records.ts の DRAW、COPY、SHOW を参照。 */
 const recordsOf = (p: Picture): Int32Array[] =>
   Array.from({ length: p.recordCount }, (_, i) => new Int32Array(p.records, 4 * RECORD * i, RECORD));
 
@@ -274,6 +282,68 @@ describe("pictures", () => {
     expect(using(1)).toEqual([6, 7, 6 | 64]);
     expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth / 深度のコピー
   });
+  // 42 with bit 8: write the alpha in bits 0-7 instead of the calculated one. In
+  // 41, bit 4 lets alpha be written at all.
+  // 42 のビット 8: 計算したアルファの代わりに、ビット 0-7 の値を書く。41 の
+  // ビット 4 は、アルファを書くかどうか。
+  it("the screen can get an alpha that is always the same", () => {
+    const using = (screen: number, blend: number): [number, number | undefined] => {
+      const [p] = setup().bp(0x43, screen).bp(0x41, blend).bp(0x42, 0x107).draw(2, 3).bp(0x52, 0x4000).run().pictures;
+      return [recordsOf(p)[0][R.alpha], p.programs[0].key.constantAlpha];
+    };
+    expect(using(1, 16)).toEqual([7 + 1, 1]);
+    expect(using(1, 0)).toEqual([0, 1]);
+    expect(using(0, 16)).toEqual([0, undefined]); // this screen has no alpha / この画面にはアルファがない
+    const { key } = setup().bp(0x43, 1).bp(0x42, 0x107).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0];
+    expect(pixelShader(key)).toContain("uniform float constantAlpha");
+    expect(pixelShader({ ...key, constantAlpha: undefined })).not.toContain("constantAlpha");
+  });
+  // 00: how many stages - 1 from bit 10 on, indirect textures from bit 16 on.
+  // 10: what stage 0 does with them, here multiply them with the first matrix.
+  // 27: which map the first one is, in bits 0-2.
+  // 00: ビット 10 以上がステージの数 - 1、16 以上がインダイレクトテクスチャの
+  // 数。10: ステージ 0 での使い方。ここでは最初の行列を掛ける。27: ビット 0-2
+  // が、最初のテクスチャのマップ。
+  it("indirect textures: which ones, and the matrix for them", () => {
+    const c = setup().bp(0, 1 | (1 << 16)).bp(0x28, 64).bp(0x10, 1 << 9).bp(0x27, 2).bp(0x30, 63).bp(0x31, 31);
+    // Three columns with two numbers of 11 bits, and 2 bits of the exponent each: 1 + 4 * 0 + 16 * 1 = 17,
+    // which means that nothing is shifted: the 0 behind the first row below.
+    // 3 列に、11 ビットの数が 2 つずつと、指数が 2 ビットずつ。1 + 4 * 0 + 16 *
+    // 1 = 17 はシフトなしを表し、下の最初の行の後ろが 0 になる。
+    c.bp(6, 512 | (1 << 22)).bp(7, (-3 & 0x7ff) << 11).bp(8, 5 | (1 << 22)).draw(2, 3);
+    c.bp(6, 256 | (1 << 22)).draw(2, 3); // another matrix is another block, but the same program / 行列が違えばブロックも別になるが、プログラムは同じ
+    c.bp(0x10, 0).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    const [first, second, third] = recordsOf(p);
+    expect(p.programs.map(({ key }) => key.indirect)).toEqual([[1, 2, 0, 0, 1 << 9], undefined]);
+    expect([first, second, third].map((r) => r[R.program])).toEqual([0, 0, 1]);
+    const at = first[R.pixels] >> 2;
+    expect([...new Int32Array(p.blocks).subarray(at + 32, at + 39)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
+    expect([...new Float32Array(p.blocks).subarray(at + 56, at + 58)]).toEqual([64, 32]); // the coordinate counts in these / 座標の単位になるサイズ
+    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 32]).toBe(256);
+    const text = pixelShader(p.programs[0].key);
+    expect(text).toMatch(/uniform sampler2D map2/);
+    expect(text).toMatch(/indirect0 = ivec3\(texture\(map2/);
+    expect(pixelShader(p.programs[1].key)).not.toContain("indirect0");
+  });
+  it("what is left in a buffer from an earlier picture doesn't separate draws", () => {
+    const c = setup();
+    const { onPicture } = c.maker;
+    c.maker.onPicture = (p) => {
+      onPicture(p);
+      new Uint32Array(p.blocks).forEach((_, i, all) => (all[i] = i)); // as if there had been something else / 前に別の内容が入っていたことにする
+      c.maker.spare.push(p);
+    };
+    // Projection, a light and fog change, and change back: the blocks are made
+    // again, and turn out to be the same.
+    // 射影、ライト、フォグを変えて元に戻す。ブロックは作り直され、結局同じもの
+    // になる。
+    const same = (): void => {
+      c.draw(2, 3).xf(0x1020, 5).xf(0x603, 5).bp(0xf2, 5).xf(0x1020, 0).xf(0x603, 0).bp(0xf2, 0).draw(2, 3).bp(0x52, 0x4000).run();
+      expect(recordsOf(c.pictures[c.pictures.length - 1]).length).toBe(2); // one draw, and to the screen / DRAW が 1 つと、画面への出力
+    };
+    for (let i = 0; i < 4; i++) same();
+  });
   it("BP register fe lets the next write change only some bits", () => {
     const c = setup().bp(0x41, 0xff).bp(0xfe, 0x0f).bp(0x41, 0).run();
     expect(c.parser.bp[0x41]).toBe(0xf0);
@@ -330,6 +400,82 @@ describe("pictures", () => {
     const c = setup();
     c.bp(0x28, 64).bp(0x88, 0x3ff | (0x3ff << 10) | (6 << 20)).bp(0x94, RAM_SIZE >> 5).draw(2, 3).bp(0x52, 0x4000).run();
     expect(c.pictures[0].textures[0].bytes.length).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe("the depth of a pixel, for the processor", () => {
+  const float = (...values: number[]): number[] => [...new Uint32Array(Float32Array.from(values).buffer)];
+  const FAR = 0xffffff;
+  /** A screen of 640 x 480 where every pixel is let through, and depths are compared
+   *  ("less or the same") and written.
+   *  640 x 480 の画面。すべてのピクセルを通し、深度を比較して（以下なら）書き込
+   *  む。 */
+  const screen = (): Commands => {
+    const c = setup().bp(0x59, 171 | (171 << 10)).bp(0x20, 342 | (342 << 12)).bp(0x21, (342 + 479) | ((342 + 639) << 12));
+    return c.bp(0x40, 1 | (3 << 1) | 16).bp(0xf3, (7 << 16) | (7 << 19));
+  };
+  /** Without perspective: x and y are pixels, and z the upper 8 bits of the depth.
+   *  遠近感なし。x と y はピクセル単位、z は深度の上位 8 ビット。 */
+  const flat = (): Commands => {
+    const c = screen().xf(0, ...float(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0));
+    c.xf(0x1020, ...float(1, 0, 1, 0, 1, 0), 1); // projection
+    return c.xf(0x101a, ...float(1, 1, 65536, 342, 342, 0)); // viewport: factors, then what to add / ビューポート。先に係数、次に足す値
+  };
+  const near = (a: number, b: number): void => expect(Math.abs(a - b)).toBeLessThan(2);
+
+  it("is that of the nearest triangle, or what the screen was cleared to", () => {
+    const c = flat().triangle(10, 10, 80, 100, 10, 80, 10, 100, 80).run();
+    near(c.maker.depthAt(20, 20), 80 << 16);
+    expect(c.maker.depthAt(90, 90)).toBe(FAR); // beside it / 三角形の外
+    c.triangle(10, 10, 90, 100, 10, 90, 10, 100, 90).run(); // behind it / その後ろ
+    near(c.maker.depthAt(20, 20), 80 << 16);
+    // Sloping, and before a change of something else. Its depth is 20 more per 80 pixels.
+    // 傾いた三角形。別の設定の変更も間に入れる。深度は 80 ピクセルごとに 20 増
+    // える。
+    c.bp(0x41, 8).triangle(20, 20, 40, 100, 20, 60, 20, 100, 40).run();
+    near(c.maker.depthAt(40, 20), (40 + 20.5 / 4) * 65536);
+    near(c.maker.depthAt(12, 12), 80 << 16);
+    // To the screen, and clear: 51 has the new depth.
+    // 画面に出して消去する。51 に新しい深度が入っている。
+    c.bp(0x51, 0x123456).bp(0x52, 0x4800).run();
+    expect(c.maker.depthAt(40, 20)).toBe(0x123456);
+  });
+  it("doesn't count what isn't drawn, or leaves no depth", () => {
+    const corners = [10, 10, 80, 100, 10, 80, 10, 100, 80];
+    const using = (reg: number, v: number): number => flat().bp(reg, v).triangle(...corners).run().maker.depthAt(20, 20);
+    near(using(0x41, 0), 80 << 16);
+    expect(using(0x40, 1 | (3 << 1))).toBe(FAR); // it isn't written / 書き込まれない
+    expect(using(0x40, 1 | (4 << 1) | 16)).toBe(FAR); // only what is behind the rest / ほかより後ろにあるものだけ
+    expect(using(0xf3, (4 << 16) | (7 << 19) | 128)).toBe(FAR); // has holes, where alpha is low / アルファの低いところが穴になる
+    expect(using(0x20, (342 + 50) | (342 << 12))).toBe(FAR); // only below line 50 / 50 行目より下だけ
+    // Register 00, bits 14-15: only fronts, or only backs. One of the two is left.
+    // レジスタ 00 のビット 14-15: 表だけ、または裏だけ。どちらか一方が残る。
+    const sides = [using(0, 1 << 14), using(0, 2 << 14)].sort((a, b) => a - b);
+    near(sides[0], 80 << 16);
+    expect(sides[1]).toBe(FAR);
+  });
+  it("of a floor that begins behind the viewer", () => {
+    // The floor is one below the eye. A matrix moves z, so that the first two corners
+    // are 10 behind us, and the third 240 in front.
+    // 床は目の 1 つ下にある。行列で z を動かし、最初の 2 つの頂点が 10 だけ後ろ
+    // に、3 つ目が 240 だけ前に来るようにする。
+    const c = screen().xf(0, ...float(1, 0, 0, -128, 0, 0, 0, -1, 0, 0, -1, 10));
+    c.xf(0x1020, ...float(1, 0, 1, 0, 0, -1), 0).xf(0x101a, ...float(320, -240, FAR, 342 + 320, 342 + 240, FAR));
+    c.triangle(0, 0, 0, 255, 0, 0, 128, 0, 250).run();
+    // What is d away appears 240 / d below the middle, and has the depth 1 - 1 / d.
+    // 距離 d のものは、中央から 240 / d だけ下に見え、深度は 1 - 1 / d になる。
+    for (const y of [250, 300, 400, 470]) near(c.maker.depthAt(320, y), (1 - (y + 0.5 - 240) / 240) * FAR);
+    expect(c.maker.depthAt(320, 230)).toBe(FAR); // the sky / 空
+  });
+  it("is at address c8400000", () => {
+    const head = new Uint8Array(0x1000);
+    new DataView(head.buffer).setUint32(0x1c, 0xc2339f3d); // what makes it a disc / ディスクだと見分けるための値
+    const gc = new GameCube(new Disc((at, n) => head.slice(at, at + n)));
+    expect(gc.read(0xc8400000 | (5 << 12) | (3 << 2), 4)).toBe(FAR); // nobody draws / 描画する側がない
+    const asked: number[][] = [];
+    gc.parser.drawing = { cp() {}, xf() {}, bp() {}, primitive() {}, depthAt: (x, y) => (asked.push([x, y]), 0x1234) };
+    expect(gc.read(0xc8400000 | (479 << 12) | (639 << 2), 4)).toBe(0x1234);
+    expect(asked).toEqual([[639, 479]]);
   });
 });
 

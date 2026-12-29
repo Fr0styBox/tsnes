@@ -30,7 +30,7 @@ import {
   LOCATIONS,
   moduleInGame,
   NO_ROM,
-} from "../public/plugins/alttp-tracker.js";
+} from "../plugins/alttp-tracker";
 
 /** A save mirror with the given offsets (from $7EF000) filled in.
  *  セーブデータの写しを作る。指定した位置（$7EF000 から数える）にだけ値を

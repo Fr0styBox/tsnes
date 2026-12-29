@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
+    "build-plugin": "vite-node scripts/build-plugin.ts --",
     "download-roms": "bash scripts/download-test-roms.sh",
     "download-65816": "bash scripts/download-65816-tests.sh",
     "download-spc700": "bash scripts/download-spc700-tests.sh",

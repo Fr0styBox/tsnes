@@ -1,14 +1,15 @@
 /**
  * Tests of the plugin API, for everything that works without a DOM, with a real
- * Nes. (The panel and the plugin manager need a browser. What plugins build
- * their logic on is tested here, because it must not change.)
+ * Nes. What plugins build their logic on is tested here, because it must not
+ * change. (For the panel and the hooks, see plugin-manager.spec.ts.)
  *
  * プラグイン API のテスト。DOM なしで動くものをすべて、本物の Nes を使って
- * 確かめる。（パネルとプラグインマネージャーにはブラウザが必要。ここで調べるの
- * は、プラグインのロジックが頼りにしている部分で、変わってはならない。）
+ * 確かめる。ここで調べるのは、プラグインのロジックが頼りにしている部分で、変わ
+ * ってはならない。（パネルとフックについては plugin-manager.spec.ts を参照。）
  */
 
 import { describe, expect, it } from "vitest";
+import type { StateHandle } from "../plugins/tsnes";
 import { Button } from "../src/cores/nes/controller";
 import { MovieSession } from "../src/cores/shared/movie";
 import type { Nes } from "../src/cores/nes/nes";
@@ -16,7 +17,6 @@ import {
   createPluginApi,
   InputOverrides,
   type PluginHostBridge,
-  type StateHandle,
 } from "../src/web/plugins/api";
 import { haveRom, loadNes } from "./helpers";
 
@@ -40,6 +40,7 @@ function makeBridge(nes: Nes) {
     tasPlayFm2() {},
     tasExportFm2: () => "",
     overrides: new InputOverrides(),
+    picture: () => null,
   };
   return { bridge, session };
 }
@@ -61,12 +62,30 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
     api.mem.write(0x6000, 0x99);
     expect(nes.mapper.prgRam[0]).toBe(0x99);
 
+    nes.bus.ram.set([0x78, 0x56, 0x34, 0xf2], 0x30);
+    expect(api.mem.read32(0x0030)).toBe(0xf2345678); // not negative / 負の数にはならない
+
     // Register space must be untouchable (a tracker can't strobe pads).
     // レジスタの領域には書き込めてはならない（トラッカーがコントローラーの
     // ストローブに触れてはいけない）。
     api.mem.write(0x4016, 1);
     api.mem.write(0x2000, 0xff);
     expect(api.mem.read(0x0020)).toBe(0x42); // and nothing broke / 何も壊れていない
+  });
+
+  it("mem: numbers of several bytes are read as the console's CPU does", () => {
+    const { bridge } = makeBridge(loadNes(ROM));
+    const bytes = [0xf2, 0x34, 0x56, 0x78];
+    let machine: object | null = null;
+    const api = createPluginApi({ ...bridge, getMachine: () => machine as Nes | null }, "t", null, []);
+    expect([api.system(), api.mem.read16(0), api.mem.read32(0)]).toEqual([null, 0, 0]);
+    for (const system of ["nes", "snes", "n64", "gamecube"] as const) {
+      machine = { system, peek: (addr: number) => bytes[addr] };
+      expect(api.system()).toBe(system);
+      const big = system === "n64" || system === "gamecube";
+      expect(api.mem.read16(0)).toBe(big ? 0xf234 : 0x34f2);
+      expect(api.mem.read32(0)).toBe(big ? 0xf2345678 : 0x785634f2);
+    }
   });
 
   it("input: setNext is a one-shot override", () => {

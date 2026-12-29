@@ -2,12 +2,13 @@
  *  that are needed are made up here. */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as Gc from "../src/cores/gamecube/pad";
 import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
-import { type AllBindings, DEFAULT_BINDINGS, Input, restoreBindings, StickKey } from "../src/web/input";
+import { type AllBindings, DEFAULT_BINDINGS, GcKey, Input, restoreBindings, StickKey } from "../src/web/input";
 import { Rumble } from "../src/web/rumble";
 
 /** An Input that listens to `press` and `release`. */
-function keyboard(system: "nes" | "snes" | "n64") {
+function keyboard(system: "nes" | "snes" | "n64" | "gamecube") {
   const input = new Input();
   input.setSystem(system);
   let listener: (e: unknown) => void = () => {};
@@ -18,9 +19,14 @@ function keyboard(system: "nes" | "snes" | "n64") {
 
 const stick = (word: number): [number, number] => [padStickX(word), padStickY(word)];
 
-function gamepads(...pads: { buttons?: number[]; axes?: number[] }[]): void {
-  const list = pads.map(({ buttons = [], axes = [0, 0, 0, 0] }, index) => ({
-    index, axes, buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: buttons.includes(i) })),
+/** `triggers`: how far the two of them are pressed, 0 to 1. */
+function gamepads(...pads: { buttons?: number[]; axes?: number[]; triggers?: [number, number] }[]): void {
+  const list = pads.map(({ buttons = [], axes = [0, 0, 0, 0], triggers = [0, 0] }, index) => ({
+    index, axes,
+    buttons: Array.from({ length: 17 }, (_, i) => {
+      const value = buttons.includes(i) ? 1 : i === 6 || i === 7 ? triggers[i - 6] : 0;
+      return { pressed: value > 0.1, value };
+    }),
   }));
   vi.stubGlobal("navigator", { getGamepads: () => [null, ...list] });
 }
@@ -112,6 +118,52 @@ describe("gamepads", () => {
     press("ArrowLeft");
     input.setTouch(N64Button.Z, 0, 0.5);
     expect(input.poll(0)).toBe(packPad(N64Button.A | N64Button.Z, -84, 0));
+  });
+});
+
+describe("GameCube controllers", () => {
+  /** Both numbers taken apart: buttons, stick, C stick, shoulders. */
+  const pad = (input: Input, player: 0 | 1 | 2 | 3 = 0): unknown[] => {
+    const [first, more] = [input.poll(player), input.pollMore(player)];
+    return [
+      first >>> 16, [Gc.stickX(first), Gc.stickY(first)], [Gc.cStickX(more), Gc.cStickY(more)], [(more >> 8) & 255, more & 255],
+    ];
+  };
+  const { GcButton } = Gc;
+
+  it("have two sticks and pressed shoulders on the keyboard", () => {
+    const { input, press, release } = keyboard("gamecube");
+    expect([input.poll(0), input.pollMore(0)]).toEqual([0, 0]);
+    for (const code of ["ArrowLeft", "ArrowUp", "KeyK", "KeyX", "KeyQ"]) press(code);
+    expect(pad(input)).toEqual([(GcButton.A | GcButton.L) >>> 16, [-72, 72], [0, -100], [255, 0]]);
+    press("ShiftLeft");
+    release("ArrowUp");
+    expect(pad(input)[1]).toEqual([-45, 0]);
+    input.setSystem("nes");
+    expect([input.poll(0), input.pollMore(0)]).toEqual([0, 0]);
+  });
+
+  it("feel on a gamepad how far a shoulder button is pressed, and click at the end", () => {
+    const { input, press } = keyboard("gamecube");
+    gamepads({ buttons: [1, 5], axes: [1, 0, 0, -1], triggers: [0.5, 0.95] });
+    input.pollGamepads();
+    expect(pad(input)).toEqual([(GcButton.X | GcButton.Z | GcButton.R) >>> 16, [100, 0], [0, 100], [128, 255]]);
+    press("ArrowDown"); // less than the gamepad's, or as much: the gamepad's
+    press("KeyQ");
+    expect(pad(input)).toEqual([(GcButton.X | GcButton.Z | GcButton.R | GcButton.L) >>> 16, [0, -100], [0, 100], [255, 255]]);
+  });
+
+  it("are plugged in if somebody can use them", () => {
+    const { input } = keyboard("gamecube");
+    const plugged = (): boolean[] => ([0, 1, 2, 3] as const).map((p) => input.poll(p) !== Gc.UNPLUGGED);
+    gamepads();
+    input.pollGamepads();
+    expect(plugged()).toEqual([true, false, false, false]);
+    gamepads({}, {});
+    input.pollGamepads();
+    expect(plugged()).toEqual([true, true, false, false]);
+    input.rebind(3, GcKey.Up, "Numpad8");
+    expect(plugged()).toEqual([true, true, false, true]);
   });
 });
 

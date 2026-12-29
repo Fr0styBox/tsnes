@@ -250,6 +250,7 @@ const NATIVE_31 = new Set([
   0, 32, 8, 10, 136, 138, 200, 202, 232, 234, 40, 266, 104, 75, 11, 235, 491, 459, // compare, arithmetic
   24, 536, 792, 824, 26, 28, 60, 124, 284, 316, 412, 444, 476, 922, 954, // logic
   54, 86, 246, 278, 470, 598, 854, // cache: nothing to do
+  1014, 983, // dcbz, stfiwx
   83, 146, // mfmsr, mtmsr
 ]);
 const NATIVE_19 = new Set([0, 33, 129, 193, 225, 257, 289, 417, 449]); // logic on condition bits
@@ -266,7 +267,7 @@ export function isNative(op: number): boolean {
         low === 6 || low === 7;
     case 19: return NATIVE_19.has(x);
     case 31:
-      if (low === 23) return x >> 5 < 24;
+      if (low === 23) return x >> 5 < 24 || x === 983;
       if (x === 339 || x === 467) { // mfspr, mtspr
         const n = (op >>> 16) & 31;
         return ((op >>> 11) & 31) === 0 && (n === 8 || n === 9);
@@ -1258,6 +1259,31 @@ class RegionCompiler {
     }
   }
 
+  /** stfiwx: the lower half of a floating point register, as it is. After
+   *  fctiwz, that's where the integer is. */
+  private storeInteger(d: number): void {
+    const { f, t } = this;
+    this.floats.bits(FPRS + d);
+    f.op(Op.i64_reinterpret_f64, Op.i32_wrap_i64).set(t);
+    this.access(4, undefined, (at) => f.get(t).mem(Mem.i32_store, at), () => this.slowWrite(4, () => f.get(t)));
+  }
+
+  /**
+   * dcbz: a line of the data cache, 32 bytes, becomes zero. Meant for memory
+   * that is going to be written anyway: the cache needn't read it from RAM
+   * first. For us, it's a fast way to clear something. Movies do that with
+   * each picture before they decode the next one into it.
+   */
+  private clearLine(): void {
+    const { f, place } = this;
+    this.access(32, undefined, (at) => {
+      f.set(place);
+      for (let i = 0; i < 32; i += 8) f.get(place).i64(0).mem(Mem.i64_store, at + i);
+    }, () => {
+      for (let i = 0; i < 32; i += 4) this.slowWrite(4, () => f.i32(0), i);
+    });
+  }
+
   /** lmw, stmw: all registers from D up. */
   private multiple(d: number, isStore: boolean): void {
     const { f } = this;
@@ -1536,12 +1562,16 @@ class RegionCompiler {
     const a = (op >>> 16) & 31;
     const b = (op >>> 11) & 31;
     const x = (op >>> 1) & 0x3ff;
-    if ((x & 31) === 23) {
+    if ((x & 31) === 23 || x === 1014) {
       this.base(a);
       this.get(b);
-      f.op(Op.i32_add).set(this.addr);
+      f.op(Op.i32_add);
+      if (x === 1014) f.i32(-32).op(Op.i32_and);
+      f.set(this.addr);
       this.baseReg = -1;
       this.baseOffset = 0;
+      if (x === 1014) return this.clearLine();
+      if (x === 983) return this.storeInteger(d);
       this.loadStore(x >> 6, d);
       if (x & 32) this.update(a);
       return;

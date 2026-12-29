@@ -9,11 +9,12 @@ import { describe, expect, it } from "vitest";
 import * as A from "../src/cores/gamecube/bench/asm";
 import { isIdleLoop } from "../src/cores/gamecube/cpu/idle";
 import { MSR_EE, MSR_FP } from "../src/cores/gamecube/cpu/gekko";
-import { Disc } from "../src/cores/gamecube/disc";
+import { Disc, HEAD_BYTES, looksLikeDisc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
 import { CLOCK } from "../src/cores/gamecube/hw/machine";
+import { GcButton, packMore, packPad, UNPLUGGED } from "../src/cores/gamecube/pad";
 import { GameCubeMemory, GPR, MSR, PIPE_COUNT, SKIPPED } from "../src/cores/gamecube/memory";
 
 const RFI = 0x4c000064;
@@ -231,5 +232,58 @@ describe("graphics commands", () => {
     parser.cp[0x60] = 3;
     parser.cp[0x71] = 1 | (4 << 1) | (5 << 14);
     expect(parser.vertexSize(1)).toBe(1 + 12 + 1 + 4 + 2);
+  });
+});
+
+describe("controllers", () => {
+  const POLL = 0xcc006430;
+  it("answer in the hardware's format, say if they aren't there, and rumble", () => {
+    const gc = new GameCube(discOf(image(0x1000)));
+    gc.write(POLL, 4, 0x00f0_00f0); // ask all four, on their own
+    gc.write(0xcc006400, 4, 0x0040_0301); // the first one's motor: on
+    gc.write(0xcc006424, 4, 0x0040_0301); // the last one's, too, but there's none
+    gc.si.poll();
+    const answers = (): number[] => [0, 1, 2, 3].flatMap((i) => [gc.read(0xcc006404 + 12 * i, 4) >>> 0, gc.read(0xcc006408 + 12 * i, 4) >>> 0]);
+    expect(answers()).toEqual([0x0080_8080, 0x8080_0000, 0x8000_0000, 0, 0x8000_0000, 0, 0x8000_0000, 0]);
+    expect(gc.si.rumble).toBe(1);
+
+    gc.si.setPad(0, UNPLUGGED, 0);
+    gc.si.setPad(1, packPad(GcButton.Start | GcButton.B, -128, 127), packMore(1, -1, 200, 3));
+    gc.si.poll();
+    expect(answers().slice(0, 4)).toEqual([0x8000_0000, 0, 0x1280_00ff, 0x817f_c803]);
+    expect(gc.si.rumble).toBe(0);
+  });
+
+  it("the reset button interrupts, and is up again some fields later", () => {
+    const gc = new GameCube(discOf(image(0x1000)));
+    const cause = (): number => gc.read(0xcc003000, 4) & 0x10002;
+    expect(cause()).toBe(0x10000);
+    gc.pressReset();
+    expect(cause()).toBe(2);
+    gc.write(0xcc003000, 4, 2); // seen
+    expect(cause()).toBe(0);
+    for (let i = 0; i < 6; i++) gc.vi.onField();
+    expect(cause()).toBe(0x10000);
+  });
+});
+
+describe("recognizing a disc", () => {
+  it("needs only the beginning of its file", () => {
+    const disc = image(0x10000, "GTSE01");
+    disc[6] = 1; // the second one
+    disc[7] = 2;
+    disc.set([..."A Test"].map((c) => c.charCodeAt(0)), 0x20);
+    expect(looksLikeDisc(disc.subarray(0, 32))).toBe(true);
+    expect(looksLikeDisc(disc.subarray(0, 31))).toBe(false);
+    expect(looksLikeDisc(new Uint8Array(100))).toBe(false);
+    const ciso = new Uint8Array(0x8000 + 0x10000);
+    ciso.set([..."CISO"].map((c) => c.charCodeAt(0)));
+    new DataView(ciso.buffer).setUint32(4, 0x10000, true);
+    ciso[8] = 1;
+    ciso.set(disc, 0x8000);
+    for (const file of [disc, ciso]) {
+      const { id, version, number, title } = discOf(file.subarray(0, HEAD_BYTES));
+      expect([id, version, number, title]).toEqual(["GTSE01", 2, 1, "A Test"]);
+    }
   });
 });

@@ -6,13 +6,14 @@ about making a complete system of it, in this order:
 | Step | | State |
 |---|---|---|
 | 1 | Sound in Melee | **built**, equal to the original program; to be heard on a phone |
-| 2 | In the app: disc, controls, touch, rumble | |
+| 2 | In the app: disc, controls, touch, rumble | **built**; to be played on a phone |
 | 3 | Memory cards, missing graphics, a smooth first minute; then live | |
 | 4 | Wind Waker | |
 | 5 | Save states, movies, cheats | |
 
-Until step 3 is done, everything is on the page `gamecube.html`, which isn't
-linked from the app.
+Until step 3 is done, this is only on the branch and its preview. The page
+`gamecube.html` measures one game, played by the program, and isn't linked from
+the app.
 
 ## Sound
 
@@ -58,6 +59,80 @@ than their sound, so that the controls feel quick.
   only mixed without it.
 - Music that plays straight from the disc, without the DSP. Melee has none.
 - Other versions of AX than Melee's.
+
+## In the app
+
+### Threads
+
+The NES and SNES run in the page, the N64 in a worker. The GameCube has two
+workers, and the page does neither the emulating nor the drawing:
+
+| Thread | Does | Files in `src/web/gamecube/` |
+|---|---|---|
+| page | orders fields, one by one; reads the controls | `remote-gamecube.ts`, and `../emu-host.ts` for all systems |
+| game | emulates; writes sound where the audio thread finds it | `gamecube-worker.ts`, `gamecube-server.ts`, `session.ts` |
+| drawing | draws on the page's canvas, which it was given | `render-worker.ts`, `renderer.ts` |
+
+Pictures go from the game's worker to the drawing one directly. The page never
+has the pixels. Whatever needs them (picture filters, screenshots by plugins)
+doesn't work yet.
+
+### When does a field start?
+
+For other systems the page looks at each screen refresh whether a frame is
+needed. Here one can take 14 of its 16.7 ms on a phone, and waiting for the
+next refresh would waste time it doesn't have. So `orderPunctually()` in
+`emu-host.ts` sets an alarm for the moment when the sound left to play goes
+down to 50 ms, or more if recent fields were slow. Two fields at most are under
+way at once.
+
+Each order says when its field should have begun. The drawing worker shows the
+picture 1.8 fields after that, whether it was quick or slow to make, so they
+come evenly.
+
+### Discs
+
+A disc has up to 1.4 GB, too much to load and store like a cartridge. It's
+played straight from the file, which has to be picked again after the page was
+closed. Or, if the player ticks "keep on this device", from a copy in the
+browser's private file storage (`discs.ts`). Only games with a copy can be
+continued from the start page.
+
+### Controls
+
+A controller's state is two 32-bit numbers (`src/cores/gamecube/pad.ts`):
+buttons and the main stick, then the C stick and how far L and R are pressed.
+Zero means untouched.
+
+| | Keyboard | Gamepad |
+|---|---|---|
+| Stick | arrows; left Shift to tilt it less | left stick |
+| C stick | I J K L | right stick |
+| D-pad | T F G H | D-pad |
+| A, B | X, Z | lower, left |
+| X, Y | C, S | right, upper |
+| L, R | Q, W | triggers |
+| Z | D | shoulder buttons |
+| Start | Enter | Start |
+
+### Not built
+
+`MachineHandle.lacks` lists what a console can't do, and the app hides the
+buttons for it. For the GameCube: save states, movies, cheats, picture filters,
+and the tools that measure a game's speed. Also:
+
+- Fast-forward reaches 120 fields per second at most, on a screen with 60
+  refreshes, as the drawing worker doesn't draw more than two pictures in each.
+- European games with 50 fields per second would be shown at the wrong times:
+  `FIELD` in `render-worker.ts` and `FIELD_CYCLES` in `session.ts` assume 59.94.
+
+## Speed of movies
+
+Melee's opening movie is the heaviest thing seen so far: 7.2 million
+instructions for each of its 30 pictures per second, all in one field, and
+hardly any in the next. On an M4, such a field takes 5.7 ms. It was 9 ms until
+the compiler learned `dcbz` (clears 32 bytes; 14,000 per field) and `stfiwx`
+(stores a float that was turned into an integer; 1,600 per field).
 
 ## Pauses in the first minute
 

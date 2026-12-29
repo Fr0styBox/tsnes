@@ -692,7 +692,9 @@ export class Gekko {
       case 982: this.onCodeChange((((a ? gpr[a] : 0) + gpr[b]) & ~31) >>> 0, 32); return; // icbi
       case 1014: { // dcbz: clear a cache line
         const at = ((a ? gpr[a] : 0) + gpr[b]) & ~31;
-        for (let i = 0; i < 32; i += 4) this.write32(at + i, 0);
+        const place = this.locate(at);
+        if (place >= 0) i32.fill(0, place >> 2, (place >> 2) + 8);
+        else for (let i = 0; i < 32; i += 4) this.write32(at + i, 0);
         return;
       }
       // There is no data cache here to flush, touch or wait for.

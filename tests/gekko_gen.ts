@@ -66,7 +66,7 @@ export function integer(r: Rng): number {
 
 export function float(r: Rng): number {
   const f = (): number => r.below(8);
-  switch (r.below(10)) {
+  switch (r.below(11)) {
     case 0: case 1: return memory(r, r.pick([48, 49, 50, 51, 52, 53, 54, 55]), f());
     case 2: return A.aform(59, f(), f(), f(), f(), r.pick([18, 20, 21, 24, 25, 28, 29, 30, 31]));
     case 3: return A.aform(63, f(), f(), f(), f(), r.pick([18, 20, 21, 23, 25, 26, 28, 29, 30, 31]));
@@ -75,6 +75,7 @@ export function float(r: Rng): number {
     case 6: return A.aform(4, f(), f(), f(), f(), r.pick([10, 11, 12, 13, 14, 15, 18, 20, 21, 23, 24, 25, 26, 28, 29, 30, 31]));
     case 7: return A.xform(4, f(), f(), f(), r.pick([72, 40, 136, 264, 528, 560, 592, 624]));
     case 8: return A.xform(4, r.below(8) << 2, f(), f(), r.pick([64, 96]));
+    case 9: return A.xform(31, f(), pointer(r), 18, 983); // stfiwx
     default: {
       const update = r.below(4) === 0 ? 1 : 0;
       const offset = update ? (r.below(9) - 4) * 4 : (r.below(200) - 100) * 4 + (r.below(10) ? 0 : r.below(4));

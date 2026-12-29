@@ -474,7 +474,7 @@ export class Renderer {
    *  ones. In names like LINEAR_MIPMAP_NEAREST, the first part is about texels,
    *  the second about levels: mix the nearest ones, or take only one.
    *  テクスチャの読み方。端の外側をどうするか、滑らかにするか、どのレベルを使う
-   *  か。`mode` の説明は、picture.ts の R と findTextures()にある。1 枚の
+   *  か。`mode` の説明は、picture.ts の findTextures()にある。1 枚の
    *  テクスチャを違う方法で読むことがあるので、WebGL ではこれを「サンプラー」
    *  （sampler）という別のオブジェクトにする。MAG は拡大するとき、MIN は縮小
    *  するときの設定。LINEAR_MIPMAP_NEAREST のような名前では、前半がテクセル、
@@ -701,6 +701,10 @@ export class Renderer {
     // one is needed for blending (factors 4 and 5), a program can't put out both.
     // So draw it twice: first only colour, then only alpha. The second time, the
     // depth is that of the first (2: "equal"), if it was written.
+    // 画面に、プログラムの計算とは別のアルファを書く。ただし、ブレンド（係数 4
+    // と 5）で計算したアルファも必要なら、1 つのプログラムで両方は出力できな
+    // い。その場合は 2 回描く。最初は色だけ、次にアルファだけ。深度を書いていれ
+    // ば、2 回目の深度は 1 回目と同じになる（2: 等しい）。
     const alpha = (r[at + R.alpha] - 1) / 255;
     if (!(blend & 1 && blend & 8 && (((blend >> 8) & 6) === 4 || ((blend >> 5) & 6) === 4) && !(blend & 0x800))) return draw(depth, blend, alpha);
     draw(depth, blend & ~16, -1);

@@ -603,6 +603,8 @@ ${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}${key.indirect ? indirectStart(k
       const from = toTexture(key, map, "moved");
       // The level depends on how far apart the coordinates of neighbouring pixels
       // are. dFdx() is that distance, to the right.
+      // レベルは、隣り合うピクセルの座標がどれだけ離れているかで決まる。dFdx()
+      // は、右隣との差を表す。
       const size = `at${coordinate}.xy / at${coordinate}.z * d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
       const read = (command >> 19) & 1 && coordinate < coordinates.length
         ? `textureGrad(map${map}, ${from}, dFdx(${size}), dFdy(${size}))` : `texture(map${map}, ${from}, ${levelBias(map)})`;

@@ -143,9 +143,16 @@ const ALL = 63;
  *
  *   00      GEN_MODE       ビット 0-3 テクスチャ座標の数、4-6 色の数、
  *                          10-13 ステージ数 - 1、14-15 カリング、
- *                          16-18 間接ステージの数
+ *                          16-18 インダイレクトテクスチャの数
+ *   06-0e   IND_MTX        インダイレクトテクスチャ用の 3 つの行列。
+ *                          pixelBlock() を参照
+ *   10-1f   IND_CMD        ステージごとの、その使い方。shader.ts の
+ *                          indirect() を参照
  *   20, 21  SU_SCIS        画面のうち、描く部分の角
  *   22      SU_LPSIZE      線の幅と点の大きさ。6 分の 1 ピクセル単位
+ *   25, 26  RAS1_SS        インダイレクトテクスチャの座標を 1、2、4… で割る
+ *   27      RAS1_IREF      どのテクスチャを（3 ビット）、どの座標で読むか
+ *                          （3 ビット）
  *   28-2f   RAS1_TREF      2 ステージずつ。どのテクスチャか（ビット 0-2）、
  *                          どの座標か（3-5）、そもそも読むか（6）、
  *                          どの光か（7-9）
@@ -242,6 +249,7 @@ export class PictureMaker implements Drawing, Drawn {
   private n = 0;
 
   // What the picture consists of so far. Some of it is also for depth.ts.
+  // ここまでの画像の内容。一部は depth.ts でも使う。
   private vertices!: Float32Array;
   private vertexCount = 0;
   indices!: Uint32Array;
@@ -303,14 +311,17 @@ export class PictureMaker implements Drawing, Drawn {
     this.n++;
   }
 
-  /** The processor asks how far away a pixel of the unfinished picture is. */
+  /** The processor asks how far away a pixel of the unfinished picture is.
+   *  描きかけの画像のあるピクセルがどれだけ遠いかを、プロセッサが尋ねている。 */
   depthAt(x: number, y: number): number {
     return this.depths.at(x, y, this);
   }
   private readonly depths = new Depths();
-  /** What the last picture left behind when it was copied to the screen. */
+  /** What the last picture left behind when it was copied to the screen.
+   *  前の画像を画面に出したときに、後に残った値。 */
   private cleared = FARTHEST;
-  /** By program: it leaves every pixel, with the depth of its triangle. */
+  /** By program: it leaves every pixel, with the depth of its triangle.
+   *  プログラムごとに、すべてのピクセルを、三角形の深度のまま残すかどうか。 */
   readonly solid: boolean[] = [];
 
   private setBlocks(b: ArrayBuffer): void {
@@ -533,6 +544,7 @@ export class PictureMaker implements Drawing, Drawn {
       r[at + R.depth] = bp[0x40];
       r[at + R.blend] = this.blending();
       // Only if alpha is written at all, and the screen has it: see blending().
+      // アルファを書く設定で、画面にアルファがある場合だけ。blending()を参照。
       r[at + R.alpha] = this.constantAlpha && bp[0x41] & 16 ? (bp[0x42] & 255) + 1 : 0;
       // 3 is the operation that only copies, as if there were none.
       // 3 はコピーするだけの演算で、論理演算をしないのと同じ。
@@ -658,13 +670,16 @@ export class PictureMaker implements Drawing, Drawn {
     this.changed |= STATE; // so that there is a new one / 新しい DRAW が作られるように
   }
 
-  /** Some stage of the current program uses indirect textures. */
+  /** Some stage of the current program uses indirect textures.
+   *  今のプログラムに、インダイレクトテクスチャを使うステージがある。 */
   private indirect = false;
 
   /** Which map is read with which coordinate, as bits 0-2 and 3-5: first for the
-   *  stages, then for the indirect textures. */
+   *  stages, then for the indirect textures.
+   *  どのマップをどの座標で読むか。ビット 0-2 と 3-5 に入る。先にステージの分、
+   *  次にインダイレクトテクスチャの分。 */
   private readonly orders = new Int32Array(20);
-  /** Fill it. Returns how many there are. */
+  /** Fill it. Returns how many there are. / 上の配列を埋めて、個数を返す。 */
   private findOrders(): number {
     const { orders } = this;
     const { bp } = this.parser;
@@ -733,12 +748,12 @@ export class PictureMaker implements Drawing, Drawn {
     let moving = 0;
     for (let i = 0; i < stages; i++) moving |= bp[0x10 + i] & 0x1fffff;
     this.indirect = moving !== 0;
-    s[n++] = moving ? 4 + stages : 0; // how many numbers follow
+    s[n++] = moving ? 4 + stages : 0; // how many numbers follow / 続く数の個数
     if (moving) {
       const count = Math.min((bp[0] >> 16) & 7, 4);
       s[n++] = count;
-      s[n++] = bp[0x27] & ((1 << (6 * count)) - 1); // 6 bits each
-      s[n++] = bp[0x25] & (count > 1 ? 0xffff : 0xff); // 8 bits each
+      s[n++] = bp[0x27] & ((1 << (6 * count)) - 1); // 6 bits each / 6 ビットずつ
+      s[n++] = bp[0x25] & (count > 1 ? 0xffff : 0xff); // 8 bits each / 8 ビットずつ
       s[n++] = count < 3 ? 0 : bp[0x26] & (count > 3 ? 0xffff : 0xff);
       for (let i = 0; i < stages; i++) s[n++] = bp[0x10 + i] & 0x1fffff;
     }
@@ -789,6 +804,8 @@ export class PictureMaker implements Drawing, Drawn {
     }
     // The buffer has been used before, and not every word of a block gets a value.
     // What is left in the others would make equal blocks look different.
+    // このバッファは使い回しで、ブロックのすべてのワードに値が入るとは限らな
+    // い。前の内容が残っていると、同じブロックでも違って見えてしまう。
     this.blockBits.fill(0, at >> 2, this.blockBytes >> 2);
     return at;
   }
@@ -1242,7 +1259,7 @@ export class PictureMaker implements Drawing, Drawn {
     r[at + C.blend] = bp[0x41];
     this.changed |= TEXTURES;
     if (show) {
-      this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that)
+      this.cleared = v & 0x800 && bp[0x40] & 16 ? bp[0x51] : FARTHEST; // (not cleared: no game is known to do that) / （消去しない場合。そうするゲームは知られていない）
       this.finish();
     }
   }

@@ -3,8 +3,9 @@
 English | [日本語](README.ja.md)
 
 **Experimental.** A GameCube that runs Super Smash Bros. Melee at full speed on
-a phone. It is made to run any game, but Melee (USA, 1.02) is the only one that
-has been tried so far.
+a phone, and the beginning of The Legend of Zelda: The Wind Waker on a
+computer. It is made to run any game, but these two (both from the USA, Melee in
+version 1.02) are the only ones that have been tried so far.
 
 ## Three decisions behind it
 
@@ -103,15 +104,19 @@ All of this runs with `npm test`. Nothing has to be downloaded.
 These need a disc, and Dolphin for comparison, so they are run by hand:
 
 - **Pictures.** [compare-gx.ts](../../../scripts/compare-gx.ts) records what
-  Melee sends to the graphics chip and has both emulators draw it. In a dozen
-  moments from fights, menus and Classic mode, the average difference is 1 to 4
-  of 255. Dolphin's own two renderers differ from each other by 3 to 6.
+  a game sends to the graphics chip and has both emulators draw it. In a dozen
+  moments from Melee's fights, menus and Classic mode, the average difference is
+  1 to 4 of 255. In The Wind Waker, from the title to the first island, it is
+  below 2. Dolphin's own two renderers differ from each other by 3 to 6.
 - **Saves.** Dolphin's Melee continued a save made here, and the other way
   round.
 - **The whole game.** Interpreter and compiler gave the same memory and sound
-  over the first 1,500 fields of Melee.
+  over the first 1,500 fields of Melee, and the same memory over the first 1,200
+  of The Wind Waker.
 
 Melee has been played on a phone: matches, and Classic mode from start to end.
+The Wind Waker has been played on a computer, on the first island, with saving and
+loading.
 
 ## Speed
 
@@ -122,6 +127,10 @@ Measured in December 2026.
 |---|---|---|
 | Apple M4 | 2.7 | 3.9 |
 | Pixel 7a (2023), after the first minute | 12.0 | 15.5 |
+
+The Wind Waker needs more: on its first island, a field takes 3.7 on average on
+the M4. It shows a new picture every second field. It hasn't been measured on a
+phone yet.
 
 The first minute is slower, most of all when a game is started for the first
 time, because everything has to be compiled. **The browser must be allowed to

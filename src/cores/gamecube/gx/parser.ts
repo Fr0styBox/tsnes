@@ -74,6 +74,8 @@
  *   parser.ts    （このファイル）コマンドを分解し、レジスタの値を保持する
  *   vertices.ts  頂点を 1 つの形式にそろえる
  *   picture.ts   そこから、別のスレッドに渡す描画のリストを作る
+ *   records.ts   そのリストのどこに何があるかを決める
+ *   depth.ts     あるものがどれだけ遠いかを、プロセッサに尋ねられたら答える
  *   texture.ts   各テクスチャ形式を読む
  *   shader.ts    XF と TEV の設定をプログラムに変換する
  *   log.ts       Dolphin と比べるために、すべてを記録する
@@ -136,7 +138,8 @@ export interface Drawing {
    *  いる。`kind`: 0 四角形、2 三角形、3 三角形のストリップ、4 ファン、5 線、6
    *  線のストリップ、7 点。`format`: 8 つある頂点フォーマットのどれか。 */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
-  /** The processor reads the depth of a pixel, 24 bits. */
+  /** The processor reads the depth of a pixel, 24 bits.
+   *  プロセッサが、あるピクセルの深度（24 ビット）を読む。 */
   depthAt(x: number, y: number): number;
 }
 

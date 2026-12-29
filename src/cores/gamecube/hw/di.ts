@@ -174,17 +174,21 @@ export class DiscInterface implements Device {
     this.m.events.at(Event.Disc, this.m.now + time);
   }
 
-  /** How long does it take to read this from now on? */
+  /** How long does it take to read this from now on?
+   *  今からこれを読むのに、どれだけ時間がかかるか。 */
   private timeFor(offset: number, bytes: number): number {
     const { now } = this.m;
     const end = offset + bytes;
-    /** Bytes that the head passes in a time, and the other way round. */
+    /** Bytes that the head passes in a time, and the other way round.
+     *  ある時間にヘッドが通り過ぎるバイト数と、その逆。 */
     const speed = BYTES_PER_SECOND / CLOCK;
     const reached = Math.min(this.from + Math.max(now - this.since, 0) * speed, this.limit);
     // Is it in the buffer, or will the head be there soon? The oldest part is
     // overwritten when the buffer is full.
+    // バッファにあるか、ヘッドがもうすぐ着くか。バッファがいっぱいになると、最
+    // も古い部分から上書きされる。
     if (offset >= Math.max(this.from, reached - BUFFER) && offset <= reached + BLOCK) {
-      if (reached === this.limit) { // it had stopped, and goes on now
+      if (reached === this.limit) { // it had stopped, and goes on now / 止まっていたのが、ここからまた動き出す
         this.from = Math.max(this.from, reached - BUFFER);
         this.since = now - (reached - this.from) / speed;
       }

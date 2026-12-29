@@ -14,27 +14,49 @@
  *
  * These come with an interrupt. The main processor answers some of them with
  * CDD1 0001 (make room for another program) or CDD1 0003 (go on).
+ *
+ * メインプロセッサから見た、DSP のプログラム。話しかけられたときに、いつ、何と
+ * 答えるか。
+ *
+ * 2 つのプロセッサは、メール（32 ビットの数）でやりとりする。メールボックスは向
+ * きごとに 1 つあり、1 通しか入らない。メールボックスは ../hw/dsp.ts にあり、
+ * ゲームが読み込んだプログラムもそこで選ぶ。下の AxProgram か、zelda.ts のも
+ * の。メインプロセッサに送るメールは、どちらも同じ形式で、これは受け取る側の OS
+ * が決めている。
+ *
+ *   DCD1 0000   動き始めた                 DCD1 0002   終わった。または、交代したい
+ *   DCD1 0001   また動き始めた             DCD1 0004   次のメールを見てほしい
+ *                                          DCD1 0005   仕事が 1 つ終わった
+ *
+ * これらは割り込みと一緒に届く。その一部に対して、メインプロセッサは CDD1 0001
+ * （別のプログラムに場所を空ける）か CDD1 0003（続けてよい）と答える。
  */
 
 import type { Ax } from "./ax";
 
 export interface Program {
-  /** It was loaded, and starts at its beginning. */
+  /** It was loaded, and starts at its beginning.
+   *  読み込まれて、最初から動き始める。 */
   start(): void;
-  /** A mail from the main processor. */
+  /** A mail from the main processor. / メインプロセッサからのメール。 */
   hear(mail: number): void;
-  /** The main processor interrupts the DSP. */
+  /** The main processor interrupts the DSP.
+   *  メインプロセッサが DSP に割り込む。 */
   nudge(): void;
-  /** The time asked for with Voice.later() has come. */
+  /** The time asked for with Voice.later() has come.
+   *  Voice.later()で頼んでおいた時刻になった。 */
   due(): void;
 }
 
-/** What a program can do to be noticed. */
+/** What a program can do to be noticed. / プログラムの側から働きかける手段。 */
 export interface Voice {
   /** Put a mail into the mailbox as soon as it's free, with an interrupt or
-   *  without. */
+   *  without.
+   *  メールボックスが空きしだい、メールを入れる。割り込みを起こす場合と、起こさ
+   *  ない場合がある。 */
   say(mail: number, interrupt?: boolean): void;
-  /** Call due() in so many cycles of the main processor. */
+  /** Call due() in so many cycles of the main processor.
+   *  メインプロセッサのサイクル数で、これだけ後に due()を呼ぶ。 */
   later(cycles: number): void;
 }
 
@@ -44,11 +66,17 @@ export interface Voice {
  *
  * `ax` does what is in the lists. null: it's a program that nobody here knows.
  * Then this pretends to work, so that the game goes on, without sound.
+ *
+ * AX とのやりとり。5 ms ごとに BABExxxx というメールが届き、その次が処理の
+ * リストのアドレスになる。終わると DCD10002 と答える。
+ *
+ * リストの処理は `ax` が行う。null なら、ここでは中身のわからないプログラム。そ
+ * の場合は、ゲームが先へ進めるように、動いているふりだけをする。音は出ない。
  */
 export class AxProgram implements Program {
-  /** The next mail is the address of a list. */
+  /** The next mail is the address of a list. / 次のメールは、リストのアドレス。 */
   private listNext = false;
-  /** Lists so far. */
+  /** Lists so far. / これまでに届いたリストの数。 */
   lists = 0;
 
   constructor(private readonly voice: Voice, private readonly ax: Ax | null) {}
@@ -62,6 +90,8 @@ export class AxProgram implements Program {
       this.lists++;
       // All is done right now, though the game only hears of it later, when
       // the DSP would be finished. It doesn't look before that.
+      // 処理はすべてここで済ませるが、ゲームに知らせるのは、実際の DSP なら終わ
+      // る頃になってから。ゲームはそれまで結果を見ない。
       this.voice.later(this.ax ? this.ax.run(mail) : 500_000);
     } else if (mail >>> 16 === 0xbabe) this.listNext = true;
   }

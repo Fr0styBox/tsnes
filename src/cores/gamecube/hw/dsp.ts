@@ -53,13 +53,19 @@
  *      0x80544348（"TCH"）を送ってくる。
  *   2. ブート ROM が 0x8071FEED（準備完了）を送る。すると、ゲームの
  *      プログラムがある場所を、0x80F3 で始まる 2 つ 1 組のメールで教わる。
- *   3. そのプログラムが 0xDCD10000（動作中）を送る。ほとんどのゲームでは
- *      これが任天堂の AX で、5 ms ごとに 0xBABExxxx というメールと、それに
- *      続けて処理のリストのアドレスを受け取る。終わると 0xDCD10002 を送る。
+ *   3. そのプログラムが 0xDCD10000（動作中）を送る。その先は、どのプログラム
+ *      かによって違う。大きく 2 種類あり、ほとんどのゲームは AX
+ *      （../sound/ax.ts）を、任天堂自身のゲームは「Zelda」
+ *      （../sound/zelda.ts）を使う。
  *
  * プログラムはチェックサムで見分ける。未知のプログラムにも AX と同じ返事をする
- * が、音は出ない。「風のタクト」のような任天堂自身のゲームは、やりとりの方法が
- * 違う別のプログラム（"Zelda"）を使っている。
+ * が、音は出ない。
+ *
+ * DSP は、ゲームの実行中にプログラムを切り替えることもある。することがなくなっ
+ * たプログラムは、続けてよいかをメインプロセッサに尋ねる。返事が 0xCDD10001 な
+ * ら、続けずに別のプログラムに場所を譲る。切り替えの内容は、続く 10 通のメール
+ * で伝えられる。古いほうのデータの保存先（3 通）、新しいほうの場所（3 通）、
+ * それをどこから始めるか、または再開するか（4 通）である。
  *
  * == スピーカーへ ==
  *
@@ -292,7 +298,7 @@ export class Dsp implements Device {
     this.mails.push({ mail, interrupt });
     if (this.mails.length === 1) this.arrive();
   }
-  /** A mail is in the mailbox now. */
+  /** A mail is in the mailbox now. / メールがメールボックスに入った。 */
   private arrive(): void {
     if (!this.mails[0].interrupt) return;
     this.control |= DSP_IRQ;
@@ -316,7 +322,7 @@ export class Dsp implements Device {
     } else if (mail >>> 16 === 0x80f3) this.booting = mail;
   }
 
-  /** Another program comes. */
+  /** Another program comes. / 別のプログラムに切り替わる。 */
   private changing(mails: number[], mail: number): void {
     mails.push(mail);
     if (mails.length < 10) return;
@@ -324,6 +330,7 @@ export class Dsp implements Device {
     this.address = mails[3];
     this.length = mails[4] & 0xffff;
     // One that has run before brings its data along, and goes on.
+    // 前に動いていたものは、自分のデータを持って戻り、続きから動く。
     const before = mails[8] ? this.programs.get(this.address) : undefined;
     if (before) {
       this.program = before;
@@ -331,7 +338,7 @@ export class Dsp implements Device {
     } else this.load().start();
   }
 
-  /** Which program is it? */
+  /** Which program is it? / どのプログラムか。 */
   private load(): Program {
     const sum = checksum(this.m.mem.load(this.address & 0x3ffffff, this.length));
     const program = KNOWN_AX.has(sum) ? this.axProgram : KNOWN_ZELDA.has(sum) ? this.zelda : this.unknown;

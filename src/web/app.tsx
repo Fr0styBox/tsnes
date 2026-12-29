@@ -6,6 +6,7 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
 import { type Player, PLAYERS, PORTS } from "../cores/machine";
+import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { FILTERS } from "./filters";
 import { recognize } from "./gamecube/discs";
@@ -48,6 +49,7 @@ export function App() {
   const [keysOf, setKeysOf] = useState<Player>(0);
   const [showPlugins, setShowPlugins] = useState(false);
   const [picked, setPicked] = useState<Picked | null>(null);
+  const [showCard, setShowCard] = useState(false);
   const pluginsRef = useRef<PluginManager | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
   const pluginFileRef = useRef<HTMLInputElement>(null);
@@ -157,18 +159,22 @@ export function App() {
   // Null during the very first render, hence all the `host?.` below.
   const host = hostRef.current;
   const session = host?.movieSession;
+  const sheetDone = (problem = ""): void => {
+    setPicked(null);
+    setShowCard(false);
+    setError(problem);
+    // The game waits meanwhile. If no other was started, it goes on.
+    if (host?.state === "paused") host.togglePause();
+  };
+  const openCard = (): void => {
+    if (host?.state === "running") host.togglePause();
+    setShowCard(true);
+  };
   const discSheet = host && (
-    <DiscSheet
-      host={host}
-      picked={picked}
-      onDone={(problem = "") => {
-        setPicked(null);
-        setError(problem);
-        // Starting a disc pauses the game before it. If nothing came of it,
-        // that one goes on.
-        if (host.state === "paused") host.togglePause();
-      }}
-    />
+    <>
+      <DiscSheet host={host} picked={picked} onDone={sheetDone} />
+      {showCard && <CardSheet host={host} onDone={sheetDone} />}
+    </>
   );
 
   // Same emulator, different surroundings.
@@ -183,6 +189,7 @@ export function App() {
         error={error}
         onError={setError}
         discSheet={discSheet}
+        onCard={openCard}
         onRom={loadFile}
         onPlugin={loadExample}
       />
@@ -263,6 +270,12 @@ export function App() {
         >
           Import
         </button>
+
+        {host?.memoryCard && (
+          <button class="btn" onClick={openCard}>
+            Memory card
+          </button>
+        )}
 
         <input
           ref={fileRef}

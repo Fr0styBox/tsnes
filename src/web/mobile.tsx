@@ -126,6 +126,8 @@ export function MobileUI(props: {
   onError: (error: string) => void;
   /** What there is to say about a GameCube disc; covers everything else. */
   discSheet: ComponentChildren;
+  /** Show the GameCube's memory card, in the same place. */
+  onCard: () => void;
   /** Returns whether that went well. */
   onRom: (file: File) => Promise<boolean>;
   onPlugin: (name: string) => Promise<void>;
@@ -406,6 +408,17 @@ export function MobileUI(props: {
 
             <div class="phone-row">
               <label class="phone-btn">Open another ROM…{romInput}</label>
+              {host.memoryCard && (
+                <button
+                  class="phone-btn"
+                  onClick={() => {
+                    closeMenu();
+                    props.onCard();
+                  }}
+                >
+                  Memory card
+                </button>
+              )}
               <button
                 class="phone-btn"
                 onClick={() => {

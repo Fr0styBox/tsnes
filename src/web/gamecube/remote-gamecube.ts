@@ -41,6 +41,8 @@ export class RemoteGameCube implements MachineHandle {
 
   /** A field is done. */
   onFrame: (frame: FieldReply & { busy: number }) => void = () => {};
+  /** The game has saved: batteryRam() is new. */
+  onSaved: () => void = () => {};
   /** A field or a whole worker failed. */
   onCrash: (message: string) => void = () => {};
 
@@ -50,6 +52,10 @@ export class RemoteGameCube implements MachineHandle {
   drawingReport = "";
   /** The console as it was when the game started. */
   private condition!: Condition;
+
+  /** The console's settings, if a game has changed them. */
+  settings: Uint8Array | null = null;
+  private saved = false;
 
   private readonly pads = [0, 0, UNPLUGGED, 0, UNPLUGGED, 0, UNPLUGGED, 0];
   private count = 0;
@@ -108,13 +114,21 @@ export class RemoteGameCube implements MachineHandle {
   }
 
   stop(): void {
-    this.onFrame = this.onCrash = () => {};
+    this.onFrame = this.onCrash = this.onSaved = () => {};
     this.game.terminate();
     this.render.terminate();
   }
 
   get hash(): string {
     return this.condition.hash;
+  }
+  /** Which game this is, "GALE01". */
+  get gameId(): string {
+    return this.condition.id;
+  }
+  /** The memory card as it was after the last change. */
+  get card(): Uint8Array {
+    return this.condition.card;
   }
   get title(): string {
     return this.condition.title;
@@ -156,6 +170,12 @@ export class RemoteGameCube implements MachineHandle {
         this.onFrame({ ...reply, busy });
         return;
       }
+      case "saved":
+        this.condition.card = reply.card;
+        this.settings = reply.settings;
+        this.saved = true;
+        this.onSaved();
+        return;
       case "progress":
         this.progress(reply.text);
         return;
@@ -218,8 +238,9 @@ export class RemoteGameCube implements MachineHandle {
   gfxView(): GfxView | null {
     return null;
   }
+  /** Null until the game saves: before that, there's nothing to store. */
   batteryRam(): Uint8Array | null {
-    return null;
+    return this.saved ? this.condition.card : null;
   }
 
   // Those that are missing (see `lacks`). The page doesn't offer them, but

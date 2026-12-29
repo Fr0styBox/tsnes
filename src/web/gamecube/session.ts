@@ -32,13 +32,18 @@ export class Session {
     this.name = `${gc.disc.id}-${gc.disc.version}`;
   }
 
-  /** Switch a console on. `pictures` leads to who draws (render-worker.ts). */
-  static async start(source: DiscSource, pictures: MessagePort | null, slow = 0): Promise<Session> {
+  /** Switch a console on. `pictures` leads to who draws (render-worker.ts).
+   *  `prepare` is for what has to be done while it's still off, such as
+   *  putting in a memory card. */
+  static async start(
+    source: DiscSource, pictures: MessagePort | null, slow = 0, prepare: (gc: GameCube) => Promise<void> = async () => {},
+  ): Promise<Session> {
     const file = await DiscFile.open(source, slow);
     const gc = new GameCube(new Disc(file.read, file.ahead));
     const jit = new CpuJit(gc.cpu, gc.mem);
     gc.runner = jit;
     jit.clock = () => performance.now();
+    await prepare(gc);
     boot(gc);
     return new Session(gc, jit, file, pictures && new Drawing(gc, pictures));
   }

@@ -7,7 +7,7 @@ about making a complete system of it, in this order:
 |---|---|---|
 | 1 | Sound in Melee | **built**, equal to the original program; to be heard on a phone |
 | 2 | In the app: disc, controls, touch, rumble | **built**; to be played on a phone |
-| 3 | Memory cards, missing graphics, a smooth first minute; then live | |
+| 3 | Memory cards, missing graphics, a smooth first minute; then live | memory cards **built** |
 | 4 | Wind Waker | |
 | 5 | Save states, movies, cheats | |
 
@@ -125,6 +125,37 @@ and the tools that measure a game's speed. Also:
   refreshes, as the drawing worker doesn't draw more than two pictures in each.
 - European games with 50 fields per second would be shown at the wrong times:
   `FIELD` in `render-worker.ts` and `FIELD_CYCLES` in `session.ts` assume 59.94.
+
+## Memory cards
+
+| | |
+|---|---|
+| `hw/exi.ts` | the serial line that cards and the clock are on |
+| `hw/card.ts` | a card: a flash chip that is erased by sectors and programmed by pages |
+| `hw/settings.ts` | the chip with the clock and the console's settings |
+| `card-files.ts` | what Nintendo's library makes of a card: directory, files, checksums |
+| `web/cards.tsx`, `web/gamecube/card-import.ts` | the screen for moving saves in and out |
+
+In the app, each game has a card of its own in slot A, though on the console
+all games share one. A new card has 2 MB (251 blocks) and is already formatted.
+Whole cards (`.raw`) and single saves (`.gci`) can be exchanged with Dolphin.
+The game's worker sends the page a copy of the card when nothing has changed on
+it for half a second, and the page stores it like a battery save. If the page is
+closed within that half second, the save is lost, but never half of it.
+
+Tried with Melee in both directions: Dolphin's Melee continued a save made
+here, and ours continued it after that. `tests/gamecube-card.spec.ts` checks the
+rest, at the registers.
+
+The clock shows the player's local time in the app. On the test page and in
+tests it always starts at the same moment, because games use it for their random
+numbers.
+
+### Not built
+
+- Slot B in the app. The core has it.
+- Cards in Japanese encoding: a Japanese game would call them damaged.
+- Cards are written faster than on the console, about 0.2 ms per page.
 
 ## Speed of movies
 

@@ -11,6 +11,7 @@ import { Disc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
 import { SECTOR } from "../src/cores/gamecube/hw/card";
 import { CLOCK } from "../src/cores/gamecube/hw/machine";
+import { fileName, withImport } from "../src/web/gamecube/card-import";
 
 const ID = Uint8Array.from({ length: 12 }, (_, i) => 200 + 7 * i); // wraps around
 const TIME = 800_000_000;
@@ -304,5 +305,32 @@ describe("files on a card", () => {
     expect(isGci(new Uint8Array(64 + SECTOR).fill(0xff))).toBe(false);
     expect(isGci(gci("x", 2, 1).subarray(0, 64 + SECTOR))).toBe(false);
     expect(() => putFile(blank(), new Uint8Array(100))).toThrow();
+  });
+});
+
+describe("importing", () => {
+  const card = blank();
+  putFile(card, gci("mine", 2, 1));
+
+  it("adds a save, or replaces it, on a copy", () => {
+    const before = card.slice();
+    const added = withImport(card, gci("new", 3, 2), "TEST01");
+    expect(files(added.card).map(fileName)).toEqual(["01-TEST-mine.gci", "01-TEST-new.gci"]);
+    expect(added.text).toMatch(/"new" is added/);
+    expect(withImport(card, gci("mine", 5, 2), "TEST01").text).toMatch(/takes the place/);
+    expect(card).toEqual(before);
+  });
+
+  it("takes a whole card, and says what is lost", () => {
+    const other = newCard(0x200000, ID, TIME);
+    const { card: now, text } = withImport(card, other, "TEST01");
+    expect(now).toBe(other);
+    expect(text).toMatch(/0 saves of this game.*with 1 save\./);
+  });
+
+  it("refuses what is of no use", () => {
+    expect(() => withImport(card, new Uint8Array(1000), "TEST01")).toThrow(/neither/);
+    expect(() => withImport(card, gci("new", 3, 2), "GALE01")).toThrow(/another game \(TEST01\)/);
+    expect(() => withImport(card, gci("new", 58, 2), "TEST01")).toThrow(/space/);
   });
 });

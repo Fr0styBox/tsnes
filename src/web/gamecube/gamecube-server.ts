@@ -13,7 +13,10 @@
  * Like its counterpart, this class doesn't know that it's in a worker.
  */
 
-import { sha256Hex } from "../storage";
+import { newCard } from "../../cores/gamecube/card-files";
+import type { GameCube } from "../../cores/gamecube/gamecube";
+import { CARD_ID_BYTES } from "../../cores/gamecube/hw/settings";
+import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "../storage";
 import type { DiscSource } from "./disc-file";
 import { optimizerWarning } from "./optimized";
 import { Session } from "./session";
@@ -64,6 +67,8 @@ export interface Condition {
   /** Tells apart what is stored for this game: from the disc's header and the
    *  game's program. (Reading all 1.4 GB would take minutes.) */
   hash: string;
+  /** The memory card, if there was one from an earlier time, or a new one. */
+  card: Uint8Array;
   /** Something that makes this browser much too slow. */
   warning: string | null;
 }
@@ -73,8 +78,23 @@ export type Reply =
   | { type: "done"; id: number; value: unknown }
   /** Without an id: a field went wrong. */
   | { type: "failed"; id: number | null; message: string }
+  /** The game has saved: a copy of the memory card, and of the console's
+   *  settings, which some games change. */
+  | { type: "saved"; card: Uint8Array; settings: Uint8Array }
   /** What it's doing before it can start. */
   | { type: "progress"; text: string };
+
+/** A new memory card: 2 MB, "251 blocks". Every game can use that size, which
+ *  isn't true for the biggest ones, and storing it takes no time. */
+const CARD_BYTES = 0x200000;
+/** Milliseconds without a change after which a save is complete. */
+const QUIET = 500;
+
+/** The time where the player is, in seconds since 2000. */
+function localTime(): number {
+  const now = new Date();
+  return Math.floor((now.getTime() - Date.UTC(2000, 0)) / 1000) - 60 * now.getTimezoneOffset();
+}
 
 /** On the disc: where the game's program is (a number at this place). */
 const PROGRAM = 0x420;
@@ -86,6 +106,11 @@ export class GameCubeServer {
   private out: SoundOut | null = null;
   private audio: { ring: SharedArrayBuffer | null; rate: number } | null = null;
   private queue: Promise<void> = Promise.resolve();
+  private hash = "";
+  /** Changes to the card and the settings so far, and the alarm for sending
+   *  them to the page when no more come. */
+  private changes = 0;
+  private saving: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly send: (reply: Reply, transfer: ArrayBuffer[]) => void) {}
 
@@ -112,7 +137,7 @@ export class GameCubeServer {
   private async start(id: number, source: DiscSource, pictures: MessagePort | null): Promise<void> {
     const progress = (text: string): void => this.send({ type: "progress", text }, []);
     progress("starting the disc");
-    const session = await Session.start(source, pictures);
+    const session = await Session.start(source, pictures, 0, (gc) => this.prepare(gc));
     const { gc, drawing } = session;
     const { disc } = gc;
     await session.compileAhead(() => this.field(session), progress);
@@ -122,9 +147,41 @@ export class GameCubeServer {
     this.connectSound();
     const { id: game, version, title } = disc;
     const value: Condition = {
-      count: this.count, fps: gc.vi.fieldsPerSecond, id: game, version, title, hash: await fingerprint(disc), warning: optimizerWarning(),
+      count: this.count, fps: gc.vi.fieldsPerSecond, id: game, version, title, hash: this.hash,
+      card: gc.exi.cards[0]!.data.slice(), warning: optimizerWarning(),
     };
     this.send({ type: "done", id, value }, []);
+  }
+
+  /** Before it's switched on: what it remembers from the last time. */
+  private async prepare(gc: GameCube): Promise<void> {
+    this.hash = await fingerprint(gc.disc);
+    const { settings } = gc.exi;
+    const known = await Storage.loadSetting<Uint8Array>(GAMECUBE_SETTINGS);
+    if (known?.length === settings.sram.length) settings.sram.set(known);
+    settings.time = localTime();
+    // Not checked closely: if a card is damaged, that's for the game to say,
+    // and for the player to decide what happens with it.
+    const stored = await Storage.loadBattery(this.hash);
+    gc.exi.insert(0, stored ?? newCard(CARD_BYTES, crypto.getRandomValues(new Uint8Array(CARD_ID_BYTES)), settings.time));
+  }
+
+  /**
+   * Has the game changed something that must be kept? A save is hundreds of
+   * small changes. Halfway through, a card is of little use, so the page gets
+   * it when there haven't been any more for a while. An alarm sees to that, not
+   * the next field, as the player may have paused the game or left the page.
+   */
+  private noticeChanges({ exi }: GameCube): void {
+    const card = exi.cards[0]!;
+    const changes = card.changes + exi.settings.changes;
+    if (changes === this.changes) return;
+    this.changes = changes;
+    clearTimeout(this.saving);
+    this.saving = setTimeout(() => {
+      const [data, settings] = [card.data.slice(), exi.settings.sram.slice()];
+      this.send({ type: "saved", card: data, settings }, [data.buffer, settings.buffer]);
+    }, QUIET);
   }
 
   private connectSound(): void {
@@ -154,6 +211,7 @@ export class GameCubeServer {
     const ms = now - start - (file.waited - waited);
     const reply: FieldReply = { type: "frame", count: this.count, ms, sound, fps: gc.vi.fieldsPerSecond, rumble: gc.si.rumble };
     this.send(reply, sound ? [sound.buffer] : []);
+    this.noticeChanges(gc);
     session.remember(now);
   }
 }

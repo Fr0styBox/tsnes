@@ -84,6 +84,10 @@ export async function sha256Hex(data: Uint8Array): Promise<string> {
     .join("");
 }
 
+/** Under what name the GameCube's own settings are stored (language, stereo),
+ *  which games can change. All games share them. */
+export const GAMECUBE_SETTINGS = "gamecubeSettings";
+
 export interface PluginRecord {
   name: string;
   source: string;

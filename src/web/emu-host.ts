@@ -49,6 +49,7 @@ import {
 } from "../cores/shared/movie";
 import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
+import { download } from "./download";
 import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
 import type { FrameReply } from "./n64-server";
 import type { DiscSource } from "./gamecube/disc-file";
@@ -57,7 +58,7 @@ import { RemoteGameCube } from "./gamecube/remote-gamecube";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
-import { sha256Hex, Storage } from "./storage";
+import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 import { type FilterId, isFilterId } from "./filters";
 
@@ -145,6 +146,8 @@ export class EmuHost {
   fastMode = false;
 
   private romBytes: Uint8Array | null = null;
+  /** ... or its disc, to start it again. */
+  private disc: { source: DiscSource; info: DiscInfo } | null = null;
   private pendingMovieCmd = MovieCommand.None;
   /** Savestate bookmarks taken during a TAS session (in-memory: they
    *  carry a movie frame index and die with the session). */
@@ -328,6 +331,7 @@ export class EmuHost {
       this.remote = machine;
       machine.onFrame = (frame: FrameDone) => this.frameDone(frame);
       machine.onCrash = (message) => this.crashed(message);
+      if (machine instanceof RemoteGameCube) machine.onSaved = () => void this.saved(machine);
     } else {
       this.local = machine;
     }
@@ -359,6 +363,7 @@ export class EmuHost {
     const machine = await this.build(bytes, name, battery, hardware);
 
     this.romBytes = bytes;
+    this.disc = null;
     this.begin(machine, name, hash, hardware);
     if (this.rememberSession) void Storage.saveSetting("lastRom", { name, bytes });
   }
@@ -403,6 +408,7 @@ export class EmuHost {
     this.starting = "";
     this.stopStarting = null;
     this.romBytes = null;
+    this.disc = { source, info };
     this.begin(machine, info.title, machine.hash, {}, canvas);
     if (this.rememberSession) {
       const kept = typeof source === "object" && "kept" in source;
@@ -497,6 +503,30 @@ export class EmuHost {
     if (this.remote && battery === this.stored) return;
     this.stored = battery;
     await Storage.saveBattery(batteryKey(this.romHash, this.hardware), battery);
+  }
+
+  /** A GameCube game has saved. That doesn't happen often, so it's stored at
+   *  once. */
+  private async saved({ settings }: RemoteGameCube): Promise<void> {
+    this.onChange();
+    if (settings) await Storage.saveSetting(GAMECUBE_SETTINGS, settings);
+    await this.flushBattery();
+  }
+
+  /** The GameCube's memory card, and the game that's running. */
+  get memoryCard(): { card: Uint8Array; gameId: string } | null {
+    return this.remote instanceof RemoteGameCube ? this.remote : null;
+  }
+
+  /** Use another memory card for this game from now on, and start it anew:
+   *  games don't expect that somebody writes to a card but themselves. */
+  async replaceCard(card: Uint8Array): Promise<void> {
+    const { disc } = this;
+    if (!disc || !this.memoryCard) return;
+    if (this.state === "running") this.togglePause();
+    this.savesKept = false; // or what the game does now would overwrite it
+    await Storage.saveBattery(batteryKey(this.romHash, this.hardware), card);
+    await this.loadDisc(disc.source, disc.info);
   }
 
   /** Give this game other save hardware or paks from now on, and start it
@@ -605,14 +635,7 @@ export class EmuHost {
   /** Download the current state as a file (cross-browser archival). */
   async exportState(): Promise<void> {
     if (!this.machine) return;
-    const blob = new Blob([(await this.machine.saveState()) as BlobPart], {
-      type: "application/octet-stream",
-    });
-    const a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.tsnes-state`;
-    a.click();
-    URL.revokeObjectURL(a.href);
+    download(await this.machine.saveState(), `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.tsnes-state`);
   }
 
   async importState(bytes: Uint8Array): Promise<void> {

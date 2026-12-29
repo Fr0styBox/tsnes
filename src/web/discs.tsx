@@ -101,7 +101,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
     <Sheet>
       <div class="text-lg font-bold">{info.title}</div>
       <div class="text-ink-dim max-w-md">
-        GameCube games are new here and experimental. There is no saving yet: neither memory cards nor save states.
+        GameCube games are new here and experimental. They save to a memory card, as on the console, but there are no save states yet.
       </div>
       {kept ? (
         <div class="text-ink-dim">This disc is kept on this device.</div>
@@ -133,7 +133,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
   );
 }
 
-function Sheet({ children }: { children: preact.ComponentChildren }) {
+export function Sheet({ children }: { children: preact.ComponentChildren }) {
   return <div class="phone-sheet phone-start bg-bg! z-10">{children}</div>;
 }
 

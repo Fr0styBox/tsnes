@@ -117,12 +117,16 @@ describe("GameCube", () => {
     }
   });
 
-  it("keeps the processor's turns the same when interrupts are switched off and on", () => {
-    run(50_000, [
-      A.lis(3, 0xcc00), A.lis(4, 0x1001), A.ori(4, 4, 1), A.stw(4, 0x2030, 3), A.li(4, 0x100), A.stw(4, 0x3004, 3),
-      A.li(4, 50), A.mtspr(DEC, 4),
-      mfmsr(5), A.ori(6, 5, 0x8000), mtmsr(6), A.addi(8, 8, 1), mtmsr(5), A.addi(9, 9, 1), A.b(-6),
-    ], { 0x900: [A.addi(7, 7, 1), A.mtspr(DEC, 4), RFI], 0x500: [A.addi(10, 10, 1), RFI] });
+  it("lets a waiting interrupt in as soon as it's allowed", () => {
+    const [gc] = run(50_000, [
+      A.li(4, 5), A.mtspr(DEC, 4), A.li(9, 0), A.li(10, 0),
+      // Off for a while, in which the decrementer goes off. Then on, and a call.
+      mfmsr(5), A.li(11, 100), A.mtctr(11), A.bdnz(0),
+      A.addi(9, 9, 1), A.ori(6, 5, 0x8000), mtmsr(6), A.addi(8, 8, 1), A.bl(1), mtmsr(5), A.addi(10, 10, 1), A.b(-10),
+    ], { 0x900: [A.addi(7, 7, 1), A.mtspr(DEC, 4), RFI] });
+    const [taken, , rounds] = gpr(gc).slice(7, 10);
+    expect(rounds).toBeGreaterThan(300);
+    expect(Math.abs(taken - rounds)).toBeLessThanOrEqual(1); // one each time around
   });
 });
 

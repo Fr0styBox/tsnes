@@ -9,20 +9,39 @@
 
 import type { GameCube } from "../gamecube";
 import type { CpuJit } from "../jit/cpu";
-import { SKIPPED } from "../memory";
+import { Button } from "../hw/si";
+import { RAM, SKIPPED } from "../memory";
 
 /** Draw calls per field that make it count as a busy scene. In Melee, menus
  *  have a few hundred and fights a few thousand. */
 const BUSY = 1000;
 
-/** Buttons to press, so that a game gets to where it's worth measuring:
- *  field number and what. Each is held for a few fields. */
-export const PRESSES: Readonly<Record<string, readonly (readonly [field: number, buttons: number])[]>> = {
-  // Two questions about the missing memory card, then skip the opening
-  // movie. Left alone, the title screen shows demo fights and the movie.
-  GALE01: [[150, 0x100], [220, 0x100], [300, 0x100]],
+/**
+ * A player who gets a game to where it's worth measuring. Returns the
+ * buttons to press now; `field` counts from the start, and `memory` is a
+ * byte of RAM.
+ */
+type Player = (field: number, memory: (at: number) => number) => number;
+
+/** Pressed for a few fields, from `at` on. */
+const press = (field: number, at: number): number => (field >= at && field < at + 4 ? Button.A : 0);
+
+/** By game and version. */
+const PLAYERS: Readonly<Record<string, () => Player>> = {
+  // Melee, USA, 1.02. Say yes to two questions about the missing memory
+  // card. Then the title screen, left alone, shows two demo fights and then a
+  // movie: the opening, or "How to Play". Skip those, as they are long.
+  "GALE01-2": () => {
+    let movie = 0; // fields since it began
+    return (field, memory) => {
+      // The game's own numbers for its scenes: 0x18 is what comes in between
+      // title screens, and of that, 0 and 4 are the movies.
+      const part = memory(0x479d33);
+      movie = memory(0x479d30) === 0x18 && (part === 0 || part === 4) ? movie + 1 : 0;
+      return press(field, 150) | press(field, 220) | press(movie, 70);
+    };
+  },
 };
-const HOLD = 4;
 
 /** Results for a number of fields. Times are in milliseconds. */
 export interface Summary {
@@ -87,7 +106,7 @@ export class GameBench {
   /** All busy fields, and those since the last call of lap(). */
   readonly all = new Collector();
   private recent = new Collector();
-  private readonly presses: readonly (readonly [number, number])[];
+  private readonly player: Player | undefined;
 
   /** `waited` returns the time spent on reading the disc so far, which isn't
    *  counted: a console wouldn't wait for it. */
@@ -97,14 +116,12 @@ export class GameBench {
   ) {
     jit.clock = clock;
     gc.clock = clock;
-    this.presses = PRESSES[gc.disc.id] ?? [];
+    this.player = PLAYERS[`${gc.disc.id}-${gc.disc.read(7, 1)[0]}`]?.();
   }
 
   run(): void {
     const { gc, jit } = this;
-    const pad = gc.si.pads[0]!;
-    pad.buttons = 0;
-    for (const [at, buttons] of this.presses) if (this.field >= at && this.field < at + HOLD) pad.buttons |= buttons;
+    gc.si.pads[0]!.buttons = this.player?.(this.field, (at) => gc.mem.u8[(RAM + at) ^ 3]) ?? 0;
     const skipped = gc.mem.i32[SKIPPED >> 2];
     const [cycles, draws, graphics] = [gc.now, gc.parser.draws, gc.graphicsTime];
     const [compiling, interpreted, waited] = [jit.stats.time, jit.stats.interpreted, this.waited()];

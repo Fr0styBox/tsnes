@@ -7,12 +7,12 @@ measuring. Nothing of it is in the app yet.
 | Stage | Question | Limit | State |
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
-| 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | |
+| 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | Melee runs; phone not measured yet |
 | 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
-one, that is 3 ns each. The 4 million are an assumption until stage 2.
+one, that is 3 ns each. (Stage 2 found 4 to 5.5 million in Melee's fights.)
 
 ## Stage 1
 
@@ -125,3 +125,69 @@ In non-IEEE mode, Dolphin's interpreter doesn't clear the sign in `ps_abs`. Its
 recompiler does, and so does the manual: taken for a mistake of Dolphin's.
 
 Not covered: jumps, privileged instructions, `lmw`/`stmw`, FPSCR's results.
+
+## Stage 2
+
+**Question:** how much work is a real game for the processor, and does it fit?
+The limit agreed on: on a recent flagship phone, after 10 minutes, 19 of 20
+fields (60 per second) take less than 12 ms, or 24 ms for a game with 30
+pictures per second.
+
+**State:** Melee (USA, 1.02) runs from the start through movies, title screen
+and menu to its demo fights, at 60 pictures per second of its own time.
+Nothing is drawn and there is no sound. Not measured on a phone yet.
+
+### What there is
+
+- Disc images (`.iso`, `.gcm`, `.ciso`), read in pieces; the disc's own
+  apploader starts the game (`disc.ts`, `boot.ts`).
+- Interrupts, clocks, video timing, disc drive, controllers, settings and
+  clock chip, ARAM (`gamecube.ts`, `hw/`). No memory cards.
+- A stand-in for the sound processor, which only answers (`hw/dsp.ts`).
+- All graphics commands are parsed, but not drawn (`gx/parser.ts`).
+- Waiting loops are skipped (`cpu/idle.ts`). Melee waits for the next picture
+  in a way that no general rule finds, so its loop is in a table.
+
+### What a fight costs
+
+One fight and the next, 7 in a row, on an M4 (node, other programs running):
+
+| | |
+|---|---|
+| Real instructions per field, without waiting | 4 to 5.5 million, 8.1 at most |
+| Draw calls per field | about 4,700 |
+| Time per instruction, once warm | 0.7 to 0.9 ns |
+| Time per field, once warm | median 3.9 ms, 19 of 20 under 4.9 ms |
+| The first two minutes | median 5 to 6 ms, 19 of 20 under 10 to 25 ms |
+| Of that: graphics commands | 14 to 17% |
+| Compiling | 20% in the first fight, 1 to 2% later |
+
+The plan assumed 4 million instructions: about right, on the low side.
+
+### Is it right?
+
+- Interpreter and compiler ran side by side for 1,500 fields, including the
+  first fight. All of memory and all registers were the same.
+- `tests/gamecube.spec.ts` tests the machine with small programs. Tests with
+  the game itself stay on the computer that has the disc.
+- Nobody has compared the fights with Dolphin yet. Without a picture, what is
+  known is that the game goes from scene to scene as it should.
+
+### Trying it
+
+```sh
+npm run build && GAMECUBE_DISC=<image> npx vite preview --host   # then http://<this computer>:4173/gamecube.html
+```
+
+Anyone in the same network can read the image while that is running. Or leave
+`GAMECUBE_DISC` out, copy the image to the phone, and choose it there.
+
+### Open
+
+- The first fight stutters: 2,300 regions are compiled in it. Ideas:
+  remember from the last time what gets hot, and compile it on another thread
+  while the game starts.
+- Movies are skipped in the measurement. They take up to 7.7 million
+  instructions per picture.
+- Graphics commands are parsed in TypeScript on the same thread. In stage 3
+  that moves to another one.

@@ -8,7 +8,7 @@ measuring. Nothing of it is in the app yet.
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
-| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | |
+| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | testing if the phone can draw as much as Melee does |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
@@ -235,3 +235,42 @@ Anyone in the same network can read the image while that is running. Or leave
   instructions per picture.
 - Graphics commands are parsed in TypeScript on the same thread. In stage 3
   that moves to another one.
+
+## Stage 3
+
+**Question:** can one scene be drawn at full speed? The plan is to draw with
+WebGPU, in a worker of its own.
+
+### First: is it possible at all?
+
+`webgpu.html` answers two questions before anything real is written: does
+WebGPU work inside a worker on the phone, and can the phone draw as much as
+Melee sends? It draws a made-up picture with the numbers counted above: 850
+batches or 4,250 single draw commands, 68,000 vertices, 60,000 triangles, 90
+pipelines, 190 textures, 6 passes with a copy after each but the last. One
+number is an assumption: that every pixel is drawn over 6 times.
+
+On an M4 (Brave, in a worker), times per picture:
+
+| | Writing the commands | Graphics chip | Flat out |
+|---|---|---|---|
+| Joined, 640 x 528 | 1.6 ms | 1.3 ms | 295 per second |
+| Joined, 1280 x 1056 | 1.8 ms | 3.3 ms | 239 per second |
+| Not joined, 640 x 528 | 2.1 ms | 1.4 ms | 160 per second |
+
+Compiling is the weak spot: 4.3 seconds for the 90 pipelines, the first time.
+Without precautions, a new one in the middle of a fight is a visible stutter.
+But there aren't many: the first two fights need 128 different pairs of vertex
+and pixel shader, 79 of them in the first fight. That is if settings of unused
+stages are ignored; else it looks like thousands. Blending and depth settings
+make a few more pipelines out of them; those weren't counted.
+
+Browsers offer WebGPU only to secure pages. An address in the local network
+isn't one, but `localhost` is. So a phone needs a cable, and USB debugging:
+
+```sh
+npm run build && npx vite preview --host
+adb reverse tcp:4173 tcp:4173   # the phone's localhost:4173 is now this computer's
+```
+
+Then open `http://localhost:4173/webgpu.html` on the phone.

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>GameCube graphics speed test</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 42rem; padding: 1rem; }
+      h1 { font-size: 1.3rem; }
+      button { font: inherit; padding: 0.7rem 1rem; margin: 0 0.5rem 0.5rem 0; border-radius: 0.5rem; border: 1px solid; }
+      pre { font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; padding: 0.8rem; border: 1px solid; border-radius: 0.5rem; }
+      canvas { width: 100%; height: auto; border-radius: 0.5rem; }
+      #now { min-height: 1.5rem; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <h1>GameCube graphics speed test</h1>
+    <p>
+      Draws a made-up picture that is as much work as a fight in Melee: many small patches of different colours. Unplug
+      the charger if you can, close other apps, and keep this page in front. It takes about two minutes.
+    </p>
+    <button id="start">Start</button>
+    <p id="now" role="status"></p>
+    <div id="picture"></div>
+    <pre id="report" hidden></pre>
+    <button id="copy" hidden>Copy results</button>
+    <script type="module" src="/src/web/gamecube/gpu-page.ts"></script>
+  </body>
+</html>

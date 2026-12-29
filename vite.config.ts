@@ -55,8 +55,8 @@ export default defineConfig(({ command }) => ({
   preview: { headers: crossOriginIsolation },
   build: {
     target: "es2022",
-    // The app, and two speed tests for the GameCube feasibility study.
-    rollupOptions: { input: ["index.html", "gekko.html", "gamecube.html"] },
+    // The app, and three speed tests for the GameCube feasibility study.
+    rollupOptions: { input: ["index.html", "gekko.html", "gamecube.html", "webgpu.html"] },
   },
   test: {
     // The emulator core is DOM-free by design, so accuracy tests run in

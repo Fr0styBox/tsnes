@@ -146,10 +146,11 @@ function toggleFullscreen(): void {
  */
 export function MobileUI(props: {
   canvasRef: RefObject<HTMLCanvasElement>;
+  overlayRef: RefObject<HTMLDivElement>;
   columnRef: RefObject<HTMLDivElement>;
   host: EmuHost | null;
   plugins: PluginManager | null;
-  examples: string[];
+  examples: readonly string[];
   error: string;
   onError: (error: string) => void;
   /** What there is to say about a GameCube disc; covers everything else.
@@ -264,6 +265,7 @@ export function MobileUI(props: {
     <div class={`phone ${showPanel ? "phone-split" : ""}`}>
       <div class="phone-game">
         <canvas ref={props.canvasRef} />
+        <div ref={props.overlayRef} class="plugin-overlay" />
 
         {playing && !menu && showTouch && (
           <TouchControls input={host.input} system={host.input.system} />

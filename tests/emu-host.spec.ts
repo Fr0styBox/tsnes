@@ -1,11 +1,13 @@
 /**
  * The host decides which console's save memory goes to storage. Movies start
  * from power-on with empty save memory, which must never replace the
- * player's. Everything around the host (screen, sound, database) is faked.
+ * player's. It also decides when plugins may look at the game. Everything
+ * around the host (screen, sound, database) is faked.
  *
  * どの本体のセーブメモリを保存するかは、ホストが決める。ムービーは電源投入から
  * 始まり、そのときのセーブメモリは空なので、プレイヤーのセーブを上書きしてはい
- * けない。ホストのまわりのもの（画面、音、データベース）はすべて偽物を使う。
+ * けない。プラグインがいつゲームの状態を見てよいかも、ホストが決める。ホストの
+ * まわりのもの（画面、音、データベース）はすべて偽物を使う。
  */
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -43,16 +45,21 @@ vi.mock("../src/web/audio", () => ({
     flush(): void {}
   },
 }));
+const screen = { onPresent: () => {} };
 vi.mock("../src/web/video", () => ({
   Video: class {
     configure(): void {}
     showForeign(): void {}
-    present(): void {}
+    present(): void {
+      screen.onPresent();
+    }
   },
 }));
 
 const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
+const { createPluginApi } = await import("../src/web/plugins/api");
+const { N64Server } = await import("../src/web/n64-server");
 type N64 = import("../src/cores/n64/n64").N64;
 
 /** A cartridge with 8KB of battery RAM whose program is an endless loop.
@@ -80,6 +87,7 @@ beforeEach(() => {
   vi.stubGlobal("location", { search: "" });
   vi.stubGlobal("requestAnimationFrame", (f: typeof refresh) => ((refresh = f), 1));
   sound.running = false;
+  screen.onPresent = () => {};
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -251,8 +259,8 @@ it("opening another game doesn't wait for the measurement", async () => {
 
 /** An N64 game that does nothing, with this code in its header.
  *  何もしない N64 のゲーム。ヘッダにこのコードを入れる。 */
-async function n64Playing(code: string): Promise<{ host: InstanceType<typeof EmuHost>; console64: () => N64 }> {
-  vi.stubGlobal("location", { search: "?threads=off" }); // there are no workers here / ここにはワーカーがない
+async function n64Playing(code: string, threads = false): Promise<{ host: InstanceType<typeof EmuHost>; console64: () => N64 }> {
+  if (!threads) vi.stubGlobal("location", { search: "?threads=off" }); // there are no workers here / ここにはワーカーがない
   const rom = new Uint8Array(0x2000);
   rom.set([0x80, 0x37, 0x12, 0x40, 0, 0, 0, 0, 0x80, 0x00, 0x04, 0x00]);
   rom.set([...code].map((c) => c.charCodeAt(0)), 0x3b);
@@ -309,4 +317,99 @@ it("N64: movies are played with the hardware they were recorded with", async () 
   expect([...stored.keys()]).toEqual(["hash"]); // from before the movie / ムービーの前のもの
   host.playMovie(new Movie()); // an old one, which doesn't say / 古いムービーで、ハードウェアの情報がない
   expect(console64().hardware.save).toBe("eeprom4k");
+});
+
+/** What the host tells plugins and shows, in order.
+ *  ホストがプラグインに伝えることと、表示するものを、順番どおりに記録する。 */
+function listen(host: InstanceType<typeof EmuHost>): string[] {
+  const events: string[] = [];
+  host.pluginsActive = () => true;
+  host.onPluginFrame = () => events.push("frame");
+  host.onPluginStateLoad = () => events.push("state");
+  host.onPluginDraw = () => events.push("draw");
+  screen.onPresent = () => events.push("picture");
+  return events;
+}
+
+it("plugins draw on each picture, and hear of the states that the player loads", async () => {
+  const host = await playing();
+  const events = listen(host);
+  host.togglePause();
+  await host.saveStateSlot(1);
+  events.length = 0;
+  host.frameAdvance();
+  expect(events).toEqual(["frame", "picture", "draw"]);
+
+  events.length = 0;
+  await host.loadStateSlot(1);
+  expect(events).toEqual(["state", "picture", "draw"]);
+  events.length = 0;
+  await host.loadStateSlot(2); // empty / 空
+  expect(events).toEqual([]);
+
+  const api = createPluginApi(host.pluginBridge(), "t", null, []);
+  api.state.load(api.state.save()); // its own / プラグイン自身のもの
+  expect(events).toEqual([]);
+
+  // Bookmarks in a movie are states, too. / ムービーのブックマークもステート。
+  host.startRecording();
+  await host.saveStateSlot(1);
+  events.length = 0;
+  await host.loadStateSlot(1);
+  expect(events).toEqual(["state", "picture", "draw"]);
+});
+
+it("a console in a worker: plugins are only told while it stands still", async () => {
+  vi.stubGlobal("crossOriginIsolated", false);
+  vi.stubGlobal("Worker", class {
+    onmessage: (e: { data: unknown }) => void = () => {};
+    private queue = Promise.resolve();
+    private readonly server = new N64Server((reply, transfer) => {
+      const data = structuredClone(reply, { transfer: transfer as ArrayBuffer[] });
+      this.queue = this.queue.then(() => this.onmessage({ data }));
+    });
+    postMessage(message: Parameters<typeof this.server.handle>[0], transfer: ArrayBuffer[]): void {
+      const data = structuredClone(message, { transfer });
+      this.queue = this.queue.then(async () => void (await this.server.handle(data)));
+    }
+    terminate(): void {}
+  });
+  const { host } = await n64Playing("N??E", true);
+  const remote = host.machine as unknown as { inFlight: number };
+  expect(remote.inFlight).toBe(0); // it is one in a worker / ワーカーで動くほうになっている
+  await host.saveStateSlot(1);
+
+  const events = listen(host);
+  const busy: number[] = [];
+  for (const hook of ["onPluginFrame", "onPluginStateLoad", "onPluginDraw"] as const) {
+    const tell = host[hook];
+    host[hook] = () => {
+      busy.push(remote.inFlight);
+      tell();
+    };
+  }
+  const tick = async (): Promise<void> => {
+    vi.advanceTimersByTime(20);
+    refresh(performance.now());
+    await vi.advanceTimersByTimeAsync(0);
+  };
+  for (let i = 0; i < 5; i++) await tick();
+  const told = (): string[] => events.filter((e) => e !== "picture");
+  expect(told().slice(0, 4)).toEqual(["frame", "draw", "frame", "draw"]);
+
+  // The game goes on while the state is on its way. / 読み込みの間もゲームは進む。
+  events.length = 0;
+  const loading = host.loadStateSlot(1);
+  for (let i = 0; i < 5; i++) await tick();
+  await loading;
+  expect(told().filter((e) => e === "state")).toHaveLength(1);
+  expect(["frame", "picture"]).toContain(events[events.indexOf("state") + 1]);
+
+  host.togglePause();
+  for (let i = 0; i < 3; i++) await tick();
+  events.length = 0;
+  await host.loadStateSlot(1);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(told()).toEqual(["state", "draw"]);
+  expect(busy.every((n) => n === 0)).toBe(true);
 });

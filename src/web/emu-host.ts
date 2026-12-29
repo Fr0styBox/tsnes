@@ -153,7 +153,7 @@ const MAX_FRAMES_PER_TICK = 5;
 
 /** The part of a worker's answer that is used here.
  *  ワーカーからの返事のうち、ここで使う部分。 */
-type FrameDone = Pick<FrameReply, "ms" | "sound"> & { busy: number };
+type FrameDone = Pick<FrameReply, "ms" | "sound"> & Partial<Pick<FrameReply, "picture">> & { busy: number };
 
 export type HostState = "empty" | "running" | "paused";
 
@@ -211,14 +211,21 @@ export class EmuHost {
   /** TAS recording/playback state. / TAS の記録と再生の状態。 */
   readonly movieSession = new MovieSession();
 
-  /** Plugin integration: one-shot input overrides + frame/ROM hooks
-   *  (set by the PluginManager; no-ops when absent).
-   *  プラグインとの接続部分。1 回限りの入力の上書きと、フレームごと、ROM
-   *  読み込みごとのフックがある（PluginManager が設定する。なければ何も
-   *  しない）。 */
+  /** Plugin integration: one-shot input overrides, and what the PluginManager
+   *  is told. It is only called while the console stands still, so that plugins
+   *  can read memory. Without plugins, these do nothing.
+   *  プラグインとの接続部分。1 回限りの入力の上書きと、PluginManager への通知が
+   *  ある。通知は、プラグインがメモリを読めるように、ゲーム機が止まっている間に
+   *  だけ行う。プラグインがなければ何もしない。 */
   readonly pluginOverrides = new InputOverrides();
   onPluginFrame: () => void = () => {};
   onPluginRomLoad: () => void = () => {};
+  onPluginStateLoad: () => void = () => {};
+  /** A new picture is shown. / 新しい画像が表示された。 */
+  onPluginDraw: () => void = () => {};
+  /** Plugins still have to hear of a state that was loaded.
+   *  ステートが読み込まれたことを、まだプラグインに伝えていない。 */
+  private untoldState = false;
   pluginsActive: () => boolean = () => false;
 
   /** Leave out pictures when the N64 can't keep up, or in fast-forward. Not
@@ -307,6 +314,9 @@ export class EmuHost {
     readonly input: Input,
   ) {
     this.video = new Video(canvas);
+    this.video.onLayout = () => {
+      if (this.state !== "running") this.onPluginDraw();
+    };
     this.loop = this.loop.bind(this);
     // Don't lose battery saves to a closed tab.
     // タブを閉じたときに、バッテリーバックアップのセーブデータを失わないように
@@ -633,6 +643,7 @@ export class EmuHost {
       : null;
 
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
+    this.untoldState = false;
     this.onPluginRomLoad();
     this.onChange();
   }
@@ -660,6 +671,10 @@ export class EmuHost {
       tasPlayFm2: (text) => this.importMovie(text),
       tasExportFm2: () => exportFm2(this.movieSession.movie),
       overrides: this.pluginOverrides,
+      picture: () => {
+        const { machine } = this;
+        return machine && { ...this.video.pictureBox(), columns: machine.screenWidth, rows: machine.screenHeight };
+      },
     };
   }
 
@@ -749,7 +764,7 @@ export class EmuHost {
     await this.loadRom(rom.bytes, rom.name);
     if (!state) return;
     try {
-      await this.machine!.loadState(state);
+      await this.enterState(state);
     } catch {
       // Saved by an older version of the emulator: start from power-on.
       // エミュレーターの古い版で保存されたもの。電源投入から始める。
@@ -797,7 +812,7 @@ export class EmuHost {
       this.movieSession.rewindTo(entry.frame);
       this.restartPacing();
       await loaded;
-      this.present();
+      this.stateLoaded();
       this.setNotice(
         this.movieSession.mode === "recording"
           ? `re-record from frame ${entry.frame} (#${this.movieSession.movie.meta.rerecordCount})`
@@ -817,7 +832,21 @@ export class EmuHost {
   private async enterState(data: Uint8Array): Promise<void> {
     await this.machine!.loadState(data);
     this.restartPacing();
+    this.stateLoaded();
+  }
+
+  /** Show what the player has loaded, and tell plugins.
+   *  プレイヤーが読み込んだ状態を表示し、プラグインに伝える。 */
+  private stateLoaded(): void {
+    // A worker may be at the next frame already, and write to memory. Then
+    // frameDone() tells them.
+    // ワーカーはもう次のフレームに進んでいて、メモリに書き込んでいるかもしれな
+    // い。その場合は frameDone()が伝える。
+    const busy = this.remote !== null && this.remote.inFlight > 0;
+    this.untoldState = busy;
+    if (!busy) this.onPluginStateLoad();
     this.present();
+    if (this.remote && !busy) this.onPluginDraw();
   }
 
   /** Download the current state as a file, to keep it or to use it in another
@@ -1153,7 +1182,16 @@ export class EmuHost {
       this.stragglers--;
       this.audio.flush();
     }
+    if (this.untoldState) {
+      this.untoldState = false;
+      this.onPluginStateLoad();
+    }
     this.onPluginFrame();
+    // Only now can plugins draw over the picture: when it is shown, at the next
+    // refresh, the worker will be busy again. (Null: this frame has none.)
+    // プラグインが画像の上に描けるのは今だけ。画像が表示される次の画面更新の時点
+    // では、ワーカーがまた動いている。（null なら、このフレームに画像はない。）
+    if (frame.picture !== null) this.onPluginDraw();
     // (A frame ordered during a measurement would come after it, seconds late.)
     // （測定中に依頼したフレームは、測定が終わった後、何秒も遅れて実行される
     // ことになる。）
@@ -1282,6 +1320,7 @@ export class EmuHost {
     // 切り替え）。大きさが同じなら、configure()は何もしない。
     this.video.configure(this.machine.screenWidth, this.machine.screenHeight, this.machine.displayAspect);
     this.video.present(framebuffer);
+    if (this.local) this.onPluginDraw(); // for a worker, see frameDone() / ワーカーの場合は frameDone()を参照
   }
 
   /** Is sound setting the pace? / 音に合わせて速度を決めているか。 */

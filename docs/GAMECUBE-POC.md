@@ -457,4 +457,32 @@ after 3 minutes, unless told otherwise.
 
 ### Is the picture right?
 
-It looks right. Nobody has compared it with Dolphin yet.
+Yes, as far as Melee's demo fights show. Two emulators never show the same
+moment of a game, but they can draw the same commands: `scripts/compare-gx.ts`
+records what Melee sends to the graphics chip (`gx/log.ts`), in the file format
+of Dolphin's FIFO player, and has both draw it. Dolphin does it twice, with its
+Metal renderer and with its software renderer. Eleven moments from the title
+screen and six fights, each pixel's largest difference in a colour, of 255:
+
+| | Average | Pixels that differ by more than 40 |
+|---|---|---|
+| Ours to Dolphin with Metal | 1.7 to 3.7 | 0.1 to 1.0% |
+| Ours to Dolphin's software renderer | 3.3 to 5.3 | 0.1 to 1.5% |
+| Dolphin's two renderers to each other | 3.8 to 6.0 | 0.1 to 1.3% |
+
+So on average ours is closer to each of them than they are to each other. What
+is left are mostly edges, which are rounded differently, and textures far away:
+Melee has smaller versions of them for the distance (mipmaps), and we don't
+draw those yet.
+
+A mistake in the recorder looked like one in the renderer at first: a pole and
+parts of some shadows were black in Dolphin. If something had changed in RAM,
+the recorder stored all 4 KB around it, and so it replaced parts of the shadow
+textures next to it with what was there before.
+
+## Conclusion
+
+**Viable.** Melee's fights run at full speed on a mid-range phone from 2023,
+after a rough first minute, and look right. A flagship phone wasn't measured:
+the Pixel 7a already does what was asked of one, so it was left out. What the
+study didn't cover: sound, controls, saving, and a second game.

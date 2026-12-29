@@ -5,6 +5,7 @@
  */
 
 import { describe, expect, it } from "vitest";
+import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
 import { type Picture, PictureMaker, C, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
@@ -217,5 +218,63 @@ describe("pictures", () => {
     const c = setup();
     c.bp(0x28, 64).bp(0x88, 0x3ff | (0x3ff << 10) | (6 << 20)).bp(0x94, RAM_SIZE >> 5).draw(2, 3).bp(0x52, 0x4000).run();
     expect(c.pictures[0].textures[0].bytes.length).toBe(4 * 1024 * 1024);
+  });
+});
+
+describe("recordings", () => {
+  it("make the same pictures when they are played", () => {
+    const [RING, ARRAY, LISTED] = [0x10000, 0x200000, 0x201000];
+    /** Draws four pictures of a triangle that moves, from an array in RAM, with
+     *  a display list. The commands don't fit in lines of 32 bytes. */
+    const game = (mem: GameCubeMemory, parser: Parser, before: (n: number) => void): void => {
+      const word = (v: number): number[] => [v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
+      let rest: number[] = [];
+      const send = (bytes: number[], all = false): void => {
+        rest.push(...bytes);
+        while (all && rest.length & 31) rest.push(0);
+        const count = rest.length & ~31;
+        mem.store(RING, Uint8Array.from(rest.slice(0, count)));
+        if (count) parser.feed(RING, count);
+        rest = rest.slice(count);
+      };
+      mem.store(LISTED, Uint8Array.from([0x90, 0, 3, 0, 1, 2, ...new Array<number>(26).fill(0)]));
+      for (let n = 0; n < 4; n++) {
+        before(n);
+        send([0x08, 0x50, ...word(2 << 9), 0x08, 0x70, ...word(1 | (4 << 1)), 0x08, 0xa0, ...word(ARRAY), 0x08, 0xb0, ...word(12)]);
+        send([0x61, ...word(0xe0000100 + n), 0x61, ...word(0xe0800200 + n), 0x61, ...word(0x4a000000 | (479 << 10) | 639)]);
+        [0, 0, 0, 10 + n, 0, 0, 0, 10 + n, 0].forEach((v, i) => {
+          mem.f32[(RAM + ARRAY + 4 * i) >> 2] = v;
+        });
+        send([0x40, ...word(LISTED), ...word(32), 0x61, ...word(0x52004000)], n % 2 === 1);
+      }
+      send([], true);
+    };
+    const pictures = (parser: Parser, mem: GameCubeMemory): string[] => {
+      const maker = new PictureMaker(mem, parser);
+      const all: string[] = [];
+      parser.drawing = maker;
+      maker.onPicture = (p) => {
+        const words = (b: ArrayBuffer, n: number): string => new Int32Array(b, 0, n).join();
+        all.push([p.vertexCount, words(p.vertices, p.vertexCount * VERTEX_WORDS), words(p.blocks, p.blockBytes >> 2)].join(";"));
+      };
+      return all;
+    };
+    const machine = (): [GameCubeMemory, Parser] => {
+      const mem = new GameCubeMemory();
+      return [mem, new Parser(mem, { pixel: () => {} })];
+    };
+    const [a, b, c] = [machine(), machine(), machine()];
+    const real = pictures(a[1], a[0]);
+    game(a[0], a[1], () => {});
+    expect(new Set(real).size).toBe(4); // they do differ
+
+    const log = new LogWriter(b[0], b[1], 2);
+    game(b[0], b[1], (n) => (log.begin = n >= 1));
+    expect(log.done).toBe(true);
+    const played = pictures(c[1], c[0]);
+    playLog(log.file("TEST01", { start: RING, end: RING + 0x1000 }), c[0], c[1]);
+    // The end of picture 0 only arrives with the next commands, when `begin`
+    // is set already.
+    expect(played).toEqual(real.slice(1, 3));
   });
 });

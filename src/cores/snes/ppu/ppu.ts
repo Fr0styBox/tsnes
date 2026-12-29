@@ -319,11 +319,11 @@ export class SPpu {
       case 0x2115: this.vmain = v; break;
       case 0x2116:
         this.vmaddr = (this.vmaddr & 0x7f00) | v;
-        this.vramPrefetch = this.vram[this.vmaddr & 0x7fff];
+        this.prefetchVram();
         break;
       case 0x2117:
         this.vmaddr = (this.vmaddr & 0x00ff) | ((v & 0x7f) << 8);
-        this.vramPrefetch = this.vram[this.vmaddr & 0x7fff];
+        this.prefetchVram();
         break;
       case 0x2118: { // VMDATAL
         const a = this.translateVram(this.vmaddr) & 0x7fff;
@@ -413,10 +413,18 @@ export class SPpu {
    */
   private vramStep(prefetch: boolean): void {
     const steps = [1, 32, 128, 128];
+    if (prefetch) this.prefetchVram();
     this.vmaddr = (this.vmaddr + steps[this.vmain & 3]) & 0xffff;
-    if (prefetch) {
-      this.vramPrefetch = this.vram[this.translateVram(this.vmaddr) & 0x7fff];
-    }
+  }
+
+  /**
+   * Fill the read buffer from the current address. Happens when the address
+   * is set, and on reads BEFORE the address moves on (writes leave the buffer
+   * alone). So the first word after setting an address arrives twice, and
+   * games throw one read away.
+   */
+  private prefetchVram(): void {
+    this.vramPrefetch = this.vram[this.translateVram(this.vmaddr) & 0x7fff];
   }
 
   /** VMAIN bits 2-3: address remapping (bitmap-friendly layouts). */

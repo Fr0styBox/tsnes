@@ -74,6 +74,33 @@ describe("S-DSP BRR pitch", () => {
   });
 });
 
+describe("S-DSP BRR shift", () => {
+  /** Output of a looping block with this header shift and these bytes. */
+  function play(shift: number, bytes: number[]): number[] {
+    const ram = new Uint8Array(0x10000);
+    ram.set([0x00, 0x20, 0x00, 0x20], 0x1000); // directory: start = loop = $2000
+    ram[0x2000] = (shift << 4) | 0x03; // filter 0, loop + end
+    ram.set(bytes, 0x2001);
+    const dsp = makeDsp(ram);
+    dsp.write(0x5d, 0x10); // DIR
+    dsp.write(0x00, 0x7f); // VOLL
+    dsp.write(0x03, 0x10); // pitch $1000
+    dsp.write(0x07, 0x7f); // GAIN: direct, maximum
+    dsp.write(0x4c, 0x01); // KON voice 0
+    for (let i = 0; i < 200; i++) dsp.sample();
+    return Array.from({ length: 200 }, (_, i) => dsp.out[i * 2]);
+  }
+
+  // fullsnes: "When shift=13..15, decoding works as if shift=12 and
+  // nibble=(nibble SAR 3)", which leaves 0 or -1.
+  it.each([13, 14, 15])("invalid shift %i keeps only the sign, at shift 12", (shift) => {
+    const loud = play(shift, [0x88, 0x88, 0x88, 0x88, 0x77, 0x77, 0x77, 0x77]);
+    const spec = play(12, [0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00]);
+    expect(Math.min(...spec)).toBeLessThan(-0.05); // there is something to hear
+    expect(loud).toEqual(spec);
+  });
+});
+
 describe("S-DSP echo FIR", () => {
   /** Echo region at $4000 (EDL=1: 2 KiB) holding a single L/R impulse
    *  of +$4000 in the first frame; echo writes disabled so it stays. */

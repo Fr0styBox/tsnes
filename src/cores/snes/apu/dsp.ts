@@ -129,10 +129,10 @@ export class SDsp {
         // BRR stores each 16-bit sample in 4 bits. The nibble is scaled up by
         // the block's shift, and the filter adds a prediction from the two
         // samples before it (p1 the newest). Smooth sounds are predictable,
-        // so what is left to store is small. Shifts above 12 are invalid and
-        // keep little but the sign.
+        // so what is left to store is small. Shifts 13-15 are invalid: the
+        // chip then keeps only the nibble's sign and shifts that by 12.
         let s = nib < 8 ? nib : nib - 16;
-        s = shift <= 12 ? (s << shift) >> 1 : (s >> 3) << 12;
+        s = shift <= 12 ? (s << shift) >> 1 : ((s >> 3) << 12) >> 1;
 
         const p1 = v.buf[(v.bufPos + 11) % 12];
         const p2 = v.buf[(v.bufPos + 10) % 12];

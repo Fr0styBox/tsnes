@@ -240,6 +240,69 @@ describe("SNES PPU layering & multiply", () => {
 });
 
 /**
+ * $2139/$213A return a word that was read AHEAD of time. The PPU refills
+ * that buffer before it steps the address, so after setting an address the
+ * first word arrives twice; games issue one dummy read (fullsnes "RDVRAML",
+ * SNESdev wiki "VMDATALREAD").
+ */
+describe("SNES PPU VRAM read port", () => {
+  let snes: Snes;
+  const w = (addr: number, v: number) => snes.bus.write(addr, v);
+  const r = (addr: number) => snes.bus.read(addr);
+  const setAddress = (a: number) => {
+    w(0x2116, a & 0xff);
+    w(0x2117, a >> 8);
+  };
+
+  beforeEach(() => {
+    snes = new Snes(buildRom());
+    w(0x2100, 0x80); // forced blank: VRAM is accessible
+    for (let i = 0; i < 0x200; i++) snes.ppu.vram[i] = 0x4000 + i;
+  });
+
+  it("repeats the first word, then goes on in order (increment on high)", () => {
+    w(0x2115, 0x80);
+    setAddress(0x10);
+    const words = [0, 1, 2, 3].map(() => r(0x2139) | (r(0x213a) << 8));
+    expect(words).toEqual([0x4010, 0x4010, 0x4011, 0x4012]);
+  });
+
+  it("does the same with increment on low, and with steps of 32", () => {
+    w(0x2115, 0x01);
+    setAddress(0x10);
+    expect([0, 1, 2, 3].map(() => r(0x2139))).toEqual([0x10, 0x10, 0x30, 0x50]);
+  });
+
+  it("only refills on the read that steps the address", () => {
+    w(0x2115, 0x80);
+    setAddress(0x10);
+    expect([r(0x2139), r(0x2139), r(0x213a), r(0x2139)]).toEqual([0x10, 0x10, 0x40, 0x10]);
+    r(0x213a);
+    expect(r(0x2139)).toBe(0x11);
+  });
+
+  it("is left alone by writes", () => {
+    w(0x2115, 0x80);
+    setAddress(0x10);
+    w(0x2118, 0xcd);
+    w(0x2119, 0xab);
+    expect(snes.ppu.vram[0x10]).toBe(0xabcd);
+    expect(r(0x2139) | (r(0x213a) << 8)).toBe(0x4010); // fetched before the write
+    expect(r(0x2139) | (r(0x213a) << 8)).toBe(0x4011); // address was stepped by it
+  });
+
+  it("applies address translation, also when the address is set", () => {
+    w(0x2115, 0x84); // 8-bit rotate: aaaaaaaaYYYxxxxx -> aaaaaaaaxxxxxYYY
+    setAddress(0x21); // YYY=1, x=1 -> $09
+    expect(r(0x2139)).toBe(0x09);
+    r(0x213a);
+    expect(r(0x2139)).toBe(0x09);
+    r(0x213a);
+    expect(r(0x2139)).toBe(0x11); // x=2
+  });
+});
+
+/**
  * CGWSEL $2130 bits 4-7 — the color window's two jobs: force the main
  * screen black in a region (ALTTP's spotlight door-wipe: without it the
  * green overworld backdrop shows where hardware paints black), and gate

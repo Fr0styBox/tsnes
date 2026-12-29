@@ -86,7 +86,8 @@ These are the defaults. Change them in Settings.
 |---|---|---|---|---|
 | Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) | Stick (hold left Shift to walk) |
 | X / Z | A / B | A / B | A / B | A / B |
-| S / A | | X / Y | | Y / – |
+| S | | X | | Y |
+| A | | Y | | |
 | Q / W | | L / R | L / R | L / R |
 | C | | | Z | X |
 | D | | | | Z |

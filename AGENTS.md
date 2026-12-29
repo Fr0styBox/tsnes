@@ -112,6 +112,14 @@ it.
 Describe how things are, not how they came about. Milestones and status
 reports don't belong in comments.
 
+## Writing style
+
+**Never write em dashes (U+2014).** That goes for all text: comments, docs, the
+app's interface, commit messages, pull requests, and replies to the human. Use
+a comma, a colon, parentheses, or two sentences. Don't put an en dash or a
+double hyphen in its place. Older files still have em dashes. Don't take them
+as an example.
+
 ## What doesn't go into the repository
 
 - **Plans, status logs and session notes.** What lasts goes into the core's
@@ -125,7 +133,9 @@ reports don't belong in comments.
 
 - A person decides what gets built and reviews it. Ask before widening the
   task.
-- Commit and push only when asked. **A push to `main` publishes the site.**
+- Commit and push only when asked, and never push to `main`. Changes get there
+  through a pull request, which a person reviews and merges. **Every merge
+  into `main` publishes the site.**
 - No `Co-Authored-By` or "Generated with" lines in commits and pull requests.
   The README says how the project is made.
 - If a change makes a README or a doc wrong, fix it in the same change.

@@ -2,10 +2,12 @@
  * The registers of the DSP, a second processor that mixes the sound; of
  * ARAM, 16 MB of slow memory for samples; and of the DMA that plays sound.
  *
- * == No DSP ==
+ * == The program is known ==
  *
- * The DSP is NOT emulated. Processor and DSP talk through two mailboxes of
- * 32 bits, and games wait for the answers. What is here gives them:
+ * The DSP's instructions are NOT emulated. Instead, what its programs do is
+ * written anew: ../sound/ax.ts says why. Processor and DSP talk through two
+ * mailboxes of 32 bits, and games wait for the answers. This is how a game
+ * gets its sound going:
  *
  *   1. On power on, the operating system starts a tiny program, which says
  *      0x80544348 ("TCH").
@@ -15,11 +17,19 @@
  *      AX: every 5 ms it gets a mail 0xBABExxxx and then the address of a
  *      list of things to do. When it's finished, it says 0xDCD10002.
  *
- * So no sound, and voices never get to their end. Games by Nintendo itself,
+ * Programs are recognized by a checksum. One that isn't known gets the same
+ * answers as if it were AX, but makes no sound. Games by Nintendo itself,
  * like Wind Waker, bring another program ("Zelda") that talks differently.
+ *
+ * == To the speakers ==
+ *
+ * What AX has mixed is in RAM. The game tells a DMA channel in here where it
+ * is and how long, and that plays it; when it starts with one piece, it asks
+ * for the next.
  */
 
 import { DMA_SLOW, type AudioInterface } from "./ai";
+import { Ax } from "../sound/ax";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 const TO_DSP = 0x00;
@@ -45,6 +55,23 @@ const FROM_ROM = 0x800;
 
 const ARAM_SIZE = 16 * 1024 * 1024;
 
+/** Versions of AX that work as sound/ax.ts says, by checksum. */
+const KNOWN_AX = new Set([0x6a696ce7]); // Super Smash Bros. Melee
+
+/** CRC-32, the checksum that ZIP files use, too. */
+export function checksum(bytes: Uint8Array): number {
+  let crc = -1;
+  for (const b of bytes) {
+    crc ^= b;
+    for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return ~crc >>> 0;
+}
+
+/** Gets the sound: left and right in turn, `count` of each. The array is
+ *  used again for the next piece. */
+export type Listener = (samples: Int16Array, count: number, rate: number) => void;
+
 export class Dsp implements Device {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x20);
@@ -60,10 +87,24 @@ export class Dsp implements Device {
   /** Sound lists that games have sent. */
   lists = 0;
 
+  /** Where the program for the DSP is in RAM, and its length. */
+  private program = 0;
+  private programLength = 0;
+  readonly ax: Ax;
+  private axRuns = false;
+  /** Told about sound programs, or parts of them, that aren't built. */
+  onUnknown: (what: string) => void = () => {};
+
+  /** Told what the speakers get, a piece of a few milliseconds at a time. */
+  onSound: Listener | null = null;
+  private heard = new Int16Array(0);
+
   private playing = 0; //  blocks of 32 bytes in the current DMA
   private playingSince = 0;
 
   constructor(private readonly m: Machine, private readonly ai: AudioInterface) {
+    this.ax = new Ax(m.mem, this.aram);
+    this.ax.onUnknown = (what) => this.onUnknown(what);
     m.events.handle(Event.Aram, () => {
       this.control = (this.control & ~ARAM_BUSY) | ARAM_IRQ;
       this.update();
@@ -135,15 +176,21 @@ export class Dsp implements Device {
   /** A mail from the processor. */
   private hear(mail: number): void {
     if (this.booting) {
-      // Of the pairs, only the last matters here: where to start.
-      if (this.booting === 0x80f3d001) {
+      if (this.booting === 0x80f3a001) this.program = mail;
+      else if (this.booting === 0x80f3a002) this.programLength = mail & 0xffff;
+      else if (this.booting === 0x80f3d001) { // where to start: go
+        const sum = checksum(this.m.mem.load(this.program, this.programLength));
+        this.axRuns = KNOWN_AX.has(sum);
+        if (!this.axRuns) this.onUnknown(`sound program ${sum.toString(16).padStart(8, "0")}, ${this.programLength} bytes`);
         this.say(0xdcd10000, true);
       }
       this.booting = 0;
     } else if (this.listNext) {
       this.listNext = false;
       this.lists++;
-      this.m.events.at(Event.Dsp, this.m.now + CLOCK * 0.001);
+      // All is done right now, though the game only hears of it later, when
+      // the DSP would be finished. It doesn't look before that.
+      this.m.events.at(Event.Dsp, this.m.now + (this.axRuns ? this.ax.run(mail) : CLOCK * 0.001));
     } else if (mail >>> 16 === 0x80f3) this.booting = mail;
     else if (mail >>> 16 === 0xbabe) this.listNext = true;
   }
@@ -180,6 +227,7 @@ export class Dsp implements Device {
     if (!(control & 0x8000)) return;
     this.playing = control & 0x7fff;
     this.playingSince = now;
+    if (this.onSound) this.listen(this.onSound);
     this.control |= AUDIO_IRQ;
     this.update();
     events.at(Event.AudioDma, now + Math.max(this.playing, 1) * this.cyclesPerBlock);
@@ -187,6 +235,18 @@ export class Dsp implements Device {
   /** Where the sound being played is. */
   get playingFrom(): number {
     return this.wide(DMA_ADDRESS);
+  }
+  private listen(tell: Listener): void {
+    const count = this.playing * 8; // 32 bytes: 8 times two samples
+    if (this.heard.length < 2 * count) this.heard = new Int16Array(2 * count);
+    const { heard, m } = this;
+    const from = this.playingFrom;
+    for (let i = 0; i < count; i++) {
+      const v = m.mem.readPhysical(from + 4 * i);
+      heard[2 * i] = v; // the lower half: left
+      heard[2 * i + 1] = v >>> 16;
+    }
+    tell(heard, count, this.ai.control & DMA_SLOW ? 32000 : 48000);
   }
 
   private update(): void {

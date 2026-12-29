@@ -1,12 +1,11 @@
 /**
- * N5 bring-up: real programs that push the whole stack at once.
+ * Bring-up: real programs that push the whole stack at once.
  *
  * N64NICCC is krom's port of the ST-NICCC 2000 demo: a polygon-stream
  * player that feeds the RDP thousands of shaded triangles per frame —
  * the closest thing to game rendering the freely-downloadable corpus
- * offers. (The commercial boot ladder — SM64, Mario Kart 64, OoT —
- * needs user-supplied ROMs; drop them under roms/n64/ and see
- * docs/N64-PLAN.md.)
+ * offers. (Commercial games need user-supplied ROMs, so tests with them
+ * aren't in the repository.)
  */
 
 import { describe, expect, it } from "vitest";

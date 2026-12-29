@@ -17,11 +17,11 @@
  * begins, after the previous line's HDMA writes landed — which is the
  * granularity games actually program against (HDMA gradients, raster
  * scrolls). Mid-LINE register beats (very rare on SNES; the CPU is too
- * slow for them) are out of scope for v1 and documented as such.
+ * slow for them) only show on the next line.
  *
  * Resolution: 256x224 progressive (the dominant configuration). The
  * hires modes 5/6 and interlace render their 256-wide approximation
- * for now — listed in SNES-PLAN.md as follow-ups.
+ * for now (see "What is missing" in ../README.md).
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";

@@ -15,7 +15,7 @@
  *
  * Excluded, on purpose:
  *  - TIMINGNTSC ROMs measure exact instruction cycle counts — outside
- *    the "game-accurate" bar (docs/N64-PLAN.md, timing approximation).
+ *    the "game-accurate" bar (src/cores/n64/README.md).
  *  - DMAAlignment ROMs need PI DMA (milestone N2).
  */
 

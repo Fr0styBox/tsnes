@@ -1,5 +1,5 @@
 /**
- * ARM7TDMI — the GBA's processor, at 16.78 MHz.
+ * ARM7TDMI: the GBA's processor, at 16.78 MHz.
  *
  * The 6502 and its relatives have a handful of registers, and instructions
  * that work on memory directly. ARM is the opposite, a RISC design: 16
@@ -175,6 +175,20 @@ export class Arm7tdmi {
   nextFetch = Access.NonSequential;
   /** Did the current instruction jump? */
   private jumped = false;
+  /** Some registers are mixed up: see `stepWithMixedRegisters`. This only lasts
+   *  for a moment within `step`, so savestates needn't know. */
+  mixed = false;
+  private readonly unmixed = new Int32Array(7);
+  private readonly mixture = new Int32Array(7);
+  /** What `irqDisable` was before the current instruction. */
+  private irqDisabledBefore = 1;
+
+  /**
+   * What to do about undefined instructions inside the BIOS. Ours has some,
+   * where it hands over to a function in TypeScript (../bios/program.ts). False
+   * means that the function isn't finished, and wants to go on in a moment.
+   */
+  onTrap: ((instruction: number) => boolean) | null = null;
 
   constructor(readonly bus: BusArm7) {}
 
@@ -186,6 +200,7 @@ export class Arm7tdmi {
     const instruction = pipeline[0];
     pipeline[0] = pipeline[1];
     this.jumped = false;
+    this.irqDisabledBefore = this.irqDisable;
     // This fetch happens during the first cycle of the instruction, so an
     // instruction with nothing else to do on the bus takes no time besides.
     if (this.thumb) {
@@ -220,6 +235,13 @@ export class Arm7tdmi {
       r[15] = address + 8;
     }
     this.nextFetch = Access.Sequential;
+  }
+
+  /** Execute the current instruction once more, after a possible interrupt. */
+  repeat(instruction: number): void {
+    this.pipeline[1] = this.pipeline[0];
+    this.pipeline[0] = instruction;
+    this.jumped = true; // R15 stays where it is, and what is there is fetched again
   }
 
   /**
@@ -306,6 +328,7 @@ export class Arm7tdmi {
     const to = bankOf(mode);
     this.mode = mode;
     if (from === to) return;
+    if (this.mixed) this.unmix();
     const { r, banks } = this;
     banks[from * 7 + 5] = r[13];
     banks[from * 7 + 6] = r[14];
@@ -333,6 +356,38 @@ export class Arm7tdmi {
     else this.r[i] = value;
   }
 
+  /**
+   * Execute the instruction after an LDM that loaded User mode's registers.
+   *
+   * To reach those, the CPU connects them to its internal lines although another
+   * mode is active, and it is a little slow to disconnect them again. During
+   * the next cycle, both versions of a register are on the same lines, and
+   * reading gives a mixture: a bit is 1 if it is 1 in either. The data sheet only
+   * says to put an instruction there that doesn't use them. Writing works as
+   * usual. (Test ROMs: alyosha's LDM/.)
+   */
+  stepWithMixedRegisters(): void {
+    const { r, banks } = this;
+    r[15] += 4; // the LDM is finished
+    for (let i = 8; i < 15; i++) {
+      this.unmixed[i - 8] = r[i];
+      if (this.isHidden(i)) r[i] |= banks[i - 8];
+      this.mixture[i - 8] = r[i];
+    }
+    this.mixed = true;
+    this.step();
+    if (this.mixed) this.unmix();
+    this.jumped = true; // R15 is already right
+  }
+
+  /** The first cycle is over: put back the registers that haven't been written. */
+  unmix(): void {
+    this.mixed = false;
+    for (let i = 0; i < 7; i++) {
+      if (this.r[8 + i] === this.mixture[i]) this.r[8 + i] = this.unmixed[i];
+    }
+  }
+
   /** Is User mode's version of this register put away at the moment? */
   private isHidden(i: number): boolean {
     const bank = bankOf(this.mode);
@@ -353,6 +408,19 @@ export class Arm7tdmi {
     this.thumb = 0; // the vectors are ARM code
     this.irqDisable = 1;
     this.jump(vector);
+  }
+
+  /**
+   * Would the CPU accept an interrupt now, between two instructions?
+   *
+   * It decides that during the last cycle of the instruction before. If that is
+   * the one that changes the flag, and takes only this one cycle, the change
+   * comes too late to matter. So an interrupt can still get in right after
+   * they have been switched off with MSR. If it returned from an exception,
+   * that was a jump, and took long enough. (Test ROM: alyosha's psr/psr.)
+   */
+  get acceptsInterrupts(): boolean {
+    return (this.jumped ? this.irqDisable : this.irqDisabledBefore) === 0;
   }
 
   /**
@@ -383,6 +451,8 @@ export class Arm7tdmi {
     w.i32s(this.spsr);
     w.i32s(this.pipeline);
     w.u8(this.nextFetch);
+    w.bool(this.jumped);
+    w.u8(this.irqDisabledBefore);
   }
 
   loadState(r: StateReader): void {
@@ -395,5 +465,7 @@ export class Arm7tdmi {
     r.i32s(this.spsr);
     r.i32s(this.pipeline);
     this.nextFetch = r.u8();
+    this.jumped = r.bool();
+    this.irqDisabledBefore = r.u8();
   }
 }

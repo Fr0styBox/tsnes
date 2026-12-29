@@ -1,0 +1,55 @@
+/**
+ * The Game Boy Advance as a whole: is it deterministic, and do savestates
+ * contain everything?
+ */
+
+import { describe, expect, it } from "vitest";
+import { Gba } from "../src/cores/gba/gba";
+import { haveGbaTests, loadGba } from "./gba_suite";
+
+/** Programs in which a lot is under way at the same time. */
+const PROGRAMS = [
+  "alyosha/Interactions/Internal_Cycle_DMA_MUL_IRQ.gba",
+  "alyosha/Interactions/Halt_DMA_IRQ.gba",
+  "alyosha/DMA/DMA_pause_timing_mid_1.gba",
+  "alyosha/irq/halt_pc.gba",
+  "alyosha/prefetcher/prefetcher_branch_thumb_3.gba",
+  "alyosha/LDM/LDM_ALU.gba",
+];
+
+describe.skipIf(!haveGbaTests("alyosha"))("GBA savestates", () => {
+  it.each(PROGRAMS)("%s", (path) => {
+    const original = loadGba(path);
+    // These programs do what they are about within some 300 instructions. Then
+    // they wait for the next picture, and write a line of text.
+    for (let i = 0; i < 400; i++) {
+      compareFromHere(original);
+      original.step();
+    }
+    // One of them first waits for a certain line. So look for halts, too.
+    for (let i = 0, saves = 0; i < 40_000 && saves < 100; i++) {
+      if (original.irq.halted || original.irq.active) {
+        compareFromHere(original);
+        saves++;
+      }
+      original.step();
+    }
+  });
+});
+
+/** Save, and see whether a second console goes on in the same way. */
+function compareFromHere(original: Gba): void {
+  const state = original.saveState();
+  const copy = new Gba(new Uint8Array(original.cart.rom16.buffer));
+  copy.loadState(state);
+  expect(Buffer.compare(copy.saveState(), state), "loading and saving again").toBe(0);
+
+  const moment = original.time.now;
+  for (let i = 0; i < 60; i++) {
+    copy.step();
+    original.step();
+  }
+  expect(copy.time.now, `saved at cycle ${moment}`).toBe(original.time.now);
+  expect(Buffer.compare(copy.saveState(), original.saveState()), `saved at cycle ${moment}`).toBe(0);
+  original.loadState(state);
+}

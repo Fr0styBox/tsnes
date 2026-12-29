@@ -1,0 +1,108 @@
+/**
+ * The cartridge: its ROM, and what it keeps saves in.
+ *
+ * The connector has only 24 lines to share between addresses and data. To read
+ * from the ROM, the GBA first puts the address on them, and the cartridge
+ * remembers it. Then the lines are free for the data, 16 bits at a time. After
+ * each unit, the cartridge adds one to its address by itself, so a program that
+ * reads on doesn't have to send a new one. That is why accesses "in sequence"
+ * are so much faster than others.
+ *
+ * It can only count to the end of a block of 128 KB, though, because its counter
+ * has 16 bits (and counts units of two bytes). So the GBA sends a new address at
+ * the beginning of each block, even in the middle of a sequence.
+ *
+ * The counter is real, and there is a way to see it. When a DMA writes to the
+ * cartridge and reads from it in turns, all of it counts as one sequence, and
+ * the addresses that the DMA has in mind don't matter any more: it gets
+ * whatever the counter points at. (Test ROM: hw-test's dma/burst-into-tears.)
+ *
+ * The first 192 bytes are a header: a jump to the program, Nintendo's logo,
+ * which the BIOS compares with its own copy, and the title.
+ */
+
+import type { StateReader, StateWriter } from "../../shared/serialize";
+import { Sram } from "./sram";
+
+const MAX_ROM = 32 * 1024 * 1024;
+
+export class Cart {
+  readonly rom16: Uint16Array;
+  readonly rom32: Int32Array;
+  readonly title: string;
+  /** Four letters. The last stands for the region. */
+  readonly code: string;
+  readonly save = new Sram();
+  /** The counter: address of the unit that comes next in the sequence. */
+  private counter = 0;
+
+  constructor(image: Uint8Array) {
+    if (image.length < 0xc0 || image.length > MAX_ROM) throw new Error("this isn't a GBA cartridge");
+    // A copy, because the 32-bit view needs a length that is a multiple of 4.
+    const rom = new Uint8Array((image.length + 3) & ~3);
+    rom.set(image);
+    this.rom16 = new Uint16Array(rom.buffer);
+    this.rom32 = new Int32Array(rom.buffer);
+    this.title = text(rom.subarray(0xa0, 0xac));
+    this.code = text(rom.subarray(0xac, 0xb0));
+  }
+
+  /** What is at an address, without anybody noticing. */
+  peek16(address: number): number {
+    const offset = address & 0x01ffffff;
+    const i = offset >>> 1;
+    // Nobody answers behind the end of the ROM. The lines still have the
+    // address on them, which is counted in units of two bytes.
+    return i < this.rom16.length ? this.rom16[i] : i & 0xffff;
+  }
+
+  /** An instruction, or two halves of one. Always from the address it should
+   *  be from, so there is no need to look at the counter. */
+  fetch32(address: number): number {
+    const i = (address & 0x01ffffff) >>> 2;
+    if (i < this.rom32.length) return this.rom32[i];
+    return this.peek16(address) | (this.peek16(address + 2) << 16);
+  }
+
+  /** `restart`: the access isn't in sequence, and the address is sent. */
+  read16(address: number, restart: boolean): number {
+    if (restart) this.counter = address;
+    const value = this.peek16(this.counter);
+    this.count();
+    return value;
+  }
+
+  read32(address: number, restart: boolean): number {
+    const low = this.read16(address, restart);
+    return low | (this.read16(address + 2, false) << 16);
+  }
+
+  /** ROM can't be written to, but the counter doesn't know. */
+  write16(address: number, _value: number, restart: boolean): void {
+    if (restart) this.counter = address;
+    this.count();
+  }
+
+  write32(address: number, value: number, restart: boolean): void {
+    this.write16(address, value & 0xffff, restart);
+    this.write16(address + 2, value >>> 16, false);
+  }
+
+  private count(): void {
+    this.counter = (this.counter & ~0x1ffff) | ((this.counter + 2) & 0x1ffff);
+  }
+
+  saveState(w: StateWriter): void {
+    w.u32(this.counter);
+    this.save.saveState(w);
+  }
+
+  loadState(r: StateReader): void {
+    this.counter = r.u32();
+    this.save.loadState(r);
+  }
+}
+
+function text(bytes: Uint8Array): string {
+  return String.fromCharCode(...bytes).replace(/\0.*$/s, "").trim();
+}

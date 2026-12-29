@@ -20,6 +20,8 @@ import { buildTable, type Row } from "./decode";
 import { multiplyCarry, multiplyCycles, multiplyLongCarry } from "./multiplier";
 
 const PC = 15;
+/** R15 while the last instruction of the BIOS is executed, and a bit. */
+const BIOS_END = 0x4008;
 const LR = 14;
 
 // ---- arithmetic and logic ------------------------------------------------------------
@@ -116,6 +118,7 @@ function dataShiftRegister(cpu: Arm7tdmi, instruction: number): void {
 
 /** A register as it is in the second cycle of an instruction. */
 function readLate(cpu: Arm7tdmi, i: number): number {
+  if (cpu.mixed) cpu.unmix();
   return i === PC ? (cpu.r[PC] + 4) | 0 : cpu.r[i];
 }
 
@@ -165,9 +168,11 @@ function writeStatusImmediate(cpu: Arm7tdmi, instruction: number): void {
 function multiply(cpu: Arm7tdmi, instruction: number): void {
   const { r, bus } = cpu;
   r[PC] += 4;
+  // Three registers are too many for one cycle. The one to add comes first.
+  const accumulate = instruction & (1 << 21) ? r[(instruction >>> 12) & 0xf] : 0;
+  if (cpu.mixed && instruction & (1 << 21)) cpu.unmix();
   const multiplicand = r[instruction & 0xf];
   const multiplier = r[(instruction >>> 8) & 0xf];
-  const accumulate = instruction & (1 << 21) ? r[(instruction >>> 12) & 0xf] : 0;
   const result = (Math.imul(multiplicand, multiplier) + accumulate) | 0;
 
   const cycles = multiplyCycles(multiplier, true);
@@ -189,12 +194,16 @@ function multiply(cpu: Arm7tdmi, instruction: number): void {
 function multiplyLong(cpu: Arm7tdmi, instruction: number): void {
   const { r, bus } = cpu;
   r[PC] += 4;
-  const multiplicand = r[instruction & 0xf];
-  const multiplier = r[(instruction >>> 8) & 0xf];
   const signed = (instruction & (1 << 22)) !== 0;
   const accumulates = (instruction & (1 << 21)) !== 0;
   const dLow = (instruction >>> 12) & 0xf;
   const dHigh = (instruction >>> 16) & 0xf;
+  // As above, the number to add comes first.
+  const addLow = accumulates ? r[dLow] : 0;
+  const addHigh = accumulates ? r[dHigh] : 0;
+  if (cpu.mixed && accumulates) cpu.unmix();
+  const multiplicand = r[instruction & 0xf];
+  const multiplier = r[(instruction >>> 8) & 0xf];
 
   // The upper half. JavaScript's numbers aren't exact beyond 53 bits, so add
   // up products of 16-bit halves, as unsigned numbers.
@@ -212,8 +221,6 @@ function multiplyLong(cpu: Arm7tdmi, instruction: number): void {
     if (multiplier < 0) high = (high - multiplicand) | 0;
   }
 
-  const addLow = accumulates ? r[dLow] : 0;
-  const addHigh = accumulates ? r[dHigh] : 0;
   const resultLow = addWithCarry(low, addLow, 0);
   const resultHigh = (high + addHigh + carryOut) | 0;
 
@@ -358,7 +365,8 @@ function transferHalf(cpu: Arm7tdmi, instruction: number): void {
  *  between. Two programs can use that to agree on who goes first. */
 function swap(cpu: Arm7tdmi, instruction: number): void {
   const { bus } = cpu;
-  const address = readLate(cpu, (instruction >>> 16) & 0xf);
+  const n = (instruction >>> 16) & 0xf;
+  const address = n === PC ? readLate(cpu, n) : cpu.r[n];
   const stored = readLate(cpu, instruction & 0xf);
   let value: number;
   cpu.nextFetch = Access.NonSequential;
@@ -403,6 +411,7 @@ function transferBlock(cpu: Arm7tdmi, instruction: number): void {
   }
 
   const base = r[n];
+  if (cpu.mixed) cpu.unmix();
   const after = (up ? base + bytes : base - bytes) | 0;
   let address = up ? base : after;
   // Counting down, "before" and "after" change places.
@@ -448,6 +457,7 @@ function transferBlock(cpu: Arm7tdmi, instruction: number): void {
     }
   }
   if (writeBack && n === PC) cpu.jump(r[PC]);
+  else if (load && userRegisters) cpu.stepWithMixedRegisters();
 }
 
 // ---- jumps ---------------------------------------------------------------------------
@@ -476,7 +486,36 @@ function softwareInterrupt(cpu: Arm7tdmi): void {
   cpu.exception(Vector.SoftwareInterrupt, Mode.Supervisor, cpu.r[PC] - 4);
 }
 
-function undefinedInstruction(cpu: Arm7tdmi): void {
+/**
+ * MRC and MCR: exchange a register with a coprocessor. That is an extra chip
+ * that extends the CPU, and up to 16 are possible. The GBA has none of its own,
+ * but the ARM7TDMI comes with number 14, a channel to a debugger. As that isn't
+ * connected, writing does nothing, and reading finds what is on the data lines
+ * anyway: the instruction that was just fetched. Without a coprocessor to
+ * answer, the instruction counts as undefined. (Test ROM: alyosha's
+ * arm/Coprocessor_14.)
+ */
+function transferCoprocessor(cpu: Arm7tdmi, instruction: number): void {
+  if (((instruction >>> 8) & 0xf) !== 14) {
+    undefinedInstruction(cpu, instruction);
+    return;
+  }
+  cpu.bus.idle();
+  if (instruction & (1 << 20)) {
+    cpu.bus.idle();
+    const d = (instruction >>> 12) & 0xf;
+    // Into R15 means: only the flags.
+    if (d === PC) cpu.setFlags(cpu.pipeline[1]);
+    else cpu.r[d] = cpu.pipeline[1];
+  }
+  cpu.nextFetch = Access.NonSequential;
+}
+
+function undefinedInstruction(cpu: Arm7tdmi, instruction: number): void {
+  if (cpu.onTrap !== null && cpu.r[PC] >>> 0 < BIOS_END) {
+    if (!cpu.onTrap(instruction)) cpu.repeat(instruction);
+    return;
+  }
   cpu.exception(Vector.Undefined, Mode.Undefined, cpu.r[PC] - 4);
 }
 
@@ -506,9 +545,9 @@ const ARM_ROWS: readonly Row[] = [
   ["cccc 100P USWL nnnn llll llll llll llll", transferBlock],
   ["cccc 101L iiii iiii iiii iiii iiii iiii", branch],
   ["cccc 1111 iiii iiii iiii iiii iiii iiii", softwareInterrupt],
-  // The rest is for coprocessors, extra chips that ARM CPUs could be combined
-  // with. The GBA has none, so nobody answers. The handler at the vector for
-  // undefined instructions could then imitate one.
+  ["cccc 1110 iiiL nnnn dddd pppp iii1 mmmm", transferCoprocessor],
+  // What is left doesn't exist, or is for coprocessors that aren't there. The
+  // handler at the vector for undefined instructions could then imitate one.
   ["cccc xxxx xxxx xxxx xxxx xxxx xxxx xxxx", undefinedInstruction],
 ];
 

@@ -102,8 +102,13 @@ function enter(cpu: Arm7tdmi, d: Int32Array, at: number): void {
   cpu.nextFetch = d[at + 39] & SEQUENTIAL;
 }
 
+/** MRC and MCR for coprocessor 14. That emulator doesn't have it, consoles do.
+ *  (Test ROM: alyosha's arm/Coprocessor_14, in gba-roms.spec.ts.) */
+const isDebugChannel = (cpu: Arm7tdmi): boolean =>
+  cpu.thumb === 0 && (cpu.pipeline[0] & 0x0f000f10) === 0x0e000e10;
+
 /**
- * Two things are different on purpose, and left out:
+ * Two more things are different on purpose, and left out:
  *
  *  - After a jump to an uneven address, the vectors still have its lowest bits
  *    in R15. That emulator drops them at the next fetch, we do it right away.
@@ -137,6 +142,9 @@ describe.skipIf(files.length === 0)("ARM7TDMI SingleStepTests", () => {
     const bus = new VectorBus();
     bus.data = d;
     const cpu = new Arm7tdmi(bus);
+    // After an LDM for User mode's registers, we execute the next instruction
+    // along with it. The vectors don't have a next instruction.
+    cpu.stepWithMixedRegisters = () => {};
     const failures: string[] = [];
     let failed = 0;
     let at = 2;
@@ -148,7 +156,9 @@ describe.skipIf(files.length === 0)("ARM7TDMI SingleStepTests", () => {
       bus.at = accesses + 3;
       bus.done = 0;
       bus.problem = "";
+      at += d[at] / 4;
       enter(cpu, d, before);
+      if (isDebugChannel(cpu)) continue;
       cpu.step();
       let problem = compare(cpu, d, after);
       if (bus.problem) problem += `; ${bus.problem}`;
@@ -159,7 +169,6 @@ describe.skipIf(files.length === 0)("ARM7TDMI SingleStepTests", () => {
           failures.push(`#${i} ${hex(d[before + 37])} cpsr ${hex(d[before + 31])}: ${problem}`);
         }
       }
-      at += d[at] / 4;
     }
     if (failed) expect.fail(`${failed} of ${d[1]} failed:\n${failures.join("\n")}`);
   });

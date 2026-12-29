@@ -1,0 +1,171 @@
+/**
+ * The Game Boy Advance (2001): the chips, and how they are connected.
+ *
+ * Nearly everything is on one piece of silicon: the ARM7TDMI, the picture chip,
+ * the sound, four DMA channels and four timers. Next to it are 256 KB of memory,
+ * the screen, and the cartridge.
+ *
+ *            +--------------------------------------------------+
+ *            |  CPU ----- bus ------ DMA                        |
+ *            |             |                                    |
+ *            |   +------+--+---+-------+--------+--------+      |
+ *            | BIOS   fast   picture  sound   timers   buttons  |
+ *            |        RAM    + its                              |
+ *            |               memory                             |
+ *            +-------------+------------------+-----------------+
+ *                          |                  |
+ *                      large RAM          cartridge
+ *
+ * To read the code, begin with bus.ts: every cycle passes through there. Then
+ * events.ts, for how the other chips keep up, and cpu/arm7tdmi.ts.
+ */
+
+import { StateReader, StateWriter } from "../shared/serialize";
+import { runBios, start } from "./bios/bios";
+import { buildBios, LAST_WORD_OF_START } from "./bios/program";
+import { Bus } from "./bus";
+import { Cart } from "./cart/cart";
+import { Arm7tdmi, Vector } from "./cpu/arm7tdmi";
+import { Dma } from "./dma";
+import { Timeline } from "./events";
+import { Io } from "./io";
+import { Interrupts } from "./irq";
+import { Keypad } from "./keypad";
+import { CYCLES_PER_FRAME, Ppu, SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/ppu";
+import { Timers } from "./timers";
+
+/** 2^24 cycles per second. */
+export const CLOCK = 16_777_216;
+
+/** "GB", and the version of the layout of our savestates. */
+const GBA_STATE_FORMAT = 0x47420001;
+
+/**
+ * When the CPU is about to execute a game's first instruction, the BIOS has been
+ * running for a while, and the picture chip is somewhere in the middle of a
+ * picture: line 126. Programs that count
+ * cycles can tell, so with our own BIOS, which begins with the game, we set the
+ * clock to where it would be. The picture is a little ahead of the timers'
+ * divider, because it was switched on earlier.
+ *
+ * (Test ROMs: alyosha's ppu/start_up*, irq/IRQ_sub_2 and Interactions/Halt_IRQ
+ * for the picture. For the divider, timer/timer: it can only tell where a group
+ * of 64 cycles begins, not how many of them have passed.)
+ */
+const START_OF_GAME = 156_056;
+const PICTURE_AHEAD = 17;
+
+export interface GbaOptions {
+  /** Nintendo's BIOS, 16 KB. Without it, ours is used (bios/). */
+  bios?: Uint8Array;
+}
+
+export class Gba {
+  readonly screenWidth = SCREEN_WIDTH;
+  readonly screenHeight = SCREEN_HEIGHT;
+
+  readonly time = new Timeline();
+  readonly irq = new Interrupts(this.time);
+  readonly dma = new Dma(this.time, this.irq);
+  readonly timers = new Timers(this.time, this.irq);
+  readonly keypad = new Keypad(this.irq);
+  readonly ppu = new Ppu(this.time, this.irq, this.dma);
+  readonly io = new Io(this.ppu, this.dma, this.timers, this.keypad, this.irq);
+  readonly cart: Cart;
+  readonly bus: Bus;
+  readonly cpu: Arm7tdmi;
+
+  constructor(rom: Uint8Array, options: GbaOptions = {}) {
+    this.cart = new Cart(rom);
+    this.bus = new Bus(this.time, this.irq, this.dma, this.io, this.ppu, this.cart, options.bios ?? buildBios());
+    this.cpu = new Arm7tdmi(this.bus);
+    this.bus.connect(this.cpu);
+    this.dma.connect(this.bus);
+    this.io.connect(this.bus);
+
+    if (options.bios) {
+      this.cpu.jump(Vector.Reset);
+    } else {
+      this.cpu.onTrap = (trap) => runBios(this.cpu, trap);
+      this.bus.prepare(LAST_WORD_OF_START);
+      this.io.started = 1;
+      start(this.cpu);
+      this.time.now = START_OF_GAME;
+      this.ppu.catchUpWithClock(PICTURE_AHEAD);
+    }
+  }
+
+  frameCount(): number {
+    return this.ppu.frame;
+  }
+
+  nominalFps(): number {
+    return CLOCK / CYCLES_PER_FRAME; // 59.7275
+  }
+
+  /** Until the picture is complete. The last instruction may take a little
+   *  longer than that. What it uses is missing in the next frame. */
+  runFrame(): void {
+    const { ppu } = this;
+    const { frame } = ppu;
+    while (ppu.frame === frame) this.step();
+  }
+
+  /** One instruction, or a piece of sleep. */
+  step(): void {
+    const { cpu, irq } = this;
+    if (irq.halted) {
+      this.sleep();
+      return;
+    }
+    // Nearly always, `active` is false.
+    if (irq.active && irq.arrived() && cpu.acceptsInterrupts) cpu.interrupt();
+    else cpu.step();
+  }
+
+  /** The CPU is halted. DMA and everything else go on. */
+  private sleep(): void {
+    if (this.dma.ready !== 0) this.bus.runDma();
+    else if (!this.irq.pending) this.time.skip();
+    else {
+      this.time.advance(Math.max(this.irq.wakeUpTime - this.time.now, 0));
+      this.bus.wakeUp();
+    }
+  }
+
+  peek(address: number): number {
+    return this.bus.peek(address);
+  }
+
+  saveState(): Uint8Array {
+    const w = new StateWriter();
+    w.u32(GBA_STATE_FORMAT);
+    this.time.saveState(w);
+    this.irq.saveState(w);
+    this.dma.saveState(w);
+    this.timers.saveState(w);
+    this.keypad.saveState(w);
+    this.ppu.saveState(w);
+    this.io.saveState(w);
+    this.cart.saveState(w);
+    this.bus.saveState(w);
+    this.cpu.saveState(w);
+    return w.finish();
+  }
+
+  loadState(data: Uint8Array): void {
+    const r = new StateReader(data);
+    if (r.u32() !== GBA_STATE_FORMAT) throw new Error("this savestate is from another version");
+    this.time.loadState(r);
+    this.irq.loadState(r);
+    this.dma.loadState(r);
+    this.timers.loadState(r);
+    this.keypad.loadState(r);
+    this.ppu.loadState(r);
+    this.io.loadState(r);
+    this.cart.loadState(r);
+    this.bus.loadState(r);
+    this.cpu.loadState(r);
+    r.expectEnd();
+  }
+}

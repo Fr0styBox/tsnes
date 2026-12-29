@@ -163,8 +163,14 @@ export class GameCube implements Machine, Hardware {
   /** Bring graphics commands to where they have to go. */
   drain(): void {
     this.pi.drain();
-    this.cp.catchUp();
+    if (!this.cp.waiting) return;
+    const start = this.clock?.() ?? 0;
+    this.cp.run();
+    this.graphicsTime += (this.clock?.() ?? 0) - start;
   }
+  /** For measurements: milliseconds spent on graphics commands. */
+  graphicsTime = 0;
+  clock: (() => number) | null = null;
 
   // ---- special registers -----------------------------------------------------------
 

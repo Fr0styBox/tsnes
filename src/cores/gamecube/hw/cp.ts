@@ -69,7 +69,8 @@ export class CommandProcessor implements Device {
     this.setWide(DISTANCE, this.wide(DISTANCE) + 32);
     this.waiting = true;
   }
-  private waiting = false;
+  /** Something new has arrived. */
+  waiting = false;
 
   /** Read and execute what is there. */
   run(): void {
@@ -96,11 +97,6 @@ export class CommandProcessor implements Device {
     this.setWide(RING_READ, at);
     this.update();
   }
-  /** Only if something new has arrived. */
-  catchUp(): void {
-    if (this.waiting) this.run();
-  }
-
   private update(): void {
     this.m.irq(Irq.Command, this.atBreak && (this.regs[CONTROL >> 1] & BREAK_IRQ) !== 0);
   }

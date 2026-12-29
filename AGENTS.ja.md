@@ -37,9 +37,11 @@ BENCH=1 npx vitest run tests/bench.spec.ts
 # AccuracyCoin: すべてのページを毎回新しい本体で実行。または名前を指定して1ページだけ
 npx vite-node scripts/accuracycoin-all.ts
 npx vite-node scripts/accuracycoin-page.ts -- <suite>
-# ゲームキューブ: 同じグラフィックスコマンドをこのコアとDolphinで描いて比べる。
-# Dolphinとディスクが必要。引数の説明はファイルの先頭にある。
+# ゲームキューブ: 同じグラフィックスコマンドをこのコアとDolphinで描いて比べる。1つ目は
+# ゲームやフリーのプログラムのコマンド、2つ目はすべての設定のテスト。どちらもDolphinが
+# 必要。引数の説明はファイルの先頭にある。
 npx vite-node scripts/compare-gx.ts
+npx vite-node scripts/test-gx.ts
 ```
 
 ## コアの規則
@@ -64,7 +66,7 @@ npx vite-node scripts/compare-gx.ts
 - nestest が失敗したら、最初に食い違った行を見て、そのアドレス付近のコードを読みます。
 - blargg のテストは、失敗すると自分で報告を表示します。失敗コードの意味は、ROM の隣にある `source/*.s` でわかります。
 - `UPDATE_GOLDEN=1` を付けると、RDP の基準画像を記録し直します。画像が変わった理由がわかっている場合にだけ使ってください。
-- ゲームキューブの基準となる結果は、このコアではなく Dolphin で記録したものです（`scripts/record-{gekko,ax}-golden.ts`）。
+- ゲームキューブの基準となる結果は、このコアではなく Dolphin で記録したものです（`scripts/record-{gekko,dsp,ax,zelda}-golden.ts`）。
 - 何を実行し、どういう結果になったかを報告してください。テストしていないものや飛ばされたものがあれば、そう書きます。
 
 ## コメント

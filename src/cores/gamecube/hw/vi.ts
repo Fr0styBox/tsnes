@@ -2,7 +2,8 @@
  * VI, the video interface: sends the picture to the TV.
  *
  * It reads finished pictures from RAM (the "external frame buffer") and has
- * nothing to do with drawing them. What matters to games is its clock: NTSC
+ * nothing to do with drawing them. Where such a picture is, `picture` says; what
+ * is done with it, showWritten() in gx/picture.ts. What matters to games is VI's clock: NTSC
  * sends 59.94 fields per second of 262 1/2 lines each, first the odd lines
  * of the picture, then the even ones. Four comparators can interrupt the
  * processor when the beam gets to a certain place; games use one at the end
@@ -23,7 +24,8 @@
  * VI（ビデオインターフェース）。映像をテレビに送る。
  *
  * 完成した画像を RAM（外部フレームバッファ、XFB）から読むだけで、画像を描く
- * ことには関わらない。ゲームにとって大事なのは、そのタイミング。NTSC では、
+ * ことには関わらない。画像の場所は `picture` で分かる。それをどう扱うかは
+ * gx/picture.ts の showWritten()を参照。ゲームにとって大事なのは、VI のタイミング。NTSC では、
  * 262.5 本の走査線からなるフィールドを、毎秒 59.94 回送る。最初に画像の奇数番目
  * の走査線、次に偶数番目の走査線。4 つの比較器（comparator）があり、ビームが決
  * まった位置に来たときにプロセッサに割り込みをかけられる。ゲームはそのうちの 1
@@ -43,13 +45,14 @@
  * の位置かフィールドの終わりに来たときだけ。
  */
 
-import type { GameCubeMemory } from "../memory";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 /** The beam moves with 13.5 MHz: 36 processor cycles per position.
  *  ビームは 13.5 MHz で進む。1 つの位置につき、プロセッサの 36 サイクル。 */
 const POSITION = 36;
 
+const LINES = 0x00; //           VTR: how many lines of a field have a picture (from bit 4 on)
+                    //           VTR: 1 フィールドのうち、画像のある走査線の数（ビット 4 から）
 const DISPLAY_CONTROL = 0x02; // DCR: which TV standard, and if it's interlaced
                               // DCR: テレビの方式と、インターレースかどうか
 const HALF_LINE = 0x06; //       its length, in positions of the beam / 半走査線の長さ。単位はビームの位置
@@ -59,6 +62,10 @@ const BOTTOM_FIELD = 0x24;
 const LINE = 0x2c; //            DPV, DPH: where the beam is now, counted from 1
                    //            DPV、DPH: 今のビームの位置。1 から数える
 const COLUMN = 0x2e;
+const PITCH = 0x48; //           HSW: from one line of a field to the next, and the width of the
+                    //           picture above that, both in units of 16 pixels
+                    //           HSW: フィールドの走査線から次の走査線までの間隔。その上位に画像
+                    //           の幅。どちらも 16 ピクセル単位
 /** DI0 to DI3, 4 bytes each: bit 31 "has happened", 28 "allowed", then the line
  *  and the column, also counted from 1. Unlike in other devices, "has happened"
  *  is taken back by writing a 0.
@@ -66,6 +73,14 @@ const COLUMN = 0x2e;
  *  に走査線と列があり、これも 1 から数える。ほかのデバイスと違い、「発生した」
  *  は 0 を書くと消える。 */
 const COMPARATORS = 0x30;
+
+/** Where in RAM the picture is that the TV shows. Its even rows (counted from 0)
+ *  begin at `even`, the odd ones at `odd`; the same address means that both fields
+ *  show the same rows. `pitch`: bytes from an even row to the next.
+ *  テレビに映っている画像が RAM のどこにあるか。偶数番目の行（0 から数える）は `even`
+ *  から、奇数番目の行は `odd` から始まる。同じアドレスなら、2 つのフィールドが同じ行
+ *  を表示する。`pitch`: 偶数番目の行から次の偶数番目の行までのバイト数。 */
+export interface ShownPicture { even: number; odd: number; pitch: number; width: number; height: number }
 
 export class VideoInterface implements Device {
   readonly width = 2;
@@ -97,6 +112,24 @@ export class VideoInterface implements Device {
     const control = this.regs[DISPLAY_CONTROL >> 1];
     const n = ((control >> 8) & 3) === 1 ? 625 : 525;
     return control & 4 ? n + 1 : n; // not interlaced: whole lines / インターレースなし: 走査線は整数
+  }
+
+  /** What is shown at the moment; null if the screen is black.
+   *  今、表示している画像。画面が真っ黒なら null。 */
+  get picture(): ShownPicture | null {
+    const { regs } = this;
+    const lines = (regs[LINES >> 1] >> 4) & 0x3ff;
+    const size = regs[PITCH >> 1];
+    const width = ((size >> 8) & 0x7f) * 16;
+    if (!(regs[DISPLAY_CONTROL >> 1] & 1) || !lines || !width) return null;
+    // 24 bits of address. If bit 28 is set, both are in units of 32 bytes.
+    // アドレスは 24 ビット。ビット 28 が 1 なら、どちらも 32 バイト単位。
+    const shift = regs[TOP_FIELD >> 1] & 0x1000 ? 5 : 0;
+    const [top, bottom] = [TOP_FIELD, BOTTOM_FIELD].map((at) => (((regs[at >> 1] & 0xff) << 16) | regs[(at >> 1) + 1]) << shift);
+    return {
+      even: Math.min(top, bottom), odd: Math.max(top, bottom), pitch: (size & 0xff) * 32,
+      width, height: top === bottom ? lines : 2 * lines,
+    };
   }
 
   /** 59.94, or 50 in most European games. / 59.94。欧州のゲームの多くでは 50。 */
@@ -184,41 +217,5 @@ export class VideoInterface implements Device {
       this.done = Math.max(this.m.now - this.start, 0);
       this.schedule();
     }
-  }
-
-  /** Where the picture being shown is in RAM. / 表示中の画像が RAM のどこにあるか。 */
-  picture(bottom: boolean): number {
-    const at = (bottom ? BOTTOM_FIELD : TOP_FIELD) >> 1;
-    const v = ((this.regs[at] << 16) | this.regs[at + 1]) >>> 0;
-    // Bit 28: the address is in units of 32 bytes.
-    // ビット 28: アドレスは 32 バイト単位。
-    return ((v & 0xffffff) << (v & 0x10000000 ? 5 : 0)) >>> 0;
-  }
-
-  /**
-   * The picture as RGBA, for looking at without a graphics chip. It's in YUV:
-   * brightness for each pixel, colour for every two. That is how TVs want
-   * it, and it saves a third of the memory.
-   *
-   * 画像を RGBA で返す。グラフィックスチップなしで見るためのもの。元の形式は
-   * YUV で、明るさは 1 ピクセルごと、色は 2 ピクセルごとにある。テレビに合った
-   * 形式で、メモリも 3 分の 1 節約できる。
-   */
-  screen(mem: GameCubeMemory, width: number, height: number): Uint8ClampedArray {
-    const out = new Uint8ClampedArray(4 * width * height);
-    const at = this.picture(false);
-    for (let y = 0; y < height; y++) {
-      for (let x = 0; x < width; x += 2) {
-        const v = mem.readPhysical(at + 2 * (y * width + x));
-        // Two pixels in a word: brightness, U, brightness, V.
-        // 1 ワードに 2 ピクセル: 明るさ、U、明るさ、V。
-        const [y0, u, y1, w] = [v >>> 24, ((v >>> 16) & 255) - 128, (v >>> 8) & 255, (v & 255) - 128];
-        for (const [i, luma] of [[0, y0], [1, y1]]) {
-          const l = 1.164 * (luma - 16);
-          out.set([l + 1.596 * w, l - 0.392 * u - 0.813 * w, l + 2.017 * u, 255], 4 * (y * width + x + i));
-        }
-      }
-    }
-    return out;
   }
 }

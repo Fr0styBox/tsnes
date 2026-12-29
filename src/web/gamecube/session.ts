@@ -323,8 +323,8 @@ export class Drawing {
       // 画像も入る大きさなので、待っている画像が多いときは、中身だけをコピー
       // するほうがよい。
       const small = this.backlog.waiting++ > AHEAD;
-      const { vertices, indices, matrices, colours, blocks, records } = picture;
-      if (small) this.maker.spare.push({ vertices, indices, matrices, colours, blocks, records });
+      const { vertices, extras, indices, matrices, colours, blocks, records } = picture;
+      if (small) this.maker.spare.push({ vertices, extras, indices, matrices, colours, blocks, records });
       const message: Sent = { picture: small ? trimmed(picture) : picture, field: this.field, began: this.began, small };
       // The second list says what is handed over. All else is copied.
       // 2 番目の引数は、所有権を渡すものの一覧。ほかはすべてコピーされる。

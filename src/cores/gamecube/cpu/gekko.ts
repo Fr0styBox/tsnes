@@ -219,16 +219,26 @@ const NOTHING_THERE: Hardware = {
  * EE ("external exceptions"), interrupts are allowed; FP, floating point
  * instructions are allowed; ME, a hardware fault makes an exception rather
  * than stop the machine; IR and DR, addresses of instructions and of data are
- * translated.
+ * translated; POW, sleep.
  *
  * MSR（machine state register）は、プロセッサのモードを持つ。関係があるのは次の
  * ビット。EE（external exceptions）は割り込みの許可、FP は浮動小数点命令の
  * 許可。ME は、ハードウェアの故障のときに、停止せずに例外を起こす。IR と DR
- * は、それぞれ命令とデータのアドレスを変換する。
+ * は、それぞれ命令とデータのアドレスを変換する。POW はスリープ。
  */
 export const MSR_EE = 0x8000;
 export const MSR_FP = 0x2000;
 const MSR_ME = 0x1000;
+/** Setting it stops the processor until the next interrupt, if one of these bits in
+ *  the special register HID0 allows it. They stand for three depths of sleep. Games
+ *  wait in loops instead (idle.ts), but the idle thread of most homebrew does this.
+ *  1 にすると、プロセッサは次の割り込みまで止まる。ただし、特殊レジスタ HID0 の下
+ *  のビットのどれかが 1 のときだけ。3 つのビットは、眠りの深さの 3 段階を表す。市
+ *  販のゲームはこれを使わずにループで待つが（idle.ts）、個人が作ったプログラムのア
+ *  イドルスレッドは、たいていこれを使う。 */
+export const MSR_POW = 0x40000;
+const HID0 = 1008;
+const HID0_SLEEP = 0xe00000;
 /** What an exception remembers of MSR. The other bits of SRR1 say more about
  *  the reason.
  *  例外のときに残しておく MSR のビット。SRR1 のほかのビットは、理由を詳しく
@@ -727,8 +737,9 @@ export class Gekko {
    *  起きる。 */
   private setMsr(v: number): void {
     const { i32 } = this.mem;
-    i32[MSR >> 2] = v;
+    i32[MSR >> 2] = v & ~MSR_POW;
     if (v & MSR_EE && i32[PENDING >> 2]) this.hardware.interruptible?.();
+    if (v & MSR_POW && i32[(SPR >> 2) + HID0] & HID0_SLEEP) this.checkpoint = this.idle = true;
   }
 
   /** A jump to a known address that is taken. The rule for checkpoints is under
@@ -1063,6 +1074,14 @@ export class Gekko {
       case 242: i32[(SEGMENTS >> 2) + (gpr[b] >>> 28)] = gpr[d]; return; // mtsrin
       case 595: gpr[d] = i32[(SEGMENTS >> 2) + (a & 15)]; return; // mfsr
       case 659: gpr[d] = i32[(SEGMENTS >> 2) + (gpr[b] >>> 28)]; return; // mfsrin
+      // eciwx and ecowx, "external control": a load and a store that go around the
+      // cache. They were meant for graphics cards. Homebrew talks to hardware
+      // registers with them before the address translation is set up.
+      // eciwx と ecowx（external control）は、キャッシュを通らないロードとストア。
+      // もとはグラフィックスカード用の命令。個人が作ったプログラムは、アドレス変換
+      // の準備ができる前にハードウェアレジスタを読み書きするのに使う。
+      case 310: gpr[d] = this.read32(((a ? gpr[a] : 0) + gpr[b]) | 0); return;
+      case 438: this.write32(((a ? gpr[a] : 0) + gpr[b]) | 0, gpr[d]); return;
       case 306: case 566: return; // tlbie, tlbsync: there are no page tables
                                   // tlbie、tlbsync: ページテーブルはない
       // The two halves of a special register's number are swapped.
@@ -1340,13 +1359,15 @@ export class Gekko {
                           // fctiw、fctiwz: 整数は下位半分に入る
         // Then stfiwx or stfd bring it to memory, as there is no way from here to
         // a general register. "z": towards zero, as C wants it. What is too large
-        // becomes the largest there is, and NaN the smallest.
+        // becomes the largest there is, and NaN the smallest. The upper half is not
+        // used, but there the chip marks a 0 that was made of a negative number.
         // その後、stfiwx か stfd がメモリに書き込む。ここから汎用レジスタへ直接
         // 移す方法はない。"z"は 0 に近い方への丸め（towards zero）で、C 言語の
-        // 規則に合う。大きすぎる数は最大の整数に、NaN は最小の整数になる。
+        // 規則に合う。大きすぎる数は最大の整数に、NaN は最小の整数になる。上位半分は
+        // 使われないが、負の数からできた 0 には、チップがそこに印を付ける。
         const n = (op >>> 1) & 1 ? Math.trunc(b) : nearest(b);
         i32[high - 1] = n >= 0x7fffffff ? 0x7fffffff : n >= -0x80000000 ? n : -0x80000000;
-        i32[high] = 0xfff80000 | 0;
+        i32[high] = Object.is(n, -0) ? 0xfff80001 | 0 : 0xfff80000 | 0;
         return;
       }
       // These only touch the sign, even of a NaN. So they work on the bits: a

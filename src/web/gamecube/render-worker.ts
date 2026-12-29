@@ -273,7 +273,7 @@ onmessage = (e: MessageEvent<Start>) => {
     // 知らせる。
     if (small) pictures.postMessage("drawn");
     else {
-      const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
+      const back: Buffers = { vertices: p.vertices, extras: p.extras, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
       pictures.postMessage(back, buffersOf(back));
     }
     const work = performance.now() - start;

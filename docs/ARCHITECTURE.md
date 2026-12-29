@@ -208,6 +208,6 @@ hardware is implemented. What to know before reading them:
   [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and WebAssembly itself.
 - **GameCube**: the processor is compiled in the same way, but the rest is one
   level higher. The graphics chip's commands are translated for WebGL 2
-  instead of being drawn in software, and the sound program is rebuilt instead
-  of executed. So the picture can differ slightly between devices. Memory,
+  instead of being drawn in software, and the most common sound programs are
+  rebuilt instead of executed. So the picture can differ slightly between devices. Memory,
   timing and sound can't. Dolphin is what it is compared with.

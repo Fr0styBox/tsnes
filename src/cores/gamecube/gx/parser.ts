@@ -106,6 +106,7 @@
  * まで待つ。
  */
 
+import type { ShownPicture } from "../hw/vi";
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import { COMMANDS, COMMANDS_SIZE, LIST, makeCopier } from "./vertices";
 
@@ -138,9 +139,15 @@ export interface Drawing {
    *  いる。`kind`: 0 四角形、2 三角形、3 三角形のストリップ、4 ファン、5 線、6
    *  線のストリップ、7 点。`format`: 8 つある頂点フォーマットのどれか。 */
   primitive(kind: number, format: number, count: number, at: number, size: number): void;
-  /** The processor reads the depth of a pixel, 24 bits.
-   *  プロセッサが、あるピクセルの深度（24 ビット）を読む。 */
+  /** The processor reads the depth of a pixel, 24 bits, or its colour: alpha, red,
+   *  green, blue.
+   *  プロセッサが、あるピクセルの深度（24 ビット）または色を読む。色は順にアルファ、
+   *  赤、緑、青。 */
   depthAt(x: number, y: number): number;
+  colourAt(x: number, y: number): number;
+  /** A field has ended. This is what the TV shows (hw/vi.ts).
+   *  フィールドが終わった。テレビに映っているのはこの画像（hw/vi.ts）。 */
+  field(shown: ShownPicture | null): void;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean
@@ -223,6 +230,18 @@ export class Parser {
     const used = this.parse(COMMANDS, COMMANDS + this.length) - COMMANDS;
     if (used && used < this.length) this.bytes.copyWithin(COMMANDS, COMMANDS + used, COMMANDS + this.length);
     this.length -= used;
+  }
+
+  /** Commands that don't come from the game but from us (pokes.ts). They use the place
+   *  for display lists, as none is running now.
+   *  ゲームではなく、このエミュレーター自身が作ったコマンド（pokes.ts）。ディスプレイ
+   *  リストは実行中でないので、そのための場所を使う。 */
+  run(commands: Uint8Array): void {
+    const { mask } = this;
+    this.mask = 0xffffff;
+    this.bytes.set(commands, LIST);
+    this.parse(LIST, LIST + commands.length);
+    this.mask = mask;
   }
 
   /** Execute what is complete between two places in memory. Returns where the

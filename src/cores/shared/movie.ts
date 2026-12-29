@@ -335,10 +335,12 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // One line per frame: |commands|p1hex|p2hex|, and |p3hex|p4hex| behind that if
-// anybody used the third or fourth controller. N64 movies also have a line
-// about the hardware, unless they are from before there was a choice:
+// anybody used the third or fourth controller. N64 and Game Boy Advance movies
+// also have a line about the hardware, unless they are from before there was a
+// choice:
 //
 //   hardware save=sram paks=rumble,none,none,none
+//   hardware saves=flash128 bios=own
 //
 // FM2 は、NES のムービーをほかのプログラムとやり取りするためのもの。ほかの機種
 // では（また、それだけで内容がわかる保存用の形式としても）、パッドの値を 16
@@ -351,10 +353,12 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // 1 フレームが 1 行: |commands|p1hex|p2hex|。3 つ目か 4 つ目のコントローラーが
-// 使われていれば、その後に|p3hex|p4hex|が続く。N64 のムービーには、ハードウェア
-// の構成を表す行もある（構成を選べなかった頃のものにはない）。
+// 使われていれば、その後に|p3hex|p4hex|が続く。N64 とゲームボーイアドバンスの
+// ムービーには、ハードウェアの構成を表す行もある（構成を選べなかった頃のものには
+// ない）。
 //
 //   hardware save=sram paks=rumble,none,none,none
+//   hardware saves=flash128 bios=own
 
 export function exportTsm(movie: Movie, system: string): string {
   const m = movie.meta;

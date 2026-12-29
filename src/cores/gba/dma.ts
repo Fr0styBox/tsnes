@@ -419,9 +419,11 @@ function isCartridge(address: number): boolean {
   return address >= 0x08000000 && address < 0x0e000000;
 }
 
-/** The address of the next unit. `mode`: 0 and 3 up, 1 down, 2 stay.
- *  次の単位のアドレス。`mode` は、0 と 3 が増える、1 が減る、2 がそのまま。 */
+/** The address of the next unit. `mode`: 0 and 3 up, 1 down, 2 stay. There are 28
+ *  bits, and after the highest address comes 0.
+ *  次の単位のアドレス。`mode` は、0 と 3 が増える、1 が減る、2 がそのまま。アドレスは
+ *  28 ビットで、一番上の次は 0 になる。 */
 function step(address: number, mode: number, size: number): number {
   if (mode === 2) return address;
-  return mode === 1 ? address - size : address + size;
+  return (mode === 1 ? address - size : address + size) & 0x0fffffff;
 }

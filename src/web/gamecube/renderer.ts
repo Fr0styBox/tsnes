@@ -34,7 +34,9 @@
  * (gl-bench.ts explains some more of WebGL's peculiarities.)
  */
 
-import { C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
+import {
+  C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT, type ProgramKey, R, RECORD, SHOW,
+} from "../../cores/gamecube/gx/picture";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
@@ -55,8 +57,14 @@ interface Program {
   /** Which of the 8 maps it reads. */
   maps: number[];
   /** Bytes of its first block, which has room for as many matrices as it has
-   *  texture coordinates. The others always have the same size. */
+   *  texture coordinates; and of its third, which is longer with indirect
+   *  textures. The second always has the same size. */
   transform: number;
+  pixels: number;
+  /** Where to set the alpha for the screen, if it isn't the pixel's own, and what
+   *  it was set to last. -1: none. */
+  alphaPlace: WebGLUniformLocation | null;
+  alpha: number;
   /** When it was given to the compiler. */
   since: number;
 }
@@ -101,7 +109,7 @@ void main() {
     // well, so the farthest depth would become one more, which here is 0.)
     int z = int(round(texture(far, at).r * 16777215.0));
     vec4 c = vec4(ivec4(z >> 16, z >> 8, z, 255) & 255) / 255.0;
-    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 12 ? c.bbbg : c;
+    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.bbbg : c;
     return;
   }
   vec4 c = texture(screen, at);
@@ -233,7 +241,8 @@ export class Renderer {
     const key = JSON.parse(settings) as ProgramKey;
     const program: Program = {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
-      transform: 64 + 96 * Math.max(key.coordinates.length, 1), since: performance.now(),
+      transform: 64 + 96 * Math.max(key.coordinates.length, 1), pixels: key.indirect ? PIXELS_BYTES_INDIRECT : PIXELS_BYTES,
+      alphaPlace: null, alpha: -1, since: performance.now(),
     };
     this.known.set(settings, program);
     this.pending.push(program);
@@ -308,6 +317,8 @@ export class Renderer {
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
     gl.uniform1i(gl.getUniformLocation(p.program, "colours"), 9);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
+    p.alphaPlace = gl.getUniformLocation(p.program, "constantAlpha");
+    gl.uniform1f(p.alphaPlace, p.alpha);
     for (const s of p.shaders) gl.deleteShader(s);
     const now = performance.now();
     this.stats.blocked += now - start;
@@ -484,7 +495,7 @@ export class Renderer {
   /** What was last set, so as not to set it again: each call to WebGL costs
    *  something, and games change only little from one draw to the next. */
   private readonly last = {
-    program: -1, state: "", blocks: new Int32Array(3), size: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
+    program: -1, state: "", blocks: new Int32Array(3), size: 0, pixels: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
   };
   /** Something else has changed the switches: set everything anew. */
   private forget(): void {
@@ -503,8 +514,8 @@ export class Renderer {
     this.forget();
   }
 
-  /** One DRAW: the record's words are explained at R in picture.ts. 704 and 128
-   *  are the sizes of the blocks "Lights" and "Pixels". */
+  /** One DRAW: the record's words are explained at R in picture.ts. 704 is the
+   *  size of the block "Lights". */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
     const { gl, last } = this;
     if (!r[at + R.count]) return;
@@ -522,7 +533,10 @@ export class Renderer {
       gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, blocks, (last.blocks[0] = r[at + R.transform]), program.transform);
     }
     if (last.blocks[1] !== r[at + R.lights]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, blocks, (last.blocks[1] = r[at + R.lights]), 704);
-    if (last.blocks[2] !== r[at + R.pixels]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, (last.blocks[2] = r[at + R.pixels]), 128);
+    if (last.blocks[2] !== r[at + R.pixels] || last.pixels !== program.pixels) {
+      last.pixels = program.pixels;
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, (last.blocks[2] = r[at + R.pixels]), program.pixels);
+    }
     for (const map of program.maps) {
       const [id, sampler] = [r[at + R.texture + map], r[at + R.sampler + map]];
       if (last.textures[map] !== id) {
@@ -532,23 +546,37 @@ export class Renderer {
       }
       if (last.samplers[map] !== sampler) gl.bindSampler(map, this.sampler((last.samplers[map] = sampler)));
     }
-    if (!this.setState(r, at)) return;
-    gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
-    this.stats.draws++;
+    const draw = (depth: number, blend: number, alpha: number): void => {
+      if (alpha !== program.alpha) gl.uniform1f(program.alphaPlace, (program.alpha = alpha));
+      if (!this.setState(r, at, depth, blend, alpha >= 0)) return;
+      gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+      this.stats.draws++;
+    };
+    const [depth, blend] = [r[at + R.depth], r[at + R.blend]];
+    if (!r[at + R.alpha]) return draw(depth, blend, -1);
+    // The screen shall get another alpha than the one from the program. But if that
+    // one is needed for blending (factors 4 and 5), a program can't put out both.
+    // So draw it twice: first only colour, then only alpha. The second time, the
+    // depth is that of the first (2: "equal"), if it was written.
+    const alpha = (r[at + R.alpha] - 1) / 255;
+    if (!(blend & 1 && blend & 8 && (((blend >> 8) & 6) === 4 || ((blend >> 5) & 6) === 4) && !(blend & 0x800))) return draw(depth, blend, alpha);
+    draw(depth, blend & ~16, -1);
+    draw((depth & 17) === 17 ? 1 | (2 << 1) : depth, blend & ~9, alpha);
   }
 
   /** Depth, blending and so on, from the registers 40 and 41: their bits are at
-   *  BP_CHANGES and blending() in picture.ts. False if nothing would be seen. */
-  private setState(r: Int32Array, at: number): boolean {
+   *  BP_CHANGES and blending() in picture.ts. `constant`: alpha isn't blended, but
+   *  simply written. False if nothing would be seen. */
+  private setState(r: Int32Array, at: number, depth: number, blend: number, constant: boolean): boolean {
     const { gl, scale } = this;
-    const [depth, blend, cull] = [r[at + R.depth], r[at + R.blend], r[at + R.cull]];
+    const cull = r[at + R.cull];
     if (cull === 3) return false;
     // "Scissor": the part of the screen to draw to. It may begin outside.
     const x = Math.max(r[at + R.x], 0);
     const y = Math.max(r[at + R.y], 0);
     const [w, h] = [r[at + R.x] + r[at + R.width] - x, r[at + R.y] + r[at + R.height] - y];
     if (w <= 0 || h <= 0) return false;
-    const state = `${depth},${blend},${cull},${x},${y},${w},${h}`;
+    const state = `${depth},${blend},${constant},${cull},${x},${y},${w},${h}`;
     if (state === this.last.state) return true;
     this.last.state = state;
     gl.scissor(x * scale, y * scale, w * scale, h * scale);
@@ -566,15 +594,16 @@ export class Renderer {
     if (blend & 1) {
       gl.enable(gl.BLEND);
       if (blend & 0x800) { // the old colour minus the new one, whatever the factors are
-        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
-        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, constant ? gl.FUNC_ADD : gl.FUNC_REVERSE_SUBTRACT);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, constant ? gl.ZERO : gl.ONE);
       } else {
         gl.blendEquation(gl.FUNC_ADD);
         // By number. 2 and 3 are "the other colour", so they depend on which of
         // the two is multiplied. WebGL has each "1 minus" right behind its factor.
         const factors = (other: number): number[] =>
           [gl.ZERO, gl.ONE, other, other + 1, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA];
-        gl.blendFunc(factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]);
+        const [source, target] = [factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]];
+        gl.blendFuncSeparate(source, target, constant ? gl.ONE : source, constant ? gl.ZERO : target);
       }
     } else gl.disable(gl.BLEND);
     return true;

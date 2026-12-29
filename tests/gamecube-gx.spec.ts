@@ -238,6 +238,59 @@ describe("pictures", () => {
     expect(using(1)).toEqual([6, 7, 6 | 64]);
     expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth
   });
+  // 42 with bit 8: write the alpha in bits 0-7 instead of the calculated one. In
+  // 41, bit 4 lets alpha be written at all.
+  it("the screen can get an alpha that is always the same", () => {
+    const using = (screen: number, blend: number): [number, number | undefined] => {
+      const [p] = setup().bp(0x43, screen).bp(0x41, blend).bp(0x42, 0x107).draw(2, 3).bp(0x52, 0x4000).run().pictures;
+      return [recordsOf(p)[0][R.alpha], p.programs[0].key.constantAlpha];
+    };
+    expect(using(1, 16)).toEqual([7 + 1, 1]);
+    expect(using(1, 0)).toEqual([0, 1]);
+    expect(using(0, 16)).toEqual([0, undefined]); // this screen has no alpha
+    const { key } = setup().bp(0x43, 1).bp(0x42, 0x107).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0];
+    expect(pixelShader(key)).toContain("uniform float constantAlpha");
+    expect(pixelShader({ ...key, constantAlpha: undefined })).not.toContain("constantAlpha");
+  });
+  // 00: how many stages - 1 from bit 10 on, indirect textures from bit 16 on.
+  // 10: what stage 0 does with them, here multiply them with the first matrix.
+  // 27: which map the first one is, in bits 0-2.
+  it("indirect textures: which ones, and the matrix for them", () => {
+    const c = setup().bp(0, 1 | (1 << 16)).bp(0x28, 64).bp(0x10, 1 << 9).bp(0x27, 2).bp(0x30, 63).bp(0x31, 31);
+    // Three columns with two numbers of 11 bits, and 2 bits of the exponent each: 1 + 4 * 0 + 16 * 1 = 17,
+    // which means that nothing is shifted: the 0 behind the first row below.
+    c.bp(6, 512 | (1 << 22)).bp(7, (-3 & 0x7ff) << 11).bp(8, 5 | (1 << 22)).draw(2, 3);
+    c.bp(6, 256 | (1 << 22)).draw(2, 3); // another matrix is another block, but the same program
+    c.bp(0x10, 0).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    const [first, second, third] = recordsOf(p);
+    expect(p.programs.map(({ key }) => key.indirect)).toEqual([[1, 2, 0, 0, 1 << 9], undefined]);
+    expect([first, second, third].map((r) => r[R.program])).toEqual([0, 0, 1]);
+    const at = first[R.pixels] >> 2;
+    expect([...new Int32Array(p.blocks).subarray(at + 32, at + 39)]).toEqual([512, 0, 5, 0, 0, -3, 0]);
+    expect([...new Float32Array(p.blocks).subarray(at + 56, at + 58)]).toEqual([64, 32]); // the coordinate counts in these
+    expect(new Int32Array(p.blocks)[(second[R.pixels] >> 2) + 32]).toBe(256);
+    const text = pixelShader(p.programs[0].key);
+    expect(text).toMatch(/uniform sampler2D map2/);
+    expect(text).toMatch(/indirect0 = ivec3\(texture\(map2/);
+    expect(pixelShader(p.programs[1].key)).not.toContain("indirect0");
+  });
+  it("what is left in a buffer from an earlier picture doesn't separate draws", () => {
+    const c = setup();
+    const { onPicture } = c.maker;
+    c.maker.onPicture = (p) => {
+      onPicture(p);
+      new Uint32Array(p.blocks).forEach((_, i, all) => (all[i] = i)); // as if there had been something else
+      c.maker.spare.push(p);
+    };
+    // Projection, a light and fog change, and change back: the blocks are made
+    // again, and turn out to be the same.
+    const same = (): void => {
+      c.draw(2, 3).xf(0x1020, 5).xf(0x603, 5).bp(0xf2, 5).xf(0x1020, 0).xf(0x603, 0).bp(0xf2, 0).draw(2, 3).bp(0x52, 0x4000).run();
+      expect(recordsOf(c.pictures[c.pictures.length - 1]).length).toBe(2); // one draw, and to the screen
+    };
+    for (let i = 0; i < 4; i++) same();
+  });
   it("BP register fe lets the next write change only some bits", () => {
     const c = setup().bp(0x41, 0xff).bp(0xfe, 0x0f).bp(0x41, 0).run();
     expect(c.parser.bp[0x41]).toBe(0xf0);

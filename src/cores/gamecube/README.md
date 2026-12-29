@@ -82,8 +82,9 @@ the work:
   they are pressed, and rumble. Keyboard, gamepads and touch.
 - **Memory cards**: each game has a card of its own, with 251 blocks. Cards
   (`.raw`) and single saves (`.gci`) can be exchanged with Dolphin.
-- **Graphics**: what Melee uses. That includes all texture formats, mipmaps, 16
-  colour stages, 8 lights, fog, copies of the screen, and depth from textures.
+- **Graphics**: what Melee and the beginning of The Wind Waker use. That includes
+  all texture formats, mipmaps, 16 colour stages, 8 lights, fog, copies of the
+  screen and of its depth, depth from textures, and indirect textures.
 
 ## What it passes
 
@@ -154,10 +155,9 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 - **Sound programs** other than Melee's version of AX and The Wind Waker's of the
   Zelda program. A game with another one stays silent, and the page says so.
   Music that the disc drive plays by itself isn't there either.
-- **Graphics**: indirect textures, more than two texture coordinates per vertex
-  (Melee uses them, with little effect), more than one texture matrix per
-  vertex, lines, logic operations, constant alpha, and reading the screen with
-  the processor. The report of `gamecube.html` lists what a game asked for in
-  vain.
+- **Graphics**: more than two texture coordinates per vertex (Melee uses them,
+  with little effect), more than one texture matrix per vertex, lines, logic
+  operations, and reading the screen with the processor. The report of
+  `gamecube.html` lists what a game asked for in vain.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

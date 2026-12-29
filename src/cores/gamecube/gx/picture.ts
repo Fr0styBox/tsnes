@@ -78,6 +78,8 @@ export const RECORD = 32;
  *                              their front (2), or both (3)
  *   x, y, width, height        nothing is drawn outside of this ("scissor")
  *   points                     1 if it's points, 0 for triangles
+ *   alpha                      write this alpha to the screen, plus 1, instead of
+ *                              the pixel's own; 0: no, its own
  *   texture                    8 words: which texture for each of the 8 maps, or
  *                              -1 for none
  *   sampler                    8 words: how to read it. The lowest 8 bits are
@@ -86,7 +88,7 @@ export const RECORD = 32;
  */
 export const R = {
   program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
-  depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, texture: 16, sampler: 24,
+  depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, alpha: 15, texture: 16, sampler: 24,
 } as const;
 /** Words of a COPY from the screen to a texture, and of SHOW, the end. For
  *  `format`, see copy(). `half`: make it half as wide and high. `clear`: clear
@@ -123,6 +125,14 @@ export interface ProgramKey {
    *  Missing if there is none, so that lists from before this was built still
    *  fit (remember.ts). */
   depth?: number;
+  /** 1 if the screen can get another alpha than the one that is used for blending
+   *  (register 42). Missing if not. */
+  constantAlpha?: number;
+  /** Indirect textures, which move the coordinates of others: how many of them,
+   *  which maps and coordinates they use (register 27), by how much their
+   *  coordinates are made smaller (25 and 26), and then for each stage what it does
+   *  with them (10 to 1f). Missing if no stage does anything. */
+  indirect?: number[];
 }
 
 /** A texture as it is in RAM, with its palette, if it has one. Who draws decodes
@@ -194,8 +204,12 @@ const ALL = 63;
  *
  *   00       GEN_MODE     bits 0-3 how many texture coordinates, 4-6 colours,
  *                         10-13 stages - 1, 14-15 culling, 16-18 indirect stages
+ *   06-0e    IND_MTX      three matrices for indirect textures, see pixelBlock()
+ *   10-1f    IND_CMD      what each stage does with them, see indirect() in shader.ts
  *   20, 21   SU_SCIS      corners of the part of the screen to draw to
  *   22       SU_LPSIZE    width of lines and points, in 6ths of a pixel
+ *   25, 26   RAS1_SS      indirect textures: divide their coordinates by 1, 2, 4 ...
+ *            RAS1_IREF    and 27: which texture (3 bits), with which coordinate (3)
  *   28-2f    RAS1_TREF    two stages each: which texture (bits 0-2), with which
  *                         coordinate (3-5), whether at all (6), which light (7-9)
  *   30-3f    SU_SSIZE,    width and height - 1 that texture coordinates count in
@@ -221,12 +235,15 @@ const ALL = 63;
 const BP_CHANGES = new Uint8Array(256);
 const mark = (from: number, to: number, groups: number): void => void BP_CHANGES.fill(groups, from, to + 1);
 mark(0x00, 0x00, PROGRAM | STATE | TRANSFORM); // how many of everything, culling
+mark(0x06, 0x0e, PIXELS); //                      matrices for indirect textures
+mark(0x10, 0x1f, PROGRAM); //                     what stages do with those
 mark(0x20, 0x21, STATE); //                       the part of the screen to draw to
 mark(0x22, 0x22, TRANSFORM); //                   size of points
+mark(0x25, 0x27, PROGRAM); //                     which indirect textures
 mark(0x28, 0x2f, PROGRAM | TEXTURES | PIXELS); // inputs of the stages
 mark(0x30, 0x3f, PIXELS); //                      sizes of textures
-mark(0x40, 0x42, STATE); //                       depth, blending
-mark(0x43, 0x43, STATE | PROGRAM); //             what the screen consists of
+mark(0x40, 0x41, STATE); //                       depth, blending
+mark(0x42, 0x43, STATE | PROGRAM); //             constant alpha, what the screen consists of
 mark(0x59, 0x59, STATE | TRANSFORM); //           where its corner is
 mark(0x65, 0x65, TEXTURES); //                    a palette was loaded
 mark(0x80, 0xbb, TEXTURES | PIXELS); //           which textures, and how to read them
@@ -239,6 +256,10 @@ mark(0xf6, 0xfd, PROGRAM); //                     constants of the stages
 
 /** Of the register that says how to read a texture: use more than one level. */
 const LEVELS = 0x60;
+
+/** Bytes of the block "Pixels", and with what indirect textures need. */
+export const PIXELS_BYTES = 128;
+export const PIXELS_BYTES_INDIRECT = 288;
 
 /** A texture that was already handed on, and how to notice that it changed. */
 interface Known {
@@ -486,11 +507,12 @@ export class PictureMaker implements Drawing {
     if (changed & TRANSFORM) r[at + R.transform] = this.unlessSame(0, this.transformBlock());
     if (changed & LIGHTS) r[at + R.lights] = this.unlessSame(1, this.lightBlock());
     if (changed & (TEXTURES | PROGRAM)) this.findTextures(r, at);
-    if (changed & (PIXELS | TEXTURES)) r[at + R.pixels] = this.unlessSame(2, this.pixelBlock());
+    if (changed & (PIXELS | TEXTURES) || (changed & PROGRAM && this.indirect)) r[at + R.pixels] = this.unlessSame(2, this.pixelBlock());
     if (changed & STATE) {
       r[at + R.depth] = bp[0x40];
       r[at + R.blend] = this.blending();
-      if (bp[0x42] & 0x100) this.missing.add("constant alpha");
+      // Only if alpha is written at all, and the screen has it: see blending().
+      r[at + R.alpha] = this.constantAlpha && bp[0x41] & 16 ? (bp[0x42] & 255) + 1 : 0;
       // 3 is the operation that only copies, as if there were none.
       if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add("logic operations");
       r[at + R.cull] = (bp[0] >> 14) & 3;
@@ -515,19 +537,26 @@ export class PictureMaker implements Drawing {
     this.current = last;
   }
 
-  /** The last block of each kind: where it begins. */
+  /** The last block of each kind: where it begins, and its length in words. */
   private readonly latest = new Int32Array(3); // -1: none in this picture
-  /** Keep a new block only if it isn't the same as the last of its kind. */
+  private readonly latestWords = new Int32Array(3);
+  /** Keep a new block only if it isn't the same as the last of its kind, or as the
+   *  beginning of it: programs with fewer textures need shorter ones. */
   private unlessSame(kind: number, block: number): number {
-    const { blockBits: b, latest } = this;
+    const { blockBits: b, latest, latestWords } = this;
     const before = latest[kind];
-    latest[kind] = block;
-    if (before < 0) return block;
     const words = (this.blockBytes - block) >> 2;
-    for (let i = 0; i < words; i++) if (b[(block >> 2) + i] !== b[(before >> 2) + i]) return block;
-    this.blockBytes = block;
-    return (latest[kind] = before);
+    let same = before >= 0 && latestWords[kind] >= words;
+    for (let i = 0; same && i < words; i++) same = b[(block >> 2) + i] === b[(before >> 2) + i];
+    if (same) {
+      this.blockBytes = block;
+      return before;
+    }
+    latest[kind] = block;
+    latestWords[kind] = words;
+    return block;
   }
+
   /**
    * How to blend, from register 41. Bits 8-10 say what the new colour is
    * multiplied by, and bits 5-7 the same for the old one; then both are added:
@@ -556,6 +585,14 @@ export class PictureMaker implements Drawing {
     return blend;
   }
 
+  /** Does the screen get another alpha than the one that was calculated? Register
+   *  42: bit 8 yes, bits 0-7 which. Games prepare the screen's alpha with it for
+   *  what they draw later. */
+  private get constantAlpha(): boolean {
+    const { bp } = this.parser;
+    return (bp[0x42] & 0x100) !== 0 && (bp[0x43] & 7) === 1;
+  }
+
   /** Words of the last DRAW before something else came in between. */
   private readonly kept = new Int32Array(RECORD - 1);
   /** A record of another kind follows. Triangles after it can't be added to the
@@ -564,6 +601,25 @@ export class PictureMaker implements Drawing {
     if (this.current >= 0) this.kept.set(this.records.subarray(this.current + 1, this.current + RECORD));
     this.current = -1;
     this.changed |= STATE; // so that there is a new one
+  }
+
+  /** Some stage of the current program uses indirect textures. */
+  private indirect = false;
+
+  /** Which map is read with which coordinate, as bits 0-2 and 3-5: first for the
+   *  stages, then for the indirect textures. */
+  private readonly orders = new Int32Array(20);
+  /** Fill it. Returns how many there are. */
+  private findOrders(): number {
+    const { orders } = this;
+    const { bp } = this.parser;
+    let n = 0;
+    for (let i = 0; i <= ((bp[0] >> 10) & 15); i++) {
+      const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
+      if (order & 64) orders[n++] = order & 63;
+    }
+    if (this.indirect) for (let i = 0; i < Math.min((bp[0] >> 16) & 7, 4); i++) orders[n++] = (bp[0x27] >> (6 * i)) & 63;
+    return n;
   }
 
   /** Programs by a check number of their settings, and the settings, to be
@@ -605,6 +661,19 @@ export class PictureMaker implements Drawing {
     // depth comes too late, and changes nothing (except fog; not built).
     const depth = bp[0xf5] & 15;
     s[n++] = depth >> 2 && !(bp[0x43] & 64) ? depth : 0;
+    s[n++] = this.constantAlpha ? 1 : 0;
+    let moving = 0;
+    for (let i = 0; i < stages; i++) moving |= bp[0x10 + i] & 0x1fffff;
+    this.indirect = moving !== 0;
+    s[n++] = moving ? 4 + stages : 0; // how many numbers follow
+    if (moving) {
+      const count = Math.min((bp[0] >> 16) & 7, 4);
+      s[n++] = count;
+      s[n++] = bp[0x27] & ((1 << (6 * count)) - 1); // 6 bits each
+      s[n++] = bp[0x25] & (count > 1 ? 0xffff : 0xff); // 8 bits each
+      s[n++] = count < 3 ? 0 : bp[0x26] & (count > 3 ? 0xffff : 0xff);
+      for (let i = 0; i < stages; i++) s[n++] = bp[0x10 + i] & 0x1fffff;
+    }
 
     // 0x01000193 is a prime number from a well-known hash, FNV. It spreads each
     // bit over many others.
@@ -628,8 +697,9 @@ export class PictureMaker implements Drawing {
       swaps: take(8), alphaTest: settings[at], fog: settings[at + 1],
     };
     if (settings[at + 2]) key.depth = settings[at + 2];
+    if (settings[at + 3]) key.constantAlpha = 1;
+    if (settings[at + 4]) key.indirect = Array.from(settings.subarray(at + 5, at + 5 + settings[at + 4]));
     this.programs.push({ id, key });
-    if ((bp[0] >> 16) & 7) this.missing.add("indirect textures");
     return id;
   }
 
@@ -644,6 +714,9 @@ export class PictureMaker implements Drawing {
       bigger.set(this.blocks);
       this.setBlocks(bigger.buffer);
     }
+    // The buffer has been used before, and not every word of a block gets a value.
+    // What is left in the others would make equal blocks look different.
+    this.blockBits.fill(0, at >> 2, this.blockBytes >> 2);
     return at;
   }
 
@@ -718,7 +791,7 @@ export class PictureMaker implements Drawing {
   }
 
   /**
-   * Block "Pixels": 32 words.
+   * Block "Pixels": 32 words, or 72 if there are indirect textures.
    *
    *   0, 1    what alpha is compared with
    *   2, 3    what to add to the level of each texture, 8 bits each
@@ -726,26 +799,27 @@ export class PictureMaker implements Drawing {
    *   20-22   colour of the fog
    *   24-27   and its numbers, see the end of pixelShader()
    *   28      what to add to the depth from a texture
+   *   32-55   three matrices of 2 rows, for indirect textures. A row has three whole
+   *           numbers. Behind the first row is by how much to shift the results to
+   *           the right.
+   *   56-71   for each texture coordinate: the size that it counts in
    */
   private pixelBlock(): number {
     const { bp } = this.parser;
-    const byte = this.newBlock(128);
+    const byte = this.newBlock(this.indirect ? PIXELS_BYTES_INDIRECT : PIXELS_BYTES);
     const at = byte >> 2;
     const [f, bits] = [this.blocks, this.blockBits];
-    bits.fill(0, at, at + BLOCK / 4);
     bits[at] = bp[0xf3] & 255;
     bits[at + 1] = (bp[0xf3] >> 8) & 255;
     // Texture coordinates count in texels of a size of their own, which is
     // usually, but not always, that of the texture. For WebGL, 1 is the whole
     // texture, so what remains is one size divided by the other.
-    const stages = ((bp[0] >> 10) & 15) + 1;
-    for (let i = 0; i < stages; i++) {
-      const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
-      if (!(order & 64)) continue;
-      const map = order & 7;
+    const count = this.findOrders();
+    for (let i = 0; i < count; i++) {
+      const map = this.orders[i] & 7;
       const base = (map < 4 ? 0x80 : 0x9c) + map;
       const size = bp[base + 8];
-      const coordinate = 0x30 + 2 * ((order >> 3) & 7);
+      const coordinate = 0x30 + 2 * (this.orders[i] >> 3);
       f[at + 4 + 2 * map] = ((bp[coordinate] & 0xffff) + 1) / ((size & 0x3ff) + 1);
       f[at + 5 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
       // Which level to use, plus this many, in 32nds and signed: to have it
@@ -762,7 +836,30 @@ export class PictureMaker implements Drawing {
     f[at + 26] = shortFloat(bp[0xf1]);
     f[at + 27] = 2 ** -(bp[0xf0] & 31);
     bits[at + 28] = bp[0xf4]; // 24 bits
+    if (this.indirect) this.indirectBlock(at + 32);
     return byte;
+  }
+
+  /**
+   * The second part of block "Pixels". Three registers have a matrix, a column each:
+   * two numbers of 11 bits, of which 10 are behind the point, and 2 bits of a common
+   * exponent. Coordinates are calculated in 128ths of a texel (7 bits), so 3 bits
+   * are too many in the end. And an exponent of 17 stands for 1.
+   */
+  private indirectBlock(at: number): void {
+    const { bp } = this.parser;
+    const { blocks: f, blockBits: bits } = this;
+    for (let m = 0; m < 3; m++) {
+      let exponent = 0;
+      for (let column = 0; column < 3; column++) {
+        const v = bp[6 + 3 * m + column];
+        bits[at + 8 * m + column] = (v << 21) >> 21;
+        bits[at + 8 * m + 4 + column] = (v << 10) >> 21;
+        exponent |= ((v >> 22) & 3) << (2 * column);
+      }
+      bits[at + 8 * m + 3] = 17 - exponent;
+    }
+    for (let i = 0; i < 16; i++) f[at + 24 + i] = (bp[0x30 + i] & 0xffff) + 1;
   }
 
   // ---- textures ----------------------------------------------------------------------
@@ -831,11 +928,9 @@ export class PictureMaker implements Drawing {
     const { bp } = this.parser;
     r.fill(-1, at + R.texture, at + R.texture + 8);
     r.fill(0, at + R.sampler, at + R.sampler + 8);
-    const stages = ((bp[0] >> 10) & 15) + 1;
-    for (let i = 0; i < stages; i++) {
-      const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
-      if (!(order & 64)) continue;
-      const map = order & 7;
+    const count = this.findOrders();
+    for (let i = 0; i < count; i++) {
+      const map = this.orders[i] & 7;
       if (r[at + R.texture + map] >= 0) continue;
       const base = (map < 4 ? 0x80 : 0x9c) + map;
       const highest = bp[base] & LEVELS ? (bp[base + 4] >> 8) & 255 : 0;

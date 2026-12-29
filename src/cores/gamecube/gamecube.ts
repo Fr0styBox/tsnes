@@ -23,7 +23,7 @@ import { type Device, Event, type Irq, type Machine, Scheduler } from "./hw/mach
 import { ProcessorInterface } from "./hw/pi";
 import { SerialInterface } from "./hw/si";
 import { VideoInterface } from "./hw/vi";
-import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PIPE, PIPE_COUNT, PIPE_SIZE, RAM, RAM_MASK, SPR } from "./memory";
+import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PIPE_COUNT, RAM, RAM_MASK, SPR } from "./memory";
 
 /** What executes instructions: the interpreter, or the compiler. */
 export interface Runner {
@@ -258,7 +258,7 @@ export class GameCube implements Machine, Hardware {
 
   write(addr: number, size: number, v: number): void {
     if (addr >>> 12 === 0xcc008) {
-      this.writePipe(size, v);
+      if (this.mem.pushPipe(size, v)) this.drain();
       return;
     }
     const device = this.deviceAt(addr);
@@ -279,14 +279,5 @@ export class GameCube implements Machine, Hardware {
       device.write(reg, v >>> 16);
       device.write(reg + 2, v & 0xffff);
     } else device.write(reg & ~1, v & 0xffff);
-  }
-
-  /** Graphics commands, 1 to 4 bytes at a time (hw/pi.ts). */
-  private writePipe(size: number, v: number): void {
-    const { u8, u32 } = this.mem;
-    const n = u32[PIPE_COUNT >> 2];
-    for (let i = 0; i < size; i++) u8[PIPE + n + i] = v >>> (8 * (size - 1 - i));
-    u32[PIPE_COUNT >> 2] = n + size;
-    if (n + size > PIPE_SIZE - 64) this.drain();
   }
 }

@@ -29,8 +29,8 @@
  * compiled function is active any more, and removing some is safe.
  */
 
-import { CODE, FPR, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, XER_SO, type GameCubeMemory } from "../memory";
-import type { Gekko } from "../cpu/gekko";
+import { CODE, FPR, GQR0, LEFT, MSR, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, TOUCHED, XER_SO, type GameCubeMemory } from "../memory";
+import { type Gekko, MSR_FP, usesFloats } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
 import { singleBits } from "../cpu/single";
 import { I32, Mem, Op } from "../../n64/jit/wasm";
@@ -100,6 +100,8 @@ export class CpuJit {
       fres,
       frsqrte,
       singleBits,
+      drain: () => cpu.hardware.drain?.(),
+      interruptible: () => cpu.hardware.interruptible?.(),
       tidy: (first: number, second: number) => this.tidy(first, second),
     };
     const { dispatch, callUntil, nowhere, table } = this.makeRuntime();
@@ -143,7 +145,9 @@ export class CpuJit {
           const before = i32[left];
           // Behind an instruction that can't be compiled, there is an entry
           // to go on at. A side exit has none, so go on to the next jump.
-          const checkpoint = cpu.runBlock(this.sideExit(u32[pc]) ? undefined : 1);
+          const exit = this.sideExit(u32[pc]);
+          if (!exit) i32[TOUCHED >> 2] = 0; // not in the middle of an idle loop
+          const checkpoint = cpu.runBlock(exit ? undefined : 1);
           this.stats.interpreted += before - i32[left];
           this.checkGqrs();
           if (checkpoint && i32[left] <= 0) return;
@@ -170,7 +174,10 @@ export class CpuJit {
    * isn't aligned. The region is then compiled again, ready for it.
    */
   private sideExit(pc: number): boolean {
-    if (!isNative(this.mem.u32[(RAM + (pc & RAM_MASK)) >> 2])) return false;
+    const op = this.mem.u32[(RAM + (pc & RAM_MASK)) >> 2];
+    if (!isNative(op)) return false;
+    // Or floating point is switched off, which is not this instruction's fault.
+    if (usesFloats(op) && !(this.mem.u32[MSR >> 2] & MSR_FP)) return true;
     const n = (this.exits.get(pc) ?? 0) + 1;
     this.exits.set(pc, n);
     if (n === MOST_EXITS) {
@@ -222,7 +229,7 @@ export class CpuJit {
       }
       const first = this.slots.has(pc) ? pc : this.functionStart(pc, fetch);
       const from = first === pc ? [pc] : [first, pc];
-      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at), (at) => this.slotOf(at));
+      const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at), (at) => this.slotOf(at), this.cpu.idleJumps);
       if (!region) continue;
       for (const r of from) roots.add(r);
       regions.push(region);

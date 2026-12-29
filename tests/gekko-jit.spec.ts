@@ -9,7 +9,7 @@ import { describe, expect, it } from "vitest";
 import { b, BLR, bt, EQ, lbz, lwz, sth } from "../src/cores/gamecube/bench/asm";
 import { Gekko, type Hardware } from "../src/cores/gamecube/cpu/gekko";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
-import { CTR, FPR, GameCubeMemory, GPR, LEFT, LOCKED_CACHE, LR, RAM, SPR, XER_CA } from "../src/cores/gamecube/memory";
+import { CTR, FPR, GameCubeMemory, GPR, LEFT, LOCKED_CACHE, LR, PIPE, PIPE_COUNT, RAM, SPR, XER_CA } from "../src/cores/gamecube/memory";
 import { ENTRY, float, integer, type Options, randomProgram, randomRegisters } from "./gekko_gen";
 import { Rng } from "./n64_cpu_gen";
 
@@ -20,13 +20,21 @@ class Recorder implements Hardware {
     this.log.push(`read ${addr.toString(16)} ${size}`);
     return Math.imul(addr, 0x9e3779b1) >>> 7;
   }
+  mem: GameCubeMemory | null = null;
   write(addr: number, size: number, value: number): void {
-    this.log.push(`write ${addr.toString(16)} ${size} ${value}`);
+    if (addr >>> 12 === 0xcc008) { // the graphics pipe is in memory
+      if (this.mem?.pushPipe(size, value)) this.drain();
+    } else this.log.push(`write ${addr.toString(16)} ${size} ${value}`);
+  }
+  drain(): void {
+    this.log.push("drain");
+    this.mem!.u32[PIPE_COUNT >> 2] = 0;
   }
 }
 
 const hardware = [new Recorder(), new Recorder()];
 const cpus = hardware.map((h) => new Gekko(new GameCubeMemory(), h));
+hardware.forEach((h, i) => (h.mem = cpus[i].mem));
 const [plain, compiled] = cpus;
 const jit = new CpuJit(compiled, compiled.mem);
 jit.hot = 1; // everything, right away
@@ -55,6 +63,8 @@ function differences(): string {
   const memory = cpus.map((c) => Buffer.from(c.mem.memory.buffer, RAM, 0x200000));
   if (!memory[0].equals(memory[1])) compare("memory", RAM, RAM + 0x200000);
   compare("locked cache", LOCKED_CACHE, LOCKED_CACHE + 0x4000);
+  compare("pipe", PIPE_COUNT, PIPE_COUNT + 4);
+  compare("pipe", PIPE, PIPE + ((cpus[0].mem.u32[PIPE_COUNT >> 2] + 3) & ~3));
   const logs = hardware.map((h) => h.log.join("\n"));
   if (logs[0] !== logs[1]) out.push("different use of hardware");
   return out.join("\n");

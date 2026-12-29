@@ -51,7 +51,9 @@ export class CommandProcessor implements Device {
 
   write(reg: number, v: number): void {
     if (reg === STATUS || reg === CLEAR) return;
-    this.regs[(reg & 0x7f) >> 1] = v;
+    // Addresses in the ring buffer are those of lines of 32 bytes. What is
+    // below that doesn't exist: programs give the end as that of the last word.
+    this.regs[(reg & 0x7f) >> 1] = reg >= RING_START && !(reg & 2) ? v & ~31 : v;
     if (reg === CONTROL) {
       if (!(v & BREAK_ALLOWED)) this.atBreak = false;
       this.update();

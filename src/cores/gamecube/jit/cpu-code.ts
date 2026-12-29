@@ -68,7 +68,12 @@
 
 import { rotateMask } from "../cpu/gekko";
 import { encodeHigh, encodeLow } from "../cpu/cr";
-import { CODE, CR, CTR, FPR, GPR, LR, RAM, RAM_BASE, RAM_MASK, RAM_TEST, XER_CA } from "../memory";
+import { MSR_EE, MSR_FP, usesFloats } from "../cpu/gekko";
+import { IDLE_LENGTH, isIdleLoop } from "../cpu/idle";
+import {
+  CODE, CR, CTR, FPR, GPR, LEFT, LR, MSR, PENDING, PIPE, PIPE_COUNT, PIPE_SIZE, RAM, RAM_BASE, RAM_MASK, RAM_TEST, SKIPPED, TOUCHED,
+  XER_CA,
+} from "../memory";
 import { F32, F64, I32, I64, type ImportedFunc, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
 import { Floats, type Forms, meetForms } from "./floats";
 import { Flow } from "./flow";
@@ -84,6 +89,8 @@ export const IMPORTS: readonly ImportedFunc[] = [
   { name: "callUntil", params: [I32, I32, I32, I32], results: [I32, I32] }, // cpu.ts
   { name: "tidy", params: [I32, I32], results: [] }, // same place
   { name: "singleBits", params: [F64], results: [I32] }, // cpu/single.ts
+  { name: "drain", params: [], results: [] }, // the graphics pipe is nearly full
+  { name: "interruptible", params: [], results: [] }, // interrupts are allowed again, and there is one
 ];
 const READ = 0;
 const WRITE = 1;
@@ -92,6 +99,12 @@ const FRSQRTE = 3;
 const CALL_UNTIL = 4;
 const TIDY = 5;
 const SINGLE_BITS = 6;
+/** Where graphics commands are written to: ../hw/pi.ts. */
+const GRAPHICS_PIPE = 0xcc008000;
+/** Among what is known about registers: floating point is switched on. */
+const FLOATS_ON = -1;
+const DRAIN = 7;
+const INTERRUPTIBLE = 8;
 
 /**
  * A region is a function (entry, depth, left) → (pc, left), see module.ts.
@@ -237,7 +250,9 @@ const NATIVE_31 = new Set([
   0, 32, 8, 10, 136, 138, 200, 202, 232, 234, 40, 266, 104, 75, 11, 235, 491, 459, // compare, arithmetic
   24, 536, 792, 824, 26, 28, 60, 124, 284, 316, 412, 444, 476, 922, 954, // logic
   54, 86, 246, 278, 470, 598, 854, // cache: nothing to do
+  83, 146, // mfmsr, mtmsr
 ]);
+const NATIVE_19 = new Set([0, 33, 129, 193, 225, 257, 289, 417, 449]); // logic on condition bits
 const NATIVE_4 = new Set([0, 32, 64, 96, 72, 40, 136, 264, 528, 560, 592, 624]);
 const NATIVE_63 = new Set([0, 32, 12, 14, 15, 72, 40, 136, 264]);
 
@@ -249,7 +264,7 @@ export function isNative(op: number): boolean {
     case 4:
       return NATIVE_4.has(x) || (low >= 10 && low <= 15) || low === 18 || low === 20 || low === 21 || low >= 23 ||
         low === 6 || low === 7;
-    case 19: return (x >= 33 && x <= 449 && x !== 150) || x === 0;
+    case 19: return NATIVE_19.has(x);
     case 31:
       if (low === 23) return x >> 5 < 24;
       if (x === 339 || x === 467) { // mfspr, mtspr
@@ -301,7 +316,7 @@ function isSmall(start: number, fetch: (pc: number) => number, limit: number): b
  * at an address, or -1 if there is none. `gqr` reads a quantization register.
  * `careful` says if the instruction at an address is known to use hardware.
  * `slotOf` is the place in the table of functions where code for an address
- * is or will be, or 0.
+ * is or will be, or 0. `idleJumps`: see ../cpu/idle.ts.
  */
 export function compileRegion(
   roots: readonly number[],
@@ -310,6 +325,7 @@ export function compileRegion(
   options: Options,
   careful: (pc: number) => boolean,
   slotOf: (pc: number) => number,
+  idleJumps: ReadonlySet<number>,
 ): Region | null {
   const code = new Map<number, number>();
   const labels = new Set<Place>();
@@ -379,7 +395,16 @@ export function compileRegion(
       return { ...segment, end, target, after, conditional, check: end === End.Branch && target <= at };
     }
   });
-  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful, slotOf);
+  // Loops that only wait: by the address of the jump, where they start.
+  const idle = new Map<number, number>();
+  for (const s of segments) {
+    if (!s.check || s.end !== End.Branch) continue;
+    const jump = s.pc + 4 * (s.ops.length - 1);
+    const start = addressOf(s.target);
+    if (idleJumps.has(jump)) idle.set(jump, jump); // whatever is in that loop
+    else if (jump - start < 4 * IDLE_LENGTH && isIdleLoop(start, jump, (pc) => code.get(pc) ?? 0)) idle.set(jump, start);
+  }
+  const compiler = new RegionCompiler(segments, roots[0], outside, gqr, options, careful, slotOf, idle);
   const func = compiler.compile();
   return { root: roots[0], func, entries: compiler.entries(), code, gqrs: compiler.gqrs, inlined: inlined.size };
 }
@@ -451,6 +476,7 @@ class RegionCompiler {
   private readonly place = this.f.local(I32); // the same, in RAM
   private readonly t = this.f.local(I32);
   private readonly u = this.f.local(I32);
+  private readonly t2 = this.f.local(I32);
   private readonly w = this.f.local(I64);
   private readonly d = this.f.local(F64);
   private readonly x = this.f.local(F64); // operands of the last fcmp
@@ -464,6 +490,7 @@ class RegionCompiler {
   private readonly index = new Map<Place, number>();
   private flow!: Flow;
   readonly gqrs = new Set<number>();
+  private readonly idleStarts: ReadonlySet<number>;
 
   /** Per segment: read before written; written; and the results. */
   private readonly reads: RegSet[] = [];
@@ -507,8 +534,11 @@ class RegionCompiler {
     private readonly options: Options,
     private readonly careful: (pc: number) => boolean,
     private readonly slotOf: (pc: number) => number,
+    /** Loops that only wait: address of the jump, and where they start. */
+    private readonly idle: ReadonlyMap<number, number>,
   ) {
     segments.forEach((s, i) => this.index.set(s.place, i));
+    this.idleStarts = new Set(idle.values());
     this.floats = new Floats(this, FPRS, TIDY, SINGLE_BITS, options.exactNaN);
   }
 
@@ -795,6 +825,7 @@ class RegionCompiler {
     this.compares = new Map(start?.compares);
     this.bases = new Map(start?.bases);
     this.floats.restore(start?.floats);
+    if (this.idleStarts.has(s.pc)) f.i32(0).i32(0).mem(Mem.i32_store, TOUCHED);
     for (let k = 0; k < plain; k++) {
       this.at = s.pc + 4 * k;
       this.spent = k;
@@ -828,10 +859,14 @@ class RegionCompiler {
       case End.Branch: case End.Inline:
         if (s.conditional) {
           f.if_();
+          this.skipIfIdle(s);
           this.jump(s.target, false, s.check);
           f.end();
           this.jump(s.after, true);
-        } else this.jump(s.target, true, s.check);
+        } else {
+          this.skipIfIdle(s);
+          this.jump(s.target, true, s.check);
+        }
         return;
       case End.Register: {
         const from = ((op >>> 1) & 0x3ff) === 16 ? LINK : COUNT;
@@ -848,6 +883,41 @@ class RegionCompiler {
         } else go();
       }
     }
+  }
+
+  /** The jump back of a loop that only waits: nothing will change before the
+   *  time is up, so it is up now. See ../cpu/idle.ts. */
+  private skipIfIdle(s: Segment): void {
+    const { f, left } = this;
+    const jump = s.pc + 4 * (s.ops.length - 1);
+    const start = this.idle.get(jump);
+    if (start === undefined || s.end !== End.Branch) return;
+    f.get(left).i32(0).op(Op.i32_gt_s);
+    // Unless a load wasn't from RAM.
+    if (start < jump) {
+      f.i32(0).mem(Mem.i32_load, TOUCHED).i32(start | 0).op(Op.i32_sub).i32(jump - start).op(Op.i32_ge_u, Op.i32_and);
+    }
+    f.if_();
+    f.i32(0).i32(0).mem(Mem.i32_load, SKIPPED).get(left).op(Op.i32_add).mem(Mem.i32_store, SKIPPED);
+    f.i32(0).set(left).end();
+  }
+
+  /** Instructions of a loop that only waits, for slowRead(). */
+  private isInIdleLoop(pc: number): boolean {
+    for (const [jump, start] of this.idle) if (pc >= start && pc < jump) return true;
+    return false;
+  }
+
+  /**
+   * Floating point can be switched off (see "Exceptions" in ../cpu/gekko.ts).
+   * Then the interpreter takes over, to make an exception of it. Once it's
+   * known to be on, it stays on until something else gets to run.
+   */
+  private needFloats(): void {
+    if (this.bases.has(FLOATS_ON)) return;
+    this.f.i32(0).mem(Mem.i32_load, MSR).i32(MSR_FP).op(Op.i32_and, Op.i32_eqz);
+    this.exitIf();
+    this.bases.set(FLOATS_ON, 1);
   }
 
   // ---- conditions ------------------------------------------------------------------
@@ -1078,19 +1148,63 @@ class RegionCompiler {
     f.end();
   }
 
+  /** Call the hardware. It may want to know what time it is, and may end
+   *  this turn earlier than planned, so LEFT has to be right before and is
+   *  read again after. */
+  private callHardware(which: number): void {
+    const { f, left, spent } = this;
+    f.i32(0).get(left);
+    if (spent) f.i32(spent).op(Op.i32_sub);
+    f.mem(Mem.i32_store, LEFT).call(which).i32(0).mem(Mem.i32_load, LEFT);
+    if (spent) f.i32(spent).op(Op.i32_add);
+    f.set(left);
+  }
+
   private slowRead(size: number, offset = 0): void {
     const { f } = this;
+    if (this.isInIdleLoop(this.at)) f.i32(0).i32(this.at | 0).mem(Mem.i32_store, TOUCHED);
     f.get(this.addr);
     if (offset) f.i32(offset).op(Op.i32_add);
-    f.i32(size).call(READ);
+    f.i32(size);
+    this.callHardware(READ);
   }
+
+  /** `value` is needed twice, so it must be simple. */
   private slowWrite(size: number, value: Emit, offset = 0): void {
-    const { f } = this;
+    const { f, u } = this;
+    // Most of these write graphics commands, always to the same address, and
+    // so many that a call for each would be too slow. Do what
+    // GameCubeMemory.pushPipe() does: add it to the bytes that are waiting.
+    f.get(this.addr).i32(GRAPHICS_PIPE | 0).op(Op.i32_eq).if_();
+    f.i32(0).mem(Mem.i32_load, PIPE_COUNT).tee(u);
+    value();
+    this.swapBytes(size);
+    f.mem(size === 4 ? Mem.i32_store : size === 2 ? Mem.i32_store16 : Mem.i32_store8, PIPE);
+    f.i32(0).get(u).i32(size).op(Op.i32_add).tee(u).mem(Mem.i32_store, PIPE_COUNT);
+    f.get(u).i32(PIPE_SIZE - 64).op(Op.i32_gt_s).unlikely().if_();
+    this.callHardware(DRAIN);
+    f.end();
+    f.else_();
     f.get(this.addr);
     if (offset) f.i32(offset).op(Op.i32_add);
     f.i32(size);
     value();
-    f.call(WRITE);
+    this.callHardware(WRITE);
+    f.end();
+  }
+
+  /** Reverse the bytes of the number on the stack: there is no instruction
+   *  for that. Two rotations have two bytes each in the right place. */
+  private swapBytes(size: number): void {
+    const { f, t2 } = this;
+    if (size === 1) return;
+    f.tee(t2);
+    if (size === 2) {
+      f.i32(8).op(Op.i32_shl).get(t2).i32(8).op(Op.i32_shr_u).i32(255).op(Op.i32_and, Op.i32_or);
+      return;
+    }
+    f.i32(8).op(Op.i32_rotl).i32(0x00ff00ff).op(Op.i32_and);
+    f.get(t2).i32(24).op(Op.i32_rotl).i32(0xff00ff00 | 0).op(Op.i32_and, Op.i32_or);
   }
 
   /** Numbered like Gekko.loadStore(). The address is in `addr`. */
@@ -1275,6 +1389,7 @@ class RegionCompiler {
 
   private instruction(op: number): void {
     const { f } = this;
+    if (usesFloats(op)) this.needFloats();
     const major = op >>> 26;
     const d = (op >>> 21) & 31;
     const a = (op >>> 16) & 31;
@@ -1457,6 +1572,16 @@ class RegionCompiler {
       case 339: this.get(a === 8 ? LINK : COUNT); this.set(d); return; // mflr, mfctr
       case 467: this.get(d); this.set(a === 8 ? LINK : COUNT); return; // mtlr, mtctr
       case 54: case 86: case 246: case 278: case 470: case 598: case 854: return;
+      case 83: f.i32(0).mem(Mem.i32_load, MSR); this.set(d); return; // mfmsr
+      case 146: // mtmsr: like Gekko.setMsr()
+        this.get(d);
+        f.set(this.t).i32(0).get(this.t).mem(Mem.i32_store, MSR);
+        this.bases.delete(FLOATS_ON);
+        f.get(this.t).i32(MSR_EE).op(Op.i32_and, Op.i32_eqz).i32(0).mem(Mem.i32_load, PENDING).op(Op.i32_eqz, Op.i32_or, Op.i32_eqz);
+        f.unlikely().if_();
+        this.callHardware(INTERRUPTIBLE);
+        f.end();
+        return;
       case 8: carry(notA, B, number(1)); break; // subfc
       case 10: carry(A, B, number(0)); break; // addc
       case 136: carry(notA, B, inCarry); break; // subfe

@@ -50,10 +50,11 @@
 
 import {
   CR, CTR, FPR, FPSCR, GPR, GQR0, LEFT, LOCKED_CACHE, LOCKED_CACHE_ADDRESS, LOCKED_CACHE_SIZE, LR, MSR, PC, PENDING,
-  RAM, RAM_BASE, RAM_MASK, RAM_TEST, RESERVED, SEGMENTS, SPR, XER_CA, XER_COUNT, XER_OV, XER_SO, type GameCubeMemory,
+  RAM, RAM_BASE, RAM_MASK, RAM_TEST, RESERVED, SEGMENTS, SKIPPED, SPR, TOUCHED, XER_CA, XER_COUNT, XER_OV, XER_SO, type GameCubeMemory,
 } from "../memory";
 import { decode, encodeHigh, encodeLow, EQ, GT, LT, SO } from "./cr";
 import { fres, frsqrte } from "./estimate";
+import { IDLE_LENGTH, isIdleLoop } from "./idle";
 import { singleBits } from "./single";
 
 /** Everything outside RAM. Sizes are 1, 2 and 4 bytes. */
@@ -66,6 +67,8 @@ export interface Hardware {
   writeSpr?(n: number, value: number): void;
   /** Interrupts have been allowed, and one is waiting. */
   interruptible?(): void;
+  /** The graphics pipe is nearly full. */
+  drain?(): void;
 }
 
 const NOTHING_THERE: Hardware = {
@@ -98,7 +101,7 @@ const SRR0 = 26;
 const SRR1 = 27;
 
 /** Does an instruction use floating point registers? */
-function usesFloats(op: number): boolean {
+export function usesFloats(op: number): boolean {
   const major = op >>> 26;
   if (major === 4) return ((op >>> 1) & 0x3ff) !== 1014; // all but dcbz_l
   if (major >= 48) return major !== 58 && major !== 62;
@@ -340,8 +343,15 @@ export class Gekko {
       this.step(this.read32(pc), pc | 0);
       this.pc = this.next;
       i32[LEFT >> 2]--;
-      if (this.checkpoint) return true;
-      if (this.next !== ((pc + 4) | 0)) return false;
+      if (this.checkpoint) {
+        if (this.idle) this.skip();
+        i32[TOUCHED >> 2] = 0;
+        return true;
+      }
+      if (this.next !== ((pc + 4) | 0)) {
+        i32[TOUCHED >> 2] = 0;
+        return false;
+      }
     }
     return false;
   }
@@ -355,6 +365,18 @@ export class Gekko {
 
   private next = 0;
   private checkpoint = false;
+  private idle = false;
+  /** Of the game that is running, see idle.ts. */
+  idleJumps: ReadonlySet<number> = new Set();
+
+  /** The rest of the turn is spent waiting (idle.ts). */
+  private skip(): void {
+    const { i32 } = this.mem;
+    this.idle = false;
+    if (i32[LEFT >> 2] <= 0) return;
+    i32[SKIPPED >> 2] += i32[LEFT >> 2];
+    i32[LEFT >> 2] = 0;
+  }
 
   /** Go to an exception handler. `resume`: where to go on afterwards. */
   exception(vector: Vector, resume: number, reason = 0): void {
@@ -384,6 +406,11 @@ export class Gekko {
     this.next = target;
     if (op & 1) this.mem.i32[LR >> 2] = pc + 4;
     if (op & 1 || target >>> 0 <= pc >>> 0) this.checkpoint = true;
+    if (this.checkpoint && this.idleJumps.has(pc >>> 0)) this.idle = true;
+    else if (pc - target >= 0 && pc - target < 4 * IDLE_LENGTH) {
+      const touched = this.mem.i32[TOUCHED >> 2];
+      this.idle = !(touched >= target && touched < pc) && isIdleLoop(target, pc, (at) => this.read32(at));
+    }
   }
 
   /** The condition of bc, bclr and bcctr. BO says what to test, BI which
@@ -496,6 +523,10 @@ export class Gekko {
   /** Numbered as the major opcodes and those of group 31 both have them. */
   private loadStore(kind: number, d: number, at: number): void {
     const { gpr, fpr } = this;
+    if (kind < 6 && kind !== 2 && kind !== 3) {
+      const align = kind === 0 ? 3 : kind === 1 ? 0 : 1;
+      if ((at ^ RAM_BASE) & (RAM_TEST | align)) this.mem.i32[TOUCHED >> 2] = this.pc; // see idle.ts
+    }
     switch (kind) {
       case 0: gpr[d] = this.read32(at); return; // lwz
       case 1: gpr[d] = this.read8(at); return; // lbz

@@ -54,7 +54,9 @@ export class VideoInterface implements Device {
     if (!(high & 0x1000)) return -1;
     const line = (high & 0x7ff) - 1;
     const column = Math.max((this.regs[(COMPARATORS + 4 * i + 2) >> 1] & 0x7ff) - 1, 0);
-    return line < 0 ? -1 : line * 2 * this.halfLine + column * POSITION;
+    if (line < 0) return -1;
+    // The very start of a frame is the end of the one before.
+    return line * 2 * this.halfLine + column * POSITION || 2 * this.perField * this.halfLine;
   }
 
   /** The next moment of interest: a strike, or the end of a field. */

@@ -81,6 +81,10 @@ export const RESERVED = STATE + 0x370;
 export const PENDING = STATE + 0x374;
 /** Bytes waiting in PIPE. */
 export const PIPE_COUNT = STATE + 0x378;
+/** For idle loops, see cpu/idle.ts: the last load that wasn't from RAM, and
+ *  how many cycles have been skipped. */
+export const TOUCHED = STATE + 0x37c;
+export const SKIPPED = STATE + 0x3c0;
 /** The 16 segment registers. Kept, but not used: see cpu/gekko.ts. */
 export const SEGMENTS = STATE + 0x380;
 /** The other special registers, by number. */
@@ -133,6 +137,16 @@ export class GameCubeMemory {
     this.i32 = new Int32Array(b);
     this.f32 = new Float32Array(b);
     this.f64 = new Float64Array(b);
+  }
+
+  /** Add a graphics command to those that wait, 1 to 4 bytes of it. True if
+   *  it's time to take them away. */
+  pushPipe(size: number, v: number): boolean {
+    const { u8, u32 } = this;
+    const n = u32[PIPE_COUNT >> 2];
+    for (let i = 0; i < size; i++) u8[PIPE + n + i] = v >>> (8 * (size - 1 - i));
+    u32[PIPE_COUNT >> 2] = n + size;
+    return n + size > PIPE_SIZE - 64;
   }
 
   // For hardware, which uses real addresses: 0 is the start of RAM.

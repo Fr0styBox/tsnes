@@ -15,6 +15,7 @@
  * the first 256 bytes of memory is written below.
  */
 
+import { IDLE_JUMPS } from "./cpu/idle";
 import type { GameCube } from "./gamecube";
 import { CTR, GPR, LR, MSR, RAM_MASK } from "./memory";
 
@@ -77,5 +78,6 @@ export function boot(gc: GameCube): void {
     mem.store(address, disc.read(offset, length));
   }
   gc.cpu.pc = call(gc, close) >>> 0;
+  gc.cpu.idleJumps = new Set(IDLE_JUMPS[`${disc.id}-${disc.read(7, 1)[0]}`]);
   gc.cpu.onCodeChange(0x80000000, 24 * 1024 * 1024);
 }

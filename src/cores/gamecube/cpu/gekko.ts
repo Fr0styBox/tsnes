@@ -135,6 +135,10 @@ export function rotateMask(mb: number, me: number): number {
 export class Gekko {
   /** Told about cache lines whose code changed. */
   onCodeChange: (addr: number, length: number) => void = () => {};
+  /** Told about instructions that use something else than RAM, or addresses
+   *  that aren't aligned: the compiler makes different code for them. */
+  onUnusual: (pc: number) => void = () => {};
+  private unusual = false;
 
   private readonly gpr: Int32Array;
   private readonly fpr: Float64Array; // ps0 and ps1 in turns
@@ -216,6 +220,7 @@ export class Gekko {
 
   /** Where a RAM or locked cache address is in linear memory, or -1. */
   private locate(addr: number): number {
+    if ((addr ^ RAM_BASE) & RAM_TEST) this.unusual = true;
     // Cached or not makes no difference here.
     if (((addr ^ RAM_BASE) & RAM_TEST & ~0x40000000) === 0 || addr >>> 25 === 0) return RAM + (addr & RAM_MASK);
     const locked = (addr >>> 0) - LOCKED_CACHE_ADDRESS;
@@ -227,13 +232,19 @@ export class Gekko {
     return at < 0 ? this.hardware.read(addr >>> 0, 1) & 0xff : this.mem.u8[at ^ 3];
   }
   read16(addr: number): number {
-    if (addr & 1) return (this.read8(addr) << 8) | this.read8(addr + 1);
+    if (addr & 1) {
+      this.unusual = true;
+      return (this.read8(addr) << 8) | this.read8(addr + 1);
+    }
     const at = this.locate(addr);
     return at < 0 ? this.hardware.read(addr >>> 0, 2) & 0xffff : this.mem.u16[(at ^ 2) >> 1];
   }
   /** Unlike a MIPS, a PowerPC doesn't mind if an address isn't aligned. */
   read32(addr: number): number {
-    if (addr & 3) return (this.read16(addr) << 16) | this.read16(addr + 2);
+    if (addr & 3) {
+      this.unusual = true;
+      return (this.read16(addr) << 16) | this.read16(addr + 2);
+    }
     const at = this.locate(addr);
     return at < 0 ? this.hardware.read(addr >>> 0, 4) | 0 : this.mem.i32[at >> 2];
   }
@@ -244,6 +255,7 @@ export class Gekko {
   }
   write16(addr: number, v: number): void {
     if (addr & 1) {
+      this.unusual = true;
       this.write8(addr, v >> 8);
       this.write8(addr + 1, v);
       return;
@@ -254,6 +266,7 @@ export class Gekko {
   }
   write32(addr: number, v: number): void {
     if (addr & 3) {
+      this.unusual = true;
       this.write16(addr, v >> 16);
       this.write16(addr + 2, v);
       return;
@@ -340,7 +353,10 @@ export class Gekko {
       const pc = this.pc;
       this.next = (pc + 4) | 0;
       this.checkpoint = false;
-      this.step(this.read32(pc), pc | 0);
+      const op = this.read32(pc);
+      this.unusual = false;
+      this.step(op, pc | 0);
+      if (this.unusual) this.onUnusual(pc);
       this.pc = this.next;
       i32[LEFT >> 2]--;
       if (this.checkpoint) {

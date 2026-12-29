@@ -1,0 +1,174 @@
+/**
+ * The GameCube around its processor (src/cores/gamecube/gamecube.ts), with
+ * small programs instead of a game: interrupts, clocks, waiting, the
+ * graphics pipe, and disc images. Programs run on the interpreter and on
+ * compiled code, which have to do the same at the same time.
+ */
+
+import { describe, expect, it } from "vitest";
+import * as A from "../src/cores/gamecube/bench/asm";
+import { isIdleLoop } from "../src/cores/gamecube/cpu/idle";
+import { MSR_EE, MSR_FP } from "../src/cores/gamecube/cpu/gekko";
+import { Disc } from "../src/cores/gamecube/disc";
+import { GameCube } from "../src/cores/gamecube/gamecube";
+import { Parser } from "../src/cores/gamecube/gx/parser";
+import { CpuJit } from "../src/cores/gamecube/jit/cpu";
+import { GameCubeMemory, GPR, MSR, PIPE_COUNT, SKIPPED } from "../src/cores/gamecube/memory";
+
+const RFI = 0x4c000064;
+const mfspr = (d: number, n: number): number => A.xform(31, d, n & 31, n >> 5, 339);
+const mtmsr = (s: number): number => A.xform(31, s, 0, 0, 146);
+const mfmsr = (d: number): number => A.xform(31, d, 0, 0, 83);
+const DEC = 22;
+const SRR1 = 27;
+const START = 0x80004000;
+
+/** An image with nothing on it but the magic number and what is given. */
+function image(size: number, id = "TEST01"): Uint8Array {
+  const out = new Uint8Array(size);
+  out.set([...id].map((c) => c.charCodeAt(0)));
+  new DataView(out.buffer).setUint32(0x1c, 0xc2339f3d);
+  return out;
+}
+const discOf = (bytes: Uint8Array): Disc => new Disc((at, n) => {
+  const part = new Uint8Array(n);
+  part.set(bytes.subarray(at, at + n));
+  return part;
+});
+
+/** Two machines with the same program, which run for `cycles`. */
+function run(cycles: number, main: number[], handlers: Record<number, number[]> = {}): GameCube[] {
+  const machines = [false, true].map((compiled) => {
+    const gc = new GameCube(discOf(image(0x1000)));
+    const put = (at: number, code: number[]): void => code.forEach((op, i) => gc.mem.writePhysical(at + 4 * i, op));
+    put(START, main);
+    for (const [vector, code] of Object.entries(handlers)) put(Number(vector), code);
+    gc.cpu.pc = START;
+    if (compiled) {
+      const jit = new CpuJit(gc.cpu, gc.mem);
+      jit.hot = 1;
+      jit.batch = 1;
+      gc.runner = jit;
+    }
+    gc.run(cycles);
+    return gc;
+  });
+  const [a, b] = machines;
+  expect(b.now).toBe(a.now);
+  expect(b.cpu.pc).toBe(a.cpu.pc);
+  expect(gpr(b)).toEqual(gpr(a));
+  expect(b.mem.u32[SKIPPED >> 2]).toBe(a.mem.u32[SKIPPED >> 2]);
+  return machines;
+}
+const gpr = (gc: GameCube): number[] => [...gc.mem.u32.subarray(GPR >> 2, (GPR >> 2) + 32)];
+
+describe("GameCube", () => {
+  it("interrupts once per field, and skips the waiting", () => {
+    const fields = 10;
+    const [gc] = run(8_108_100 * fields + 1000, [
+      A.lis(3, 0xcc00), A.lis(4, 0x1001), A.ori(4, 4, 1), A.stw(4, 0x2034, 3), // comparator 1: line 1, column 1
+      A.lis(4, 0x1107), A.ori(4, 4, 430), A.stw(4, 0x2030, 3), //                 comparator 0: the middle of line 263
+      A.li(4, 0x100), A.stw(4, 0x3004, 3), // allow the video interrupt
+      A.lis(6, 0x8000), A.li(5, 0), A.stw(5, 0x3000, 6),
+      A.ori(5, 5, 0xb032), mtmsr(5), // allow interrupts
+      A.lwz(0, 0x3000, 6), A.cmpwi(0, 100), A.bt(A.LT, -2), // wait
+    ], {
+      0x500: [ // count, and tell the comparators that it has been seen
+        A.lwz(7, 0x3000, 6), A.addi(7, 7, 1), A.stw(7, 0x3000, 6),
+        A.lis(4, 0x1001), A.ori(4, 4, 1), A.stw(4, 0x2034, 3),
+        A.lis(4, 0x1107), A.ori(4, 4, 430), A.stw(4, 0x2030, 3), RFI,
+      ],
+    });
+    expect(gc.mem.readPhysical(0x3000)).toBe(fields);
+    expect(gc.vi.fields).toBe(fields);
+    expect(gc.now - gc.mem.u32[SKIPPED >> 2]).toBeLessThan(1000); // hardly anything was executed
+  });
+
+  it("has a decrementer that interrupts when it goes below zero", () => {
+    const [gc] = run(100_000, [
+      A.lis(6, 0x8000), A.li(5, 0), A.stw(5, 0x3000, 6), A.li(4, 100), A.mtspr(DEC, 4),
+      A.li(5, 0), A.ori(5, 5, 0xb032), mtmsr(5), A.b(0),
+    ], { 0x900: [A.lwz(7, 0x3000, 6), A.addi(7, 7, 1), A.stw(7, 0x3000, 6), A.mtspr(DEC, 4), mfspr(9, SRR1), RFI] });
+    // Every 101 ticks of 12 cycles, and a few instructions to start it again.
+    expect(gc.mem.readPhysical(0x3000)).toBe(Math.floor(100_000 / (101 * 12 + 4)));
+    expect(gpr(gc)[9]).toBe(0xb032);
+    expect(gc.mem.u32[MSR >> 2] & MSR_EE).toBe(MSR_EE);
+  });
+
+  it("makes an exception of floating point when that is off", () => {
+    const [gc] = run(2000, [
+      A.li(5, 0x1030), mtmsr(5), A.li(6, 0), A.lis(8, 0x8000),
+      A.addi(6, 6, 1), A.dform(48, 1, 8, 0x100), A.cmpwi(6, 5), A.bt(A.LT, -3), A.b(0), // five loads of a float
+    ], { 0x800: [A.addi(7, 7, 1), mfspr(9, SRR1), A.ori(9, 9, MSR_FP), A.mtspr(SRR1, 9), RFI] });
+    expect(gpr(gc).slice(6, 8)).toEqual([5, 1]); // it's on after the first
+  });
+
+  it("sends graphics commands through the pipe, in pieces of any size", () => {
+    const [gc, compiled] = run(5000, [
+      A.lis(3, 0xcc00), A.lis(4, 0x0010), A.stw(4, 0x300c, 3), A.stw(4, 0x3014, 3), A.ori(5, 4, 0x1000), A.stw(5, 0x3010, 3),
+      A.lis(3, 0xcc01), A.li(6, 0),
+      A.li(4, 0x61), A.stb(4, -0x8000, 3), A.lis(4, 0x4500), A.or(4, 4, 6), A.stw(4, -0x8000, 3), A.sth(6, -0x8000, 3), // 7 bytes
+      A.addi(6, 6, 1), A.cmpwi(6, 64), A.bt(A.LT, -8), A.b(0),
+    ]);
+    for (const m of [gc, compiled]) {
+      expect(m.mem.u32[PIPE_COUNT >> 2]).toBe((64 * 7) % 32);
+      const bytes = m.mem.load(0x100000, 64 * 7 & ~31);
+      for (let i = 0; i < bytes.length; i++) expect(bytes[i]).toBe([0x61, 0x45, 0, 0, Math.floor(i / 7), 0, Math.floor(i / 7)][i % 7]);
+    }
+  });
+
+  it("keeps the processor's turns the same when interrupts are switched off and on", () => {
+    run(50_000, [
+      A.lis(3, 0xcc00), A.lis(4, 0x1001), A.ori(4, 4, 1), A.stw(4, 0x2030, 3), A.li(4, 0x100), A.stw(4, 0x3004, 3),
+      A.li(4, 50), A.mtspr(DEC, 4),
+      mfmsr(5), A.ori(6, 5, 0x8000), mtmsr(6), A.addi(8, 8, 1), mtmsr(5), A.addi(9, 9, 1), A.b(-6),
+    ], { 0x900: [A.addi(7, 7, 1), A.mtspr(DEC, 4), RFI], 0x500: [A.addi(10, 10, 1), RFI] });
+  });
+});
+
+describe("idle loops", () => {
+  const check = (code: number[]): boolean => isIdleLoop(0, 4 * (code.length - 1), (pc) => code[pc >> 2]);
+  it("are those where nothing changes", () => {
+    expect(check([A.lwz(0, 4, 3), A.cmpwi(0, 0), A.bt(A.EQ, -2)])).toBe(true);
+    expect(check([A.b(0)])).toBe(true);
+    expect(check([A.lis(3, 0x8040), A.lwz(3, 4, 3), A.cmpwi(3, 0), A.bt(A.EQ, -3)])).toBe(true);
+  });
+  it("don't count, store, or follow a list", () => {
+    expect(check([A.addi(3, 3, 1), A.cmpwi(3, 100), A.bt(A.LT, -2)])).toBe(false);
+    expect(check([A.lwz(3, 0, 3), A.cmpwi(3, 0), A.bf(A.EQ, -2)])).toBe(false);
+    expect(check([A.lwz(0, 4, 3), A.stw(0, 8, 3), A.b(-2)])).toBe(false);
+    expect(check([A.NOP, A.bdnz(-1)])).toBe(false);
+  });
+});
+
+describe("disc images", () => {
+  it("come with empty blocks left out", () => {
+    const block = 0x8000;
+    const full = image(4 * block, "GABC01");
+    full.fill(7, 2 * block, 3 * block); // blocks 1 and 3 are empty
+    const ciso = new Uint8Array(0x8000 + 2 * block);
+    ciso.set([..."CISO"].map((c) => c.charCodeAt(0)));
+    new DataView(ciso.buffer).setUint32(4, block, true);
+    ciso.set([1, 0, 1], 8);
+    ciso.set(full.subarray(0, block), 0x8000);
+    ciso.set(full.subarray(2 * block, 3 * block), 0x8000 + block);
+    for (const disc of [discOf(full), discOf(ciso)]) {
+      expect(disc.id).toBe("GABC01");
+      expect(disc.read(block + 100, 2 * block)).toEqual(full.slice(block + 100, 3 * block + 100));
+    }
+    expect(() => discOf(new Uint8Array(0x9000))).toThrow("not a GameCube disc");
+  });
+});
+
+describe("graphics commands", () => {
+  it("have vertices of the size that registers say", () => {
+    const parser = new Parser(new GameCubeMemory(), { pixel: () => {} });
+    expect(parser.vertexSize(0)).toBe(0);
+    // Position: three floats; a normal by 8-bit index; one RGBA colour; one
+    // texture coordinate by 16-bit index; and which matrix to use.
+    parser.cp[0x50] = 1 | (1 << 9) | (2 << 11) | (1 << 13);
+    parser.cp[0x60] = 3;
+    parser.cp[0x71] = 1 | (4 << 1) | (5 << 14);
+    expect(parser.vertexSize(1)).toBe(1 + 12 + 1 + 4 + 2);
+  });
+});

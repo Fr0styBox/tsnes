@@ -110,6 +110,7 @@ export class CpuJit {
     this.table = table;
     Object.assign(this.imports, { callUntil, table });
     cpu.onCodeChange = (addr, length) => this.changed(addr, length);
+    cpu.onUnusual = (pc) => void this.careful.add(pc);
   }
 
   /** Compiled code found that it may have stored some wrong NaNs. For each

@@ -37,9 +37,10 @@
 
 import type { Feature, GfxView, MachineHandle, Meters } from "../../cores/machine";
 import { GcButton, UNPLUGGED } from "../../cores/gamecube/pad";
-import { type Cheat, CheatEngine } from "../../cores/shared/cheats";
+import { parseGameCubeCheat } from "../../cores/gamecube/cheats/cheats";
+import type { Cheat } from "../../cores/shared/cheats";
 import type { AudioRing } from "../audio-ring";
-import { WorkerFailure } from "../remote-n64";
+import { RemoteCheats, WorkerFailure } from "../remote-n64";
 import type { Condition, FieldReply, Now, Reply, Request } from "./gamecube-server";
 import { Packer } from "./pack";
 import type { NewLook, RenderMessage, Start } from "./render-worker";
@@ -54,14 +55,12 @@ const HEIGHT = 480;
 
 export class RemoteGameCube implements MachineHandle {
   readonly system = "gamecube" as const;
-  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats", "measuring"]);
+  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["measuring"]);
   readonly displayAspect = 4 / 3;
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
   readonly framebuffer = null;
-  /** Stays empty (see `lacks`), but every console has one.
-   *  ずっと空のまま（`lacks` を参照）だが、どのゲーム機にも必要。 */
-  readonly cheats = new CheatEngine();
+  readonly cheats = new RemoteCheats((cheats) => this.post({ type: "cheats", cheats }));
   /** Fields are ordered one by one, each at the moment when it should start.
    *  (The N64's are ordered when the display ticks. Its pictures come to the
    *  page and are shown at the next tick, so that is early enough.)
@@ -285,10 +284,12 @@ export class RemoteGameCube implements MachineHandle {
   }
 
   /** The console has jumped to another time. / 本体が別の時点に移った。 */
-  private adopt({ count, fps, card }: Now): void {
+  private adopt({ count, fps, card, cheats }: Now): void {
     this.count = count;
     this.fps = fps;
     this.condition.card = card;
+    this.cheats.cheats = cheats; // not refresh(): this came from there
+                                 // refresh()はしない。向こうから来たものなので
     this.rumble = 0;
   }
 
@@ -398,8 +399,8 @@ export class RemoteGameCube implements MachineHandle {
     this.adopt(await this.ask<Now>({ type: "load", id: 0, state: { core: nothing, images: nothing } }, [], state));
   }
 
-  parseCheatInput(): Cheat {
-    throw new Error("there are no cheats for the GameCube yet");
+  parseCheatInput(input: string, label?: string): Cheat {
+    return parseGameCubeCheat(input, label, this.cheats.cheats);
   }
 
   meters(): Meters {

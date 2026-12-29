@@ -38,6 +38,7 @@ import { newCard } from "../../cores/gamecube/card-files";
 import type { GameCube } from "../../cores/gamecube/gamecube";
 import { CARD_ID_BYTES } from "../../cores/gamecube/hw/settings";
 import type { Meters } from "../../cores/machine";
+import type { Cheat } from "../../cores/shared/cheats";
 import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "../storage";
 import { optimizerWarning } from "./optimized";
 import { type GameSource, type SavedState, Session } from "./session";
@@ -59,6 +60,8 @@ export type Request =
    *  返事は SavedState。続くフィールドは、これを待たずに進む。 */
   | { type: "save"; id: number }
   | { type: "load"; id: number; state: SavedState }
+  /** The whole list, whenever it changes. / 一覧の全体。変わるたびに送る。 */
+  | { type: "cheats"; cheats: Cheat[] }
   /** The reset button on the console. / 本体のリセットボタン。 */
   | { type: "reset" }
   /** Where sound goes: into the ring, or without one, back by message.
@@ -111,6 +114,8 @@ export interface Now {
   /** The memory card. When the game starts, it's the one from an earlier time, or a new one.
    *  メモリーカード。ゲームの開始時は、前回のものがあればそれ、なければ新しいもの。 */
   card: Uint8Array;
+  /** Those that a state came with. / ステートに含まれていたチート。 */
+  cheats: Cheat[];
 }
 
 /** The console once it's on. / 電源が入ったあとの本体の情報。 */
@@ -212,6 +217,11 @@ export class GameCubeServer {
     if (!session) throw new Error("the GameCube is off");
     switch (r.type) {
       case "reset": return session.gc.pressReset();
+      case "cheats": {
+        const { cheats } = session.gc;
+        cheats.cheats = r.cheats;
+        return cheats.refresh();
+      }
       case "run": return this.run(session, r);
       case "save": {
         // Not awaited, see Request. The console was copied when save() returns.
@@ -231,7 +241,7 @@ export class GameCubeServer {
   }
 
   private now({ gc }: Session): Now {
-    return { count: gc.vi.fields, fps: gc.vi.fieldsPerSecond, card: gc.exi.cards[0]!.data.slice() };
+    return { count: gc.vi.fields, fps: gc.vi.fieldsPerSecond, card: gc.exi.cards[0]!.data.slice(), cheats: gc.cheats.cheats };
   }
 
   /**

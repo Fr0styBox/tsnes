@@ -150,15 +150,17 @@ export class Session {
   }
 
   /** Off and on again. It's done by loading a state: that of a second console, which has just
-   *  been switched on. So the compiler and whoever draws can stay as they are. `prepare` is
-   *  the same as for start().
+   *  been switched on. So the compiler and whoever draws can stay as they are. Cheats stay,
+   *  too. `prepare` is the same as for start().
    *  電源を入れ直す。そのために、電源を入れたばかりの 2 台目の本体のステートを読み込む。
-   *  こうすれば、コンパイラも描画側もそのまま使える。`prepare` は start()と同じ。 */
+   *  こうすれば、コンパイラも描画側もそのまま使える。チートもそのまま残る。`prepare` は
+   *  start()と同じ。 */
   powerOn(prepare: (gc: GameCube) => void): void {
     const fresh = new GameCube(this.gc.disc);
     if (this.drawing) fresh.parser.drawing = new PictureMaker(fresh.mem, fresh.parser);
     prepare(fresh);
     this.start(fresh);
+    fresh.cheats.cheats = this.gc.cheats.cheats;
     this.load({ core: fresh.saveState(), images: new Uint8Array(0) });
   }
 

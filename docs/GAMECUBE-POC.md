@@ -472,9 +472,9 @@ screen and five fights, each pixel's largest difference in a colour, of 255:
 | Dolphin's two renderers to each other | 3.8 to 6.0 | 0.1 to 1.3% |
 
 So on average ours is closer to each of them than they are to each other. What
-is left are mostly edges, which are rounded differently, and textures far away:
-Melee has smaller versions of them for the distance (mipmaps), and we don't
-draw those yet.
+is left are mostly edges, which are rounded differently. (This page used to
+blame textures far away, too, for which there can be smaller versions,
+"mipmaps". Melee doesn't use any in the scenes compared: see GAMECUBE.md.)
 
 A mistake in the recorder looked like one in the renderer at first: a pole and
 parts of some shadows were black in Dolphin. If something had changed in RAM,

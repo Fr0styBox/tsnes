@@ -228,7 +228,9 @@ void main() {
     if (order & 64) {
       const at = coordinate < coordinates.length ? `at${coordinate}` : "vec3(0, 0, 1)";
       const scale = `d.scale[${map >> 1}].${map & 1 ? "zw" : "xy"}`;
-      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * ${scale}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
+      // How much to add to the level that the graphics chip chooses.
+      const bias = `float(d.test.${map < 4 ? "z" : "w"} << ${24 - 8 * (map & 3)} >> 24) / 32.0`;
+      text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * ${scale}, ${bias}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
     } else text += "  tex = ivec4(255);\n";
     text += `  ras = ${lit === 0 ? "lit0" : lit === 1 ? "lit1" : "ivec4(0)"}.${swap(a & 3)};\n`;
     text += `  constant = ivec4(${constant(constants & 31, false)}, ${constant(constants >> 5, true)});\n`;

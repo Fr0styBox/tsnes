@@ -29,7 +29,7 @@
 
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import type { Drawing, Parser } from "./parser";
-import { paletteSize, textureBytes } from "./texture";
+import { levelsBytes, paletteSize, textureBytes } from "./texture";
 import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "./vertices";
 
 // ---- what a picture consists of ------------------------------------------------------
@@ -47,7 +47,9 @@ export const COPY = 1;
 export const SHOW = 2;
 export const RECORD = 32;
 /** Words of a DRAW. It consists of triangles or of points. From `texture` on: which texture for each of the 8 maps, -1
- *  for none, and from `sampler` on, how it repeats and if it is smoothed. */
+ *  for none, and from `sampler` on, how to read it: the lowest 8 bits are
+ *  those of the register (see findTextures), then the lowest and highest
+ *  level to use, in 16ths. */
 export const R = {
   program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
   depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, texture: 16, sampler: 24,
@@ -76,6 +78,8 @@ export interface TextureData {
   id: number;
   width: number;
   height: number;
+  /** How many sizes of it there are, one after the other. */
+  levels: number;
   format: number;
   bytes: Uint8Array<ArrayBuffer>;
   palette: Uint16Array<ArrayBuffer> | null;
@@ -131,6 +135,9 @@ mark(0xe0, 0xe7, PIXELS); //                      their constants
 mark(0xee, 0xf2, PROGRAM | PIXELS); //            fog
 mark(0xf3, 0xf3, PROGRAM | PIXELS); //            transparent or not
 mark(0xf6, 0xfd, PROGRAM);
+
+/** Of the register that says how to read a texture: use more than one level. */
+const LEVELS = 0x60;
 
 interface Known {
   id: number;
@@ -456,6 +463,7 @@ export class PictureMaker implements Drawing {
     bits.set(this.constants, at + 16);
     bits[at + 32] = bp[0xf3] & 255;
     bits[at + 33] = (bp[0xf3] >> 8) & 255;
+    bits[at + 34] = bits[at + 35] = 0;
     // Texture coordinates count in texels of a size of their own, which is
     // usually, but not always, that of the texture.
     const stages = ((bp[0] >> 10) & 15) + 1;
@@ -463,10 +471,14 @@ export class PictureMaker implements Drawing {
       const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
       if (!(order & 64)) continue;
       const map = order & 7;
-      const size = bp[(map < 4 ? 0x88 : 0xa4) + map];
+      const base = (map < 4 ? 0x80 : 0x9c) + map;
+      const size = bp[base + 8];
       const coordinate = 0x30 + 2 * ((order >> 3) & 7);
       f[at + 36 + 2 * map] = ((bp[coordinate] & 0xffff) + 1) / ((size & 0x3ff) + 1);
       f[at + 37 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
+      // Which level to use, plus this many, in 32nds and signed: to have it
+      // sharper or softer. 8 bits for each map.
+      if (bp[base] & LEVELS) bits[at + 34 + (map >> 2)] |= ((bp[base] >> 9) & 255) << (8 * (map & 3));
     }
     const fog = bp[0xf2];
     f[at + 52] = ((fog >> 16) & 255) / 255;
@@ -515,6 +527,17 @@ export class PictureMaker implements Drawing {
     return hash;
   }
 
+  /**
+   * The first register of each map says how to read its texture:
+   *
+   *   bits 0-1, 2-3   beyond the edges: stay at the edge, repeat, or mirror
+   *   bit 4           smooth if it's enlarged
+   *   bits 5-6        levels: use only the first, the nearest, or mix two
+   *   bit 7           smooth if it's made smaller
+   *   bits 9-16       added to the level (see pixelBlock)
+   *
+   * The second one has the lowest and the highest level.
+   */
   private findTextures(r: Int32Array, at: number): void {
     const { bp } = this.parser;
     r.fill(-1, at + R.texture, at + R.texture + 8);
@@ -525,12 +548,13 @@ export class PictureMaker implements Drawing {
       const map = order & 7;
       if (r[at + R.texture + map] >= 0) continue;
       const base = (map < 4 ? 0x80 : 0x9c) + map;
-      r[at + R.texture + map] = this.texture(bp[base + 8], bp[base + 0x14], bp[base + 0x18]);
-      r[at + R.sampler + map] = bp[base] & 0xff;
+      const highest = bp[base] & LEVELS ? (bp[base + 4] >> 8) & 255 : 0;
+      r[at + R.texture + map] = this.texture(bp[base + 8], bp[base + 0x14], bp[base + 0x18], highest);
+      r[at + R.sampler + map] = (bp[base] & 0xff) | (highest && (bp[base + 4] & 0xffff) << 8);
     }
   }
 
-  private texture(size: number, where: number, palette: number): number {
+  private texture(size: number, where: number, palette: number, highest: number): number {
     const at = (where << 5) & RAM_MASK;
     const [width, height, format] = [(size & 0x3ff) + 1, ((size >> 10) & 0x3ff) + 1, (size >> 20) & 15];
     const copy = this.copies.get(at);
@@ -543,10 +567,12 @@ export class PictureMaker implements Drawing {
     }
     const colours = paletteSize(format);
     const start = palette & 0x3ff;
-    const name = colours ? `${size},${where},${palette},${this.paletteHashes[start]}` : `${size},${where}`;
+    // `highest` is in 16ths. Below 1 x 1, there is nothing.
+    const levels = 1 + Math.min(Math.ceil(highest / 16), 31 - Math.clz32(Math.max(width, height)));
+    const name = colours ? `${size},${where},${levels},${palette},${this.paletteHashes[start]}` : `${size},${where},${levels}`;
     const known = this.found.get(name);
     if (known?.picture === this.n) return known.id;
-    const bytes = textureBytes(format, width, height);
+    const bytes = levelsBytes(format, width, height, levels);
     const hash = this.hash(at, bytes);
     if (known) {
       known.picture = this.n;
@@ -556,7 +582,7 @@ export class PictureMaker implements Drawing {
     const id = this.nextId++;
     this.found.set(name, { id, hash, picture: this.n });
     this.textures.push({
-      id, width, height, format, bytes: this.mem.load(at, bytes) as Uint8Array<ArrayBuffer>,
+      id, width, height, levels, format, bytes: this.mem.load(at, bytes) as Uint8Array<ArrayBuffer>,
       palette: colours ? this.paletteMemory.slice(start << 8, (start << 8) + colours) : null, paletteFormat: (palette >> 10) & 3,
     });
     return id;

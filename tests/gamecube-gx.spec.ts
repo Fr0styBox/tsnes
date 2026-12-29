@@ -9,7 +9,7 @@ import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
 import { type Picture, PictureMaker, C, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
-import { decodeTexture, textureBytes } from "../src/cores/gamecube/gx/texture";
+import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
 import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
 
@@ -79,6 +79,8 @@ describe("textures", () => {
     expect(textureBytes(0, 9, 8)).toBe(64); // a second tile
     expect(textureBytes(6, 4, 4)).toBe(64);
     expect(textureBytes(14, 256, 256)).toBe(32768);
+    // 16 x 8, 8 x 4, 4 x 2, 2 x 1, 1 x 1: the last three fill a tile each.
+    expect([1, 2, 3, 5].map((levels) => levelsBytes(1, 16, 8, levels))).toEqual([128, 160, 192, 256]);
   });
   it("of 16 bits: with alpha only if the first bit is 0", () => {
     const b = new Uint8Array(32);
@@ -206,6 +208,24 @@ describe("pictures", () => {
     expect(second[0][R.texture]).not.toBe(first[0][C.texture]);
     expect(c.pictures[1].textures.map((t) => t.bytes.length)).toEqual([32]);
     expect(c.pictures[1].gone).toEqual([first[0][C.texture]]);
+  });
+  it("smaller versions of a texture come with it, and how to choose one", () => {
+    const [none, nearest, mixed] = [0, 1 << 5, 2 << 5];
+    // 32 x 16 in format I8: 512 bytes, then 128, 32, and 32 for each of the rest.
+    const using = (mode: number, lowest: number, highest: number): [number, number, number, number] => {
+      const c = setup().bp(0x28, 64 | 5).bp(0xa1, mode).bp(0xa5, lowest | (highest << 8));
+      c.bp(0xa9, 31 | (15 << 10) | (1 << 20)).bp(0xb5, 0x200000 >> 5).draw(2, 3).bp(0x52, 0x4000).run();
+      const [p] = c.pictures;
+      const [draw] = recordsOf(p);
+      const bias = new Int32Array(p.blocks, draw[R.pixels], 60)[35];
+      return [p.textures[0].levels, p.textures[0].bytes.length, draw[R.sampler + 5], (bias << 16) >> 24];
+    };
+    const smooth = 0x90;
+    const softer = -9 & 255;
+    expect(using(smooth | none | (softer << 9), 8, 40)).toEqual([1, 512, smooth, 0]);
+    expect(using(smooth | nearest | (softer << 9), 0, 16)).toEqual([2, 640, smooth | nearest | (16 << 16), -9]);
+    expect(using(smooth | mixed, 8, 40)).toEqual([4, 704, smooth | mixed | (8 << 8) | (40 << 16), 0]);
+    expect(using(smooth | mixed, 0, 160)).toEqual([6, 768, smooth | mixed | (160 << 16), 0]); // down to 1 x 1
   });
   it("the same settings give the same program, and it is text", () => {
     const c = setup().bp(0xc0, 0x8ffff).draw(2, 3).bp(0xc0, 0x8fff8).draw(2, 3).bp(0xc0, 0x8ffff).draw(2, 3).bp(0x52, 0x4000).run();

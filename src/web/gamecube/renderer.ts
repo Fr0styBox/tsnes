@@ -13,7 +13,7 @@
 
 import { C, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
-import { decodeTexture } from "../../cores/gamecube/gx/texture";
+import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 
 const WIDTH = 640;
@@ -233,12 +233,12 @@ export class Renderer {
 
   // ---- textures ----------------------------------------------------------------------
 
-  private newTexture(width: number, height: number): WebGLTexture {
+  private newTexture(width: number, height: number, levels = 1): WebGLTexture {
     const { gl } = this;
     const texture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, width, height);
+    gl.texStorage2D(gl.TEXTURE_2D, levels, gl.RGBA8, width, height);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -260,7 +260,8 @@ export class Renderer {
     this.images.delete(id);
   }
 
-  /** How a texture goes on beyond its edges, and if it's smoothed. */
+  /** How to read a texture: beyond its edges, smoothed or not, and which of
+   *  its levels. `mode` is explained at R and findTextures() in picture.ts. */
   private sampler(mode: number): WebGLSampler {
     const { gl } = this;
     let s = this.samplers.get(mode);
@@ -270,7 +271,14 @@ export class Renderer {
       gl.samplerParameteri(s, gl.TEXTURE_WRAP_S, wrap(mode & 3));
       gl.samplerParameteri(s, gl.TEXTURE_WRAP_T, wrap((mode >> 2) & 3));
       gl.samplerParameteri(s, gl.TEXTURE_MAG_FILTER, mode & 16 ? gl.LINEAR : gl.NEAREST);
-      gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, mode & 128 ? gl.LINEAR : gl.NEAREST);
+      const smooth = (mode & 128) !== 0;
+      gl.samplerParameteri(s, gl.TEXTURE_MIN_FILTER, [
+        smooth ? gl.LINEAR : gl.NEAREST,
+        smooth ? gl.LINEAR_MIPMAP_NEAREST : gl.NEAREST_MIPMAP_NEAREST,
+        smooth ? gl.LINEAR_MIPMAP_LINEAR : gl.NEAREST_MIPMAP_LINEAR,
+      ][(mode >> 5) & 3] ?? gl.LINEAR);
+      gl.samplerParameterf(s, gl.TEXTURE_MIN_LOD, ((mode >> 8) & 255) / 16);
+      gl.samplerParameterf(s, gl.TEXTURE_MAX_LOD, ((mode >> 16) & 255) / 16);
       this.samplers.set(mode, s);
     }
     return s;
@@ -294,9 +302,13 @@ export class Renderer {
     this.finishPrograms(4);
     for (const { id, key } of p.programs) this.add(id, key);
     for (const t of p.textures) {
-      const texture = this.newTexture(t.width, t.height);
-      const texels = decodeTexture(t.format, t.width, t.height, t.bytes, t.palette, t.paletteFormat);
-      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, t.width, t.height, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(texels.buffer));
+      const texture = this.newTexture(t.width, t.height, t.levels);
+      for (let level = 0, at = 0; level < t.levels; level++) {
+        const [w, h] = [levelSize(t.width, level), levelSize(t.height, level)];
+        const texels = decodeTexture(t.format, w, h, t.bytes.subarray(at), t.palette, t.paletteFormat);
+        gl.texSubImage2D(gl.TEXTURE_2D, level, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(texels.buffer));
+        at += textureBytes(t.format, w, h);
+      }
       this.images.set(t.id, { texture, width: t.width, height: t.height, target: null });
       stats.textures++;
     }

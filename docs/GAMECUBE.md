@@ -157,6 +157,23 @@ numbers.
 - Cards in Japanese encoding: a Japanese game would call them damaged.
 - Cards are written faster than on the console, about 0.2 ms per page.
 
+## Graphics
+
+What the study had, and since then:
+
+- **Smaller versions of textures** (mipmaps), with their limits and bias. Melee
+  asks for none in the first 6,000 fields. To test them anyway, they were
+  switched on by force in two recordings, for all textures: the difference to
+  Dolphin's Metal renderer is 1.3 to 1.9 of 255, and 29 to 33 without them.
+
+Known to be missing, and seen in Melee's demo fights:
+
+- More than two texture coordinates per vertex (fields 1090 to 2289 of the test
+  page's run). The differences to Dolphin are small there.
+- Depth from textures (two pictures).
+
+`scripts/compare-gx.ts` lists what a moment needs and we don't draw.
+
 ## Speed of movies
 
 Melee's opening movie is the heaviest thing seen so far: 7.2 million

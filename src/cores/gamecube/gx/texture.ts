@@ -22,6 +22,11 @@
  *
  * Compressed is S3's method, like DXT1 on PCs: 8 bytes for 4 x 4 texels, two
  * colours and per texel two bits, that choose one of them or a mixture.
+ *
+ * A texture on something far away would flicker, as each pixel on the screen
+ * hits one of many texels at random. So there can be smaller versions of it,
+ * each half as wide and high as the one before, for the graphics chip to
+ * choose from: LEVELS, or "mipmaps". They follow each other in memory.
  */
 
 export const CI4 = 8;
@@ -38,6 +43,15 @@ const TILE_HEIGHT = [8, 4, 4, 4, 4, 4, 4, 0, 8, 4, 4, 0, 0, 0, 8, 0];
 export function textureBytes(format: number, width: number, height: number): number {
   const [w, h] = [TILE_WIDTH[format], TILE_HEIGHT[format]];
   return w ? (Math.ceil(width / w) * w * Math.ceil(height / h) * h * BITS[format]) >> 3 : 0;
+}
+/** Each level is half the size of the one before, but not less than 1. */
+export const levelSize = (size: number, level: number): number => Math.max(size >> level, 1);
+
+/** All levels together. */
+export function levelsBytes(format: number, width: number, height: number, levels: number): number {
+  let bytes = 0;
+  for (let i = 0; i < levels; i++) bytes += textureBytes(format, levelSize(width, i), levelSize(height, i));
+  return bytes;
 }
 /** Colours that a texture can have in its palette. */
 export const paletteSize = (format: number): number => (format === CI4 ? 16 : format === CI8 ? 256 : format === CI14 ? 16384 : 0);

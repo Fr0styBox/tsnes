@@ -337,8 +337,52 @@ On an M4 (Brave, other programs running), in the first minute of fights:
 Before vertices were taken apart by generated code, making the pictures took
 5 ms per field instead of 1.3.
 
-Reading the disc no longer stops the game: it begins when the drive gets the
-command, and the drive is as slow as a real one.
+### On a phone, with drawing
+
+Pixel 7a, Vanadium 159, 12 minutes, screen with 90 Hz:
+
+| | |
+|---|---|
+| Time per field | median 12.0 ms, 19 of 20 under 16.4 ms |
+| The same in minutes 9 to 12 | about 11.4 and 14 ms: no slowdown from heat |
+| The same in minute 1 | 16.6 and 87.9 ms |
+| Drawing worker | median 4.9 ms per picture, 19 of 20 under 7.1 ms |
+
+To the eye, a steady 60 per second in fights and on the title screen, but the
+first two minutes were rough, and each change between them stood still for a
+few seconds. In total, over the 12 minutes:
+
+| What it waited for | |
+|---|---|
+| 442 shader programs | 16.8 s |
+| The disc, 151 times | 13.1 s |
+| 2,961 KB of game code to compile | 7.1 s (on the M4, 1,870 KB of it come in the first minute) |
+
+These don't explain it all, and measuring on the M4 showed why:
+
+- **The emulated drive was much too slow.** It "moved its head" for 30 ms
+  before each piece of 16 KB, also if that came right behind the last one. So
+  loading a fight took 8.5 to 11.6 s of emulated time. Now a fight appears 0.3
+  to 0.4 s after the change, as Melee loads it while the title is still shown.
+- **Shaders stopped everything.** They are compiled in the background now, and
+  what needs them is left out of the picture until they're ready. On the M4,
+  that is up to 0.2 s.
+- **The disc's file was asked twice.** If a piece was on its way but late, it
+  was asked for again, while everything stood still. Now the game waits
+  between two fields for what is on its way.
+- **The number of late pictures was wrong.** It said 17%. But after one delay
+  of about 0.1 s, it counted all pictures after it as late, too, though they
+  moved evenly: in a simulation, 15% with 4 visible gaps in two minutes.
+
+`gamecube.html` now reports how often the picture stood still, and what the
+game's worker needed the time for. In the first minute on the M4: 5 times, 0.4
+s in total. The phone hasn't been measured again yet.
+
+Not done: compiling ahead. A GameCube game has no list of shaders, as a PC game
+may have, but the settings it uses could be written down, and compiled when it
+is started the next time. The same goes for the places in its code that got
+hot. WebGL can't hand out compiled shaders, so keeping those is up to the
+browser.
 
 ### Is the picture right?
 

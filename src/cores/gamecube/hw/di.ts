@@ -19,12 +19,19 @@ const ANSWER = 0x20;
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
-/** A real drive reads 2 to 3 MB per second, after moving its head, which takes
- *  a tenth of a second or so. Games are made for that. We could be faster, but
- *  the time is useful: the file with the disc's contents may be slow as well,
- *  and we ask it at the start of the command (Disc.prepare). */
+/** A real drive reads 2 to 3 MB per second. Before that, it moves its head to
+ *  the right place, which takes a tenth of a second or so, but only if it isn't
+ *  there already: the disc keeps turning, so what comes next on it is read
+ *  without a break. That matters a lot. Melee loads a fight in 300 pieces of
+ *  16 KB, nearly all right behind each other: 2 seconds, but 11 if the head
+ *  "moved" for each of them.
+ *
+ *  We could be faster, but the time for a move is useful: the file with the
+ *  disc's contents may be slow as well, and we ask it at the start of the
+ *  command (Disc.prepare). It has to be longer than a field, as whoever runs
+ *  the machine can only wait for the file between two fields. */
 const BYTES_PER_SECOND = 3_000_000;
-const DELAY = CLOCK * 0.03;
+const MOVE = CLOCK * 0.03;
 /** Commands that don't read. */
 const SHORT = CLOCK * 0.0002;
 
@@ -33,6 +40,8 @@ export class DiscInterface implements Device {
   private readonly regs = new Uint32Array(16);
   /** Bytes read so far. */
   total = 0;
+  /** Where the drive's head is: behind what it read last. */
+  private head = -1;
 
   constructor(private readonly m: Machine, private readonly disc: Disc) {
     m.events.handle(Event.Disc, () => this.finish());
@@ -60,8 +69,14 @@ export class DiscInterface implements Device {
     const { regs } = this;
     const reads = regs[COMMAND >> 2] >>> 24 === 0xa8;
     const bytes = regs[LENGTH >> 2];
-    if (reads) this.disc.prepare(this.offset(), bytes);
-    this.m.events.at(Event.Disc, this.m.now + (reads ? DELAY + (bytes / BYTES_PER_SECOND) * CLOCK : SHORT));
+    let time = SHORT;
+    if (reads) {
+      const offset = this.offset();
+      this.disc.prepare(offset, bytes);
+      time = (offset === this.head ? 0 : MOVE) + (bytes / BYTES_PER_SECOND) * CLOCK;
+      this.head = offset + bytes;
+    }
+    this.m.events.at(Event.Disc, this.m.now + time);
   }
 
   /** Where to read. The register counts in words, for discs of up to 16 GB.

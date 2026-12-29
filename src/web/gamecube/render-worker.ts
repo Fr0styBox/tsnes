@@ -8,9 +8,17 @@
  * Some fields take the game's worker longer than others, so pictures arrive
  * unevenly, even if there is enough time for all of them. Shown at once, that
  * would look like stuttering. So the first one is held back for one field,
- * and from then on each has a time at which it's DUE, a 60th of a second after
- * the one before. Only a picture that comes later than that is really late.
+ * and from then on each has a time at which it's DUE. Pictures say which field
+ * they belong to, and a field is a 60th of a second. (Games don't make one in
+ * each field: some make 30 per second, and none while they load something.)
+ * Only a picture that comes later than that is really late.
  * The price is that everything is seen a 60th of a second later.
+ *
+ * After a short delay, the game catches up. After a long one it doesn't try
+ * (game-worker.ts), and then all other pictures would be late by the same
+ * amount, though they'd move evenly. So if ten in a row are late, the times
+ * are moved, with a field held back again. The report also says how often the
+ * picture stood still, which is closer to what somebody sees.
  *
  * The screen has a rhythm of its own, and calls us before each refresh
  * (requestAnimationFrame): 60, 90 or 120 times per second. So a picture can
@@ -30,6 +38,12 @@ export interface Start {
   pictures: MessagePort;
   scale: number;
 }
+/** What comes from the game's worker. */
+export interface Sent {
+  picture: Picture;
+  /** Counts the emulated 60ths of a second. */
+  field: number;
+}
 /** "drawing": how it goes now. "minute": a line for the report. */
 export type RenderMessage = { type: "drawing" | "minute" | "failed"; text: string };
 
@@ -45,12 +59,31 @@ const FIELD = 1000 / 59.94;
  *  500 or more, title and loading screens a few dozen. */
 const BUSY = 200;
 
+/** The picture stood still if a new one came this much later after the last
+ *  one than the game wanted: 3 fields. */
+const STILL = 3.2 * FIELD;
+/** So many late ones in a row are a delay for good. */
+const LATES = 10;
+
 class Pace {
+  still = 0; //   times it stood still,
+  stood = 0; //   for how long altogether,
+  longest = 0; // and at most
   readonly work: number[] = []; //  time for drawing, per picture
   readonly delays: number[] = []; // how long after it was due it was drawn
   private readonly start = performance.now();
   get age(): number {
     return performance.now() - this.start;
+  }
+  /** Time from one picture to the next, beyond what the game wanted. */
+  gap(ms: number): void {
+    if (!(ms >= STILL)) return; // or NaN: the first one
+    this.still++;
+    this.stood += ms;
+    this.longest = Math.max(this.longest, ms);
+  }
+  get gaps(): string {
+    return `stood still ${this.still} times, ${(this.stood / 1000).toFixed(1)} s` + (this.still ? `, at most ${this.longest.toFixed(0)} ms` : "");
   }
   /** `refresh`: time from one refresh of the screen to the next. */
   text(refresh: number): string {
@@ -73,10 +106,15 @@ onmessage = (e: MessageEvent<Start>) => {
   }
   let [second, minute] = [new Pace(), new Pace()];
   const all = new Pace();
-  const waiting: Picture[] = [];
-  let due = -Infinity;
+  const waiting: Sent[] = [];
+  /** When field 0 would have been due. */
+  let zero = NaN;
+  /** Late pictures in a row, and the least that one of them was late. */
+  let [lates, least] = [0, Infinity];
   let refreshes: number[] = [];
   let [refresh, before] = [FIELD, 0];
+  /** The last picture, and when it was drawn. */
+  let last = { at: NaN, field: 0 };
 
   const draw = (p: Picture, delay: number): void => {
     const start = performance.now();
@@ -98,13 +136,14 @@ onmessage = (e: MessageEvent<Start>) => {
     if (second.age >= 1000) {
       send({
         type: "drawing",
-        text: `${((1000 * second.work.length) / second.age).toFixed(1)} pictures per second, ${second.text(refresh)}; ${stats.draws} draws, ${stats.programs} programs, compiled in ${stats.compiling.toFixed(0)} ms, ${stats.textures} textures` +
+        text: `${((1000 * second.work.length) / second.age).toFixed(1)} pictures per second, ${second.text(refresh)}; ${stats.draws} draws, ${stats.textures} textures; ${stats.programs} programs, the slowest ready after ${stats.slowest.toFixed(0)} ms, ` +
+          `everything waited ${stats.blocked.toFixed(0)} ms for them, ${stats.left} draws left out` +
           (problems.size ? `; PROBLEMS: ${[...problems].slice(0, 3).join(" / ").slice(0, 1500)}` : ""),
       });
       second = new Pace();
     }
     if (minute.age >= 60_000) {
-      send({ type: "minute", text: `${minute.text(refresh)}; screen ${(1000 / refresh).toFixed(0)} per second; all so far: ${all.text(refresh)}` });
+      send({ type: "minute", text: `${minute.text(refresh)}; ${minute.gaps}; screen ${(1000 / refresh).toFixed(0)} per second; all so far: ${all.text(refresh)}; ${all.gaps}` });
       minute = new Pace();
     }
     stats.draws = 0;
@@ -120,16 +159,27 @@ onmessage = (e: MessageEvent<Start>) => {
     }
     // Sometimes two are due, after a delay. Both have to be drawn, as the
     // second may use textures from the first, but the first isn't seen.
-    for (let i = 0; i < 2 && waiting.length && now >= due - 0.5 && renderer.keepsUp(); i++) {
-      draw(waiting.shift()!, now - due);
-      due += FIELD;
-      if (now - due > 3 * FIELD) due = now; // too far behind to catch up
+    for (let i = 0; i < 2 && waiting.length && renderer.keepsUp(); i++) {
+      const { picture, field } = waiting[0];
+      const delay = now - (zero + field * FIELD);
+      if (delay < -0.5) break;
+      waiting.shift();
+      for (const pace of [minute, all]) pace.gap(now - last.at - (field - last.field - 1) * FIELD);
+      last = { at: now, field };
+      draw(picture, delay);
+      if (delay > refresh + FIELD / 4) {
+        lates++;
+        least = Math.min(least, delay);
+      } else [lates, least] = [0, Infinity];
+      if (lates === LATES) {
+        zero += least + FIELD;
+        [lates, least] = [0, Infinity];
+      }
     }
   };
   requestAnimationFrame(tick);
-  pictures.onmessage = (m: MessageEvent<Picture>) => {
-    const now = performance.now();
-    if (!waiting.length && now - due > 3 * FIELD) due = now + FIELD; // the first one, or after a pause
+  pictures.onmessage = (m: MessageEvent<Sent>) => {
+    if (Number.isNaN(zero)) zero = performance.now() + (1 - m.data.field) * FIELD; // the first one
     waiting.push(m.data);
   };
 };

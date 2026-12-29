@@ -13,6 +13,7 @@ import { Disc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
+import { CLOCK } from "../src/cores/gamecube/hw/machine";
 import { GameCubeMemory, GPR, MSR, PIPE_COUNT, SKIPPED } from "../src/cores/gamecube/memory";
 
 const RFI = 0x4c000064;
@@ -161,6 +162,26 @@ describe("disc images", () => {
       expect(disc.read(block + 100, 2 * block)).toEqual(full.slice(block + 100, 3 * block + 100));
     }
     expect(() => discOf(new Uint8Array(0x9000))).toThrow("not a GameCube disc");
+  });
+});
+
+describe("the disc drive", () => {
+  it("needs time to move its head, but not for what comes next on the disc", () => {
+    const gc = new GameCube(discOf(image(0x100000)));
+    gc.mem.writePhysical(START, 0x48000000); // wait here
+    gc.cpu.pc = START;
+    const PIECE = 0x4000;
+    /** Milliseconds until a piece has been read. */
+    const read = (offset: number): number => {
+      const [start, before] = [gc.now, gc.di.total];
+      [0xa8000000, offset / 4, PIECE, 0x100000, PIECE, 3].forEach((v, i) => gc.di.write(8 + 4 * i, v));
+      while (gc.di.total === before) gc.run(CLOCK / 10000);
+      return ((gc.now - start) / CLOCK) * 1000;
+    };
+    expect(read(0x40000)).toBeGreaterThan(30);
+    expect(read(0x40000 + PIECE)).toBeLessThan(6);
+    expect(read(0x40000 + 2 * PIECE)).toBeLessThan(6);
+    expect(read(0x40000)).toBeGreaterThan(30); // back
   });
 });
 

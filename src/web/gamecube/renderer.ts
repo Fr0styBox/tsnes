@@ -30,6 +30,8 @@ interface Program {
   maps: number[];
   /** Sizes of its blocks. */
   transform: number;
+  /** When it was given to the compiler. */
+  since: number;
 }
 interface Image {
   texture: WebGLTexture;
@@ -60,8 +62,10 @@ void main() {
 }`;
 
 export class Renderer {
-  /** For measurements. */
-  stats = { programs: 0, compiling: 0, draws: 0, textures: 0 };
+  /** For measurements. `blocked`: milliseconds in which everything waited for
+   *  a compiler. `slowest`: the longest it took until a program could be used.
+   *  `left`: draws left out because their program wasn't ready. */
+  stats = { programs: 0, blocked: 0, slowest: 0, left: 0, draws: 0, textures: 0 };
   readonly problems = new Set<string>();
   readonly gl: WebGL2RenderingContext;
 
@@ -84,6 +88,7 @@ export class Renderer {
     }) as WebGL2RenderingContext | null;
     if (!gl) throw new Error("there is no WebGL 2 here");
     this.gl = gl;
+    this.parallel = gl.getExtension("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null;
     this.screen = this.newTarget(WIDTH * scale, HEIGHT * scale);
     const depth = gl.createRenderbuffer();
     gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
@@ -137,12 +142,43 @@ export class Renderer {
   private add(id: number, key: ProgramKey): void {
     this.programs.set(id, {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
-      transform: 64 + 96 * Math.max(key.coordinates.length, 1),
+      transform: 64 + 96 * Math.max(key.coordinates.length, 1), since: performance.now(),
     });
+    this.pending.push(this.programs.get(id)!);
     this.stats.programs++;
   }
 
-  /** Waits until it is compiled. */
+  /**
+   * Compiling a program takes a phone about 40 ms, and a new fight needs dozens
+   * of them at once: it would stand still for seconds. But compileShader() and
+   * linkProgram() only hand the text over. The waiting begins with the first
+   * question about the result, and with this extension there is one that can be
+   * asked without waiting: is it done?
+   *
+   * What needs a program that isn't done is left out of the picture. So for a
+   * moment, some things are missing in a new scene, while the rest moves. If
+   * the picture is copied to a texture just then, and that is kept, it stays
+   * incomplete. We accept that here.
+   */
+  private readonly parallel: { COMPLETION_STATUS_KHR: number } | null;
+  /** Programs that aren't ready, oldest first. */
+  private readonly pending: Program[] = [];
+
+  /** Get those ready that are compiled. The questions take time as well, so
+   *  only ask for some, and stop after a few milliseconds. */
+  private finishPrograms(): void {
+    const { gl, parallel, pending } = this;
+    const start = performance.now();
+    let busy = 0;
+    for (let i = 0; i < pending.length && busy < 4 && performance.now() - start < 4;) {
+      if (parallel && !gl.getProgramParameter(pending[i].program, parallel.COMPLETION_STATUS_KHR)) {
+        busy++;
+        i++;
+      } else this.prepare(pending.splice(i, 1)[0]);
+    }
+  }
+
+  /** The program is compiled. If not, this waits for it. */
   private prepare(p: Program): void {
     const { gl } = this;
     const start = performance.now();
@@ -159,7 +195,9 @@ export class Renderer {
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
     for (const s of p.shaders) gl.deleteShader(s);
-    this.stats.compiling += performance.now() - start;
+    const now = performance.now();
+    this.stats.blocked += now - start;
+    this.stats.slowest = Math.max(this.stats.slowest, now - p.since);
   }
 
   // ---- textures ----------------------------------------------------------------------
@@ -221,6 +259,7 @@ export class Renderer {
   draw(p: Picture): void {
     const { gl, stats } = this;
     for (const { id, key } of p.programs) this.add(id, key);
+    this.finishPrograms();
     for (const t of p.textures) {
       const texture = this.newTexture(t.width, t.height);
       const texels = decodeTexture(t.format, t.width, t.height, t.bytes, t.palette, t.paletteFormat);
@@ -298,7 +337,10 @@ export class Renderer {
     const { gl, last } = this;
     if (!r[at + R.count]) return;
     const program = this.programs.get(r[at + R.program])!;
-    if (!program.ready) this.prepare(program);
+    if (!program.ready) {
+      this.stats.left++;
+      return;
+    }
     if (last.program !== r[at + R.program]) {
       gl.useProgram(program.program);
       last.program = r[at + R.program];

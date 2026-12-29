@@ -11,6 +11,7 @@ import { GameCube } from "../../cores/gamecube/gamecube";
 import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
 import { CpuJit } from "../../cores/gamecube/jit/cpu";
 import { optimizerWarning } from "./optimized";
+import type { Sent } from "./render-worker";
 
 export interface StartGame {
   source: File | string;
@@ -51,13 +52,22 @@ let stopped = false;
  * read files and URLs synchronously, which pages may not, but then everything
  * stands still, for a tenth of a second if it comes through a network. That
  * is only the last resort: `ahead` is called when the drive gets the command,
- * and fetches the piece, and the two after it, in the background.
+ * and fetches the piece, and some after it, in the background. `ready` waits
+ * for what may be needed in the next field. (Emulated time doesn't pass then,
+ * so the game doesn't notice.) That is enough because the emulated drive needs
+ * longer than a field to get to another place, see hw/di.ts.
  */
-function reader(source: File | string): { read: ReadFile; ahead: (offset: number, length: number) => void } {
+function reader(source: File | string): {
+  read: ReadFile; ahead: (offset: number, length: number) => void; ready: () => Promise<void>;
+} {
   const PIECE = 0x40000;
   const MOST = 256;
   const pieces = new Map<number, Uint8Array>();
-  const coming = new Set<number>();
+  /** Pieces per command to fetch before the game asks for them: 1 MB. */
+  const MORE = 4;
+  const coming = new Map<number, Promise<void>>();
+  /** The last piece of the last command. */
+  let wanted = -1;
   const files = new FileReaderSync();
   const keep = (at: number, piece: Uint8Array): Uint8Array => {
     if (pieces.size >= MOST) pieces.delete(pieces.keys().next().value!);
@@ -83,7 +93,6 @@ function reader(source: File | string): { read: ReadFile; ahead: (offset: number
     return new Uint8Array(result);
   };
   const later = async (at: number): Promise<void> => {
-    coming.add(at);
     try {
       let result: ArrayBuffer;
       if (typeof source !== "string") result = await source.slice(at * PIECE, (at + 1) * PIECE).arrayBuffer();
@@ -113,8 +122,17 @@ function reader(source: File | string): { read: ReadFile; ahead: (offset: number
       return out;
     },
     ahead(offset, length) {
-      const last = Math.floor((offset + length - 1) / PIECE) + 2;
-      for (let at = Math.floor(offset / PIECE); at <= last; at++) if (!pieces.has(at) && !coming.has(at)) void later(at);
+      wanted = Math.floor((offset + length - 1) / PIECE);
+      for (let at = Math.floor(offset / PIECE); at <= wanted + MORE; at++) if (!pieces.has(at) && !coming.has(at)) coming.set(at, later(at));
+    },
+    async ready() {
+      // The one after it as well: the game may be there within a field.
+      const needed = [...coming].filter(([at]) => at <= wanted + 1).map(([, piece]) => piece);
+      if (!needed.length) return;
+      const start = performance.now();
+      await Promise.all(needed);
+      waited += performance.now() - start;
+      waits++;
     },
   };
 }
@@ -122,7 +140,8 @@ function reader(source: File | string): { read: ReadFile; ahead: (offset: number
 /** Pictures that may be on their way or being drawn at the same time. */
 const AHEAD = 2;
 
-function startDrawing(gc: GameCube, port: MessagePort): { maker: PictureMaker; ready: () => Promise<void> } {
+/** `field`: the current one's number. */
+function startDrawing(gc: GameCube, port: MessagePort, field: () => number): { maker: PictureMaker; ready: () => Promise<void> } {
   const maker = new PictureMaker(gc.mem, gc.parser);
   let ahead = 0;
   let wake = (): void => {};
@@ -130,7 +149,8 @@ function startDrawing(gc: GameCube, port: MessagePort): { maker: PictureMaker; r
     ahead++;
     // Not copied, but handed over: afterwards, we don't have the arrays any
     // more. They come back when the picture is drawn.
-    port.postMessage(p, [...buffersOf(p), ...p.textures.map((t) => t.bytes.buffer)]);
+    const message: Sent = { picture: p, field: field() };
+    port.postMessage(message, [...buffersOf(p), ...p.textures.map((t) => t.bytes.buffer)]);
   };
   port.onmessage = (e: MessageEvent<Buffers>) => {
     ahead--;
@@ -146,6 +166,26 @@ function startDrawing(gc: GameCube, port: MessagePort): { maker: PictureMaker; r
       while (ahead > AHEAD) await new Promise<void>((resolve) => (wake = resolve));
     },
   };
+}
+
+/** Where the time goes in fields that take so long that it's seen. */
+class Pauses {
+  private n = 0;
+  private readonly times = { "game code to compile": 0, disc: 0, drawing: 0, "the game itself": 0 };
+
+  add(ms: number, compiling: number, disc: number, drawing: number): void {
+    if (ms < 3 * FIELD) return;
+    this.n++;
+    this.times["game code to compile"] += compiling;
+    this.times.disc += disc;
+    this.times.drawing += drawing;
+    this.times["the game itself"] += ms - compiling - disc - drawing;
+  }
+  get text(): string {
+    if (!this.n) return "no pauses over 50 ms";
+    const parts = Object.entries(this.times).map(([what, ms]) => `${what} ${(ms / 1000).toFixed(1)}`);
+    return `${this.n} pauses over 50 ms, seconds for: ${parts.join(", ")}`;
+  }
 }
 
 async function test({ source, minutes, pictures, skip }: StartGame): Promise<void> {
@@ -166,16 +206,23 @@ async function test({ source, minutes, pictures, skip }: StartGame): Promise<voi
     }
   }
   if (skip) bench.lap();
-  const drawing = pictures && startDrawing(gc, pictures);
+  const drawing = pictures && startDrawing(gc, pictures, () => bench.field);
   const start = performance.now();
   let due = start; //    when the next field should start
   let shown = start;
   let minute = 1;
   let late = 0;
+  const pauses = new Pauses();
+  let recent = new Pauses();
   while (!stopped) {
+    const [began, compiling, disc] = [performance.now(), jit.stats.time, waited];
+    if (drawing) await drawing.ready();
+    const free = performance.now();
+    await file.ready();
     bench.run();
     due += FIELD;
     const now = performance.now();
+    for (const p of [pauses, recent]) p.add(now - began, jit.stats.time - compiling, waited - disc, free - began);
     if (now > due + 100) { // can't catch up: don't try
       late += now - due;
       due = now;
@@ -191,16 +238,17 @@ async function test({ source, minutes, pictures, skip }: StartGame): Promise<voi
     }
     if (now - start > minute * 60_000) {
       const s = bench.lap();
-      send({ type: "line", text: `minute ${minute}: ${s ? describe(s) : "no busy scene"}` });
+      send({ type: "line", text: `minute ${minute}: ${s ? describe(s) : "no busy scene"}; ${recent.text}` });
+      recent = new Pauses();
       if (minute++ >= minutes) break;
     }
     // Also lets messages in and out.
     await sleep(Math.max(due - now, 0));
-    if (drawing) await drawing.ready();
   }
   if (drawing?.maker.missing.size) send({ type: "line", text: `not drawn: ${[...drawing.maker.missing].join(", ")}` });
   const s = bench.all.summary;
   const { stats } = jit;
+  send({ type: "line", text: `in total: ${pauses.text}` });
   if (s) send({ type: "line", text: `all ${s.fields} fields: ${describe(s)}` });
   send({
     type: "line",

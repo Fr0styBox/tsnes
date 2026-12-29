@@ -734,6 +734,15 @@ class RegionCompiler {
         this.leave(s.target);
         return;
       case End.JumpReg: case End.CallReg:
+        if (rs && !this.known.has(rs)) {
+          // An address that isn't sign-extended is for the interpreter (see
+          // jumpTo() in cpu.ts). It never is, but this costs next to nothing.
+          this.push(rs);
+          this.low(rs);
+          f.op(Op.i64_extend_i32_s, Op.i64_ne).if_();
+          this.bail();
+          f.end();
+        }
         this.low(rs);
         f.set(this.next);
         if (s.end === End.CallReg) link((op >>> 11) & 31);
@@ -1013,7 +1022,7 @@ class RegionCompiler {
         f.get(this.a).i32(1).op(Op.i32_eq).if_();
         this.bail();
         f.end();
-        // It may have overwritten this very code.
+        // It may have overwritten this very code (see write() in cpu.ts).
         this.resyncTime();
         this.bail(true);
         f.end();
@@ -1021,7 +1030,9 @@ class RegionCompiler {
       });
   }
 
-  /** LWL and LWR: merge part of a word into a register. */
+  /** LWL and LWR: merge part of a word into a register. Only a part with the
+   *  sign bit (LWL's always, LWR's if it is the whole word) changes the
+   *  register's upper half. */
   private loadSide(op: number, right: boolean): void {
     const { f, a, b, addr } = this;
     const rt = (op >>> 16) & 31;
@@ -1037,7 +1048,16 @@ class RegionCompiler {
     f.get(b).get(a).op(shift);
     this.low(rt);
     f.i32(-1).get(a).op(shift).i32(-1).op(Op.i32_xor, Op.i32_and, Op.i32_or);
-    this.pop32(rt);
+    if (!right) {
+      this.pop32(rt);
+      return;
+    }
+    f.tee(b).op(Op.i64_extend_i32_s);
+    f.get(b).op(Op.i64_extend_i32_u);
+    this.push(rt);
+    f.i64(32).op(Op.i64_shr_u).i64(32).op(Op.i64_shl, Op.i64_or);
+    f.get(a).op(Op.i32_eqz, Op.select);
+    this.pop(rt);
   }
 
   /** SWL and SWR. Anything out of the ordinary is the interpreter's. */
@@ -1138,7 +1158,16 @@ class RegionCompiler {
       case 0x2a: this.storeSide(op, false); return; // SWL
       case 0x2b: this.store(op, 4, 0, Mem.i64_store32, () => this.push(rt)); return; // SW
       case 0x2e: this.storeSide(op, true); return; // SWR
-      case 0x2f: return; // CACHE: there are none
+      case 0x2f: { // CACHE: there are none, but a misaligned address is still wrong
+        if (this.isAligned(rs, imm, 4)) return;
+        const constant = this.address(rs, imm);
+        if (constant !== null && constant % 4 === 0) return;
+        f.get(this.addr).i32(3).op(Op.i32_and).if_();
+        this.bail();
+        f.end();
+        if (rs) this.aligned.set(rs, { size: 4, offset: -imm & 3 });
+        return;
+      }
       case 0x31: // LWC1
         this.checkFpu();
         this.load(op, 4, 0, F32, Mem.f32_load);
@@ -1245,11 +1274,17 @@ class RegionCompiler {
       // The product has 64 bits and doesn't fit in a register that 32-bit
       // code can read, so MIPS has HI and LO for its halves.
       case 0x18: case 0x19: { // MULT, MULTU
-        const extend = fn === 0x18 ? Op.i64_extend_i32_s : Op.i64_extend_i32_u;
-        this.low(rs);
-        f.op(extend);
-        this.low(rt);
-        f.op(extend, Op.i64_mul).tee(this.wide);
+        if (fn === 0x18) { // see mult() in cpu.ts: 64 bits by 35
+          this.push(rs);
+          this.push(rt);
+          f.i64(29).op(Op.i64_shl).i64(29).op(Op.i64_shr_s);
+        } else {
+          this.low(rs);
+          f.op(Op.i64_extend_i32_u);
+          this.low(rt);
+          f.op(Op.i64_extend_i32_u);
+        }
+        f.op(Op.i64_mul).tee(this.wide);
         f.op(Op.i32_wrap_i64);
         this.pop32(LO);
         f.get(this.wide).i64(32).op(Op.i64_shr_s);

@@ -32,5 +32,6 @@ export default defineConfig(({ command }) => ({
     include: ["tests/**/*.spec.ts"],
     // Test-ROM suites emulate minutes of NES time; give them headroom.
     testTimeout: 120_000,
+    setupFiles: ["tests/setup.ts"],
   },
 }));

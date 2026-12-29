@@ -611,7 +611,7 @@ class Compiler {
     const rs = (op >>> 21) & 31;
     const rt = (op >>> 16) & 31;
     const major = op >>> 26;
-    const link = ((i * 4 + 8) | 0);
+    const link = (i * 4 + 8) & 0xfff;
 
     // Condition or target first: the slot may change the registers.
     // MIPS branches take effect one instruction late. The one behind a
@@ -622,9 +622,6 @@ class Compiler {
       f.i32(0xffc).op(Op.i32_and).set(this.taken);
       if (op & 1) this.setR((op >>> 11) & 31, () => f.i32(link)); // JALR
     } else if (kind === 1) {
-      // The linking forms write r31 before testing rs, as the
-      // interpreter does; it only matters if rs is r31.
-      if (major === 1 && rt & 0x10) this.setR(31, () => f.i32(link));
       this.r(rs);
       switch (major) {
         case 0x01: f.i32(0).op(rt & 1 ? Op.i32_ge_s : Op.i32_lt_s); break;
@@ -634,6 +631,8 @@ class Compiler {
         case 0x07: f.i32(0).op(Op.i32_gt_s); break;
       }
       f.set(this.taken);
+      // The linking forms test rs before they write r31: it may be the same.
+      if (major === 1 && rt & 0x10) this.setR(31, () => f.i32(link));
     } else if (major === 3) this.setR(31, () => f.i32(link));
 
     this.pending += 2;

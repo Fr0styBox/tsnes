@@ -45,6 +45,8 @@ export interface Options {
   readonly system: number;
   /** Lets some stores hit the program. */
   readonly selfModifying: boolean;
+  /** Turns on MI repeat mode now and then, for whatever is stored next. */
+  readonly repeat?: boolean;
 }
 
 /** Registers 16-23 hold addresses and are rarely overwritten. */
@@ -97,6 +99,7 @@ function systemOp(r: Rng): number {
 }
 
 function plainOp(r: Rng, o: Options): number {
+  if (o.repeat && r.below(12) === 0) return itype(0x2b, 23, 24 + r.below(4), 0); // sw to MI_MODE
   const roll = r.below(100);
   if (roll < o.float) return floatOp(r);
   if (roll < o.float + o.system) return systemOp(r);
@@ -196,6 +199,11 @@ export function randomRegisters(m: N64, r: Rng, o: Options, pc = ENTRY): void {
   for (let i = 24; i < 28; i++) {
     cpu.gpr[2 * i] = r.pick(system);
     cpu.gpr[2 * i + 1] = 0;
+  }
+  if (o.repeat) {
+    cpu.gpr[2 * 23] = 0xa4300000;
+    // On with a length, three times out of four; else off, or both at once.
+    for (let i = 24; i < 28; i++) cpu.gpr[2 * i] = (i < 27 ? 0x100 : r.pick([0x80, 0x180])) | r.below(0x80);
   }
   cpu.gpr[2 * 28] = fpuControl(r); // and one for the FPU
   cpu.gpr[2 * 31] = ENTRY + 4 * r.below(CODE_WORDS);

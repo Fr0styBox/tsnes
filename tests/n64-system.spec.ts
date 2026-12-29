@@ -48,6 +48,50 @@ describe("n64 MI + VI interrupts", () => {
   });
 });
 
+describe("n64 RSP and RDP status", () => {
+  it("a flag that is set and cleared at once stays as it is", () => {
+    const { bus } = new N64(makeZ64());
+    const status = (v: number): number => {
+      bus.write32(0x04040010, v);
+      return bus.read32(0x04040010);
+    };
+    const both = 3 << 5 | 3 << 7 | 3 << 9;
+    expect(status(both)).toBe(1); // halted, as it was
+    expect(status(3)).toBe(1);
+    expect(status(2 << 7 | 2 << 9)).toBe(1 | 1 << 6 | 1 << 7);
+    expect(status(both)).toBe(1 | 1 << 6 | 1 << 7);
+    bus.write32(0x04040010, 3 << 3);
+    expect(bus.read32(MI_INTR_REG) & 1).toBe(0);
+    bus.write32(0x04040010, 2 << 3);
+    bus.write32(0x04040010, 3 << 3);
+    expect(bus.read32(MI_INTR_REG) & 1).toBe(1);
+  });
+
+  it("calls at the end of IMEM return to its start", () => {
+    const { bus } = new N64(makeZ64());
+    bus.write32(0x04001ffc, 0x0c000040); // jal 0x100
+    bus.write32(0x04001000, 0); //          its delay slot
+    bus.write32(0x04001100, 0xac1f0000); // sw r31, 0(r0)
+    bus.write32(0x04001104, 0x0d); //       break
+    bus.write32(0x04080000, 0xffc);
+    bus.write32(0x04040010, 1);
+    bus.tick(5000);
+    expect(bus.read32(0x04000000)).toBe(4);
+  });
+
+  it("the RDP is busy until a full sync", () => {
+    const { bus } = new N64(makeZ64());
+    expect(bus.read32(0x0410000c)).toBe(0x80);
+    bus.write32(0x9000, 0x27000000); // pipe sync
+    bus.write32(0x9008, 0x29000000); // full sync
+    bus.write32(0x04100000, 0x9000);
+    bus.write32(0x04100004, 0x9008);
+    expect(bus.read32(0x0410000c)).toBe(0xa8);
+    bus.write32(0x04100004, 0x9010);
+    expect(bus.read32(0x0410000c)).toBe(0x80);
+  });
+});
+
 describe("n64 PI DMA", () => {
   it("copies cart ROM into RDRAM and raises MI_PI", () => {
     const m = new N64(makeZ64());

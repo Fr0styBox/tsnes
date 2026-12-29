@@ -31,6 +31,13 @@
  * N64Bus, and that tells us (as it does about DMA). Pages often hold data
  * too, so what counts is whether an instruction really changed.
  *
+ * == Repeat mode ==
+ *
+ * A write to MI_MODE can turn the next store into something else entirely
+ * (N64Bus.repeat). Rather than have all stores check for that, compiled code
+ * takes a break: write() makes it leave right away, and run() has everything
+ * interpreted until that store is done.
+ *
  * Not covered: the RDP drawing over code. That only happens to code that
  * is no longer in use, and whatever is loaded there next gets noticed.
  */
@@ -142,7 +149,7 @@ export class CpuJit {
     const LEFT = CPU_LEFT >> 2;
     // Compiled code as far as it goes, then one block interpreted, and again.
     for (;;) {
-      while (cpu.special) { // see "Addressing" in cpu.ts
+      while (cpu.special || this.bus.repeating) { // see "Addressing" in cpu.ts, and above
         cpu.runBlock();
         if (i32[LEFT] <= 0) return;
       }
@@ -402,7 +409,8 @@ export class CpuJit {
     return 0;
   }
 
-  /** The same for stores. 2: done, but some compiled code is now wrong. */
+  /** The same for stores. 2: done, but go on without compiled code: some of
+   *  it is now wrong, or repeat mode is on. */
   private write(vaddr: number, op: number): number {
     if (vaddr & (sizeOf(op) - 1)) return 1;
     const phys = this.cpu.translatePeek(vaddr, true);
@@ -420,7 +428,7 @@ export class CpuJit {
         break;
       default: bus.write32(phys, u32[V]); // SW, SWC1
     }
-    return this.codeChanged ? 2 : 0;
+    return this.codeChanged || bus.repeating ? 2 : 0;
   }
 
   /** See the constants in cpu-code.ts. */

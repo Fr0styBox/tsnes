@@ -47,8 +47,16 @@ then the CPU, then the RSP.
   changes up to one pixel in 200.
 - The VI's picture is shown at the resolution the game rendered at, not
   stretched to 640 dots, and is built once per field.
-- In 32-bit kernel mode the upper half of an address is ignored, and the
-  reverse-endian bit does nothing.
+- In 32-bit kernel mode, loads and stores ignore the upper half of an
+  address. The CPU would refuse one that isn't sign-extended.
+
+**How it measures up.** nemu64-test (the successor of n64-systemtest) makes
+4742 checks whose results were measured on consoles. All but 70 pass, with
+compiled code and with the interpreters: 46 are about the caches, 7 about
+repeat mode and the caches together, 17 about the upper half of addresses.
+`tests/n64_systemtest.ts` has the list and fails if it changes. A second
+version of the ROM also measures how long everything takes. Of that, 1215 of
+1630 checks fail, which is the first point above.
 
 **What is not verified**
 
@@ -57,9 +65,6 @@ then the CPU, then the RSP.
   No game with one of those was at hand.
 - PAL and MPAL only by their timing and with made-up ROM headers, no real
   game.
-- n64-systemtest itself was never run, because building it needs a Rust
-  nightly. Its expected values are in `tests/n64-cpu.spec.ts`,
-  `n64-fpu.spec.ts` and `n64-cart.spec.ts`.
 
 **Where to look**: `src/cores/n64/n64.ts` is the way in.
 [WEBASSEMBLY.md](WEBASSEMBLY.md) is about the compilers, `library.ts` lists

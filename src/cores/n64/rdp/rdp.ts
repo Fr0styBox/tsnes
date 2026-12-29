@@ -62,6 +62,9 @@ export class Rdp {
   xbus = false;
   /** Told to stop taking commands. */
   private frozen = false;
+  /** Not known to be finished: that takes a "full sync" (0x29), and until one
+   *  comes the pipeline keeps waiting for more, however long ago it drew. */
+  busy = false;
 
   /** The command being received. A list may end in the middle of one. */
   private readonly command = new Int32Array(44);
@@ -133,8 +136,9 @@ export class Rdp {
       case 0: return this.start >>> 0;
       case 1: return this.end >>> 0;
       case 2: return this.current >>> 0;
-      case 3: // DPC_STATUS. Bit 7: ready for commands.
-        return 0x80 | (this.xbus ? 1 : 0) | (this.frozen ? 2 : 0) | (this.startPending ? 0x400 : 0);
+      case 3: // DPC_STATUS. Bit 7: ready for commands. 5 and 3: pipe busy, and its clock runs.
+        return 0x80 | (this.xbus ? 1 : 0) | (this.frozen ? 2 : 0) | (this.busy ? 0x28 : 0) |
+          (this.startPending ? 0x400 : 0);
       default: return 0; // CLOCK/BUSY counters — timing outside scope
     }
   }
@@ -149,6 +153,7 @@ export class Rdp {
         this.end = v & 0xfffff8;
         if (this.startPending) this.current = this.start;
         this.startPending = false;
+        this.busy = true;
         this.process();
         return;
       case 3:
@@ -183,6 +188,7 @@ export class Rdp {
       const op = (command[0] >>> 24) & 0x3f;
       if (this.received === commandWords(op)) {
         this.received = 0;
+        this.busy = op !== 0x29;
         this.execute(op, command);
       }
     }
@@ -550,7 +556,7 @@ export class Rdp {
     w.u32(this.end);
     w.bool(this.startPending);
     w.bool(this.xbus);
-    w.bool(this.frozen);
+    w.u8((this.frozen ? 1 : 0) | (this.busy ? 2 : 0));
     w.i32s(this.command);
     w.u8(this.received);
     for (const v of [
@@ -581,7 +587,9 @@ export class Rdp {
     this.end = r.u32();
     this.startPending = r.bool();
     this.xbus = r.bool();
-    this.frozen = r.bool();
+    const flags = r.u8();
+    this.frozen = (flags & 1) !== 0;
+    this.busy = (flags & 2) !== 0;
     r.i32s(this.command);
     this.received = r.u8();
     this.otherHi = r.u32();

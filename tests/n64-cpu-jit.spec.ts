@@ -95,6 +95,7 @@ describe("N64 CPU recompiler", () => {
     ["floating point", { float: 60, system: 0, selfModifying: false }],
     ["TLB, status and timer", { float: 10, system: 12, selfModifying: false }],
     ["programs that overwrite themselves", { float: 10, system: 2, selfModifying: true }],
+    ["stores in repeat mode", { float: 10, system: 0, selfModifying: true, repeat: true }],
   ])("random programs: %s", (label, options) => {
     for (let seed = 1; seed <= 60; seed++) race(seed, label, options);
     // All that proves nothing if hardly any of it was compiled.

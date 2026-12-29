@@ -3,7 +3,7 @@
  * when.
  *
  *   0x00000000  RDRAM (4/8MB)
- *   0x03f00000  RDRAM interface registers (stubbed)
+ *   0x03f00000  registers of the RDRAM chips themselves (fixed values)
  *   0x04000000  SP DMEM (4KB) / 0x04001000 SP IMEM (4KB), then the same again
  *   0x04040000  SP registers        0x04100000  DPC registers
  *   0x04300000  MI registers        0x04400000  VI registers
@@ -11,7 +11,7 @@
  *   0x04700000  RI registers        0x04800000  SI registers
  *   0x08000000  cartridge, save memory (PI domain 2, cart.ts)
  *   0x10000000  cartridge, ROM (PI domain 1)
- *   0x13ff0000  ISViewer debug channel (homebrew/n64-systemtest logs)
+ *   0x13ff0000  ISViewer debug channel (homebrew and nemu64-test logs)
  *   0x1fc00000  PIF ROM / 0x1fc007c0 PIF RAM (64 bytes)
  *
  * All accesses are big-endian.
@@ -58,6 +58,17 @@ const PER_RCP = 1.5;
 /** RCP cycles to send 64 bytes to the PIF (measured by the ares project). */
 const SI_WRITE_TIME = 4065;
 
+/**
+ * The first 16 registers of an RDRAM chip, as measured on consoles: what kind
+ * it is, delays for reading and writing, how often it needs refreshing. Only
+ * the boot code has a use for them, to find out how much memory there is and
+ * to set it up.
+ */
+const RDRAM_REGISTERS = [0xb4190010, 0, 0x2b3b1a0b, 0, 0, 0, 0x101c0a04, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/** What is left of MI_MODE to read: the repeat count and two test modes. */
+const MI_MODE_KEPT = 0x37f;
+
 export class N64Bus {
   /** Controllers and EEPROM. */
   readonly pif: Pif;
@@ -73,8 +84,15 @@ export class N64Bus {
   /** The Video Interface's registers as written; vi.ts makes the picture. */
   readonly vi = new Uint32Array(16);
 
-  // MI (MIPS interface — the interrupt concentrator).
-  miMode = 0;
+  // MI (MIPS interface — the interrupt concentrator, and the CPU's way to
+  // RDRAM).
+  private miMode = 0;
+  /**
+   * Repeat mode is on: see repeat(). For the CPU, which has to do its next
+   * uncached store with it. As compiled code writes to RDRAM by itself, all
+   * code is interpreted until then (jit/cpu.ts).
+   */
+  repeating = false;
   /**
    * MI_INTR: a bit for each source that wants attention. MI_MASK has the ones
    * the game cares about, and the CPU has a single line for all of it.
@@ -104,9 +122,15 @@ export class N64Bus {
   /** It is a transfer from the PIF: RDRAM still has to be written. */
   private siReading = false;
 
-  /** ISViewer: memory-mapped debug text (n64-systemtest reports here).
-   *  Writes to +0x14 flush `length` bytes of the buffer at +0x20. */
-  isviewerBuf = new Uint8Array(0x1000);
+  /**
+   * ISViewer: a development cartridge with a debug channel. A program puts
+   * text in the buffer at +0x20 and its length in +0x14. Homebrew first
+   * checks if there is one, by reading back what it has written. Consoles
+   * people have at home don't, so that only works if `isviewer` is set: a
+   * game that finds one could start to talk, and behave differently.
+   */
+  isviewer = false;
+  private readonly isviewerBuf = new Uint8Array(0x1000);
   isviewerText = "";
 
   /** The absolute cycle the CPU may run to before coming back here. It
@@ -202,6 +226,8 @@ export class N64Bus {
     this.piDone = this.siDone = Infinity;
     this.pif.rumble = 0;
     this.miIntr = this.miMask = 0;
+    this.repeating = false;
+    this.rdp.busy = false;
     this.onIrqChange(false);
     this.armVi(false);
   }
@@ -317,6 +343,49 @@ export class N64Bus {
   lower(bit: number): void {
     this.miIntr &= ~bit;
     this.onIrqChange((this.miIntr & this.miMask) !== 0);
+  }
+
+  // ---- MI repeat mode ------------------------------------------------------------
+
+  /**
+   * MI_MODE, written: a length for repeat mode, and pairs of bits that turn
+   * things off and on. Both at once change nothing.
+   */
+  private writeMode(v: number): void {
+    const repeat = (v >>> 7) & 3;
+    if (repeat === 1) this.repeating = false;
+    if (repeat === 2) {
+      this.repeating = true;
+      this.miMode = (this.miMode & ~0x7f) | (v & 0x7f);
+      this.stop(); // compiled code can't do the next store
+    }
+    // Two modes for testing RDRAM, which do nothing here.
+    if (v & 0x200) this.miMode &= ~0x100;
+    if (v & 0x400) this.miMode |= 0x100;
+    if (v & 0x1000) this.miMode &= ~0x200;
+    if (v & 0x2000) this.miMode |= 0x200;
+    if (v & 0x800) this.lower(MI_DP); // clear DP interrupt
+  }
+
+  /**
+   * A store in repeat mode. RDRAM is slow to start a transfer but quick once
+   * it runs, so here is a way to fill up to 128 bytes with one instruction:
+   * the 8 bytes that the CPU sends go to RDRAM again and again.
+   *
+   * The length counts from the start of the 8 bytes that the address is in,
+   * not from the address, and transfers stay within one 2KB row of the chip.
+   * One store ends the mode, even if that was to RDRAM's registers (which
+   * nothing happens to here).
+   */
+  repeat(paddr: number, high: number, low: number): void {
+    this.repeating = false;
+    if (paddr >= RDRAM_SIZE) return;
+    const row = paddr & ~0x7ff;
+    const from = paddr & 0x7f8;
+    for (let i = paddr & 7; i <= (this.miMode & 0x7f); i++) {
+      this.mem.u8[(row | ((from + i) & 0x7ff)) ^ 3] = (i & 4 ? low : high) >>> (24 - ((i & 3) << 3));
+    }
+    this.ramWritten(row, 0x800);
   }
 
   // ---- event scheduling ----------------------------------------------------------
@@ -542,9 +611,10 @@ export class N64Bus {
       return this.mem.u32[(SPMEM_BASE + (a & 0x1fff)) >> 2];
     }
     switch (a & 0xfff00000) {
+      case 0x03f00000: return RDRAM_REGISTERS[(a >>> 2) & 15]; // of any chip
       case 0x04300000: // MI
         switch (a & 0xf) {
-          case 0x0: return this.miMode >>> 0;
+          case 0x0: return this.miMode | (this.repeating ? 0x80 : 0);
           case 0x4: return 0x02020102; // MI_VERSION
           case 0x8: return this.miIntr >>> 0;
           case 0xc: return this.miMask >>> 0;
@@ -589,6 +659,11 @@ export class N64Bus {
       const o = a - 0x1fc007c0;
       return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
     }
+    if (this.isviewer && a >= 0x13ff0020 && a < 0x13ff0020 + this.isviewerBuf.length) {
+      const m = this.isviewerBuf;
+      const o = a - 0x13ff0020;
+      return ((m[o] << 24) | (m[o + 1] << 16) | (m[o + 2] << 8) | m[o + 3]) >>> 0;
+    }
     if (a >= 0x08000000 && a < 0x1fc00000) return this.cart.read32(a, this.cycles);
     return 0;
   }
@@ -619,10 +694,7 @@ export class N64Bus {
         return;
       case 0x04300000: // MI
         switch (a & 0xf) {
-          case 0x0:
-            this.miMode = v;
-            if (v & 0x800) this.lower(MI_DP); // clear DP interrupt
-            return;
+          case 0x0: this.writeMode(v); return;
           case 0xc: {
             // MI_MASK write: bit pairs (clear, set) per source.
             for (let b = 0; b < 6; b++) {
@@ -718,7 +790,8 @@ export class N64Bus {
       }
       return;
     }
-    this.cart.write32(a, v, this.cycles);
+    // Everything from here to the PIF is the PI's. The rest is nobody's.
+    if (a >= 0x05000000 && a < 0x1fc00000) this.cart.write32(a, v, this.cycles);
   }
 
   // ---- savestates -----------------------------------------------------------
@@ -729,7 +802,7 @@ export class N64Bus {
     this.cart.saveState(w);
     this.ai.saveState(w);
     for (let i = 0; i < 16; i++) w.u32(this.vi[i]);
-    w.u32(this.miMode);
+    w.u32(this.miMode | (this.repeating ? 0x10000 : 0));
     w.u32(this.miIntr);
     w.u32(this.miMask);
     w.u32(this.piDramAddr);
@@ -758,7 +831,9 @@ export class N64Bus {
     this.cart.loadState(r);
     this.ai.loadState(r);
     for (let i = 0; i < 16; i++) this.vi[i] = r.u32();
-    this.miMode = r.u32();
+    const mode = r.u32();
+    this.miMode = mode & MI_MODE_KEPT;
+    this.repeating = (mode & 0x10000) !== 0;
     this.miIntr = r.u32();
     this.miMask = r.u32();
     this.piDramAddr = r.u32();

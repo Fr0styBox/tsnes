@@ -30,14 +30,17 @@
  * run their code through it.
  *
  * The CPU has more to offer, from its life in workstations: user and
- * supervisor mode, for programs that must not touch everything, and
- * 64-bit addresses. Status turns them on. As no game does, all of it is
- * kept out of the way: `special` is false, nobody looks at the upper half
- * of an address, and compiled code (jit/cpu.ts) only exists for that case.
+ * supervisor mode, for programs that must not touch everything, 64-bit
+ * addresses, and the other byte order. Status turns them on. As no game
+ * does, all of it is kept out of the way: `special` is false, nobody looks
+ * at the upper half of an address, and compiled code (jit/cpu.ts) only
+ * exists for that case.
  *
- * Two things are missing. In 32-bit mode, an address whose upper half
- * isn't a copy of its sign is an exception on the real CPU; here the
- * upper half is ignored. And user mode can't be switched to little-endian.
+ * What is missing: even with 32-bit addresses, registers have 64 bits, and
+ * an address whose upper half isn't a copy of its sign is an exception on
+ * the real CPU. A jump to one is noticed here (see jumpTo()), but loads and
+ * stores ignore the upper half. Checking it would cost every one of them a
+ * little time, to find a mistake that no finished game can contain.
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
@@ -68,6 +71,10 @@ export interface BusVR4300 {
    *  returning what they have returned since cycle `since`; 0 if there
    *  is no such promise. */
   constantUntil(paddr: number, since: number): number;
+  /** The next uncached store to RDRAM fills a whole range: repeat() is to
+   *  do it, with the 8 bytes the CPU would put on the bus. */
+  readonly repeating: boolean;
+  repeat(paddr: number, high: number, low: number): void;
 }
 
 // COP0 register indices (the architectural names, used throughout).
@@ -136,6 +143,7 @@ const SR_UX = 1 << 5;
 const SR_SX = 1 << 6;
 const SR_KX = 1 << 7;
 const SR_BEV = 1 << 22;
+const SR_RE = 1 << 25; // user mode has the other byte order
 const SR_FR = 1 << 26;
 const SR_CU0 = 1 << 28;
 const SR_CU1 = 1 << 29;
@@ -177,11 +185,11 @@ const enum Where { Nowhere, Mapped, Direct }
 
 /** Instructions for 64-bit programs only, by function and major opcode:
  *  DSLLV to DSRAV, DMULT to DDIVU, DADD to DSUBU and the DSLL family; DADDI
- *  to LDR, LWU, SDL, SDR, LLD, LD and SCD. (Not SD, oddly.) */
+ *  to LDR, LWU, SDL, SDR, LLD, LD, SCD and SD. */
 const DOUBLE_SPECIAL: ReadonlySet<number> = new Set([
   0x14, 0x16, 0x17, 0x1c, 0x1d, 0x1e, 0x1f, 0x2c, 0x2d, 0x2e, 0x2f, 0x38, 0x3a, 0x3b, 0x3c, 0x3e, 0x3f,
 ]);
-const DOUBLE_MAJOR: ReadonlySet<number> = new Set([0x18, 0x19, 0x1a, 0x1b, 0x27, 0x2c, 0x2d, 0x34, 0x37, 0x3c]);
+const DOUBLE_MAJOR: ReadonlySet<number> = new Set([0x18, 0x19, 0x1a, 0x1b, 0x27, 0x2c, 0x2d, 0x34, 0x37, 0x3c, 0x3f]);
 
 /** Thrown internally when translation/alignment raises an exception —
  *  the step() driver catches it; state was already set by exception(). */
@@ -205,6 +213,10 @@ export class VR4300 {
    *  whether or not the branch was taken — a faulting slot must set
    *  EPC to the BRANCH so ERET re-executes both. */
   private inDelaySlot = false;
+  /** Where that branch is. Usually right before its slot, but if it sits in
+   *  another branch's slot, it is somewhere else altogether. */
+  private branchPc = 0;
+  private lastPc = 0;
   /** Set by executing any branch/jump: the NEXT instruction is a slot. */
   private branchNext = false;
 
@@ -222,9 +234,15 @@ export class VR4300 {
   private mode = Mode.Kernel;
   private pcHigh = -1;
   private nextHigh = -1;
-  /** Of the instruction being executed, and of the address it uses. */
+  /** Of the instruction being executed, and of the address it uses: as it
+   *  counts, and as the program gave it (see setHigh()). */
   private faultHigh = -1;
   private addressHigh = -1;
+  private givenHigh = -1;
+  /** A jump went to an address with a wrong upper half. */
+  private astray = false;
+  /** User mode with the other byte order: what to flip in an address. */
+  private reverse = 0;
   // The TLB maps pairs of pages (4KB to 16MB each) anywhere in physical
   // memory. Unlike on a PC there are no page tables that the hardware knows
   // about: on a miss it raises an exception, and the operating system writes
@@ -276,7 +294,7 @@ export class VR4300 {
     this.pc = 0xbfc00000 >>> 0;
     this.nextPc = 0xbfc00004 >>> 0;
     this.llBit = false;
-    this.inDelaySlot = this.branchNext = false;
+    this.inDelaySlot = this.branchNext = this.astray = false;
     this.countBase = this.randomBase = 0;
     this.scheduleTimer();
     this.updateMode();
@@ -311,7 +329,8 @@ export class VR4300 {
     const ksu = sr & (SR_EXL | SR_ERL) ? 0 : (sr & SR_KSU) >> 3;
     this.mode = ksu === 0 ? Mode.Kernel : ksu === 1 ? Mode.Supervisor : Mode.User;
     this.wide = (sr & (ksu === 0 ? SR_KX : ksu === 1 ? SR_SX : SR_UX)) !== 0;
-    this.special = this.wide || this.mode !== Mode.Kernel;
+    this.special = this.wide || this.mode !== Mode.Kernel || this.astray;
+    this.reverse = this.mode === Mode.User && sr & SR_RE ? 7 : 0;
     if (!this.special || was) return;
     this.pcHigh = this.pc >> 31;
     this.nextHigh = this.nextPc >> 31;
@@ -354,7 +373,7 @@ export class VR4300 {
       this.cop0High[C0_EPC] = this.special ? this.faultHigh : faultPc >> 31;
       if (this.inDelaySlot) {
         this.cop0[C0_CAUSE] |= 0x80000000; // BD
-        this.cop0[C0_EPC] = (faultPc - 4) >>> 0;
+        this.cop0[C0_EPC] = this.branchPc;
       } else {
         this.cop0[C0_CAUSE] &= ~0x80000000;
         this.cop0[C0_EPC] = faultPc >>> 0;
@@ -398,7 +417,8 @@ export class VR4300 {
     const va = vaddr >>> 0;
     const high = this.special ? this.addressHigh : va >> 31;
     cop0[C0_BADVADDR] = va;
-    cop0High[C0_BADVADDR] = high;
+    // Of an upper half that didn't count, some bits show up all the same.
+    cop0High[C0_BADVADDR] = this.special && this.ignoresHigh(va) ? this.givenHigh & 0x3fffff00 : high;
     cop0[C0_ENTRYHI] = ((va & 0xffffe000) | (cop0[C0_ENTRYHI] & 0xff)) >>> 0;
     cop0High[C0_ENTRYHI] = high & TLB_HIGH;
     cop0[C0_CONTEXT] = ((cop0[C0_CONTEXT] & 0xff800000) | ((va >>> 13) << 4)) >>> 0;
@@ -425,7 +445,7 @@ export class VR4300 {
       if (where === Where.Direct) return this.addressHigh === -1 ? va & 0x1fffffff : va;
     } else if (va >= 0x80000000 && va < 0xc0000000) return va & 0x1fffffff;
     // TLB-mapped: KUSEG (<0x80000000), KSSEG/KSEG3 (>=0xC0000000).
-    const e = this.lookUp(va, this.wide ? this.addressHigh : va >> 31);
+    const e = this.lookUp(va, this.special ? this.addressHigh : va >> 31);
     if (!e) return this.addressFault(write ? EXC_TLBS : EXC_TLBL, va, faultPc, true);
     // Even or odd page: the bit just above the page size selects.
     const mask = e.pageMask | 0x1fff; // bits covered by page+odd/even select
@@ -434,6 +454,53 @@ export class VR4300 {
     if (!(lo & 2)) this.addressFault(write ? EXC_TLBS : EXC_TLBL, va, faultPc);
     if (write && !(lo & 4)) this.addressFault(EXC_MOD, va, faultPc);
     return (((lo >>> 6) << 12) | (va & (mask >>> 1))) >>> 0;
+  }
+
+  /**
+   * Where a load or store of `size` bytes goes. It has to be aligned:
+   * misaligned words are an exception on MIPS, and compilers use LWL and LWR
+   * where they can happen.
+   *
+   * With the other byte order, a program has its bytes in the opposite order
+   * within each 8. The CPU doesn't move them: it goes to where the wanted
+   * ones are. Byte 0 is then at 7, and the word at 0 is the one at 4.
+   */
+  private place(vaddr: number, size: number, write: boolean, faultPc: number): number {
+    if (vaddr & (size - 1)) this.addressFault(write ? EXC_ADES : EXC_ADEL, vaddr, faultPc);
+    const paddr = this.translate(vaddr, write, faultPc);
+    return this.reverse ? (paddr ^ (8 - size)) >>> 0 : paddr;
+  }
+
+  /** In 32-bit user mode, the upper half of the user's own addresses makes
+   *  no difference. */
+  private ignoresHigh(va: number): boolean {
+    return va < 0x80000000 && !this.wide && this.mode === Mode.User;
+  }
+  private setHigh(va: number, high: number): void {
+    this.givenHigh = high;
+    this.addressHigh = this.ignoresHigh(va) ? 0 : high;
+  }
+
+  /**
+   * MI repeat mode is on, and this store will use it up. Only uncached ones
+   * do: the others stay in the CPU's cache for now. (When they do get
+   * written to RDRAM, that is repeated too. We have no cache, so here it
+   * isn't.) RDRAM's registers count, those of the RCP don't.
+   */
+  private repeats(vaddr: number, paddr: number): boolean {
+    return this.bus.repeating && paddr < 0x04000000 && this.isUncached(vaddr >>> 0);
+  }
+
+  /** Does an address say to go past the cache? KSEG1 and one of the eight
+   *  views of physical memory do, and each page in the TLB has a setting. */
+  private isUncached(va: number): boolean {
+    const high = this.special ? this.addressHigh : va >> 31;
+    if (high === -1 && va >= 0x80000000 && va < 0xc0000000) return va >= 0xa0000000;
+    if (high >>> 30 === 2) return ((high >>> 27) & 7) === 2;
+    const e = this.lookUp(va, high);
+    if (!e) return false;
+    const lo = va & (((e.pageMask | 0x1fff) + 1) >>> 1) ? e.entryLo1 : e.entryLo0;
+    return ((lo >>> 3) & 7) === 2;
   }
 
   /** Side-effect-free translate: returns -1 instead of faulting. */
@@ -516,13 +583,9 @@ export class VR4300 {
 
   // ---- memory access (virtual, alignment-checked) ---------------------------
 
-  /**
-   * A 32-bit load by virtual address. Misaligned words are an exception on
-   * MIPS; compilers use LWL and LWR where that can happen.
-   */
+  /** A 32-bit load by virtual address. */
   readV32(vaddr: number, faultPc: number): number {
-    if (vaddr & 3) this.addressFault(EXC_ADEL, vaddr, faultPc);
-    return this.bus.read32(this.translate(vaddr, false, faultPc));
+    return this.bus.read32(this.place(vaddr, 4, false, faultPc));
   }
 
   /**
@@ -532,8 +595,7 @@ export class VR4300 {
    * too frequent to leave garbage behind.)
    */
   readV64(vaddr: number, faultPc: number): Int32Array {
-    if (vaddr & 7) this.addressFault(EXC_ADEL, vaddr, faultPc);
-    const paddr = this.translate(vaddr, false, faultPc);
+    const paddr = this.place(vaddr, 8, false, faultPc);
     this.halves[0] = this.bus.read32(paddr);
     this.halves[1] = this.bus.read32(paddr + 4);
     return this.halves;
@@ -541,13 +603,29 @@ export class VR4300 {
   private readonly halves = new Int32Array(2);
 
   writeV32(vaddr: number, v: number, faultPc: number): void {
-    if (vaddr & 3) this.addressFault(EXC_ADES, vaddr, faultPc);
-    this.bus.write32(this.translate(vaddr, true, faultPc), v >>> 0);
+    const paddr = this.place(vaddr, 4, true, faultPc);
+    if (this.repeats(vaddr, paddr)) this.bus.repeat(paddr, v, v);
+    else this.bus.write32(paddr, v >>> 0);
   }
 
   writeV64(vaddr: number, high: number, low: number, faultPc: number): void {
-    if (vaddr & 7) this.addressFault(EXC_ADES, vaddr, faultPc);
-    this.bus.write64(this.translate(vaddr, true, faultPc), high >>> 0, low >>> 0);
+    const paddr = this.place(vaddr, 8, true, faultPc);
+    if (this.repeats(vaddr, paddr)) this.bus.repeat(paddr, high, low);
+    else this.bus.write64(paddr, high >>> 0, low >>> 0);
+  }
+
+  /**
+   * SB and SH. The CPU doesn't send the byte by itself, but the register's
+   * whole lower half, shifted so that the byte is where it belongs. RDRAM
+   * takes just that part, unless it is told to repeat.
+   */
+  private writeNarrow(vaddr: number, size: 1 | 2, v: number, faultPc: number): void {
+    const paddr = this.place(vaddr, size, true, faultPc);
+    if (this.repeats(vaddr, paddr)) {
+      const word = v << ((4 - size - (paddr & 3)) << 3);
+      this.bus.repeat(paddr, word, word);
+    } else if (size === 1) this.bus.write8(paddr, v);
+    else this.bus.write16(paddr, v);
   }
 
   // ---- COP0 register access --------------------------------------------------
@@ -655,6 +733,10 @@ export class VR4300 {
 
   /** Execute one basic block (blocks.ts), charging cycles as it goes. */
   runBlock(): void {
+    if (this.astray && this.pcHigh === this.pc >> 31) {
+      this.astray = false; // it came back
+      this.updateMode();
+    }
     const entry = this.pc;
     const n = this.finishBlock();
     if (this.pc === entry && this.inDelaySlot && n) this.skipIfIdle(entry, n);
@@ -666,6 +748,7 @@ export class VR4300 {
     this.pc = pc;
     this.nextPc = nextPc;
     this.branchNext = slot;
+    this.lastPc = (pc - 4) >>> 0;
     this.finishBlock();
   }
 
@@ -738,10 +821,13 @@ export class VR4300 {
   private step(): number {
     const faultPc = this.pc;
     this.inDelaySlot = this.branchNext;
+    if (this.branchNext) this.branchPc = this.lastPc;
+    this.lastPc = faultPc;
     this.branchNext = false;
     const { special } = this;
     if (special) {
-      this.faultHigh = this.addressHigh = this.pcHigh;
+      this.faultHigh = this.pcHigh;
+      this.setHigh(faultPc, this.pcHigh);
       this.pcHigh = this.nextHigh;
     }
 
@@ -758,8 +844,7 @@ export class VR4300 {
       op = this.mem.u32[(faultPc & 0x1fffffff) >> 2];
     } else {
       try {
-        if (faultPc & 3) this.addressFault(EXC_ADEL, faultPc, faultPc);
-        op = this.bus.read32(this.translate(faultPc, false, faultPc));
+        op = this.bus.read32(this.place(faultPc, 4, false, faultPc));
       } catch (e) {
         if (e === MEM_FAULT) return 1;
         throw e;
@@ -796,18 +881,24 @@ export class VR4300 {
   /** Where a load or store goes. */
   private address(rs: number, imm: number): number {
     const sum = (this.gpr[2 * rs] >>> 0) + imm;
-    if (this.special) {
-      this.addressHigh = (this.gpr[2 * rs + 1] + Math.floor(sum / 2 ** 32)) | 0;
-      // 32-bit programs shouldn't have an upper half; user mode ignores it.
-      if (!this.wide && sum >>> 0 < 0x80000000) this.addressHigh = 0;
-    }
+    if (this.special) this.setHigh(sum >>> 0, (this.gpr[2 * rs + 1] + Math.floor(sum / 2 ** 32)) | 0);
     return sum >>> 0;
   }
 
-  /** JR, JALR: the target comes from a register, all of it. */
+  /**
+   * JR, JALR: the target comes from a register, all of it. That way a 32-bit
+   * program can get to an address with a wrong upper half. (The only other
+   * one is ERET.) The TLB can lead somewhere from there, so go on with full
+   * addresses until the program is back.
+   */
   private jumpTo(rs: number): void {
+    const high = this.gpr[2 * rs + 1];
     this.nextPc = this.gpr[2 * rs] >>> 0;
-    this.nextHigh = this.gpr[2 * rs + 1];
+    if (!this.special && high !== this.nextPc >> 31) {
+      this.astray = true;
+      this.updateMode();
+    }
+    this.nextHigh = high;
     this.branchNext = true;
   }
 
@@ -886,7 +977,7 @@ export class VR4300 {
           case 0x14: this.dshift(rd, rt, g[2 * rs] & 63, "sll"); return; // DSLLV
           case 0x16: this.dshift(rd, rt, g[2 * rs] & 63, "srl"); return; // DSRLV
           case 0x17: this.dshift(rd, rt, g[2 * rs] & 63, "sra"); return; // DSRAV
-          case 0x18: this.mult32(g[2 * rs], g[2 * rt], true); return; // MULT
+          case 0x18: this.mult(rs, rt); return; // MULT
           case 0x19: this.mult32(g[2 * rs], g[2 * rt], false); return; // MULTU
           case 0x1a: this.div32(g[2 * rs], g[2 * rt], true); return; // DIV
           case 0x1b: this.div32(g[2 * rs] >>> 0, g[2 * rt] >>> 0, false); return; // DIVU
@@ -953,10 +1044,20 @@ export class VR4300 {
           case 0x0b: if (this.ltu64imm(rs, imm)) this.exception(EXC_TR, faultPc); return; // TLTIU
           case 0x0c: if (g[2 * rs] === imm && g[2 * rs + 1] === imm >> 31) this.exception(EXC_TR, faultPc); return; // TEQI
           case 0x0e: if (g[2 * rs] !== imm || g[2 * rs + 1] !== imm >> 31) this.exception(EXC_TR, faultPc); return; // TNEI
-          case 0x10: this.link(31); this.branch(this.isNeg(rs), this.pc + (imm << 2), false); return; // BLTZAL
-          case 0x11: this.link(31); this.branch(!this.isNeg(rs), this.pc + (imm << 2), false); return; // BGEZAL
-          case 0x12: this.link(31); this.branch(this.isNeg(rs), this.pc + (imm << 2), true); return; // BLTZALL
-          case 0x13: this.link(31); this.branch(!this.isNeg(rs), this.pc + (imm << 2), true); return; // BGEZALL
+          // These also store the return address. If that goes to the register
+          // they test, they test what was there before.
+          case 0x10: case 0x12: { // BLTZAL, BLTZALL
+            const taken = this.isNeg(rs);
+            this.link(31);
+            this.branch(taken, this.pc + (imm << 2), rt === 0x12);
+            return;
+          }
+          case 0x11: case 0x13: { // BGEZAL, BGEZALL
+            const taken = !this.isNeg(rs);
+            this.link(31);
+            this.branch(taken, this.pc + (imm << 2), rt === 0x13);
+            return;
+          }
           default: this.exception(EXC_RI, faultPc); return;
         }
       }
@@ -1004,35 +1105,31 @@ export class VR4300 {
       case 0x1a: this.ldSide(rs, rt, imm, faultPc, true); return; // LDL
       case 0x1b: this.ldSide(rs, rt, imm, faultPc, false); return; // LDR
 
-      case 0x20: { const a = this.address(rs, imm); const v = this.bus.read8(this.translate(a, false, faultPc)); this.set32(rt, (v << 24) >> 24); return; } // LB
+      case 0x20: { const a = this.address(rs, imm); const v = this.bus.read8(this.place(a, 1, false, faultPc)); this.set32(rt, (v << 24) >> 24); return; } // LB
       case 0x21: { // LH
-        const a = this.address(rs, imm);
-        if (a & 1) this.addressFault(EXC_ADEL, a, faultPc);
-        const v = this.bus.read16(this.translate(a, false, faultPc));
+        const v = this.bus.read16(this.place(this.address(rs, imm), 2, false, faultPc));
         this.set32(rt, (v << 16) >> 16); return;
       }
       case 0x22: this.lwSide(rs, rt, imm, faultPc, true); return; // LWL
       case 0x23: { const a = this.address(rs, imm); this.set32(rt, this.readV32(a, faultPc) | 0); return; } // LW
-      case 0x24: { const a = this.address(rs, imm); this.set64(rt, this.bus.read8(this.translate(a, false, faultPc)), 0); return; } // LBU
+      case 0x24: { const a = this.address(rs, imm); this.set64(rt, this.bus.read8(this.place(a, 1, false, faultPc)), 0); return; } // LBU
       case 0x25: { // LHU
-        const a = this.address(rs, imm);
-        if (a & 1) this.addressFault(EXC_ADEL, a, faultPc);
-        this.set64(rt, this.bus.read16(this.translate(a, false, faultPc)), 0); return;
+        this.set64(rt, this.bus.read16(this.place(this.address(rs, imm), 2, false, faultPc)), 0); return;
       }
       case 0x26: this.lwSide(rs, rt, imm, faultPc, false); return; // LWR
       case 0x27: { const a = this.address(rs, imm); this.set64(rt, this.readV32(a, faultPc) | 0, 0); return; } // LWU
-      case 0x28: { const a = this.address(rs, imm); this.bus.write8(this.translate(a, true, faultPc), g[2 * rt]); return; } // SB
-      case 0x29: { // SH
-        const a = this.address(rs, imm);
-        if (a & 1) this.addressFault(EXC_ADES, a, faultPc);
-        this.bus.write16(this.translate(a, true, faultPc), g[2 * rt]); return;
-      }
+      case 0x28: this.writeNarrow(this.address(rs, imm), 1, g[2 * rt], faultPc); return; // SB
+      case 0x29: this.writeNarrow(this.address(rs, imm), 2, g[2 * rt], faultPc); return; // SH
       case 0x2a: this.swSide(rs, rt, imm, faultPc, true); return; // SWL
       case 0x2b: { const a = this.address(rs, imm); this.writeV32(a, g[2 * rt], faultPc); return; } // SW
       case 0x2c: this.sdSide(rs, rt, imm, faultPc, true); return; // SDL
       case 0x2d: this.sdSide(rs, rt, imm, faultPc, false); return; // SDR
       case 0x2e: this.swSide(rs, rt, imm, faultPc, false); return; // SWR
-      case 0x2f: return; // CACHE — no caches modeled
+      case 0x2f: { // CACHE. There are none here, but the address has to be good.
+        const a = this.address(rs, imm);
+        if (a & 3) this.addressFault(EXC_ADEL, a, faultPc);
+        return;
+      }
 
       case 0x30: { const a = this.address(rs, imm); this.set32(rt, this.readV32(a, faultPc) | 0); this.llBit = true; this.cop0[C0_LLADDR] = this.translate(a, false, faultPc) >>> 4; return; } // LL
       case 0x31: this.cop1.lwc1(rt, this.address(rs, imm), faultPc); return; // LWC1
@@ -1105,6 +1202,24 @@ export class VR4300 {
   }
 
   // ---- multiply/divide -------------------------------------------------------
+
+  /**
+   * MULT. Its operands should be sign-extended 32-bit numbers. If they aren't,
+   * the result is officially undefined, but really it is that of a multiplier
+   * which takes all of rs and 35 bits of rt.
+   */
+  private mult(rs: number, rt: number): void {
+    const g = this.gpr;
+    if (g[2 * rs + 1] === g[2 * rs] >> 31 && g[2 * rt + 1] === g[2 * rt] >> 31) {
+      this.mult32(g[2 * rs], g[2 * rt], true);
+      return;
+    }
+    const product = BigInt.asIntN(64, this.big64(rs, true) * BigInt.asIntN(35, this.big64(rt, true)));
+    this.md[2] = Number(BigInt.asIntN(32, product));
+    this.md[3] = this.md[2] >> 31;
+    this.md[0] = Number(product >> 32n);
+    this.md[1] = this.md[0] >> 31;
+  }
 
   /** MULT and MULTU. A double is only exact up to 2^53, and this has 64 bits. */
   private mult32(a: number, b: number, signed: boolean): void {
@@ -1232,34 +1347,45 @@ export class VR4300 {
    * LWL and LWR load a word from any address, together: each reads the
    * aligned word one end of it is in, and replaces only its own part of the
    * register. On a big-endian machine, LWL takes the address of the first
-   * byte and LWR that of the last.
+   * byte and LWR that of the last. (All of this family ask for a byte's
+   * place, which has the other byte order taken care of.)
    */
   private lwSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
-    const a = this.address(rs, imm);
-    const word = this.bus.read32((this.translate(a, false, faultPc) & ~3) >>> 0);
-    const shift = (a & 3) << 3; // 0/8/16/24
+    const paddr = this.place(this.address(rs, imm), 1, false, faultPc);
+    const word = this.bus.read32((paddr & ~3) >>> 0);
+    const shift = (paddr & 3) << 3; // 0/8/16/24
     const old = this.gpr[2 * rt];
-    let v: number;
     if (left) {
       // LWL merges the word's left part into the register's left side.
       // shift=0 → whole word ((1<<0)-1 masks nothing kept).
-      v = ((word << shift) | (old & ((1 << shift) - 1))) | 0;
-    } else {
-      // LWR: right part; s=0 (addr&3 == 3) → whole word, since
-      // ~(0xffffffff>>>0) is 0.
-      const s = 24 - shift;
-      v = ((old & ~(0xffffffff >>> s)) | (word >>> s)) | 0;
+      this.set32(rt, (word << shift) | (old & ((1 << shift) - 1)));
+      return;
     }
-    this.set32(rt, v);
+    // LWR: right part; s=0 (addr&3 == 3) → whole word, since
+    // ~(0xffffffff>>>0) is 0.
+    const s = 24 - shift;
+    const v = (old & ~(0xffffffff >>> s)) | (word >>> s);
+    // Only then does it have the sign bit, and extends it. Otherwise the
+    // register's upper half stays, like everything else left of the part.
+    if (s === 0) this.set32(rt, v);
+    else this.set64(rt, v, this.gpr[2 * rt + 1]);
   }
 
   /** SWL and SWR, the same for stores: read, merge, write back. */
   private swSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
-    const a = this.address(rs, imm);
-    const paddr = (this.translate(a, true, faultPc) & ~3) >>> 0;
-    const word = this.bus.read32(paddr);
-    const shift = (a & 3) << 3;
+    const vaddr = this.address(rs, imm);
+    const at = this.place(vaddr, 1, true, faultPc);
+    const paddr = (at & ~3) >>> 0;
+    const shift = (at & 3) << 3;
     const reg = this.gpr[2 * rt] >>> 0;
+    if (this.repeats(vaddr, paddr)) {
+      // On the bus: the register, shifted into place. From the left, its
+      // upper half moves in.
+      const v = !left ? reg << (24 - shift) : shift ? (reg >>> shift) | (this.gpr[2 * rt + 1] << (32 - shift)) : reg;
+      this.bus.repeat(left ? at : paddr, v, v);
+      return;
+    }
+    const word = this.bus.read32(paddr);
     let v: number;
     if (left) {
       if (shift === 0) v = reg;
@@ -1275,9 +1401,9 @@ export class VR4300 {
   private ldSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
     // LDL/LDR: same idea over 8 bytes; built byte-wise (cold path —
     // compilers emit these for memcpy, so correctness > speed here).
-    const a = this.address(rs, imm);
-    const off = a & 7;
-    const base = this.translate(a, false, faultPc) - off;
+    const at = this.place(this.address(rs, imm), 1, false, faultPc);
+    const off = at & 7;
+    const base = at - off;
     const bytes = new Array<number>(8);
     for (let i = 0; i < 8; i++) bytes[i] = this.bus.read8(base + i);
     let l = this.gpr[2 * rt], h = this.gpr[2 * rt + 1];
@@ -1297,19 +1423,33 @@ export class VR4300 {
 
   /** SDL and SDR, byte by byte. */
   private sdSide(rs: number, rt: number, imm: number, faultPc: number, left: boolean): void {
-    const a = this.address(rs, imm);
-    const off = a & 7;
-    const base = this.translate(a, true, faultPc) - off;
+    const vaddr = this.address(rs, imm);
+    const at = this.place(vaddr, 1, true, faultPc);
+    const off = at & 7;
+    const base = at - off;
     const l = this.gpr[2 * rt], h = this.gpr[2 * rt + 1];
     const reg = [
       (h >>> 24) & 0xff, (h >>> 16) & 0xff, (h >>> 8) & 0xff, h & 0xff,
       (l >>> 24) & 0xff, (l >>> 16) & 0xff, (l >>> 8) & 0xff, l & 0xff,
     ];
-    if (left) {
-      for (let i = 0; i + off < 8; i++) this.bus.write8(base + off + i, reg[i]);
-    } else {
-      for (let i = 0; i <= off; i++) this.bus.write8(base + off - i, reg[7 - i]);
+    /** The register byte that belongs at position `i` of the 8 in memory. */
+    const from = left ? -off : 7 - off;
+    let i = left ? off : 0;
+    const last = left ? 7 : off;
+    if (this.repeats(vaddr, at)) {
+      if (off === (left ? 0 : 7)) { // all 8 bytes
+        this.bus.repeat(base, h, l);
+        return;
+      }
+      // The CPU sends one word after the other, and only the first gets
+      // repeated. The second, if there is one, is an ordinary store.
+      const start = i & 4;
+      let word = 0;
+      for (let b = start; b < start + 4; b++) word = (word << 8) | (reg[b + from] ?? 0);
+      this.bus.repeat(left ? at : base, word, word);
+      i = start + 4;
     }
+    for (; i <= last; i++) this.bus.write8(base + i, reg[i + from]);
   }
 
   // ---- COP0 dispatch -----------------------------------------------------------
@@ -1349,8 +1489,12 @@ export class VR4300 {
             this.cop0[C0_STATUS] = (sr & (sr & SR_ERL ? ~SR_ERL : ~SR_EXL)) >>> 0;
             this.pc = this.cop0[from];
             this.nextPc = (this.pc + 4) >>> 0;
+            // All 64 bits count, as in jumpTo(): an exception may have come
+            // from an address with a wrong upper half.
+            const high = this.cop0High[from];
+            this.astray = high !== this.pc >> 31;
             this.updateMode();
-            this.pcHigh = this.nextHigh = this.cop0High[from];
+            this.pcHigh = this.nextHigh = high;
             this.llBit = false;
             this.updateIrq();
             return;
@@ -1370,6 +1514,9 @@ export class VR4300 {
     else if (rs === 0x04 || rs === 0x05) {
       this.cop2[0] = this.gpr[2 * rt];
       this.cop2[1] = this.gpr[2 * rt + 1];
+    } else if (rs === 0x03 || rs === 0x07) { // DCFC2 and DCTC2
+      this.exception(EXC_RI, faultPc);
+      this.cop0[C0_CAUSE] |= 2 << 28; // not only for "unusable", after all
     }
   }
 
@@ -1398,7 +1545,7 @@ export class VR4300 {
     w.u32(this.md[3] >>> 0);
     w.u32(this.pc);
     w.u32(this.nextPc);
-    w.bool(this.llBit);
+    w.u8((this.llBit ? 1 : 0) | (this.astray ? 2 : 0));
     for (let i = 0; i < 32; i++) w.u32(this.cop0[i]);
     for (let i = 0; i < 32; i++) w.u32(this.cop0High[i] >>> 0);
     w.u32(this.cop2[0] >>> 0);
@@ -1431,7 +1578,9 @@ export class VR4300 {
     this.pc = r.u32();
     this.nextPc = r.u32();
     this.inDelaySlot = this.branchNext = false; // states sit between blocks
-    this.llBit = r.bool();
+    const flags = r.u8();
+    this.llBit = (flags & 1) !== 0;
+    this.astray = (flags & 2) !== 0;
     for (let i = 0; i < 32; i++) this.cop0[i] = r.u32();
     for (let i = 0; i < 32; i++) this.cop0High[i] = r.u32();
     this.cop2[0] = r.u32();

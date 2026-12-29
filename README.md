@@ -150,8 +150,9 @@ version to the same result, bit for bit.
 
 - **CPU (VR4300)** — all of MIPS III, with the FPU's rounding modes,
   exceptions and refused operations, the TLB, 64-bit addresses, and user
-  and supervisor mode. Checked against krom's 91 CPU test ROMs and the
-  tables of n64-systemtest, which were measured on consoles.
+  and supervisor mode. Checked against krom's 91 CPU test ROMs and
+  nemu64-test, whose results were measured on consoles: 4672 of its 4742
+  checks pass, and the other 70 are about things left out on purpose.
 - **RSP and RDP** — the complete vector unit (47 test ROMs); coverage,
   antialiasing, all texture formats, mipmaps, depth and blender modes,
   compared with an accurate reference renderer. The one deliberate

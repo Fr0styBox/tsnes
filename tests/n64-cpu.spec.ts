@@ -265,8 +265,9 @@ describe("n64 CPU: addresses", () => {
       rtype(0x2c, 1, 1, 2), itype(0x18, 1, 2, 1), itype(0x19, 1, 2, 1), rtype(0x2d, 1, 1, 2), rtype(0x1e, 1, 1, 0),
       rtype(0x1f, 1, 1, 0), rtype(0x1c, 1, 1, 0), rtype(0x38, 0, 1, 2, 5), rtype(0x14, 1, 1, 2), rtype(0x3b, 0, 1, 2, 5),
       itype(0x37, 1, 2, 0), itype(0x1a, 1, 2, 0), itype(0x34, 1, 2, 0), itype(0x3c, 1, 2, 0),
+      itype(0x3f, 1, 2, 0), itype(0x2c, 1, 2, 0), itype(0x2d, 1, 2, 0),
     ];
-    const other = [rtype(0x1a, 1, 1, 0), rtype(0x19, 1, 1, 0), itype(0x3f, 1, 2, 0), itype(0x23, 1, 2, 0)];
+    const other = [rtype(0x1a, 1, 1, 0), rtype(0x19, 1, 1, 0), itype(0x23, 1, 2, 0), itype(0x2b, 1, 2, 0)];
     for (const mode of [K, S, U]) {
       enter(mode, false, [cop(0, 0, 2, STATUS)]); // mfc0
       expect(exception()).toBe(mode === K ? "" : "CpU");
@@ -281,6 +282,30 @@ describe("n64 CPU: addresses", () => {
     }
   });
 
+  it("finds bytes in the other order in user mode, if asked to", () => {
+    mem.u32.set([0x08070605, 0x04030201], 0x8800 >> 2);
+    const RE = 0x02000000;
+    const load = (op: number, offset: number): string => {
+      const lo = (0xc000 >> 6) | 7;
+      const data = (0x8000 >> 6) | 7;
+      tlb(9, 0, lo, data, 0x10000n);
+      mem.u32.set([0, itype(op, 1, 2, offset)], 0xc000 >> 2); // the word at 0 is the second
+      write0(EPC, 0x10000n);
+      write0(STATUS, BigInt(0x24000000 | RE | EXL | (U << 3)));
+      run(ERET);
+      set(1, 0x11800n);
+      set(2, 0n);
+      (cpu as unknown as { step(): number }).step();
+      expect(exception()).toBe("");
+      return reg(2);
+    };
+    expect(load(0x20, 0)).toBe("1"); //        lb
+    expect(load(0x20, 6)).toBe("7");
+    expect(load(0x25, 2)).toBe("403"); //      lhu
+    expect(load(0x23, 0)).toBe("4030201"); //  lw
+    expect(load(0x23, 4)).toBe("8070605");
+  });
+
   it("runs code at a 64-bit address, and returns", () => {
     const address = 0xff80008000n;
     tlb(4, 0b11 << 13, (0x8000 >> 6) | 6, (0x8000 >> 6) | 6, address);
@@ -293,6 +318,35 @@ describe("n64 CPU: addresses", () => {
     expect([reg(v0), reg(a0), reg(a1)]).toEqual(["40", "ffffffff80002008", "ff80008010"]);
     expect(cpu.pc).toBe(PC + 8);
     expect(exception()).toBe("");
+  });
+
+  // JR gets there, the page is missing, and the handler puts it in the TLB and
+  // returns. That has to lead to the same page, with 32-bit addresses too.
+  it("ERET goes back to an address with a wrong upper half", () => {
+    const address = 0x1200008000n;
+    const there = (0x8000 >> 6) | 6;
+    const wrong = (0xc000 >> 6) | 6; // what the lower half alone leads to
+    tlb(5, 0b11 << 13, wrong, wrong, address & 0xffffffffn);
+    mem.u32.set([itype(9, 0, v0, 32), rtype(0x08, a0, 0, 0), 0], 0xc000 >> 2);
+    mem.u32.set([itype(9, 0, v0, 64), rtype(0x08, a0, 0, 0), 0], 0x8000 >> 2);
+    mem.u32.set([TLBWI, ERET], 0); // the handler; EntryHi has the address already
+    write0(INDEX, 4n);
+    write0(LO0, BigInt(there));
+    write0(LO1, BigInt(there));
+    set(a0, 0xffffffff00000000n | BigInt(PC));
+    set(v0, address);
+    run(rtype(0x08, v0, 0, 0), 0, 0); // jr v0, its slot, and the miss
+    expect(cpu.pc).toBe(0x80000000);
+    // Whole blocks, as only between them the CPU notices that it is back.
+    cpu.runBlock(); // TLBWI ends one
+    cpu.runBlock();
+    expect(cpu.pc).toBe(0x8000);
+    expect(cpu.special).toBe(true);
+    cpu.runBlock();
+    expect([reg(v0), cpu.pc]).toEqual(["40", PC]);
+    mem.u32.fill(0, CODE >> 2, (CODE >> 2) + 3);
+    cpu.runBlock();
+    expect(cpu.special).toBe(false); // compiled code may run again
   });
 
   it("says where a misaligned access was", () => {
@@ -380,7 +434,7 @@ describe("n64 CPU: instructions", () => {
     }
     set(a0, 0xffffffff80008000n);
     set(a1, 0x1234n);
-    write0(EPC, BigInt(PC + 8));
+    write0(EPC, 0xffffffff00000000n | BigInt(PC + 8));
     run(itype(0x30, a0, a2, 0), itype(0x38, a0, a1, 0)); // ll, sc
     expect([reg(a1), mem.u32[0x8000 >> 2], cpu.cop0[LLADDR]]).toEqual(["1", 0x1234, 0x800]);
     run(itype(0x30, a0, a2, 0), ERET, itype(0x38, a0, a1, 0));
@@ -416,5 +470,97 @@ describe("n64 CPU: instructions", () => {
     expect(program(taken, j(16))).toEqual([4 | 16 | 32, 0]);
     expect(program(not, j(16))).toEqual([1 | 16 | 32, 0]);
     expect(program(not, jal(16))).toEqual([1 | 16 | 32, PC + 12]);
+  });
+
+  it("blames an exception in such a jump's own slot on that jump", () => {
+    const j = (n: number): number => ((2 << 26) | ((CODE + 4 * n) >> 2)) >>> 0;
+    write0(STATUS, BigInt(KERNEL));
+    mem.u32.set([j(8), j(16), 0, 0, 0, 0, 0, 0, 0x0c], CODE >> 2); // syscall
+    cpu.pc = PC;
+    cpu.nextPc = PC + 4;
+    const step = (cpu as unknown as { step(): number }).step.bind(cpu);
+    for (let i = 0; i < 3; i++) step();
+    expect(exception()).toBe("Sys");
+    expect(cpu.cop0[CAUSE] >>> 31).toBe(1); // in a delay slot...
+    expect(cpu.cop0[EPC]).toBe(PC + 4); //     ...of the second jump
+  });
+
+  it("tests r31 before it stores the return address there", () => {
+    set(31, 1n);
+    run(itype(1, 31, 0x11, 4)); // bgezal: the return address would be negative
+    expect(cpu.nextPc).toBe(PC + 20);
+    expect(reg(31)).toBe("ffffffff80002008");
+  });
+
+  it("multiplies 64 by 35 bits if the operands aren't sign-extended", () => {
+    const mult = (a: bigint, b: bigint): string[] => {
+      set(a0, a);
+      set(a1, b);
+      run(rtype(0x18, a0, a1, 0), rtype(0x10, 0, 0, v0), rtype(0x12, 0, 0, a2)); // mult, mfhi, mflo
+      return [reg(v0), reg(a2)];
+    };
+    expect(mult(-3n, 7n)).toEqual(["ffffffffffffffff", "ffffffffffffffeb"]);
+    expect(mult(0xffffffffn, 0x10n)).toEqual(["f", "fffffffffffffff0"]);
+    expect(mult(0x10n, 0xeeffffffffn)).toEqual(["ffffffffffffffef", "fffffffffffffff0"]);
+    expect(mult(0x4000000000n, 1n)).toEqual(["40", "0"]);
+    expect(mult(1n, 0x4000000000n)).toEqual(["0", "0"]);
+  });
+
+  it("LWR leaves the upper half alone, except with a whole word", () => {
+    mem.u32[0x9000 >> 2] = 0x89abcdef;
+    const lwr = (offset: number): string => {
+      set(a0, 0xffffffff80009000n);
+      set(v0, 0xfedcba9876543210n);
+      run(itype(0x26, a0, v0, offset));
+      return reg(v0);
+    };
+    expect(lwr(0)).toBe("fedcba9876543289");
+    expect(lwr(2)).toBe("fedcba987689abcd");
+    expect(lwr(3)).toBe("ffffffff89abcdef");
+  });
+});
+
+describe("n64 CPU: repeat mode", () => {
+  const DATA = 0x9000;
+  /** `sw count, MI_MODE`, then a store to 8 bytes full of ones or behind. */
+  function repeat(count: number, op: number, offset: number, base = 0xffffffffa0009000n): string {
+    mem.u32.fill(0xffffffff, DATA >> 2, (DATA >> 2) + 8);
+    set(a0, base);
+    set(a1, 0xffffffffa4300000n);
+    set(a2, BigInt(0x100 | (count - 1)));
+    set(v0, 0x1122334455667788n);
+    run(itype(0x2b, a1, a2, 0), itype(op, a0, v0, offset));
+    return [...mem.u32.subarray(DATA >> 2, (DATA >> 2) + 5)].map((w) => w.toString(16).padStart(8, "0")).join(" ");
+  }
+  it.each<[string, number, number, number, string]>([
+    // The length counts from the start of the 8 bytes.
+    ["SD", 12, 0x3f, 0, "11223344 55667788 11223344 ffffffff ffffffff"],
+    ["SW", 16, 0x2b, 4, "ffffffff 55667788 55667788 55667788 ffffffff"],
+    ["SW, less than a word", 1, 0x2b, 0, "55ffffff ffffffff ffffffff ffffffff ffffffff"],
+    ["SH", 8, 0x29, 2, "ffff7788 55667788 ffffffff ffffffff ffffffff"],
+    ["SB", 8, 0x28, 1, "ff880000 77880000 ffffffff ffffffff ffffffff"],
+    ["SB, but the length ends before it", 4, 0x28, 5, "ffffffff ffffffff ffffffff ffffffff ffffffff"],
+    ["SWL", 8, 0x2a, 1, "ff556677 44556677 ffffffff ffffffff ffffffff"],
+    ["SWR", 8, 0x2e, 1, "77880000 77880000 ffffffff ffffffff ffffffff"],
+    // Only the first of the two words it sends is repeated.
+    ["SDR", 12, 0x2d, 5, "33445566 77885566 33445566 ffffffff ffffffff"],
+  ])("%s, %i bytes", (_name, count, op, offset, expected) => {
+    expect(repeat(count, op, offset)).toBe(expected);
+    expect(machine.bus.repeating).toBe(false); // for one store only
+    expect(machine.bus.read32(0x04300000)).toBe(count - 1);
+  });
+
+  it("stays in its 2KB row, and waits for an uncached store", () => {
+    mem.u32.fill(0xffffffff, 0x9000 >> 2, 0xa000 >> 2);
+    repeat(16, 0x3f, 0x7f8);
+    expect(mem.u32[0x97f8 >> 2]).toBe(0x11223344);
+    expect(mem.u32[0x9000 >> 2]).toBe(0x11223344);
+    expect(mem.u32[0x9800 >> 2]).toBe(0xffffffff);
+    expect(repeat(16, 0x2b, 0, 0xffffffff80009000n)).toBe("55667788 ffffffff ffffffff ffffffff ffffffff");
+    expect(machine.bus.read32(0x04300000)).toBe(0x8f);
+    machine.bus.write32(0x04300000, 0x180); // on and off: neither
+    expect(machine.bus.repeating).toBe(true);
+    machine.bus.write32(0x04300000, 0x80);
+    expect(machine.bus.repeating).toBe(false);
   });
 });

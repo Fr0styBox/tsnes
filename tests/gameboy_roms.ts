@@ -4,6 +4,12 @@
  *
  * The names of many ROMs end with the chips they are meant for. This core is a
  * DMG-CPU C and a CPU CGB E, so ROMs for others are left out.
+ *
+ * ゲームボーイのテスト ROM。各テスト集をどう動かし、どの本体で試し、何をもって
+ * 合格とするか。gameboy-roms.spec.ts などが使う。
+ *
+ * 多くの ROM は、名前の最後に、対象のチップが書いてある。このコアは DMG-CPU C
+ * と CPU CGB E なので、ほかのチップ用の ROM は除く。
  */
 
 import { GameBoyButton } from "../src/cores/gameboy/joypad";
@@ -13,7 +19,8 @@ import type { GameBoy } from "../src/cores/gameboy/gameboy";
 
 export interface RomTest {
   name: string;
-  /** Returns "" if it has passed, otherwise what is wrong. */
+  /** Returns "" if it has passed, otherwise what is wrong.
+   *  通れば""、通らなければ何が違うかを返す。 */
   run: () => string;
 }
 
@@ -21,7 +28,8 @@ const BOTH: Model[] = ["gameboy", "color"];
 
 const baseName = (rom: string): string => rom.slice(rom.lastIndexOf("/") + 1).replace(/\.gbc?$/, "");
 
-/** A test for each ROM and console. The name says both. */
+/** A test for each ROM and console. The name says both.
+ *  ROM と本体の組み合わせごとに 1 つのテスト。両方が名前に入る。 */
 function tests(folder: string, roms: string[], models: (rom: string) => Model[], run: (rom: string, model: Model) => string): RomTest[] {
   return roms.flatMap((rom) =>
     models(rom).map((model) => ({ name: `${rom.slice(folder.length + 1)}, ${model}`, run: () => run(rom, model) })),
@@ -33,9 +41,11 @@ function runFrames(gb: GameBoy, frames: number): GameBoy {
   return gb;
 }
 
-/** Run for some pictures, then look at the screen. */
+/** Run for some pictures, then look at the screen.
+ *  何フレームか動かしてから、画面を見る。 */
 function picture(rom: string, model: Model, frames: number, reference: string): string {
   // These two pictures weren't taken with the colours that the Color uses.
+  // この 2 枚の画像は、カラーが使う色で作られていない。
   const anyColors = /^(mbc3-tester-cgb|scxly-cgb)\.png$/.test(reference.slice(reference.lastIndexOf("/") + 1));
   return comparePicture(runFrames(loadGameBoy(rom, model), frames), reference, anyColors);
 }
@@ -43,7 +53,9 @@ function picture(rom: string, model: Model, frames: number, reference: string): 
 // ---------------------------------------------------------------------------
 
 /** Mooneye test suite, by Joonas Javanainen: timing of everything, and the
- *  MBCs. In file names, G is the DMG and C the Color. */
+ *  MBCs. In file names, G is the DMG and C the Color.
+ *  Joonas Javanainen による Mooneye test suite。あらゆるもののタイミングと、MBC
+ *  を調べる。ファイル名の G は DMG、C はカラー。 */
 export function mooneye(folder: string): RomTest[] {
   const models = (rom: string): Model[] => {
     const chips = /-([A-Za-z0-9]+)$/.exec(baseName(rom))?.[1];
@@ -58,7 +70,8 @@ export function mooneye(folder: string): RomTest[] {
   return tests(folder, roms, models, (rom, model) => runToBreakpoint(loadGameBoy(rom, model), 20));
 }
 
-/** SameSuite, by Lior Halphon: mostly the Color's sound. */
+/** SameSuite, by Lior Halphon: mostly the Color's sound.
+ *  Lior Halphon による SameSuite。主にカラーの音声を調べる。 */
 export function sameSuite(): RomTest[] {
   const folder = "same-suite";
   const roms = romsIn(folder).filter((rom) => {
@@ -70,7 +83,9 @@ export function sameSuite(): RomTest[] {
 }
 
 /** AGE, by Christoph Sprenger: PPU, HALT and speed switch, to the clock. "ncm"
- *  is a Color with an old game. */
+ *  is a Color with an old game.
+ *  Christoph Sprenger による AGE。PPU、HALT、速度の切り替えを 1 クロック単位で
+ *  調べる。"ncm"は、カラーで古いゲームを動かす場合。 */
 export function age(): RomTest[] {
   const folder = "age-test-roms";
   const roms = romsIn(folder);
@@ -95,7 +110,10 @@ export function age(): RomTest[] {
 
 /** Mealybug Tearoom, by Matt Currie: change a register while a line is being
  *  drawn. The pictures were taken of real consoles. (There are none of a CGB
- *  E, so its predecessor D has to do.) */
+ *  E, so its predecessor D has to do.)
+ *  Matt Currie による Mealybug Tearoom。ラインを描いている途中でレジスタを
+ *  変える。画像は実機の結果。（CGB E の画像はないので、1 つ前の D で代用
+ *  する。） */
 export function mealybug(): RomTest[] {
   const folder = "mealybug-tearoom-tests";
   const shot = (rom: string, model: Model): string =>
@@ -113,12 +131,16 @@ export function mealybug(): RomTest[] {
 }
 
 /** GBMicrotest, by Austin Appleby: one tiny question to each ROM, asked of a
- *  DMG. */
+ *  DMG.
+ *  Austin Appleby による GBMicrotest。1 つの ROM が、DMG について小さな疑問を 1
+ *  つずつ調べる。 */
 export function gbMicrotest(): RomTest[] {
   const folder = "gbmicrotest";
   const roms = romsIn(folder).filter((rom) => {
     // Some only draw something to look at, or are unfinished. They never
     // execute LDH ($82),A to report a result.
+    // 何かを描いて見せるだけのものや、未完成のものもある。それらは、結果を報告
+    // する LDH ($82),A を実行しない。
     const code = readRom(rom);
     return code.some((byte, i) => byte === 0xe0 && code[i + 1] === 0x82);
   });
@@ -127,7 +149,9 @@ export function gbMicrotest(): RomTest[] {
 }
 
 /** Shay Green's ("blargg"). The first test ROMs for the Game Boy, and still
- *  the ones that everybody starts with. */
+ *  the ones that everybody starts with.
+ *  Shay Green（「blargg」）による ROM。ゲームボーイ用としては最初のテスト ROM
+ *  で、今も誰もがここから始める。 */
 export function blargg(): RomTest[] {
   const one = (name: string, rom: string, model: Model, seconds: number, reference: string): RomTest => ({
     name: `${name}, ${model}`,
@@ -150,14 +174,14 @@ export function blargg(): RomTest[] {
   ];
 }
 
-/** Single ROMs by several authors. */
+/** Single ROMs by several authors. / いろいろな作者による、1 つずつの ROM。 */
 export function others(): RomTest[] {
   const shots = (rom: string, frames: number, pictures: Partial<Record<Model, string>>): RomTest[] =>
     (Object.keys(pictures) as Model[]).map((model) => ({
       name: `${rom}, ${model}`,
       run: () => picture(rom, model, frames, `${rom.slice(0, rom.lastIndexOf("/"))}/${pictures[model]}`),
     }));
-  /** rtc3test has a menu. */
+  /** rtc3test has a menu. / rtc3test にはメニューがある。 */
   const clock = (title: string, downs: number, seconds: number): RomTest[] =>
     BOTH.map((model) => ({
       name: `rtc3test/${title}, ${model}`,
@@ -178,6 +202,7 @@ export function others(): RomTest[] {
     run: () => {
       const gb = runFrames(loadGameBoy("little-things-gb/tellinglys.gb", model), 30);
       // It wants to see that buttons arrive in different lines.
+      // ボタンが別々のラインで届くかどうかも調べている。
       Object.values(GameBoyButton).forEach((button, i) => {
         for (let n = 0; n < 1000 + i * 1777; n++) gb.step();
         gb.setButtons(0, button);

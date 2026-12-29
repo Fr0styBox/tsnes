@@ -5,6 +5,13 @@
  * gameboy-blargg.spec.ts and gameboy-timing.spec.ts.
  *
  * Next to each suite are the ROMs that don't pass, with the reason.
+ *
+ * ゲームボーイのテスト ROM（`npm run download-gameboy-tests`）。ゲームから
+ * 見える範囲のすべてで、本物のゲームボーイと同じかを調べる。各テスト集の動かし
+ * 方は gameboy_roms.ts にある。残りは、同時に実行できるように、
+ * gameboy-blargg.spec.ts と gameboy-timing.spec.ts に分けてある。
+ *
+ * それぞれのテスト集の横に、通らない ROM とその理由を並べる。
  */
 
 import { mooneye, others } from "./gameboy_roms";

@@ -1,7 +1,11 @@
 /**
- * SNES determinism & feature-parity specs — the same tripwires the NES
- * core lives under: identical fresh runs, savestate exact-future,
- * movie round-trip, and the SNES cheat dialects.
+ * The same tests for the SNES as for the NES core: two fresh runs are
+ * identical, a savestate leads to the same future, movies survive being saved
+ * and loaded. Also the SNES's cheat formats.
+ *
+ * NES コアと同じテストを SNES（スーパーファミコン）で行う。最初から 2 回実行
+ * すると結果が一致すること、ステートセーブからの続きが同じになること、ムービー
+ * が保存と読み込みで変わらないこと。SNES のチートコードの形式も調べる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -109,13 +113,15 @@ describe.skipIf(!haveRom(ROM))("SNES determinism", () => {
 
 describe("SNES cheats", () => {
   it("decodes Game Genie codes through the canonical transposition", () => {
-    // Structural checks: value byte + a 24-bit address out of the
-    // shuffle, and the substitution alphabet honored.
+    // Check the form only: the shuffle gives a value byte and a 24-bit address,
+    // and only letters of the Game Genie alphabet are allowed.
+    // 形だけを調べる。並べ替えから値のバイトと 24 ビットのアドレスが得られる
+    // こと、Game Genie で使う文字だけが許されること。
     const c = decodeSnesGameGenie("DD64-3B04");
     expect(c.value).toBeLessThan(0x100);
     expect(c.address).toBeGreaterThanOrEqual(0);
     expect(c.address).toBeLessThan(0x1000000);
-    expect(() => decodeSnesGameGenie("GGGG-0000")).toThrow(); // G not in alphabet
+    expect(() => decodeSnesGameGenie("GGGG-0000")).toThrow(); // G not in alphabet / G は使えない文字
   });
 
   it("PAR-style codes freeze WRAM, patch ROM", () => {

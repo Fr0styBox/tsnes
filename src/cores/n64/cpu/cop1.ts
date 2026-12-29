@@ -34,35 +34,78 @@
  * signaling: MIPS of that age has "quiet" the other way round from everyone
  * else. It must not be left to the host, where the bits differ between
  * processors, or a movie could replay differently on another machine.
+ *
+ * VR4300 の浮動小数点ユニット（FPU）、COP1。専用のレジスタを 32 本持ち、単精度
+ * （32 ビット）と倍精度（64 ビット）の演算をする。CPU は、オペコードが 0x11 の
+ * 命令をすべてここに渡す。結果の丸め方と、「inexact」（不正確）や「invalid」
+ * （無効）になる条件は、float.ts にある。
+ *
+ * == 制御レジスタ FCR31 ==
+ *
+ *   24     FS: 小さすぎる結果を 0 にする
+ *   23     C: 直前の比較が真だった。分岐命令が調べる。
+ *   17-12  cause: 直前の演算が報告した内容
+ *   11-7   enables: そのうち例外にするもの
+ *   6-2    flags: 前回クリアしてから、演算が報告した内容すべて
+ *   1-0    丸めモード
+ *
+ * cause には、ほかより 1 ビット多く「unimplemented」（未実装）がある。FPU が
+ * 計算をあきらめたことを示し、必ず例外になる。それ以外の並び順はどのフィールド
+ * も同じで、invalid（無効）、0 での除算、オーバーフロー、アンダーフロー、
+ * inexact（不正確）の順。
+ *
+ * ゲームは、libultra の初期設定のとおり、FS をオンにし、例外は「invalid」だけを
+ * 有効にして動く。ほとんどの計算は inexact になるが、ゲームがそれに気づくことは
+ * ない。
+ *
+ * == レジスタの 2 つの配置 ==
+ *
+ * 64 ビットのレジスタが 32 本あるか、16 本あるかは、Status.FR で決まる。16 本
+ * というのは、古い MIPS プロセッサと同じ配置。この場合、倍精度は偶数番号を
+ * 使い、奇数番号は 1 つ前のレジスタの上位 32 ビットを指す。ロード、ストア、転送
+ * ではそうなる。演算にはあまり一貫性がなく、1 つ目のオペランドの番号は最下位
+ * ビットを無視するが、ほかのオペランドでは無視しない。
+ *
+ * == NaN ==
+ *
+ * 結果が NaN になる演算は、必ず VR4300 独自の NaN を返す。これは signaling NaN
+ * で、当時の MIPS では、"quiet"の表し方がほかのプロセッサと逆だった。NaN の生成
+ * をホストに任せてはいけない。ビットの並びがプロセッサごとに違うので、ムービー
+ * の再生結果が別のマシンで変わってしまう。
  */
 
 import { CODE_TABLE_SIZE, CPU_FCR31, CPU_FPR, CPU_FPU_DOUBLES, CPU_FPU_LAST, CPU_FPU_SINGLES } from "../memory";
 import { EXC_CPU, EXC_FPE, type VR4300 } from "./cpu";
 import { FloatMath, INVALID, MIN_NORMAL_D, MIN_NORMAL_S, Round, UNIMPLEMENTED } from "./float";
 
-/** The VR4300's NaN: single, and the two halves of the double. */
+/** The VR4300's NaN: single, and the two halves of the double.
+ *  VR4300 の NaN。単精度の値と、倍精度の上位と下位。 */
 export const NAN_S = 0x7fbfffff;
 export const NAN_D_HI = 0x7ff7ffff;
 export const NAN_D_LO = 0xffffffff;
 
-/** Bits of FCR31. */
+/** Bits of FCR31. / FCR31 のビット。 */
 export const FCR_FS = 1 << 24;
 export const FCR_CONDITION = 1 << 23;
 const CAUSE = 0x3f000;
 const WRITABLE = 0x0183ffff;
 
-/** In CPU_FPU_LAST: an instruction that had nothing to report. */
+/** In CPU_FPU_LAST: an instruction that had nothing to report.
+ *  CPU_FPU_LAST の値: 報告することのない命令だった。 */
 export const NOTHING = 1;
 
 export class Cop1 {
-  private readonly f64: Float64Array; // 32 doubles
-  private readonly f32: Float32Array; // 64 singles
-  private readonly u32: Uint32Array; //  64 words
+  private readonly f64: Float64Array; // 32 doubles / 倍精度 32 個
+  private readonly f32: Float32Array; // 64 singles / 単精度 64 個
+  private readonly u32: Uint32Array; //  64 words / 64 ワード
   private readonly i32: Int32Array;
 
-  /** FCR31, then Status.FR in the form compiled code wants (memory.ts). */
+  /** FCR31, then Status.FR in the form compiled code wants (memory.ts).
+   *  FCR31。その次は、コンパイルされたコードが使う形にした Status.FR
+   *  （memory.ts）。 */
   private readonly control: Uint32Array;
-  /** Status.FR — 32 independent 64-bit regs when set. */
+  /** Status.FR: 32 independent 64-bit registers when set.
+   *  Status.FR。セットされていれば、独立した 64 ビットのレジスタが 32 本ある。 */
   get fr(): boolean {
     return this.control[1] !== 0;
   }
@@ -70,7 +113,10 @@ export class Cop1 {
     this.control[1] = on ? CODE_TABLE_SIZE / 2 : 0;
   }
   /** The whole of FCR31. In here, control[0] will do if it isn't about the
-   *  cause: that may be out of date after compiled code. */
+   *  cause: that may be out of date after compiled code.
+   *  FCR31 全体。このファイルの中では、cause に関係がなければ control[0]を使え
+   *  ばよい。cause だけは、コンパイルされたコードを実行した後で古くなっている
+   *  ことがある。 */
   get fcr31(): number {
     if (this.last[0] !== 0) this.catchUp();
     return this.control[0];
@@ -97,6 +143,11 @@ export class Cop1 {
    * report is that the result is inexact. Finding that out takes longer than
    * the calculation, and hardly anybody asks. So it just notes what it did
    * last; if somebody does ask, we do that again.
+   *
+   * コンパイルされたコードがするのは普通の計算だけで、報告することがある
+   * とすれば、結果が inexact だったことしかない。それを調べるのは計算そのもの
+   * より時間がかかり、しかも知りたがる相手はほとんどいない。そこで、最後に何を
+   * 計算したかだけを記録しておき、実際に聞かれたら、ここで同じ計算をやり直す。
    */
   private catchUp(): void {
     const op = this.last[0];
@@ -114,20 +165,24 @@ export class Cop1 {
     this.fcr31 = (this.control[0] & ~CAUSE) | (cause << 12);
   }
 
-  // ---- registers for loads, stores and moves ------------------------------------
+  // ---- registers for loads, stores and moves / ロード、ストア、転送のためのレジスタアクセス ---
 
-  /** u32-view index of FPR i's 32-bit word (MTC1/MFC1/LWC1/SWC1). */
+  /** u32-view index of FPR i's 32-bit word (MTC1/MFC1/LWC1/SWC1).
+   *  FPR i の 32 ビットワードが、u32 の配列の何番目か（MTC1/MFC1/LWC1/SWC1）。 */
   private wordIndex(i: number): number {
-    // Little-endian views: u32[2i] is the LOW word of f64[i].
+    // Little-endian views: u32[2i] is the low word of f64[i].
+    // 配列はリトルエンディアンなので、u32[2i]が f64[i]の下位ワードになる。
     return this.fr ? 2 * i : 2 * (i & ~1) + (i & 1);
   }
 
-  /** f64-view index for FPR i as a double. */
+  /** f64-view index for FPR i as a double.
+   *  FPR i を倍精度として使うとき、f64 の配列の何番目か。 */
   private dblIndex(i: number): number {
     return this.fr ? i : i & ~1;
   }
 
-  /** 32 bits of a register: a single or an integer. */
+  /** 32 bits of a register: a single or an integer.
+   *  レジスタの 32 ビット。単精度か整数。 */
   getW(i: number): number {
     return this.i32[this.wordIndex(i)];
   }
@@ -136,7 +191,7 @@ export class Cop1 {
     this.i32[this.wordIndex(i)] = v;
   }
 
-  /** All 64 bits, as [lo, hi] halves. */
+  /** All 64 bits, as [lo, hi] halves. / 64 ビットすべてを、[下位, 上位]の組で返す。 */
   private getL(i: number): [number, number] {
     const d = this.dblIndex(i);
     return [this.u32[2 * d] | 0, this.u32[2 * d + 1] | 0];
@@ -148,10 +203,13 @@ export class Cop1 {
     this.u32[2 * d + 1] = hi >>> 0;
   }
 
-  // ---- CPU-facing loads/stores/moves ------------------------------------------
+  // ---- CPU-facing loads/stores/moves / CPU から呼ばれるロード、ストア、転送 ---
 
   private cu1Check(faultPc: number): boolean {
-    // Status.CU1 gates every COP1 touch (OSes lazy-save FPU via this).
+    // Every use of COP1 needs Status.CU1. (Operating systems use this to save
+    // the FPU's registers only when they have to.)
+    // COP1 を使う命令には、必ず Status.CU1 が必要。（OS はこれを利用して、FPU
+    // のレジスタの保存を必要になるまで遅らせる。）
     if (this.cpu.cop0[12] & (1 << 29)) return true;
     this.cpu.cop0[13] = ((this.cpu.cop0[13] & ~0x30000000) | (1 << 28)) >>> 0;
     this.cpu.exception(EXC_CPU, faultPc);
@@ -161,6 +219,9 @@ export class Cop1 {
   /**
    * Loads and stores go directly between memory and the FPU's registers,
    * without converting anything.
+   *
+   * ロードとストアは、メモリと FPU のレジスタの間で、値をそのまま変換せずに
+   * 移す。
    */
   lwc1(ft: number, vaddr: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
@@ -184,11 +245,14 @@ export class Cop1 {
     this.cpu.writeV64(vaddr, hi, lo, faultPc);
   }
 
-  // ---- COP1 major opcode ------------------------------------------------------
+  // ---- COP1 major opcode / COP1 の主オペコード --------------------------------
 
   /**
    * Decode by format: moves to and from the CPU, branches, then arithmetic on
    * singles, doubles, and 32- or 64-bit integers.
+   *
+   * 形式ごとにデコードする。CPU との転送、分岐、それから単精度、倍精度、32
+   * ビット整数、64 ビット整数の演算。
    */
   execute(op: number, faultPc: number): void {
     if (!this.cu1Check(faultPc)) return;
@@ -214,6 +278,8 @@ export class Cop1 {
       }
       // Control registers: 31 has the rounding mode, exception flags and the
       // result of the last comparison; 0 identifies the chip.
+      // 制御レジスタ。31 には、丸めモード、例外のフラグ、直前の比較の結果が
+      // ある。0 はチップの種類を示す。
       case 0x02: { // CFC1
         const v = fs === 31 ? this.fcr31 : fs === 0 ? 0x00000a00 : 0;
         this.cpu.gpr[2 * ft] = v | 0;
@@ -227,41 +293,49 @@ export class Cop1 {
         if (fs !== 31) return;
         this.fcr31 = this.cpu.gpr[2 * ft] & WRITABLE;
         // Software can raise these exceptions, too.
+        // これらの例外は、ソフトウェアからも起こせる。
         if (this.traps(this.fcr31 >>> 12)) this.cpu.exception(EXC_FPE, faultPc);
         return;
       // Branches test a flag that an earlier C.cond has set: comparing and
       // branching are separate instructions.
+      // 分岐は、先に実行した C.cond 命令が設定したフラグを調べる。比較と分岐は
+      // 別々の命令になっている。
       case 0x08: { // BC1
         if (ft & 0x1c) break;
         const c = (this.control[0] & FCR_CONDITION) !== 0;
         const imm = (op << 16) >> 16;
         const target = this.cpu.pc + (imm << 2);
-        const nd = (op >>> 17) & 1; // likely
-        const tf = (op >>> 16) & 1; // branch on true
+        const nd = (op >>> 17) & 1; // likely / likely 形か
+        const tf = (op >>> 16) & 1; // branch on true / 真のときに分岐するか
         this.cpuBranch(tf ? c : !c, target, !!nd);
         return;
       }
-      case 0x10: case 0x11: case 0x14: case 0x15: { // S, D, W and L
+      case 0x10: case 0x11: case 0x14: case 0x15: { // S, D, W and L / S、D、W、L 形式
         const first = this.fr ? fs : fs & ~1;
         if (fmt >= 0x14) this.fromInteger(op & 0x3f, first, fd, fmt === 0x14, faultPc);
         else this.arith(op & 0x3f, first, ft, fd, fmt === 0x10, faultPc);
         return;
       }
     }
-    this.settle(UNIMPLEMENTED, faultPc); // no such instruction
+    this.settle(UNIMPLEMENTED, faultPc); // no such instruction / そのような命令はない
   }
 
   private cpuBranch(taken: boolean, target: number, likely: boolean): void {
-    // Mirrors VR4300.branch(); reproduced here to keep that private.
+    // VR4300.branch() is private. This is what it does, too.
+    // VR4300.branch()は private なので呼べない。中身はこれと同じ。
     this.cpu.applyBranch(taken, target, likely);
   }
 
-  // ---- arithmetic -----------------------------------------------------------------
+  // ---- arithmetic / 演算 ----------------------------------------------------------
   // From here on, register numbers are those of the 64-bit registers.
+  // ここから先のレジスタ番号は、64 ビットレジスタの番号。
 
   /**
    * Could an operation use this operand? If not, returns what it has to
    * report. The FPU can't deal with denormals, nor with signaling NaNs.
+   *
+   * このオペランドを演算に使えるか。使えなければ、報告すべき内容を返す。この
+   * FPU は、非正規化数も signaling NaN も扱えない。
    */
   private refuses(i: number, v: number, single: boolean): number {
     if (v !== v) {
@@ -276,7 +350,9 @@ export class Cop1 {
   }
 
   /** An operation is done, or has failed: report. Returns false if there was
-   *  an exception; then nothing else may change. */
+   *  an exception; then nothing else may change.
+   *  演算が終わったか、失敗したので、報告する。例外が起きたら false を返す。
+   *  その場合、ほかには何も変えてはいけない。 */
   private settle(cause: number, faultPc: number): boolean {
     this.fcr31 = (this.control[0] & ~CAUSE) | (cause << 12);
     if (this.traps(cause)) {
@@ -287,7 +363,8 @@ export class Cop1 {
     return true;
   }
 
-  /** Results of 32 bits clear the other half of the register. */
+  /** Results of 32 bits clear the other half of the register.
+   *  結果が 32 ビットなら、レジスタの残り半分は 0 になる。 */
   private putS(i: number, v: number): void {
     if (v === v) this.f32[2 * i] = v;
     else this.u32[2 * i] = NAN_S;
@@ -305,6 +382,7 @@ export class Cop1 {
   private arith(fn: number, fs: number, ft: number, fd: number, single: boolean, faultPc: number): void {
     const { math, u32 } = this;
     if (fn === 0x06) { // MOV: just that. It doesn't report anything, either.
+                       // MOV: 移すだけで、何も報告しない。
       const high = u32[2 * fs + 1];
       u32[2 * fd] = u32[2 * fs];
       u32[2 * fd + 1] = high;
@@ -316,6 +394,7 @@ export class Cop1 {
       return;
     }
     // Not instructions: the gaps, and converting to the same format.
+    // 命令として存在しないもの: 番号の空きと、同じ形式への変換。
     if (fn >= 0x10 && (fn < 0x20 || fn > 0x25 || (fn & 6) === 2 || fn === (single ? 0x20 : 0x21))) {
       this.settle(UNIMPLEMENTED, faultPc);
       return;
@@ -323,7 +402,10 @@ export class Cop1 {
 
     const fcr31 = this.control[0];
     math.mode = fcr31 & 3;
-    // If someone wants to hear about underflow, it is up to them.
+    // Whoever enables exceptions for underflow or inexact results wants to deal
+    // with tiny results in their own way.
+    // アンダーフローか不正確な結果の例外が有効なら、小さすぎる結果をどうするか
+    // は、有効にした側に任せる。
     math.flush = (fcr31 & (FCR_FS | 0x180)) === FCR_FS;
     let b = 0;
     let cause = this.refuses(fs, a, single);
@@ -337,16 +419,17 @@ export class Cop1 {
     if (cause === 0) {
       v = this.calculate(fn, a, b, single);
       cause = math.cause;
-    } else if (toInteger) cause = UNIMPLEMENTED; // there is no integer for NaN
+    } else if (toInteger) cause = UNIMPLEMENTED; // there is no integer for NaN / NaN を表す整数はない
     if (!this.settle(cause, faultPc)) return;
     if (toInteger) {
-      u32[2 * fd] = v; // typed arrays keep the lower 32 bits
+      u32[2 * fd] = v; // typed arrays keep the lower 32 bits / 型付き配列には下位 32 ビットだけが残る
       u32[2 * fd + 1] = isLong(fn) ? Math.floor(v / 2 ** 32) : 0;
     } else if (fn < 0x20 ? single : fn === 0x20) this.putS(fd, v);
     else this.putD(fd, v);
   }
 
-  /** Just the arithmetic. What there is to report is in math.cause. */
+  /** Just the arithmetic. What there is to report is in math.cause.
+   *  計算だけをする。報告する内容は math.cause に入る。 */
   private calculate(fn: number, a: number, b: number, single: boolean): number {
     const { math } = this;
     switch (fn) {
@@ -361,6 +444,8 @@ export class Cop1 {
     }
     // To integers. The mode is in the instruction (ROUND.L, TRUNC.L, CEIL.L,
     // FLOOR.L, then the same for W) or in FCR31 (CVT.W, CVT.L).
+    // 整数への変換。丸めモードは、命令自体に含まれているか（ROUND.L、TRUNC.L、
+    // CEIL.L、FLOOR.L、続いて W も同じ順）、FCR31 で決まる（CVT.W、CVT.L）。
     return math.toInteger(a, fn < 0x20 ? fn & 3 : math.mode, isLong(fn));
   }
 
@@ -368,6 +453,11 @@ export class Cop1 {
    * Sixteen comparisons from three questions: less, equal, or "unordered",
    * which is what any comparison with NaN is. The upper eight don't like
    * that and report it as invalid; the lower ones only if it is a quiet NaN.
+   *
+   * 16 種類の比較は、3 つの問いの組み合わせでできている。小さいか、等しいか、
+   * 「unordered」（順序がつかない）か。NaN との比較は、どれも unordered に
+   * なる。後半の 8 種類は、unordered なら invalid と報告する。前半の 8 種類が
+   * invalid と報告するのは、quiet NaN のときだけ。
    */
   private compare(fn: number, a: number, b: number, fs: number, ft: number, single: boolean, faultPc: number): void {
     const unordered = a !== a || b !== b;
@@ -383,7 +473,8 @@ export class Cop1 {
     else this.control[0] &= ~FCR_CONDITION;
   }
 
-  /** From integers there are only the two conversions. */
+  /** From integers there are only the two conversions.
+   *  整数から変換する命令は、この 2 つしかない。 */
   private fromInteger(fn: number, fs: number, fd: number, word: boolean, faultPc: number): void {
     const { math, i32 } = this;
     const single = fn === 0x20;
@@ -400,12 +491,13 @@ export class Cop1 {
     else this.putD(fd, v);
   }
 
-  // ---- savestate -----------------------------------------------------------------
+  // ---- savestate / ステートセーブ ------------------------------------------------
 
   regsBytes(): Uint8Array {
     return new Uint8Array(this.buf, CPU_FPR, 32 * 8);
   }
 }
 
-/** To a 64-bit integer, not a 32-bit one? */
+/** To a 64-bit integer, not a 32-bit one?
+ *  32 ビットではなく、64 ビットの整数への変換か。 */
 const isLong = (fn: number): boolean => fn < 0x20 ? fn < 0x0c : fn === 0x25;

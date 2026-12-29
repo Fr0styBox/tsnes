@@ -1,7 +1,9 @@
 /**
- * N64 milestone N0: ROM sniffing/normalization, Machine plumbing,
- * savestate roundtrip, GameShark parsing. No CPU yet (that's N1) —
- * these tests pin the contracts the later milestones build on.
+ * What the N64 needs around its processors: recognizing ROMs and bringing them
+ * into one byte order, the Machine interface, savestates, and GameShark codes.
+ *
+ * N64 のプロセッサ以外の土台となる部分のテスト。ROM の判別とバイト順の統一、
+ * Machine インターフェース、ステートセーブ、GameShark コードを調べる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -16,19 +18,21 @@ import {
 import { parseN64Rom, sniffN64 } from "../src/cores/n64/rom";
 
 /** Minimal synthetic .z64 image: PI config word, entry PC, CRCs,
- *  internal name, game code, version, and some payload to peek at. */
+ *  internal name, game code, version, and some payload to peek at.
+ *  最小限の内容で作った.z64 イメージ。PI の設定ワード、開始 PC、CRC、内部名、
+ *  ゲームコード、バージョンと、peek で読むためのデータが入っている。 */
 function makeZ64(): Uint8Array {
   const rom = new Uint8Array(0x2000);
-  rom.set([0x80, 0x37, 0x12, 0x40], 0x00); // PI BSD DOM1 config
-  rom.set([0x80, 0x00, 0x04, 0x00], 0x08); // boot address
+  rom.set([0x80, 0x37, 0x12, 0x40], 0x00); // PI BSD DOM1 config / PI BSD DOM1 の設定
+  rom.set([0x80, 0x00, 0x04, 0x00], 0x08); // boot address / ブートアドレス
   rom.set([0xde, 0xad, 0xbe, 0xef], 0x10); // CRC1
   rom.set([0xca, 0xfe, 0xf0, 0x0d], 0x14); // CRC2
   const name = "TSNES TEST CART";
   for (let i = 0; i < 20; i++) {
     rom[0x20 + i] = i < name.length ? name.charCodeAt(i) : 0x20;
   }
-  rom.set([0x4e, 0x54, 0x53, 0x45], 0x3b); // game code "NTSE"
-  rom[0x3f] = 2; // version
+  rom.set([0x4e, 0x54, 0x53, 0x45], 0x3b); // game code "NTSE" / ゲームコード"NTSE"
+  rom[0x3f] = 2; // version / バージョン
   for (let i = 0x1000; i < 0x2000; i++) rom[i] = (i * 7) & 0xff;
   return rom;
 }
@@ -96,8 +100,10 @@ describe("n64 machine plumbing (N0 skeleton)", () => {
   it("peeks ROM through the PI window and RDRAM through KSEG0/KSEG1", () => {
     const m = new N64(z64);
     // ROM payload at physical 0x10000000 + offset.
+    // ROM のデータは、物理アドレス 0x10000000 + オフセットにある。
     expect(m.peek(0x10001000)).toBe((0x1000 * 7) & 0xff);
     // Virtual views strip to the same physical byte.
+    // どの仮想アドレスも、同じ物理アドレスのバイトを指す。
     m.pokeRam(0x80001234, 0x5a);
     expect(m.peek(0x00001234)).toBe(0x5a);
     expect(m.peek(0xa0001234)).toBe(0x5a);
@@ -114,9 +120,11 @@ describe("n64 machine plumbing (N0 skeleton)", () => {
     expect(m.frameCount()).toBe(5);
     expect(m.peek(0x100)).toBe(0x42);
     // A state must load into a brand-new console too.
+    // ステートは新しい本体にも読み込めなければならない。
     const fresh = new N64(z64);
     fresh.loadState(state);
     // (toEqual would take half a minute over these 9 MB.)
+    // （この 9 MB を toEqual で比べると 30 秒かかる。）
     expect(Buffer.compare(fresh.saveState(), state)).toBe(0);
   });
 
@@ -157,7 +165,8 @@ describe("n64 GameShark cheats", () => {
     expect(m.peek(0x10aabd)).toBe(0x34);
   });
 
-  /** RAM after a frame with these codes. */
+  /** RAM after a frame with these codes.
+   *  これらのコードを有効にして 1 フレーム動かした後の RAM。 */
   function run(codes: string, before: Record<number, number> = {}, pad = 0): (address: number) => number {
     const m = new N64(z64);
     for (const [address, value] of Object.entries(before)) m.pokeRam(Number(address), value);
@@ -179,6 +188,8 @@ describe("n64 GameShark cheats", () => {
       expect(run(`${condition}\n${write}`, ram)(at), condition).toBe(met ? 0x55 : 0);
     }
     // Only the one code; and two conditions have to be true both.
+    // 条件が効くのは次の 1 つのコードだけ。条件が 2 つあれば、両方が成り立つ
+    // 必要がある。
     const both = "D0100001 0001 D0100002 0001 8010AABB 0055 8010AABC 0066";
     expect([run(both)(at), run(both)(at + 1)]).toEqual([0, 0x66]);
     expect(run(both, { 0x100001: 1 })(at)).toBe(0);
@@ -191,6 +202,7 @@ describe("n64 GameShark cheats", () => {
     expect([0, 1, 2, 4, 5, 8, 9, 12].map((i) => ram(0x100000 + i))).toEqual([0x10, 0x20, 0, 0x11, 0x21, 0x12, 0x22, 0]);
     expect(ram(0x100020)).toBe(9);
     // A condition before it is about all of it.
+    // 前に置いた条件は、繰り返し全体に効く。
     expect(run("D0100100 0001 50000304 0000 80100000 0001")(0x100004)).toBe(0);
   });
 

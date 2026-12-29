@@ -1,5 +1,7 @@
-// Tables transcribed from blargg's snes_spc (via snes9x apu/bapu),
-// the measured-from-silicon reference everyone uses.
+// Tables taken from blargg's snes_spc (by way of snes9x apu/bapu). They were
+// measured on the real chip, and other emulators use them too.
+// blargg の snes_spc から（snes9x の apu/bapu を経由して）書き写した表。実際の
+// チップを測定して得られた値で、他のエミュレーターでも使われている。
 
 /**
  * Gaussian interpolation kernel (4-tap, 512 phases).
@@ -13,6 +15,17 @@
  *
  * The bell also dulls high frequencies, which is a large part of why the SNES
  * sounds softer than other machines playing the same recordings.
+ *
+ * ガウス補間（Gaussian interpolation）の係数表（4 タップ、512 段階）。
+ *
+ * サンプルを別の音程で再生するには、記録された 2 点の間の値が必要になる。DSP
+ * は、最も近い 4 つのサンプルの加重平均でそれを求める。その重みがこの表で、
+ * 釣り鐘形の曲線の半分にあたる。残りの半分は左右対称なので要らない。端数の上位
+ * 8 ビット f から、4 つの重み G[255-f]、G[511-f]、G[256+f]、G[f]を選ぶ。合計は
+ * 約 2048 で、この形式では 1.0 にあたる。
+ *
+ * この曲線は高い音も弱める。同じ録音を再生しても、SNES（スーパーファミコン）の
+ * 音が他の機種よりやわらかく聞こえるのは、これが大きな理由の 1 つである。
  */
 // prettier-ignore
 export const GAUSS = new Int16Array([
@@ -57,6 +70,13 @@ export const GAUSS = new Int16Array([
  * of 32 kHz samples between steps: 2048 (64 ms) for rate 1, every sample for
  * rate 31. Rate 0 never steps, so its entry is unused. The periods are 2048,
  * 1536 and 1280 divided by powers of two.
+ *
+ * エンベロープやタイマーの速さを決める分周の周期。
+ *
+ * エンベロープとノイズは、0〜31 の中から速さを選ぶ。各要素は、次に進むまでの 32
+ * kHz のサンプル数。速さ 1 なら 2048（64 ms）、速さ 31 なら毎サンプル。速さ 0
+ * では進まないので、その要素は使われない。周期は、2048、1536、1280 を 2 の
+ * べき乗で割った値になっている。
  */
 // prettier-ignore
 export const COUNTER_RATES = new Int32Array([
@@ -65,10 +85,17 @@ export const COUNTER_RATES = new Int32Array([
 ]);
 
 /**
- * Phase offsets so the three rate families interleave like hardware.
+ * Phase offsets, which interleave the three families of rates as on the
+ * hardware.
  *
  * One counter serves all rates. Without offsets, voices using related rates
  * would step on the same sample.
+ *
+ * 3 系列の周期が、ハードウェアと同じように互い違いになるようにするための位相の
+ * ずれ。
+ *
+ * 1 つのカウンタをすべての速さで共用している。ずらさないと、関連する速さを使う
+ * ボイスが同じサンプルで一斉に進んでしまう。
  */
 // prettier-ignore
 export const COUNTER_OFFSETS = new Int32Array([

@@ -1,5 +1,7 @@
 /**
  * From the header's type number ($0147) to the chips on the board.
+ *
+ * ヘッダの種類の番号（$0147）から、基板に載っているチップを決める。
  */
 
 import type { GameBoyRom } from "./header";
@@ -12,13 +14,16 @@ import { NoMapper } from "./mappers/none";
 
 export interface Cartridge {
   readonly mapper: Mapper;
-  /** Is there a battery, so that the RAM outlives the evening? */
+  /** Is there a battery, so that the RAM outlives the evening?
+   *  電池があり、電源を切っても RAM の内容が残るか。 */
   readonly battery: boolean;
-  /** For the status bar: "MBC3 + RAM, battery, clock". */
+  /** For the status bar: "MBC3 + RAM, battery, clock".
+   *  ステータスバー用。"MBC3 + RAM, battery, clock"など。 */
   readonly description: string;
 }
 
-/** Chips this core doesn't have, and what they are known from. */
+/** Chips this core doesn't have, and what they are known from.
+ *  このコアが対応していないチップと、それを使った代表的なソフト。 */
 const MISSING: Record<number, string> = {
   0x0b: "MMM01 (several games on one cartridge)",
   0x0c: "MMM01 (several games on one cartridge)",

@@ -1,16 +1,31 @@
 /**
- * krom (PeterLemon/N64) RSP test ROMs: the CPU uploads code/data to
- * DMEM/IMEM over SP DMA, kicks the RSP, and renders computed-vs-golden
- * tables — certifying the LLE vector unit (accumulator wrapping,
- * saturation, VCO/VCC/VCE flags, reciprocal ROMs, transposed loads).
+ * krom's (PeterLemon/N64) test ROMs for the RSP. The CPU uploads code and data
+ * to DMEM and IMEM by SP DMA, starts the RSP, and draws tables of computed and
+ * expected values. They test the vector unit as the chip works (LLE):
+ * accumulator wrapping, saturation, VCO/VCC/VCE flags, reciprocal ROMs,
+ * transposed loads.
  *
- * Excluded: DMAAlignment (odd-length SP DMA edge cases — N5 polish),
- * XBUS (feeds the RDP, which lands in N4), and six RESERVED-opcode
- * ROMs (VACC, VSAC, VSUM, VEXTT/VEXTQ/VEXTN, V073): krom pins exotic
- * accumulator behavior for garbage opcodes no assembler emits and no
- * microcode ever used; we (like ares) execute them as VZERO. The
- * RESERVED ROMs that agree with VZERO (V056, VADDB, VSUBB) and the
- * real ops VMULQ/VRNDP stay in the suite.
+ * Left out: DMAAlignment (special cases of SP DMA with odd lengths), XBUS (it
+ * feeds the RDP, so it is in n64-rdp-roms.spec.ts), and six ROMs for RESERVED
+ * opcodes (VACC, VSAC, VEXTT/VEXTQ/VEXTN, V073). For those, krom expects
+ * unusual accumulator behavior from opcodes that no assembler emits and no
+ * microcode ever used. We execute them as VZERO, like ares. The RESERVED ROMs
+ * that agree with VZERO (V056, VADDB, VSUBB, VSUT) and the real ops VMULQ/VRNDP
+ * stay in the suite.
+ *
+ * krom（PeterLemon/N64）の RSP 用テスト ROM。CPU が SP DMA でコードとデータを
+ * DMEM と IMEM に送り、RSP を動かし、計算結果と期待値の表を描く。ベクタユニット
+ * の動作をチップのレベル（LLE）で確かめるもので、アキュムレータの折り返し、
+ * 飽和、VCO/VCC/VCE フラグ、逆数 ROM、転置ロードを調べる。
+ *
+ * 次のものは除いている。DMAAlignment（長さが半端な SP DMA の特殊なケース）、
+ * XBUS（RDP にコマンドを送るので、n64-rdp-roms.spec.ts にある）、そして予約済み
+ * （RESERVED）オペコードの ROM 6 つ（VACC、VSAC、VEXTT/VEXTQ/VEXTN、V073）。
+ * 最後の 6 つで krom が期待しているのは、アセンブラが出力することも、
+ * マイクロコードで使われたこともないオペコードの、特殊なアキュムレータの動作。
+ * ここでは ares と同じく、VZERO として実行する。RESERVED のうち VZERO と結果が
+ * 同じ ROM（V056、VADDB、VSUBB、VSUT）と、実在する命令の VMULQ/VRNDP はテストに
+ * 含めている。
  */
 
 import { readdirSync } from "node:fs";
@@ -30,7 +45,8 @@ function collectRoms(dir: string): string[] {
   try {
     walk(dir);
   } catch {
-    // ROMs not downloaded — the suite skips below.
+    // The ROMs aren't downloaded. The suite below is skipped.
+    // ROM がダウンロードされていない。下のテストはスキップされる。
   }
   return out.sort();
 }

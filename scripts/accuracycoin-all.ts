@@ -4,6 +4,12 @@
  * the ROM. Prints only what doesn't pass.
  *
  * Usage: npx vite-node scripts/accuracycoin-all.ts [-- <suite substring> ...]
+ *
+ * AccuracyCoin をページごとに実行する。ROM の全テスト実行と似ているが、ページ
+ * ごとに新しい本体を用意する。そのため、終わらないテストがあっても、失うのは
+ * そのページだけで、ROM の残りは調べられる。合格しなかったものだけを出力する。
+ *
+ * 使い方: npx vite-node scripts/accuracycoin-all.ts [-- <スイート名の一部> ...]
  */
 import { Button } from "../src/cores/nes/controller";
 import { loadNes } from "../tests/helpers";
@@ -38,6 +44,8 @@ for (const [suite, page] of Object.entries(PAGE_OF_SUITE)) {
   let frames = 0;
   // One test borrows all of zero page, flag included, so also wait for every
   // result byte to leave its "running" state.
+  // あるテストはゼロページを全部借り、このフラグもその中に入る。そこで、すべて
+  // の結果のバイトが「実行中」でなくなるのも待つ。
   const tests = TESTS.filter((t) => t.suite === suite);
   const busy = () =>
     nes.bus.peek(AUTOMATE_SUITE) !== 0 ||

@@ -2,6 +2,11 @@
  * The Game Boy as part of the emulator: recognizing files, savestates, saves,
  * the clock in some cartridges, cheats and movies. None of this needs
  * downloads. Whether it is a good Game Boy is for the other specs.
+ *
+ * エミュレーターの一部としてのゲームボーイ。ファイルの見分け、ステートセーブ、
+ * セーブデータ、一部のカートリッジの時計、チート、ムービーを調べる。どれも
+ * ダウンロードは要らない。ゲームボーイとして正しいかどうかは、ほかのテストが
+ * 調べる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -22,7 +27,7 @@ describe("recognizing a file", () => {
     expect(romSystem(rom, "game.gbc")).toBe("gameboy");
     expect(romSystem(rom, "game.bin")).toBe("gameboy");
     expect(romSystem(rom, "game.sfc")).toBe("snes");
-    rom[0x134]++; // now the checksum is wrong
+    rom[0x134]++; // now the checksum is wrong / チェックサムが合わなくなる
     expect(romSystem(rom, "game.bin")).toBeNull();
     expect(gameName("My game.v1.gbc")).toBe("My game.v1");
   });
@@ -48,57 +53,75 @@ describe("recognizing a file", () => {
  * cartridge RAM, and on the Color palettes, HBlank DMA and double speed. What
  * it writes depends on the buttons and on everything so far, so that a
  * difference anywhere spreads.
+ *
+ * ゲーム機のあらゆる部分を動かし続けるプログラム。背景、ウィンドウ、スプライト
+ * の位置を変え、音程を変えながら音を鳴らし、タイマー、OAM DMA、カートリッジの
+ * RAM を使う。カラーでは、パレット、HBlank DMA、倍速モードも使う。書き込む値
+ * は、ボタンと、それまでのすべての結果で決まるので、どこかに違いがあれば全体に
+ * 広がる。
  */
 const BUSY = makeRom({
-  type: 0x1b, // MBC5 + RAM + battery
+  type: 0x1b, // MBC5 + RAM + battery / MBC5 + RAM + 電池
   ramSize: 3,
   color: 0x80,
   banks: 4,
   at: {
     0x40: [0xc3, 0x00, 0x02], // VBlank: JP $0200
-    0x48: [0xc3, 0x20, 0x02], // STAT:   JP $0220
-    0x50: [0xc3, 0x40, 0x02], // timer:  JP $0240
+    0x48: [0xc3, 0x20, 0x02], // STAT:   JP $0220 / STAT 割り込み: JP $0220
+    0x50: [0xc3, 0x40, 0x02], // timer:  JP $0240 / タイマー: JP $0240
     0x200: [
       0xf5, 0xcd, 0x80, 0xff, 0xf1, 0xd9, // PUSH AF; CALL $FF80 (OAM DMA); POP AF; RETI
     ],
     0x220: [
       0xf5, 0xf0, 0x43, 0x3c, 0xe0, 0x43, // PUSH AF; SCX + 1
       0xe0, 0x47, 0xe0, 0x69, //             the same to BGP and, on the Color, a palette
+                              // BGP にも同じ値。カラーではパレットにも
       0xf1, 0xd9, //                         POP AF; RETI
     ],
     0x240: [
       0xf5, 0xf0, 0x43, 0xe0, 0x13, 0xe0, 0x22, 0xf1, 0xd9, // SCX as pitch of voices 1 and 4
+                                                            // SCX をチャンネル 1 と 4 の音程にする
     ],
     0x260: [
       0xe0, 0x46, 0x3e, 0x28, 0x3d, 0x20, 0xfd, 0xc9, // to be run in HRAM: start OAM DMA and wait
+                                                      // HRAM で実行する: OAM DMA を始めて待つ
     ],
   },
   program: [
     0xf3, 0x31, 0xfe, 0xdf, //        DI; LD SP,$DFFE
-    0x47, //                          LD B,A: $11 on a Color
-    0x21, 0x60, 0x02, 0x0e, 0x80, //  copy the routine to $FF80
+    0x47, //                          LD B,A: $11 on a Color / カラーなら $11
+    0x21, 0x60, 0x02, 0x0e, 0x80, //  copy the routine to $FF80 / このルーチンを $FF80 にコピー
     0x2a, 0xe2, 0x0c, 0x79, 0xfe, 0x88, 0x20, 0xf8,
-    0x3e, 0x80, 0xe0, 0x26, 0x3e, 0xff, 0xe0, 0x25, 0x3e, 0x77, 0xe0, 0x24, // sound on
-    0x3e, 0xf0, 0xe0, 0x12, 0x3e, 0x87, 0xe0, 0x14, // voice 1
-    0x3e, 0xf0, 0xe0, 0x21, 0x3e, 0x80, 0xe0, 0x23, // voice 4
+    0x3e, 0x80, 0xe0, 0x26, 0x3e, 0xff, 0xe0, 0x25, 0x3e, 0x77, 0xe0, 0x24, // sound on / 音声オン
+    0x3e, 0xf0, 0xe0, 0x12, 0x3e, 0x87, 0xe0, 0x14, // voice 1 / チャンネル 1
+    0x3e, 0xf0, 0xe0, 0x21, 0x3e, 0x80, 0xe0, 0x23, // voice 4 / チャンネル 4
     0x3e, 0x80, 0xe0, 0x1a, 0x3e, 0x20, 0xe0, 0x1c, 0x3e, 0x86, 0xe0, 0x1e, // voice 3
-    0x3e, 0xc0, 0xe0, 0x06, 0x3e, 0x05, 0xe0, 0x07, // timer
+                                                                            // チャンネル 3
+    0x3e, 0xc0, 0xe0, 0x06, 0x3e, 0x05, 0xe0, 0x07, // timer / タイマー
     0x3e, 0x08, 0xe0, 0x41, 0x3e, 0x07, 0xe0, 0xff, // interrupts: HBlank, VBlank, timer
-    0x3e, 0x40, 0xe0, 0x4a, 0x3e, 0x50, 0xe0, 0x4b, // the window's place
+                                                    // 割り込み: HBlank、VBlank、タイマー
+    0x3e, 0x40, 0xe0, 0x4a, 0x3e, 0x50, 0xe0, 0x4b, // the window's place / ウィンドウの位置
     0x3e, 0xe7, 0xe0, 0x40, //                         LCD on, with everything; tiles at $9000
-    0x3e, 0x0a, 0xea, 0x00, 0x00, //                   cartridge RAM on
-    0x78, 0xfe, 0x11, 0x20, 0x1a, //                   the rest only on a Color
+                            // LCD をオン、すべて表示。タイルは $9000
+    0x3e, 0x0a, 0xea, 0x00, 0x00, //                   cartridge RAM on / カートリッジの RAM をオン
+    0x78, 0xfe, 0x11, 0x20, 0x1a, //                   the rest only on a Color / 残りはカラーだけ
     0x3e, 0x80, 0xe0, 0x68, //                         palettes from 0, moving on
-    0x3e, 0x01, 0xe0, 0x4d, 0xe0, 0x00, 0x10, 0x00, // double speed
+                            // パレットを 0 から、自動で進める
+    0x3e, 0x01, 0xe0, 0x4d, 0xe0, 0x00, 0x10, 0x00, // double speed / 倍速モード
     0x3e, 0xc0, 0xe0, 0x51, 0xaf, 0xe0, 0x52, 0x3e, 0x80, 0xe0, 0x53, 0xaf, 0xe0, 0x54, // DMA $C000 to $8000
+                                                                                        // $C000 から $8000 への DMA
     0x21, 0x00, 0xc0, 0xfb, //        LD HL,$C000; EI
-    // loop:
+    // loop: / ループ:
     0x3e, 0x10, 0xe0, 0x00, 0xf0, 0x00, 0x86, 0xce, 0x35, 0x22, // buttons + (HL) + $35 to (HL+)
+                                                                // ボタン + (HL) + $35 を (HL+) へ
     0x5d, 0x16, 0x90, 0x12, //        the same to a tile, at $9000 + L,
-    0x16, 0x98, 0x12, //              to the map, at $9800 + L,
-    0xea, 0x20, 0xa0, //              and to cartridge RAM
+                            // $9000 + L にあるタイルにも同じ値
+    0x16, 0x98, 0x12, //              to the map, at $9800 + L, / $9800 + L にあるマップにも
+    0xea, 0x20, 0xa0, //              and to cartridge RAM / カートリッジの RAM にも
     0xf6, 0x80, 0xe0, 0x55, //        on the Color: one more HBlank DMA
+                            // カラーでは、HBlank DMA をもう 1 回
     0x7c, 0xe6, 0x1f, 0xf6, 0xc0, 0xfe, 0xdf, 0x20, 0x02, 0x3e, 0xc0, 0x67, // H stays in $C0-$DE
+                                                                            // H を $C0〜$DE に保つ
     0x18, 0xda, //                    JR loop
   ],
 });
@@ -108,7 +131,8 @@ const buttonsFor = (frame: number): number =>
 
 const samples = new Float32Array(8192);
 
-/** One number each for the picture and the sound of a frame. */
+/** One number each for the picture and the sound of a frame.
+ *  1 フレームの画像と音声を、それぞれ 1 つの数にする。 */
 function runAndHash(gb: GameBoy, frame: number): { picture: number; sound: number } {
   gb.setButtons(0, buttonsFor(frame));
   gb.runFrame();
@@ -141,6 +165,8 @@ describe.each(MODELS)("determinism and savestates, %s", (model) => {
 
   // The sound chip's state is compared, but not the samples: these also depend
   // on what the speakers were doing before.
+  // 音声チップの状態は比べるが、サンプルは比べない。サンプルは、それまで
+  // スピーカーに何が出ていたかでも変わるため。
   it("goes on exactly as before from a savestate, taken at any moment", () => {
     const gb = start();
     run(gb, 0, 10);
@@ -151,7 +177,7 @@ describe.each(MODELS)("determinism and savestates, %s", (model) => {
       const after = gb.saveState();
 
       const other = start();
-      run(other, 5, 4); // somewhere else entirely
+      run(other, 5, 4); // somewhere else entirely / まったく別のところへ
       other.loadState(state);
       expect(Buffer.compare(other.saveState(), state)).toBe(0);
       expect(pictures(run(other, 10, 3))).toEqual(future);
@@ -206,7 +232,7 @@ describe("saves", () => {
     expect(next.peek(0xa123)).toBe(0x45);
     next.reset();
     expect(next.peek(0xa123)).toBe(0x45);
-    next.loadBattery(new Uint8Array(100)); // from something else
+    next.loadBattery(new Uint8Array(100)); // from something else / 別のもののセーブデータ
     expect(next.peek(0xa123)).toBe(0x45);
   });
 });
@@ -217,11 +243,12 @@ describe("the clock in MBC3 cartridges", () => {
 
   function pokemon(): GameBoy {
     const gb = new GameBoy(makeRom({ type: 0x10, ramSize: 3 }));
-    gb.bus.write(0x0000, 0x0a); // RAM and clock on
+    gb.bus.write(0x0000, 0x0a); // RAM and clock on / RAM と時計をオン
     return gb;
   }
 
-  /** What the game would see: seconds since the clock was at zero. */
+  /** What the game would see: seconds since the clock was at zero.
+   *  ゲームから見える値。時計が 0 だったときからの秒数。 */
   function read(gb: GameBoy): number {
     gb.bus.write(0x0000, 0x0a);
     gb.bus.write(0x6000, 0);
@@ -250,6 +277,7 @@ describe("the clock in MBC3 cartridges", () => {
     gb.setWallClock(T0 + 2);
     const saved = gb.batteryRam()!.slice();
     expect(saved).toHaveLength(0x8000 + 48); // as other emulators have it
+                                             // ほかのエミュレーターと同じ大きさ
 
     const next = pokemon();
     next.loadBattery(saved);
@@ -261,7 +289,7 @@ describe("the clock in MBC3 cartridges", () => {
     const gb = pokemon();
     gb.setWallClock(T0);
     const state = gb.saveState();
-    gb.setWallClock(T0 + 100); // the game was paused
+    gb.setWallClock(T0 + 100); // the game was paused / ゲームが一時停止していた
     expect(read(gb)).toBe(100);
     gb.loadState(state);
     expect(read(gb)).toBe(0);
@@ -284,7 +312,7 @@ describe("the clock in MBC3 cartridges", () => {
   it("isn't confused by a computer whose clock was wrong", () => {
     const gb = pokemon();
     gb.setWallClock(T0 + 1000 * DAY);
-    gb.setWallClock(T0); // somebody has noticed
+    gb.setWallClock(T0); // somebody has noticed / 誰かが気づいて直した
     expect(read(gb)).toBe(0);
     gb.setWallClock(T0 + 60);
     expect(read(gb)).toBe(60);
@@ -300,7 +328,7 @@ describe("the clock in MBC3 cartridges", () => {
     gb.bus.write(0x4000, 12);
     gb.bus.write(0xa000, 0);
     gb.setWallClock(T0 + 510.5);
-    expect(read(gb)).toBe(10); // the 500 are gone
+    expect(read(gb)).toBe(10); // the 500 are gone / 500 秒は消えた
   });
 
   it("says when its days have run over", () => {
@@ -318,6 +346,7 @@ describe("the clock in MBC3 cartridges", () => {
     const saved = gb.batteryRam()!.slice();
     const old = pokemon();
     old.loadBattery(saved.subarray(0, saved.length - 4)); // the time in four bytes
+                                                          // 時刻が 4 バイトの形式
     old.setWallClock(T0 + 100);
     expect(read(old)).toBe(100);
     const none = pokemon();
@@ -335,9 +364,11 @@ describe("cheats", () => {
   it("decodes Game Genie codes", () => {
     // $4A7B is written "A7B" and "B" (its first digit's bits flipped); $35 is
     // compared: $35 ^ $BA = $8F, turned left by two bits: $3E, so "3?E".
+    // $4A7B は"A7B"と"B"（最初の桁のビットを反転したもの）になる。比べる値は
+    // $35 で、$35 ^ $BA = $8F。左に 2 ビット回転すると $3E なので、"3?E"。
     expect(decodeGameGenie("00A-7BB-30E")).toEqual({ address: 0x4a7b, value: 0x00, compare: 0x35 });
     expect(decodeGameGenie("99A-7BB")).toEqual({ address: 0x4a7b, value: 0x99, compare: null });
-    expect(decodeGameGenie("99A-7B3")).toBeNull(); // $CA7B isn't in ROM
+    expect(decodeGameGenie("99A-7B3")).toBeNull(); // $CA7B isn't in ROM / $CA7B は ROM ではない
     expect(decodeGameGenie("99A-7")).toBeNull();
   });
 
@@ -345,6 +376,7 @@ describe("cheats", () => {
     expect(decodeGameShark("010963DA")).toEqual({ address: 0xda63, value: 0x09, compare: null });
     expect(decodeGameShark("930963DA")).toEqual({ address: 0x3da63, value: 0x09, compare: null });
     expect(decodeGameShark("01096300")).toBeNull(); // ROM: that is Game Genie's
+                                                    // ROM は Game Genie の担当
   });
 
   it("doesn't take anything else", () => {
@@ -355,6 +387,7 @@ describe("cheats", () => {
 
   it("changes ROM where the old value matches, and keeps RAM as it should be", () => {
     // Every bank begins with its own number.
+    // どのバンクも、自分の番号で始まる。
     const gb = new GameBoy(makeRom({ type: 0x19, banks: 4, at: { 0x4000: [1], 0x8000: [2], 0xc000: [3] } }));
     const inBank = (bank: number): number => {
       gb.bus.write(0x2000, bank);
@@ -369,7 +402,7 @@ describe("cheats", () => {
     gb.pokeRam(0xda63, 1);
     gb.runFrame();
     expect(gb.peek(0xda63)).toBe(9);
-    gb.reset(); // they stay on
+    gb.reset(); // they stay on / オンのまま残る
     gb.runFrame();
     expect(gb.peek(0xda63)).toBe(9);
   });

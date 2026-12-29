@@ -9,6 +9,17 @@
 #   - https://github.com/SingleStepTests/sm83: for every opcode 1,000 times the
 #     state of the CPU before and after, and what it did on the bus meanwhile.
 #     167 MB, so each file is compressed on arrival; the test reads .json.gz.
+#
+# ゲームボーイのコアのテストに使うものをダウンロードする。保存先はすべて roms/ で、
+# Git の管理対象外。
+#
+# 入手元:
+#   - https://github.com/c-sp/game-boy-test-roms: さまざまな作者による 18 種類の
+#     テスト（blargg、mooneye、acid テスト、Mealybug Tearoom、SameSuite など）。
+#     アセンブル済みで、実機でどう表示されるかの画像も付いている。
+#   - https://github.com/SingleStepTests/sm83: オペコードごとに、実行前後の CPU の
+#     状態と、その間のバスの動きが 1,000 件ずつ。167 MB あるので、1 ファイルずつ圧縮
+#     しながら保存する。テストは .json.gz を読む。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -37,6 +48,7 @@ export -f fetch
 export BASE
 
 # Eleven opcodes don't exist, and $CB is the prefix of 256 more.
+# 11 個のオペコードは存在しない。$CB は、さらに 256 個のオペコードの接頭辞。
 for i in $(seq 0 255); do
   hex=$(printf "%02x" "$i")
   case "$hex" in

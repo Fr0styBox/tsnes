@@ -1,11 +1,19 @@
 /**
- * ALTTP tracker plugin — tests for its pure layers: save + ROM + clicks
- * in, tracker model out. The addresses themselves are checked against a
- * real seed by tests/alttp-rom.spec.ts when one is in the repo root.
+ * Tests of the ALTTP tracker plugin, for the parts without side effects: a
+ * save, a ROM and clicks go in, the tracker's model comes out. The addresses
+ * themselves are checked by tests/alttp-rom.spec.ts, against a real seed, if
+ * there is one in the repo root.
+ *
+ * ALTTP トラッカーのプラグイン（「ゼルダの伝説 神々のトライフォース」の
+ * ランダマイザー用）のうち、副作用のない部分のテスト。セーブデータ、ROM、
+ * クリックを渡すと、トラッカーのモデルが返る。アドレスそのものは、リポジトリの
+ * 最上位に本物のシードがあれば、tests/alttp-rom.spec.ts がそれを使って
+ * 確かめる。
  */
 
 import { describe, expect, it } from "vitest";
-// Plugins are plain ES modules — importable directly.
+// Plugins are plain ES modules, so they can be imported directly.
+// プラグインは普通の ES モジュールなので、そのままインポートできる。
 import {
   type AlttpRom,
   type AlttpUser,
@@ -24,14 +32,18 @@ import {
   NO_ROM,
 } from "../public/plugins/alttp-tracker.js";
 
-/** A save mirror with the given offsets (from $7EF000) filled in. */
+/** A save mirror with the given offsets (from $7EF000) filled in.
+ *  セーブデータの写しを作る。指定した位置（$7EF000 から数える）にだけ値を
+ *  入れる。 */
 function save(bytes: Record<number, number> = {}): Uint8Array {
   const s = new Uint8Array(0x500);
   for (const [off, v] of Object.entries(bytes)) s[Number(off)] = v;
   return s;
 }
 
-/** Prizes: EP green, DP/TH pendants, PD + SP the red crystals. */
+/** Prizes: EP green, DP/TH pendants, PD + SP the red crystals.
+ *  賞品: 東の神殿は緑の紋章、砂漠の神殿とヘラの塔はほかの紋章、闇の神殿と水の
+ *  ほこらは赤いクリスタル。 */
 const ROM: AlttpRom = {
   ...NO_ROM,
   valid: true,
@@ -71,6 +83,7 @@ describe("ALTTP tracker: items", () => {
 
   it("shared slots remember what is not equipped", () => {
     // Flute equipped, shovel owned; powder equipped, mushroom owned.
+    // オカリナを装備し、スコップも持っている。粉を装備し、キノコも持っている。
     const m = run({ 0x34c: 2, 0x344: 2, 0x38c: 0x04 | 0x02 | 0x10 | 0x20 | 0x80, 0x341: 2 });
     expect(m.val).toMatchObject({ flute: 1, shovel: 1, powder: 1, mushroom: 1, boomerangs: 3 });
     expect(run({ 0x38c: 0x01 }).val.flute).toBe(2);
@@ -85,7 +98,7 @@ describe("ALTTP tracker: items", () => {
     expect(run({ 0x359: 3, 0x35a: 2, 0x35b: 1, 0x354: 2, 0x37b: 2 }).val)
       .toMatchObject({ sword: 3, shield: 2, mail: 1, gloves: 2, halfmagic: 2 });
     expect(run({ 0x359: 0xff }).val.sword).toBe(0);
-    expect(run({ 0x353: 1 }).val.mirror).toBe(0); // the escape-only scroll
+    expect(run({ 0x353: 1 }).val.mirror).toBe(0); // the escape-only scroll / 脱出にしか使えない巻物
     expect(run({ 0x353: 2 }).val.mirror).toBe(1);
     expect(run({ 0x35c: 2, 0x35d: 3, 0x35f: 8 }).val.bottle).toBe(3);
   });
@@ -108,6 +121,7 @@ describe("ALTTP tracker: dungeons", () => {
   it("counts keys per dungeon", () => {
     const m = run({ 0x4e6: 5, 0x382: 1, 0x4e1: 1, 0x4e0: 1, 0x367: 0x02 | 0x20, 0x366: 0x04 });
     // Found, not on hand ($7EF382): using one doesn't lower it.
+    // 見つけた数であって、手持ちの数（$7EF382）ではない。使っても減らない。
     expect(m.val).toMatchObject({ "pd:keys": 5, "hc:keys": 1, "tr:keys": 0 });
     expect(m.val).toMatchObject({ "pd:bigkey": 1, "ep:bigkey": 1, "gt:bigkey": 1, "dp:bigkey": 0 });
   });
@@ -127,8 +141,8 @@ describe("ALTTP tracker: dungeons", () => {
   it("hides prizes when the seed wants the dungeon map first", () => {
     const rom = { ...ROM, mapReveals: true };
     expect(run({}, {}, rom).val["ep:kind"]).toBe(-1);
-    expect(run({ 0x369: 0x20 }, {}, rom).val["ep:kind"]).toBe(3); // EP's map
-    expect(run({ 0x374: 0x04 }, {}, rom).val["ep:kind"]).toBe(3); // already won it
+    expect(run({ 0x369: 0x20 }, {}, rom).val["ep:kind"]).toBe(3); // EP's map / 東の神殿のマップ
+    expect(run({ 0x374: 0x04 }, {}, rom).val["ep:kind"]).toBe(3); // already won it / もう手に入れた
   });
 
   it("medallion requirements stay secret until you've been there", () => {
@@ -139,10 +153,11 @@ describe("ALTTP tracker: dungeons", () => {
 
   it("counts useful chests only", () => {
     // A seed where only EP's big chest and boss are worth opening.
+    // 東の神殿で開ける価値があるのは、大きな宝箱とボスだけというシード。
     const rom = { ...ROM, spots: { ep: [[0xa9, 0x10], [0xc8, 0x800, 0]] as Array<[number, number, number?]> } };
     const left = (b: Record<number, number>) => at(run(b, {}, rom), "Eastern Palace").sections[0].left;
     expect(left({})).toBe(2);
-    expect(left({ [0xa8 * 2]: 0x10 })).toBe(2); // opened the compass chest
+    expect(left({ [0xa8 * 2]: 0x10 })).toBe(2); // opened the compass chest / コンパスの宝箱を開けた
     expect(left({ [0xa9 * 2]: 0x10 })).toBe(1);
     expect(left({ [0xa9 * 2]: 0x10, [0xc8 * 2 + 1]: 0x08 })).toBe(0);
   });
@@ -170,9 +185,10 @@ describe("ALTTP tracker: logic", () => {
     const m = run();
     const status = (n: string) => at(m, n).status;
     expect(status("Link's House")).toBe("ok");
-    expect(status("Eastern Palace")).toBe("partial"); // dark without the lamp
+    expect(status("Eastern Palace")).toBe("partial"); // dark without the lamp / カンテラがないと暗い
     expect(status("Library")).toBe("inspect");
     expect(status("Sahasrahla's Hut")).toBe("partial"); // chests yes, the man no
+                                                        // 宝箱は取れるが、サハスラーラからはもらえない
     expect(status("Pyramid Ledge")).toBe("none");
     expect(status("Ganon's Tower")).toBe("none");
   });
@@ -180,8 +196,8 @@ describe("ALTTP tracker: logic", () => {
   it("opens up regions", () => {
     const mitts = { 0x354: 2, 0x357: 1 };
     expect(at(run(mitts), "Hype Cave").status).toBe("ok");
-    expect(at(run({ 0x354: 2 }), "Hype Cave").status).toBe("none"); // a bunny
-    expect(at(run({ 0x354: 1 }), "Spectacle Rock").status).toBe("break"); // dark climb
+    expect(at(run({ 0x354: 2 }), "Hype Cave").status).toBe("none"); // a bunny / ウサギのまま
+    expect(at(run({ 0x354: 1 }), "Spectacle Rock").status).toBe("break"); // dark climb / 暗い洞窟を登る
     expect(at(run({ 0x354: 1, 0x34a: 1 }), "Old Man").status).toBe("ok");
     expect(at(run(mitts), "Fat Fairy").status).toBe("none");
     expect(at(run({ ...mitts, 0x34b: 1, 0x37a: 0x05 }), "Fat Fairy").status).toBe("ok");
@@ -192,12 +208,14 @@ describe("ALTTP tracker: logic", () => {
     const seen = [true, false];
     const mire = (b: object, u = {}) => at(run({ ...kit, ...b }, u), "Misery Mire").status;
     expect(mire({ 0x348: 1 })).toBe("none"); // has ether, doesn't know it's ether
+                                             // エーテルは持っているが、必要なのがエーテルだとは知らない
     expect(mire({ 0x348: 1 }, { seen })).toBe("ok");
     expect(mire({ 0x347: 1 }, { seen })).toBe("none");
-    expect(mire({ 0x347: 1, 0x348: 1, 0x349: 1 })).toBe("ok"); // any will do
+    expect(mire({ 0x347: 1, 0x348: 1, 0x349: 1 })).toBe("ok"); // any will do / どれが必要でもよい
   });
 
-  /** "3 of 6" and the boss, for a dungeon. */
+  /** "3 of 6" and the boss, for a dungeon.
+   *  ダンジョンについて、"3 of 6"の形の文字列と、ボスの段階を返す。 */
   const inside = (name: string, bytes: Record<number, number>, rom = ROM) => {
     const [d, boss] = at(run(bytes, {}, rom), name).sections;
     return { chests: `${d!.inLogic} of ${d!.closed}`, boss: boss?.level };
@@ -206,12 +224,16 @@ describe("ALTTP tracker: logic", () => {
   it("Eastern Palace only wants the lamp for what's past the dark room", () => {
     // Without it: map, compass and cannonball chests. Not the big chest:
     // its key may be the one in the dark.
+    // カンテラなしで取れるのは、マップ、コンパス、鉄球の部屋の宝箱。大きな宝箱
+    // は含まない。そのカギが、暗い部屋の先にあるかもしれないからだ。
     expect(inside("Eastern Palace", { 0x359: 1 }).chests).toBe("3 of 6");
     expect(inside("Eastern Palace", { 0x34a: 1 }).chests).toBe("5 of 6");
     expect(inside("Eastern Palace", { 0x34a: 1, 0x340: 2 })).toEqual({ chests: "6 of 6", boss: LEVEL.OK });
     // Big key in hand, still no lamp.
+    // 大きなカギはあるが、カンテラはまだない。
     expect(inside("Eastern Palace", { 0x367: 0x20 }).chests).toBe("4 of 6");
     // Those three opened: what's left really is out of logic.
+    // その 3 つを開けたあと。残りは本当にロジック外。
     const open = { [0xa8 * 2]: 0x10, [0xb9 * 2]: 0x10, [0xaa * 2]: 0x10 };
     expect(at(run(open), "Eastern Palace").status).toBe("break");
   });
@@ -230,6 +252,8 @@ describe("ALTTP tracker: logic", () => {
     expect(inside("Eastern Palace", lamp, rom)).toEqual({ chests: "4 of 6", boss: LEVEL.NONE });
     expect(inside("Eastern Palace", { ...lamp, 0x367: 0x20 }, rom).chests).toBe("5 of 6");
     // Castle Tower's chests can hold anything now, so they get counted.
+    // カギも外に混ぜると、アグニムの塔の宝箱にも何でも入りうるので、数に
+    // 入れる。
     const tower = at(run({ ...lamp, 0x359: 2, 0x3c5: 2 }, {}, rom), "Agahnim's Tower").sections;
     expect(tower).toMatchObject([{ inLogic: 1, closed: 2 }, { name: "Agahnim", level: LEVEL.NONE }]);
     expect(at(run(lamp), "Agahnim's Tower").sections.map((s) => s.name)).toContain("Agahnim");
@@ -256,11 +280,11 @@ describe("ALTTP tracker: logic", () => {
 describe("ALTTP tracker: checks and clicks", () => {
   it("clears overworld, NPC and cave checks from their flags", () => {
     const m = run({
-      0x2a8: 0x40, // race game
-      0x410: 0x20, // catfish
-      0x411: 0x80, // magic bat
-      [0x106 * 2 + 1]: 0x04, // treasure game
-      [0xef * 2]: 0xf0, // 4 of Paradox Cave's lower 5
+      0x2a8: 0x40, // race game / レースのミニゲーム
+      0x410: 0x20, // catfish / ナマズ
+      0x411: 0x80, // magic bat / 魔法のコウモリ
+      [0x106 * 2 + 1]: 0x04, // treasure game / 宝箱を選ぶミニゲーム
+      [0xef * 2]: 0xf0, // 4 of Paradox Cave's lower 5 / Paradox Cave の下側にある 5 個のうち 4 個
     });
     for (const n of ["Race Game", "Catfish", "Magic Bat", "Treasure Game"]) {
       expect(at(m, n).status, n).toBe("cleared");

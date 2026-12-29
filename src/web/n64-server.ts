@@ -34,6 +34,45 @@
  * This class knows nothing about workers, so tests can run it in the same
  * thread. n64-worker.ts connects it to a real one; remote-n64.ts is the
  * page's half.
+ *
+ * N64 を専用のスレッドで動かす仕組みのうち、ワーカー側の部分。
+ *
+ * == ワーカーを使う理由 ==
+ *
+ * ウェブページには、スクリプト、レイアウト、入力、描画のすべてを受け持つ
+ * スレッドが 1 つしかない。スマートフォンでは N64 の 1 フレームに 25 ms かかる
+ * ことがあり、その間はほかのことが何もできない。逆に、ページが何かしている間は
+ * ゲームが待たされる。Web Worker は、別のプロセッサコアで動く 2 つ目のスレッド
+ * である。（NES と SNES は処理時間がごく短いので、より単純な、ページ上で動かす
+ * 方法をとっている。）
+ *
+ * == 2 つのスレッドのやり取り ==
+ *
+ * スレッドの間で変数は共有されない。それぞれが独立した JavaScript の環境を
+ * 持ち、互いにメッセージを送り合う。メッセージの内容はコピーされる。大きな
+ * データでは、コピーを避ける 2 つの方法が重要になる。
+ *
+ *   移譲（transfer）
+ *       ArrayBuffer は所有権ごと渡せる。どれだけ大きくてもすぐに届き、送った
+ *       側のバッファは空になる。画像に使う。同じバッファを往復させるので、
+ *       新しくメモリを確保しなくて済む。
+ *   共有（sharing）
+ *       SharedArrayBuffer では、両側が同じバイト列を見る。音（audio-ring.ts）
+ *       と、ページ側のプラグインが読む RDRAM に使う。使えるのは、ページが
+ *       クロスオリジン分離されている場合だけで、そうでなければ、どちらも
+ *       メッセージで送る。
+ *
+ * == 通信の手順 ==
+ *
+ * 主導するのはページ側。フレームを 1 つずつメッセージで依頼し、それぞれに返事の
+ * メッセージを受け取る。依頼にはそのフレームの入力が含まれ、メッセージは送った
+ * 順に届く。そのため、「A を押してフレーム 100、ステートを保存、フレーム 101」
+ * という依頼は、3 つの関数を順に呼ぶのと同じ意味になる。ワーカーがどれだけ遅れ
+ * ていても変わらず、ムービーも正確に再生される。
+ *
+ * このクラスはワーカーのことを何も知らないので、テストでは同じスレッドで
+ * 動かせる。本物のワーカーにつなぐのは n64-worker.ts、ページ側の部分は
+ * remote-n64.ts。
  */
 
 import type { N64Choice } from "../cores/n64/library";
@@ -44,10 +83,14 @@ import { AudioRing } from "./audio-ring";
 import { describeSpeed, measureSpeed } from "./benchmark";
 
 /** What the worker is told. Those with an `id` are answered by Done or
- *  Failed with the same id. */
+ *  Failed with the same id.
+ *  ワーカーへの指示。`id` のあるものには、同じ id を持つ Done か Failed で返事
+ *  をする。 */
 export type Request =
   /** Switch on. Without a ROM: again, with the same one. `hardware`:
-   *  what should be different from the console the game expects. */
+   *  what should be different from the console the game expects.
+   *  電源を入れる。ROM がなければ、同じ ROM でもう一度入れ直す。`hardware` は、
+   *  ゲームが想定するゲーム機と変えたい部分。 */
   | {
       type: "start"; id: number; rom: Uint8Array | null; battery: Uint8Array | null; shared: boolean;
       hardware: N64Choice;
@@ -56,24 +99,31 @@ export type Request =
   | { type: "reset" }
   | { type: "poke"; addr: number; value: number }
   | { type: "cheats"; cheats: Cheat[] }
-  /** Where sound goes: into the ring, or without one, back by message. */
+  /** Where sound goes: into the ring, or without one, back by message.
+   *  音の送り先。リングバッファがあればそこに書き、なければメッセージで
+   *  送り返す。 */
   | { type: "audio"; ring: SharedArrayBuffer | null; sampleRate: number }
   | { type: "save"; id: number }
   | { type: "load"; id: number; state: Uint8Array }
   | { type: "measure"; id: number; skip: number };
 
-/** Emulate one frame. */
+/** Emulate one frame. / 1 フレームをエミュレートする。 */
 export interface RunRequest {
   type: "run";
   pads: readonly number[];
-  /** Is its sound going to be played, and its picture shown? */
+  /** Is its sound going to be played, and its picture shown?
+   *  このフレームの音を鳴らすか、画像を表示するか。 */
   sound: boolean;
   picture: boolean;
-  /** Send a copy of RDRAM along (for plugins, where it can't be shared). */
+  /** Send a copy of RDRAM along (for plugins, where it can't be shared).
+   *  RDRAM のコピーも送る（メモリを共有できない場合に、プラグインのために
+   *  使う）。 */
   ram: boolean;
-  /** Fast mode: pictures that may be left out in a row. */
+  /** Fast mode: pictures that may be left out in a row.
+   *  高速モード: 続けて省いてよい画像の枚数。 */
   skip: number;
-  /** Buffers from earlier frames, to be used again. */
+  /** Buffers from earlier frames, to be used again.
+   *  以前のフレームで使ったバッファ。使い回すために返す。 */
   spare: ArrayBuffer[];
 }
 
@@ -85,28 +135,34 @@ export interface Picture {
 
 export interface FrameReply {
   type: "frame";
-  /** Frames since power-on. */
+  /** Frames since power-on. / 電源投入からのフレーム数。 */
   count: number;
-  /** Milliseconds it took to emulate. */
+  /** Milliseconds it took to emulate. / エミュレーションにかかったミリ秒。 */
   ms: number;
-  /** Null if not asked for, or if fast mode left it out. */
+  /** Null if not asked for, or if fast mode left it out.
+   *  頼まれていない場合と、高速モードで省かれた場合は null。 */
   picture: Picture | null;
-  /** Left and right in turn. */
+  /** Left and right in turn. / 左右のサンプルが交互に並ぶ。 */
   sound: Float32Array<ArrayBuffer> | null;
   ram: Uint8Array<ArrayBuffer> | null;
-  /** Frames per second as they should be. The game decides. */
+  /** Frames per second as they should be. The game decides.
+   *  本来の毎秒フレーム数。ゲームによって決まる。 */
   fps: number;
-  /** Which controllers are shaking, a bit each. */
+  /** Which controllers are shaking, a bit each.
+   *  どのコントローラーが振動しているか。1 ビットずつ。 */
   rumble: number;
-  /** The cartridge's save memory, if the game has written to it. */
+  /** The cartridge's save memory, if the game has written to it.
+   *  カートリッジのセーブ用メモリ。ゲームが書き込んだ場合だけ入る。 */
   battery: Uint8Array | null;
 }
 
-/** The console as it is after being switched on or loading a state. */
+/** The console as it is after being switched on or loading a state.
+ *  電源を入れた後、またはステートを読み込んだ後のゲーム機の状態。 */
 export interface Condition {
   count: number;
   fps: number;
-  /** RDRAM and SP memory: shared, or a copy. */
+  /** RDRAM and SP memory: shared, or a copy.
+   *  RDRAM と SP のメモリ。共有しているもの、またはコピー。 */
   ram: Uint8Array;
   battery: Uint8Array | null;
   cheats: Cheat[];
@@ -116,10 +172,11 @@ export interface Condition {
 export type Reply =
   | FrameReply
   | { type: "done"; id: number; value: unknown }
-  /** Without an id: a frame went wrong. */
+  /** Without an id: a frame went wrong.
+   *  id がない場合は、フレームの実行中に失敗したことを示す。 */
   | { type: "failed"; id: number | null; message: string };
 
-/** The part of memory that plugins can see. */
+/** The part of memory that plugins can see. / メモリのうち、プラグインから見える範囲。 */
 const VISIBLE_BYTES = SPMEM_BASE + 0x2000;
 
 export class N64Server {
@@ -194,6 +251,7 @@ export class N64Server {
     machine.runFrame();
 
     // Sound first: it is what must not be late.
+    // 音を先に送る。遅れてはならないのは音なので。
     const n = machine.drainSamples(this.samples);
     let sound: FrameReply["sound"] = null;
     if (r.sound && this.ring) this.ring.push(this.samples, n >> 1);
@@ -228,6 +286,7 @@ export class N64Server {
     };
     const transfer = [picture.pixels.buffer];
     // Shared memory is simply mentioned in the message, not transferred.
+    // 共有メモリは移譲せず、メッセージに参照を入れるだけでよい。
     if (!mem.shared) transfer.push(ram.buffer as ArrayBuffer);
     this.send({ type: "done", id, value }, transfer);
   }
@@ -246,11 +305,14 @@ export class N64Server {
   }
 
   /** A used buffer of the right size if there is one: allocating a megabyte
-   *  60 times a second would keep the garbage collector busy. */
+   *  60 times a second would keep the garbage collector busy.
+   *  ちょうどよい大きさの使用済みバッファがあれば、それを返す。1 メガバイトを
+   *  毎秒 60 回も確保すると、ガベージコレクタの負担が大きくなるため。 */
   private buffer(bytes: number): ArrayBuffer {
     const i = this.spare.findIndex((b) => b.byteLength === bytes);
     if (i >= 0) return this.spare.splice(i, 1)[0];
     if (this.spare.length > 6) this.spare.length = 0; // left over from another resolution
+                                                      // 別の解像度のときに残ったもの
     return new ArrayBuffer(bytes);
   }
 }

@@ -1,22 +1,32 @@
 /**
- * Application shell: toolbar, screen, status bar, ROM loading.
- * The emulator itself lives in EmuHost; this component is just chrome.
+ * The page around the emulator: toolbar, screen, status bar, ROM loading. The
+ * emulator itself is in EmuHost.
+ *
+ * エミュレーターを囲むページ部分: ツールバー、画面、ステータスバー、ROM の
+ * 読み込み。エミュレーター本体は EmuHost にある。
  */
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
 import { ROM_FILES } from "../cores/factory";
 import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
+import { CardSheet } from "./cards";
+import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { filtersFor } from "./filters";
+import { recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
 
-/** Example plugins served from public/plugins/ — one-click loadable. */
+/** Example plugins from public/plugins/, which load with one click.
+ *  public/plugins/にあるサンプルのプラグイン。クリック 1 回で読み込める。 */
 const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
 
-/** What cheat codes look like on each console. */
+/** What cheat codes look like on each console. The GameCube has none yet (see
+ *  Machine.lacks).
+ *  ゲーム機ごとの、チートコードの書き方。ゲームキューブはまだ対応していない
+ *  （Machine.lacks を参照）。 */
 const CHEATS: Record<SystemId, { example: string; hint: string }> = {
   nes: {
     example: "GOSSIP or 04A7:09",
@@ -30,6 +40,7 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
     example: "8011A5D9 00FF",
     hint: "GameShark: one code, or several that belong together, one after the other",
   },
+  gamecube: { example: "", hint: "" },
   gameboy: {
     example: "010963DA or DA63:09",
     hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
@@ -37,23 +48,33 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
 };
 
 const PHONE = isPhone();
+/** No ROM is bigger. Discs are, but those are opened in another way.
+ *  これより大きい ROM はない。ディスクはもっと大きいが、別の方法で開く。 */
+const LARGEST_ROM = 0x1000_0000;
 
 /**
  * The page. It renders again whenever something visible changed, but the
  * emulator doesn't depend on that: EmuHost has its own loop and draws
  * straight to the canvas.
+ *
+ * ページ全体。表示内容が変わるたびに再描画されるが、エミュレーターはそれに依存
+ * しない。EmuHost が独自のループを持ち、canvas に直接描画する。
  */
 export function App() {
   // Refs keep things that must survive re-rendering without causing one: DOM
   // elements, the emulator, the plugin manager.
+  // ref には、再描画をまたいで残り、しかも変わっても再描画を起こさないものを
+  // 入れる。DOM 要素、エミュレーター、プラグインマネージャーなど。
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const hostRef = useRef<EmuHost | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const stateFileRef = useRef<HTMLInputElement>(null);
   const movieFileRef = useRef<HTMLInputElement>(null);
   // Bumped by EmuHost whenever display state changes.
+  // 表示に関わる状態が変わるたびに、EmuHost がこの値を増やす。
   const [, setTick] = useState(0);
   // State, on the other hand, is what the page shows: changing it renders.
+  // 一方、state はページに表示される内容で、変えると再描画される。
   const [error, setError] = useState("");
   const [slot, setSlot] = useState(1);
   const [showCheats, setShowCheats] = useState(false);
@@ -61,9 +82,11 @@ export function App() {
   const [cheatLabel, setCheatLabel] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [capturing, setCapturing] = useState<string | null>(null);
-  /** Whose keys the settings show. */
+  /** Whose keys the settings show. / 設定画面にどのプレイヤーのキーを表示するか。 */
   const [keysOf, setKeysOf] = useState<Player>(0);
   const [showPlugins, setShowPlugins] = useState(false);
+  const [picked, setPicked] = useState<Picked | null>(null);
+  const [showCard, setShowCard] = useState(false);
   const pluginsRef = useRef<PluginManager | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
   const pluginFileRef = useRef<HTMLInputElement>(null);
@@ -72,6 +95,8 @@ export function App() {
 
   // Runs once, after the first render, when the canvas exists: create the
   // input handler, the emulator and the plugins and connect them.
+  // 最初の描画が終わり、canvas ができた後に 1 回だけ実行される。入力処理、
+  // エミュレーター、プラグインを作って互いにつなぐ。
   useEffect(() => {
     const input = new Input();
     input.attach(window);
@@ -79,6 +104,7 @@ export function App() {
     host.onChange = () => setTick((t) => t + 1);
     input.onHotkey = (code, down) => {
       // Hold Tab to fast-forward.
+      // Tab を押している間は早送り。
       if (code === "Tab") {
         host.setSpeed(down ? 8 : 1);
         return true;
@@ -92,6 +118,7 @@ export function App() {
           host.frameAdvance();
           return true;
         // F1-F4 save slots 1-4; F5-F8 load slots 1-4.
+        // F1〜F4 でスロット 1〜4 に保存、F5〜F8 でスロット 1〜4 から読み込む。
         case "F1":
         case "F2":
         case "F3":
@@ -110,8 +137,10 @@ export function App() {
     };
     hostRef.current = host;
 
-    // Plugins: the manager owns its column's DOM; the host just calls
+    // Plugins: the manager owns the DOM of its column, and the host only calls
     // its hooks.
+    // プラグイン: 専用の列の DOM はマネージャーが管理する。ホストはフックを呼ぶ
+    // だけ。
     const plugins = new PluginManager(host.pluginBridge(), PHONE);
     plugins.onChange = () => setTick((t) => t + 1);
     host.onPluginFrame = () => plugins.dispatchFrame();
@@ -123,7 +152,9 @@ export function App() {
     });
   }, []);
 
-  // Hand the (Preact-rendered) column container to the manager once.
+  // Hand the column's element to the manager whenever Preact has made a new
+  // one.
+  // 列の入れ物になる要素を Preact が新しく作るたびに、マネージャーに渡す。
   useEffect(() => {
     if ((PHONE || showPlugins) && pluginColRef.current) {
       pluginsRef.current?.attachColumn(pluginColRef.current);
@@ -132,6 +163,8 @@ export function App() {
 
   // Loading can fail (a broken plugin, an unsupported ROM). The three
   // functions below show the reason in the status bar.
+  // 読み込みは失敗することがある（壊れたプラグイン、対応していない ROM など）。
+  // 以下の 3 つの関数は、その理由をステータスバーに表示する。
   const loadPluginSource = async (source: string, name: string) => {
     try {
       await pluginsRef.current!.loadFromSource(source, name);
@@ -150,21 +183,53 @@ export function App() {
     }
   };
 
-  const loadFile = async (file: File) => {
+  /** Returns whether that went well. / うまくいったかどうかを返す。 */
+  const loadFile = async (file: File): Promise<boolean> => {
     try {
+      const disc = await recognize(file);
+      if (disc) {
+        setPicked({ file, info: disc }); // the rest is up to DiscSheet / 続きは DiscSheet が受け持つ
+        setError("");
+        return true;
+      }
+      if (file.size > LARGEST_ROM) throw new Error("this is no ROM, and no GameCube disc");
       const bytes = new Uint8Array(await file.arrayBuffer());
       await hostRef.current!.loadRom(bytes, file.name);
       setError("");
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     }
   };
 
   // Null during the very first render, hence all the `host?.` below.
+  // 最初の描画のときだけ null になる。以下で `host?.` と書いているのは
+  // そのため。
   const host = hostRef.current;
   const session = host?.movieSession;
+  const sheetDone = (problem = ""): void => {
+    setPicked(null);
+    setShowCard(false);
+    setError(problem);
+    // The game waits meanwhile. If no other was started, it goes on.
+    // その間、ゲームは一時停止している。別のゲームが始まっていなければ再開
+    // する。
+    if (host?.state === "paused") host.togglePause();
+  };
+  const openCard = (): void => {
+    if (host?.state === "running") host.togglePause();
+    setShowCard(true);
+  };
+  const discSheet = host && (
+    <>
+      <DiscSheet host={host} picked={picked} onDone={sheetDone} />
+      {showCard && <CardSheet host={host} onDone={sheetDone} />}
+    </>
+  );
 
   // Same emulator, different surroundings.
+  // エミュレーターは同じで、周りの画面だけが違う。
   if (PHONE) {
     return (
       <MobileUI
@@ -174,6 +239,9 @@ export function App() {
         plugins={pluginsRef.current}
         examples={EXAMPLE_PLUGINS}
         error={error}
+        onError={setError}
+        discSheet={discSheet}
+        onCard={openCard}
         onRom={loadFile}
         onPlugin={loadExample}
       />
@@ -190,7 +258,8 @@ export function App() {
         if (f) void loadFile(f);
       }}
     >
-      {/* ---- toolbar: ROM, run control, save slots, panels, movies ---- */}
+      {/* ---- toolbar: ROM, run control, save slots, panels, movies ----
+          ツールバー: ROM、実行の制御、セーブスロット、パネル、ムービー */}
       <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-3 py-2">
         <span class="text-accent font-bold select-none">tsnes</span>
         <button class="btn" onClick={() => fileRef.current?.click()}>
@@ -227,21 +296,21 @@ export function App() {
         </select>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.saveStateSlot(slotRef.current)}
         >
           Save
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.loadStateSlot(slotRef.current)}
         >
           Load
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.exportState()}
           title="Download the current state as a file"
         >
@@ -249,11 +318,17 @@ export function App() {
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => stateFileRef.current?.click()}
         >
           Import
         </button>
+
+        {host?.memoryCard && (
+          <button class="btn" onClick={openCard}>
+            Memory card
+          </button>
+        )}
 
         <input
           ref={fileRef}
@@ -268,7 +343,7 @@ export function App() {
         />
         <button
           class={`btn ${showCheats ? "btn-active" : ""}`}
-          disabled={!host?.machine}
+          disabled={!host?.can("cheats")}
           onClick={() => setShowCheats((s) => !s)}
         >
           Cheats
@@ -289,13 +364,13 @@ export function App() {
             : ""}
         </button>
 
-        {/* ---- TAS controls ---- */}
+        {/* ---- TAS controls ---- / TAS の操作 */}
         <span class="mx-1 h-5 w-px bg-black" />
         {session?.mode === "idle" ? (
           <>
             <button
               class="btn"
-              disabled={!host?.machine}
+              disabled={!host?.can("movies")}
               onClick={() => host?.startRecording()}
               title="Record a movie from power-on"
             >
@@ -303,7 +378,7 @@ export function App() {
             </button>
             <button
               class="btn"
-              disabled={!host?.machine}
+              disabled={!host?.can("movies")}
               onClick={() => movieFileRef.current?.click()}
               title="Play an .fm2 movie"
             >
@@ -332,7 +407,9 @@ export function App() {
         )}
 
         {/* Hidden file pickers: browsers only open one from a real
-            <input>, so the buttons above click these. */}
+            <input>, so the buttons above click these.
+            非表示のファイル選択欄。ブラウザは本物の<input>からしかファイル選択
+            画面を開かないので、上のボタンがこれらをクリックする。 */}
         <input
           ref={movieFileRef}
           type="file"
@@ -342,6 +419,9 @@ export function App() {
             const f = e.currentTarget.files?.[0];
             // Reset before any await (currentTarget is null afterwards), so
             // picking the same file again still counts as a change.
+            // await より前にリセットする（await の後では currentTarget が null
+            // になる）。こうしておくと、同じファイルをもう一度選んだときも変更
+            // として扱われる。
             e.currentTarget.value = "";
             if (f) hostRef.current?.importMovie(await f.text());
           }}
@@ -368,7 +448,7 @@ export function App() {
         />
       </div>
 
-      {/* ---- settings: sound, picture, keys, speed test ---- */}
+      {/* ---- settings: sound, picture, keys, speed test ---- / 設定: 音、映像、キー、速度測定 */}
       {showSettings && host && (
         <div class="bg-panel-2 flex flex-col gap-3 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-4">
@@ -414,6 +494,7 @@ export function App() {
                 <button
                   class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
                   title={hint}
+                  disabled={!!host.machine && !host.can("filters")}
                   onClick={() => host.setFilter(id)}
                 >
                   {label}
@@ -436,7 +517,8 @@ export function App() {
                 <option value={p}>player {p + 1}</option>
               ))}
             </select>
-            {/* Click a button, then press the key it should have. */}
+            {/* Click a button, then press the key it should have.
+                ボタンをクリックしてから、割り当てたいキーを押す。 */}
             {BUTTON_ORDER[host.input.system].map(({ name, button }) => {
               const id = `${keysOf}:${button}`;
               return (
@@ -476,20 +558,21 @@ export function App() {
             )}
             <button
               class="btn text-sm"
-              disabled={!host.machine}
+              disabled={!host.can("measuring")}
               title="Time the next 300 frames of this game, from this point on"
               onClick={() => void host.measureSpeed()}
             >
               Measure speed
             </button>
-            <span class="text-ink-dim text-sm">{host.speedReport}</span>
+            <span class="text-ink-dim text-sm">{host.speedReport || host.drawingReport}</span>
           </div>
           <HardwareControls host={host} phone={false} />
         </div>
       )}
 
-      {/* ---- cheats: add a code, switch codes on and off ---- */}
-      {showCheats && host?.machine && (
+      {/* ---- cheats: add a code, switch codes on and off ----
+          チート: コードの追加と、オン・オフの切り替え */}
+      {showCheats && host?.machine && host.can("cheats") && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-2">
             <input
@@ -538,6 +621,7 @@ export function App() {
               <span class="text-ink-dim">
                 {host.machine!.system === "n64" ? (
                   c.source // says more than one address and value could
+                           // アドレスと値を 1 組示すより、元のコードのほうが情報が多い
                 ) : (
                   <>
                     ${c.address.toString(16).toUpperCase().padStart(4, "0")} ←{" "}
@@ -562,7 +646,7 @@ export function App() {
         </div>
       )}
 
-      {/* ---- the screen, with the plugin column beside it ---- */}
+      {/* ---- the screen, with the plugin column beside it ---- / 画面と、その横のプラグインの列 */}
       <div class="flex min-h-0 flex-1">
         <div class="relative flex flex-1 items-center justify-center p-4">
           <canvas
@@ -571,22 +655,29 @@ export function App() {
           />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM or a GameCube disc (.iso / .ciso) here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
                 save · F5-F8 load · on the N64: arrows are the stick,
-                LShift walks, C=Z, IJKL = C buttons
+                LShift walks, C=Z, IJKL = C buttons · on the GameCube the
+                same, with C=X, S=Y, D=Z, Q and W = L and R
               </div>
+              {host && !host.starting && <KeptDiscs host={host} onError={setError} />}
             </div>
           )}
+          {discSheet}
         </div>
 
-        {/* Plugins column — lives beside the screen; card DOM is owned
-            by the PluginManager, not Preact. */}
+        {/* The plugin column, beside the screen. The DOM of the cards belongs
+            to the PluginManager, not to Preact.
+            プラグインの列。画面の横に置く。カードの DOM を管理するのは Preact
+            ではなく PluginManager。 */}
         {showPlugins && (
           // Absolute inside a sized box: tall panels scroll instead of
           // stretching the page and pushing the game off-screen.
+          // 大きさの決まった枠の中に絶対配置する。縦に長いパネルはスクロール
+          // するだけで、ページが伸びてゲーム画面が外へ押し出されることはない。
           <div class="relative w-96 shrink-0 border-l border-black">
             <div class="bg-bg absolute inset-0 flex flex-col overflow-y-auto">
               <div class="bg-panel flex flex-wrap items-center gap-2 border-b border-black px-2 py-2">
@@ -602,7 +693,7 @@ export function App() {
               </div>
               <div ref={pluginColRef} class="shrink-0 grow" />
               <div class="text-ink-dim border-t border-black px-2 py-1 text-xs">
-                Plugins run with full page access — load only code you trust.
+                Plugins run with full page access, so load only code you trust.
                 API docs: docs/PLUGINS.md
               </div>
             </div>
@@ -622,7 +713,8 @@ export function App() {
         }}
       />
 
-      {/* ---- status bar: game, speed, notices, errors ---- */}
+      {/* ---- status bar: game, speed, notices, errors ----
+          ステータスバー: ゲーム名、速度、お知らせ、エラー */}
       <div class="bg-panel text-ink-dim flex min-h-7 items-center gap-4 border-t border-black px-3 py-1 text-sm">
         {host?.machine ? (
           <>

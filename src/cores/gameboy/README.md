@@ -1,5 +1,7 @@
 # Game Boy core
 
+English | [日本語](README.ja.md)
+
 The first Game Boy (1989) and the Game Boy Color (1998), exact to the clock.
 Everything follows from one rule: each machine cycle of the CPU is one call of
 the bus, and within it the PPU, the timer and the sound advance four clocks.

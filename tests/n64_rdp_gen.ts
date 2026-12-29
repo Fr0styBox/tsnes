@@ -3,6 +3,11 @@
  * kind of primitive, over random textures and random image contents.
  * Reproducible from a seed. Used to compare the reference renderer with
  * compiled code, and (outside the repo) with other emulators.
+ *
+ * RDP 用の、ランダムだが実際にありそうな処理。すべてのモード、テクスチャ形式、
+ * 図形の種類を、ランダムなテクスチャとランダムな画像の上で使う。シードから再現
+ * できる。基準のレンダラーとコンパイル済みコードの比較に使い、（リポジトリの外
+ * では）ほかのエミュレーターとの比較にも使う。
  */
 
 export const COLOR_IMAGE = 0x100000;
@@ -13,28 +18,35 @@ export const HEIGHT = 40;
 export const TEXTURE_BYTES = 0x1000;
 
 export interface RdpCase {
-  /** The two images and the texture, before drawing (host-order words). */
+  /** The two images and the texture, before drawing (host-order words).
+   *  描画前の 2 つの画像とテクスチャ（ホストのバイト順のワード）。 */
   color: Uint32Array;
   depth: Uint32Array;
   texture: Uint32Array;
-  /** The command list. */
+  /** The command list. / コマンドリスト。 */
   commands: number[];
-  /** The words of its SET_OTHER_MODES and SET_COMBINE. */
+  /** The words of its SET_OTHER_MODES and SET_COMBINE.
+   *  その中の SET_OTHER_MODES と SET_COMBINE のワード。 */
   modes: [number, number, number, number];
-  /** Bytes per color pixel. */
+  /** Bytes per color pixel. / カラーイメージの 1 ピクセルあたりのバイト数。 */
   pixel: number;
   about: string;
 }
 
 export interface GenOptions {
-  /** Leave out everything fed by the noise generator. */
+  /** Leave out everything fed by the noise generator.
+   *  ノイズ発生器の値を使うものをすべて除く。 */
   noNoise?: boolean;
   /** Leave out inputs with no defined value, which on hardware come from
    *  a neighbouring pixel: COMBINED in the first cycle, TEXEL1 in the
    *  second, memory in the first blender cycle or when it isn't being
-   *  read, and the alpha test and shade alpha of 2-cycle mode. */
+   *  read, and the alpha test and shade alpha of 2-cycle mode.
+   *  値が定義されていない入力を除く。実機では、隣のピクセルの値になるもの。1
+   *  サイクル目の COMBINED、2 サイクル目の TEXEL1、ブレンダの 1 サイクル目の
+   *  メモリや読み込んでいないときのメモリ、2 サイクルモードのアルファテストと
+   *  シェードのアルファ。 */
   defined?: boolean;
-  /** Force a cycle type (0-3). */
+  /** Force a cycle type (0-3). / サイクルタイプを固定する（0〜3）。 */
   cycle?: number;
 }
 
@@ -49,12 +61,15 @@ export function random(seed: number): () => number {
 }
 
 /** Three screen points to a triangle command's edges and gradients. Each
- *  vertex: x, y, then attributes in s15.16. */
+ *  vertex: x, y, then attributes in s15.16.
+ *  画面上の 3 点から、三角形コマンドのエッジと勾配を作る。各頂点は x、y、その後
+ *  に属性（s15.16 形式）。 */
 export function triangle(op: number, vertices: number[][], tile: number, level: number): number[] {
   const [h, m, l] = [...vertices].sort((a, b) => a[1] - b[1]);
   const slope = (a: number[], b: number[]): number => (b[1] - a[1] < 1 / 8 ? 0 : (b[0] - a[0]) / (b[1] - a[1]));
   const cross = (m[0] - h[0]) * (l[1] - h[1]) - (m[1] - h[1]) * (l[0] - h[0]);
   const flip = cross > 0 ? 1 : 0; // middle vertex right of the major edge
+                                  // 中央の頂点がメジャーエッジの右にある
   const fixed = (v: number): number => Math.max(-0x80000000, Math.min(0x7fffffff, Math.round(v * 65536))) | 0;
   const quarter = (v: number): number => Math.round(v * 4) & 0x3fff;
   const top = Math.floor(h[1]);
@@ -120,6 +135,8 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   emit((0x2d << 24) | (box[0] << 12) | box[1], (chance(0.05) ? (2 | int(2)) << 24 : 0) | (box[2] << 12) | box[3]);
 
   // Textures: load a random block the normal way, then lay tiles over it.
+  // テクスチャ。ランダムなブロックを普通の方法で読み込み、その上にタイルを
+  // 重ねて設定する。
   const tlut = chance(0.3);
   const quad = chance(0.7);
   const mipmaps = chance(0.25);
@@ -131,6 +148,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   );
   const line = texSize === 0 ? 2 : pick(2, 4, 8);
   // Row numbers have 8 bits in one place and 10 in another.
+  // 行番号は、8 ビットの場所と 10 ビットの場所がある。
   const tall = chance(0.1);
   const setTile = (t: number, f: number, s: number, stride: number, addr: number, plain = false): void => {
     const maskS = plain ? 0 : pick(0, 3, 4, 5, 6);
@@ -148,11 +166,15 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
       emit(0x30 << 24, (6 << 24) | (255 << 14));
     } else {
       // Not a real palette load: the four copies of each color differ.
+      // 本来のパレットの読み込みではないので、各色の 4 つのコピーが違う値に
+      // なる。
       setTile(6, 0, 2, 0, 0x100, true);
       emit(0x33 << 24, (6 << 24) | (1023 << 12));
     }
   }
-  // The load uses the tile's own size, except that 4-bit loads as 8 or 16.
+  // The load uses the tile's own size, except that 4-bit loads as 16.
+  // 読み込みにはタイル自身のサイズを使う。ただし、4 ビットのものは 16 ビット
+  // として読み込む。
   const loadSize = texSize === 0 ? 2 : texSize;
   const bytes = tlut ? 0x800 : 0x1000;
   if (chance(0.5)) {
@@ -177,6 +199,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   }
 
   // Colors and constants.
+  // 色と定数。
   for (const op of [0x37, 0x38, 0x39, 0x3b]) emit(op << 24, bits(32));
   emit((0x3a << 24) | (int(32) << 8) | int(256), bits(32));
   emit((0x2a << 24) | bits(24), bits(32));
@@ -185,6 +208,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   emit(0x2e << 24, (int(0x8000) << 16) | pick(0, 1, 16, 1 << int(16)));
 
   // Modes. Real settings are far from uniform, so lean towards them.
+  // モード。実際の設定は均等に散らばっていないので、よくあるほうへ寄せる。
   const noise = !options.noNoise;
   const dither = (): number => (noise ? int(4) : pick(0, 1, 3));
   const depth = cycle < 2;
@@ -211,6 +235,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   const modes = commands.length;
   emit((0x2f << 24) | hi, lo);
   // Combiner inputs. In 1-cycle mode only the second set counts.
+  // コンバイナの入力。1 サイクルモードで使われるのは 2 組目だけ。
   const input = (cycleSet: number, common: () => number): number => {
     const first = cycleSet === 0 || cycle === 0;
     for (;;) {
@@ -223,7 +248,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
     b: input(n, () => (chance(0.1) ? pick(6, 7, 8) : int(6))),
     c: input(n, () => {
       const v = chance(0.3) ? int(17) : int(6);
-      return options.defined && (v === 7 || v === 9) ? 10 : v; // the same two, alpha
+      return options.defined && (v === 7 || v === 9) ? 10 : v; // the same two, alpha / 同じ 2 つのアルファ
     }),
     d: input(n, () => int(8)),
   }));
@@ -244,6 +269,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   const modeWords = commands.slice(modes) as RdpCase["modes"];
 
   // Primitives.
+  // 図形（プリミティブ）。
   const kinds: string[] = [];
   for (let n = 1 + int(3); n > 0; n--) {
     const kind = r();
@@ -269,6 +295,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
       let words = triangle(op, vertices, tile, level);
       if (cycle === 2 && !(words[0] & (1 << 23))) {
         // Copy mode only makes sense left to right.
+        // コピーモードは、左から右へ描くときにしか意味がない。
         words = triangle(op, vertices.map(([x, ...rest]) => [WIDTH - x, ...rest]), tile, level);
       }
       emit(...words);
@@ -295,6 +322,7 @@ export function makeCase(seed: number, options: GenOptions = {}): RdpCase {
   }
 
   // Depth values that the primitives will be near, in front of and behind.
+  // 図形のすぐ近く、手前、奥になる深度の値。
   const far = chance(0.3);
   return {
     color: words((WIDTH * (HEIGHT + 2) * pixel) >> 2, () => bits(32)),

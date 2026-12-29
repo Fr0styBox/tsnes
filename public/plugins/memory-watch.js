@@ -1,13 +1,24 @@
 /**
- * Memory Watch — the TASer's multimeter.
+ * Memory Watch: shows the values at chosen memory addresses while the game
+ * runs.
  *
- * Add CPU addresses (hex) and watch their values update every frame;
- * values flash when they change. The watch list persists per-plugin via
- * api.storage. Demonstrates: per-frame side-effect-free reads, panel
- * UI, plugin storage.
+ * Add CPU addresses in hex, and their values update every frame. A value
+ * flashes when it changes. The list is kept in the plugin's own storage
+ * (api.storage). The plugin shows how to read memory every frame without side
+ * effects, how to build a panel, and how to store data.
  *
- * Try with Super Mario Bros.: 075A (lives), 0086 (x on page),
- * 006D (page), 075E (coins).
+ * Try it with Super Mario Bros.: 075A (lives), 0086 (x on page), 006D (page),
+ * 075E (coins).
+ *
+ * Memory Watch: ゲームの実行中に、指定したメモリアドレスの値を表示する。
+ *
+ * CPU のアドレスを 16 進数で追加すると、値が毎フレーム更新される。変わった値は
+ * 少しの間、色が変わる。一覧はプラグイン専用の保存領域（api.storage）に残る。
+ * 副作用なしに毎フレームメモリを読む方法、パネルの作り方、データの保存方法を
+ * 示す例になっている。
+ *
+ * 「スーパーマリオブラザーズ」で試すなら、075A（残り人数）、0086（ページ内の x
+ * 座標）、006D（ページ）、075E（コイン）。
  */
 
 export default {
@@ -17,9 +28,9 @@ export default {
   onLoad(api) {
     const ui = api.ui;
     this.watches = api.storage.get("watches") ?? [0x075a, 0x0086];
-    this.rows = new Map(); // addr -> {valueEl, last}
+    this.rows = new Map(); // addr -> {valueEl, last} / アドレス -> {valueEl, last}
 
-    // -- input row: hex address + add/clear --
+    // -- input row: hex address + add/clear / 入力欄: 16 進数のアドレスと、追加・消去ボタン ---
     const controls = ui.el("div", { style: "display:flex;gap:4px;margin-bottom:6px" });
     const input = ui.el("input", {
       className: "btn",
@@ -45,6 +56,7 @@ export default {
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") add();
       e.stopPropagation(); // don't let typing reach the emulator hotkeys
+                           // 入力中の文字がエミュレーターのホットキーに届かないようにする
     });
     clearBtn.addEventListener("click", () => {
       this.watches = [];
@@ -84,5 +96,6 @@ export default {
 
   onUnload() {
     // Panel children are removed with the card; nothing else to undo.
+    // パネルの中身はカードと一緒に消えるので、ほかに片付けるものはない。
   },
 };

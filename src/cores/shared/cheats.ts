@@ -1,18 +1,35 @@
 /**
- * The system-agnostic cheat engine.
+ * The cheat engine, shared by all systems.
  *
- * A cheat is one of two mechanisms, modeled after the real devices:
+ * A cheat works in one of two ways, modeled after the real devices:
  *
- *  - **ROM patch** (Game Genie): intercept reads of an address and
- *    answer with a substitute byte, optionally gated on the byte the
- *    cartridge actually returned (the "compare" byte — essential on
- *    bank-switched games where one address shows many ROM bytes).
- *  - **RAM freeze** (Pro Action Replay): re-write a value at every
- *    frame boundary so the game can't change it.
+ * - **ROM patch** (Game Genie): when an address is read, answer with a
+ *   different byte. This can depend on the byte the cartridge actually returned
+ *   (the "compare" byte), which is needed in games with bank switching, where
+ *   many ROM bytes appear at the same address.
+ * - **RAM freeze** (Pro Action Replay): write a value again at every frame
+ *   boundary, so that the game can't change it.
  *
- * How codes are SPELLED is per-system (NES and SNES Game Genies use
- * different ciphers and address widths) — see each core's cheats.ts.
- * Addresses here are plain numbers, so 24-bit SNES addresses fit fine.
+ * How the codes are written depends on the system (the NES and SNES Game Genies
+ * use different ciphers and address widths); see each core's cheats.ts.
+ * Addresses here are plain numbers, so the 24-bit addresses of the SNES fit as
+ * well.
+ *
+ * 全機種で共通のチート機能。
+ *
+ * チートには 2 つの方式があり、どちらも実在した装置に倣っている。
+ *
+ * - **ROM パッチ**（Game Genie）: あるアドレスが読まれたら、別のバイトを返す。
+ *   カートリッジが実際に返したバイトが、指定した値（「比較」バイト）と同じとき
+ *   だけ差し替えることもできる。バンク切り替えのあるゲームでは、1 つのアドレス
+ *   に ROM のいろいろなバイトが現れるので、これが必要になる。
+ * - **RAM 固定**（プロアクションリプレイ）: フレームの境目ごとに値を書き直し、
+ *   ゲームが変えられないようにする。
+ *
+ * コードの書き方は機種によって違う（NES（ファミコン）用と SNES
+ * （スーパーファミコン）用の Game Genie では、暗号もアドレスの幅も違う）。各
+ * コアの cheats.ts を参照。ここではアドレスはただの数値なので、SNES の 24
+ * ビットのアドレスも扱える。
  */
 
 import type { StateReader, StateWriter } from "./serialize";
@@ -20,22 +37,24 @@ import type { StateReader, StateWriter } from "./serialize";
 export interface DecodedCode {
   address: number;
   value: number;
-  /** null = unconditional. */
+  /** null = unconditional. / 条件なしなら null。 */
   compare: number | null;
 }
 
 export interface Cheat extends DecodedCode {
-  /** The code as the user typed it. */
+  /** The code as the user typed it. / ユーザーが入力したままのコード。 */
   source: string;
   label: string;
   enabled: boolean;
-  /** RAM freezes poke every frame; ROM patches filter reads. */
+  /** RAM freezes poke every frame; ROM patches filter reads.
+   *  RAM 固定は毎フレーム書き込み、ROM パッチは読み込みを差し替える。 */
   isRamFreeze: boolean;
 }
 
 export class CheatEngine {
   cheats: Cheat[] = [];
-  /** Fast path flag the bus checks before scanning. */
+  /** Fast path flag the bus checks before scanning.
+   *  チートの一覧を調べる前に、バスが見るフラグ（高速化のため）。 */
   private anyRomPatch = false;
 
   add(cheat: Cheat): void {
@@ -64,6 +83,9 @@ export class CheatEngine {
   /**
    * The Game Genie intercept, called from the bus on every cartridge
    * read. Single boolean check when no cheats are active.
+   *
+   * Game Genie の差し替え。カートリッジが読まれるたびに、バスから呼ばれる。有効
+   * なチートがなければ、フラグを 1 つ調べるだけで終わる。
    */
   filterRead(addr: number, value: number): number {
     if (!this.anyRomPatch) return value;
@@ -74,7 +96,8 @@ export class CheatEngine {
     return value;
   }
 
-  /** RAM freezes: applied by the console at every frame boundary. */
+  /** RAM freezes: applied by the console at every frame boundary.
+   *  RAM 固定: フレームの境目ごとに、本体のクラスから呼ばれる。 */
   applyRamFreezes(write: (addr: number, value: number) => void): void {
     for (const c of this.cheats) {
       if (c.enabled && c.isRamFreeze) write(c.address, c.value);
@@ -83,6 +106,8 @@ export class CheatEngine {
 
   // Cheats are part of execution, so they belong in savestates (a state
   // saved with infinite lives should replay with infinite lives).
+  // チートも実行内容の一部なので、ステートセーブに入れる（残機無限で保存した
+  // ステートは、残機無限のまま再現されるべき）。
   saveState(w: StateWriter): void {
     const encoded = new TextEncoder().encode(JSON.stringify(this.cheats));
     w.u32(encoded.length);

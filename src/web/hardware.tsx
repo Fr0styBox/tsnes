@@ -8,6 +8,16 @@
  * With the Game Boy, it is which of the two. The cartridge says what it was
  * made for (cores/gameboy/model.ts), but the Color runs the old games, too, and
  * many of the new ones run on an old Game Boy.
+ *
+ * ゲームごとの設定。どんな構成のゲーム機で動かすかを選ぶ。
+ *
+ * N64 では、セーブの方式と、コントローラーに差すもの。エミュレーターはゲームの
+ * 一覧（cores/n64/library.ts）を持っているので、これが必要になるのは、一覧にない
+ * ゲーム、改造されたゲーム、別のパックを使いたい場合だけ。
+ *
+ * ゲームボーイでは、2 つの本体のどちらで動かすか。どちら向けに作られたかは
+ * カートリッジに書いてある（cores/gameboy/model.ts）。ただ、カラーでは古い
+ * ゲームも動くし、新しいゲームの多くは古いゲームボーイでも動く。
  */
 
 import type { Model } from "../cores/gameboy/model";
@@ -52,13 +62,16 @@ export function HardwareControls(props: Props) {
 }
 
 /** A list to choose from. Without `automatic`, one of the names has to be
- *  chosen; with it, "auto" is whatever the emulator thinks is right. */
+ *  chosen; with it, "auto" is whatever the emulator thinks is right.
+ *  選択肢の一覧。`automatic` がなければ、名前のどれかを必ず選ぶ。あれば、「auto」
+ *  はエミュレーターが正しいと考える設定になる。 */
 function Choice<T extends string>(props: {
   phone: boolean;
   names: Record<T, string>;
   automatic?: T;
   chosen: T | undefined;
-  /** Not while a movie is recorded or played: it is about one console. */
+  /** Not while a movie is recorded or played: it is about one console.
+   *  ムービーの記録中と再生中は選べない。ムービーは 1 つの構成のためのもの。 */
   disabled?: boolean;
   choose: (v: T | undefined) => void;
 }) {
@@ -88,7 +101,7 @@ function N64Controls({ host, phone }: Props) {
   const soldWith = host.machine!.soldWith as Hardware;
   const disabled = host.movieSession.mode !== "idle";
   const { save, paks } = host.hardware;
-  /** A phone has one player, usually. */
+  /** A phone has one player, usually. / スマートフォンで遊ぶのは、たいてい 1 人。 */
   const controllers = phone ? [0] : [0, 1, 2, 3];
   return (
     <div class={rowClass(phone)} title="For this game only. Changing it switches the N64 off and on again.">

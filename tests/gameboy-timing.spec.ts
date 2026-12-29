@@ -2,6 +2,9 @@
  * Test ROMs that look at single clocks: what happens if a program changes
  * something while a line is being drawn, or while a voice plays? See
  * gameboy-roms.spec.ts.
+ *
+ * 1 クロック単位で調べるテスト ROM。ラインを描いている途中や、音が鳴っている
+ * 途中でプログラムが何かを変えると、どうなるか。gameboy-roms.spec.ts も参照。
  */
 
 import { age, gbMicrotest, mealybug, sameSuite } from "./gameboy_roms";

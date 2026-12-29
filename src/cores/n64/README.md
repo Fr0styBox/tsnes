@@ -1,5 +1,7 @@
 # N64 core
 
+English | [日本語](README.ja.md)
+
 An N64 emulated at the level of its chips, for the standard cartridge library.
 It is fast enough for a phone because all three processors are translated to
 WebAssembly while the game runs.
@@ -48,7 +50,7 @@ test ROMs that measure exact cycle counts are left out for that reason.
 | [rsp.ts](rsp.ts) | The vector processor for 3D and sound: interpreter |
 | [rdp/](rdp/) | The rasterizer: a reference renderer, written to be read |
 | [vi.ts](vi.ts), [ai.ts](ai.ts) | Picture and sound output |
-| [pif.ts](pif.ts) | Controllers, Controller Pak, Rumble Pak, EEPROM, the security chip's riddle |
+| [pif.ts](pif.ts) | Controllers, Controller Pak, Rumble Pak, EEPROM, the security chip's challenge |
 | [cart.ts](cart.ts), [library.ts](library.ts) | ROM, SRAM and FlashRAM, and the list of which game has what |
 | [jit/](jit/) | The compilers. [docs/WEBASSEMBLY.md](../../../docs/WEBASSEMBLY.md) explains them. |
 
@@ -102,7 +104,7 @@ The slowest 5% decide whether a game stutters.
 | Majora's Mask, Apple M4 | 4.6 | 13.6 |
 | Banjo-Tooie, Apple M4 | 7-10 | 9-18 |
 
-The phone keeps up on average, and the sound buffer bridges its slow frames.
+The phone keeps up on average, and the sound buffer covers its slow frames.
 Banjo-Tooie probably needs fast mode there.
 
 ## What is deliberately different
@@ -117,10 +119,11 @@ Banjo-Tooie probably needs fast mode there.
 - With 32-bit addresses, loads and stores ignore the upper half of an address.
   The real CPU would refuse one that isn't sign-extended.
 
-## What is missing or unproven
+## What is missing or untested
 
 - The Transfer Pak and the 64DD.
 - PAL and MPAL were only tested with made-up ROM headers, not with a game.
 - The boot code of a cartridge leaves traces in memory, and some games rely on
-  them. Those of the 6105 security chip were compared with the real thing. The
-  6103 and 6106 may leave some, too; no game with one of those was at hand.
+  them. Those of the 6105 security chip were compared with what its real boot
+  code leaves. The 6103 and 6106 may leave some, too; no game with one of those
+  was at hand.

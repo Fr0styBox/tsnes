@@ -1,7 +1,9 @@
 @import "tailwindcss";
 
-/* Design tokens — referenced from Tailwind utilities as e.g. bg-panel,
- * text-accent, border-edge. */
+/* The colors and font of the page. Tailwind makes classes from them, such as
+ * bg-panel, text-accent and border-edge.
+ * ページの色とフォント。Tailwind がここから bg-panel、text-accent、border-edge
+ * などのクラスを作る。 */
 @theme {
   --color-bg: #16161d;
   --color-panel: #1f1f29;
@@ -24,7 +26,8 @@
 }
 
 @layer components {
-  /* Shared chrome pieces used across the toolbar and panels. */
+  /* Buttons, used in the toolbar and the panels. */
+  /* ツールバーとパネルで使うボタン。 */
   .btn {
     @apply bg-panel-2 text-ink border border-edge rounded px-2.5 py-1 cursor-pointer
       hover:brightness-120 disabled:opacity-40 disabled:cursor-default;
@@ -35,9 +38,13 @@
 }
 
 /*
- * The NES outputs 256x240 pixels. We draw into the canvas at native
- * resolution and let CSS scale it up; image-rendering: pixelated keeps
- * the chunky pixels crisp instead of bilinear-smearing them.
+ * The NES outputs 256x240 pixels. We draw into the canvas at that size and
+ * let CSS scale it up. With image-rendering: pixelated, the pixels keep their
+ * sharp edges instead of being blurred.
+ *
+ * NES の出力は 256x240 ピクセル。キャンバスにはその大きさで描き、拡大は CSS に
+ * 任せる。image-rendering: pixelated を指定すると、ピクセルがぼやけず、輪郭が
+ * はっきりしたまま拡大される。
  */
 canvas.screen {
   image-rendering: pixelated;
@@ -45,9 +52,13 @@ canvas.screen {
 }
 
 /*
- * Plugin cards live OUTSIDE the Preact tree (plugins own their DOM), so
- * they're styled with plain classes rather than inline utilities — and
- * example plugins can reuse them.
+ * Plugin cards aren't part of the Preact tree, because plugins manage their
+ * own DOM. That is why they have normal classes instead of Tailwind's. The
+ * example plugins use these classes, too.
+ *
+ * プラグインは自分の DOM を自分で管理するので、カードは Preact のツリーの外に
+ * ある。そのため、Tailwind のクラスではなく普通のクラスを使う。付属のプラグイン
+ * もこれらのクラスを使っている。
  */
 .plugin-card {
   background: var(--color-panel);
@@ -101,7 +112,8 @@ canvas.screen {
   padding-top: 0.25rem;
 }
 
-/* Handy building blocks for plugin UIs (used by the examples). */
+/* Classes that plugins can use in their panels. The examples do.
+ * プラグインがパネルで使えるクラス。付属のプラグインも使っている。 */
 .plugin-kv {
   display: grid;
   grid-template-columns: auto 1fr;
@@ -124,6 +136,9 @@ canvas.screen {
 /*
  * Phone UI (mobile.tsx). Landscape: the game takes the full height and
  * the side panel gets whatever width is left. Portrait: stacked.
+ *
+ * スマートフォンの UI（mobile.tsx）。横向きでは、ゲームが高さいっぱいを使い、
+ * 残った幅がサイドパネルになる。縦向きでは上下に並べる。
  */
 .phone {
   position: fixed;
@@ -146,6 +161,12 @@ canvas.screen {
   min-width: 0;
   min-height: 0;
 }
+/* GameCube pictures aren't made of big pixels, so smooth is better.
+ * ゲームキューブの画面は大きなピクセルでできていないので、滑らかなほうがよい。 */
+canvas.smooth,
+.phone-game canvas.smooth {
+  image-rendering: auto;
+}
 .phone-game canvas {
   position: absolute;
   inset: 0;
@@ -161,7 +182,8 @@ canvas.screen {
 }
 .phone-split .phone-panel {
   display: block;
-  /* Leftover width beside a full-height 8:7 picture, within reason. */
+  /* The width that an 8:7 picture of full height leaves over, within limits.
+   * 高さいっぱいの 8:7 の画面の横に余る幅。上限と下限を設ける。 */
   width: clamp(
     270px,
     calc(
@@ -200,7 +222,8 @@ canvas.screen {
   flex: 1;
   min-height: 0;
 }
-/* Switched-off plugins disappear, unless they stopped with an error. */
+/* Switched-off plugins disappear, unless they stopped with an error.
+ * オフにしたプラグインは表示しない。ただし、エラーで止まったものは残す。 */
 .phone-panel
   .plugin-card:has(.plugin-card-header input:not(:checked)):has(
     .plugin-card-error:empty
@@ -271,6 +294,10 @@ canvas.screen {
  * On-screen controls (touch.tsx). They hug the sides, where a full-width
  * game leaves black bars, and are see-through for when it doesn't. Only
  * the controls themselves take touches.
+ *
+ * 画面上の操作ボタン（touch.tsx）。左右の端に寄せて置く。ゲームが高さいっぱいの
+ * とき、そこは黒帯になる。黒帯がない場合のために半透明にしてある。タッチに反応する
+ * のはボタンの部分だけ。
  */
 .touch {
   --pad: clamp(116px, 38vmin, 156px);
@@ -338,16 +365,44 @@ canvas.screen {
   height: 40px;
 }
 .touch-l {
-  left: 52px; /* clear of the menu button */
+  left: 52px; /* clear of the menu button / メニューボタンを避ける */
 }
 .touch-r {
   right: 10px;
+}
+.touch-z {
+  position: absolute;
+  top: 54px;
+  right: 10px;
+  height: 36px;
 }
 .touch-stick {
   border-radius: 50%;
   background: #8883;
 }
-/* The four arms; whichever directions are held light up. */
+/* The GameCube's D-pad and second stick, beside the big ones.
+ * ゲームキューブの十字ボタンと 2 本目のスティック。大きいものの横に置く。 */
+.touch-small {
+  position: absolute;
+  bottom: 12px;
+  width: calc(var(--pad) * 0.62);
+  height: calc(var(--pad) * 0.62);
+}
+.touch-arrows {
+  left: calc(var(--pad) + 26px);
+}
+.touch-arrows .touch-btn {
+  font-size: 0.7rem;
+}
+.touch-cstick {
+  right: calc(var(--pad) + 26px);
+  background: #cc03;
+}
+.touch-cstick .touch-knob {
+  background: #cc09;
+}
+/* The four arms. The directions that are held light up.
+ * 十字の 4 本の腕。押している方向が光る。 */
 .touch-dpad i {
   position: absolute;
   width: 34%;

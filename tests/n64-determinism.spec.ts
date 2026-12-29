@@ -1,9 +1,16 @@
 /**
- * N64 determinism & feature-parity specs — the same tripwires the NES
- * and SNES cores live under: identical fresh runs, savestate
- * exact-future, movie round-trip carrying the packed analog stick.
- * Runs on krom's InputCPU ROM so scripted pad input (buttons + stick)
- * actually flows through the joybus and changes the picture.
+ * Determinism of the N64 core, and the features it shares with the others. The
+ * checks are the same as for the NES and SNES: fresh runs are identical, a
+ * savestate leads to exactly the same future, and a movie keeps the packed
+ * analog stick when it is written to a file and read back. They run on krom's
+ * InputCPU ROM, where scripted input (buttons and stick) goes through the
+ * joybus and changes the picture.
+ *
+ * N64 コアの決定性と、ほかのコアと共通の機能を調べる。項目は NES や SNES と
+ * 同じ。最初から 2 回動かした結果が同じになること、ステートセーブから続けても
+ * 同じ結果になること、ムービーをファイルに書いて読み戻しても、まとめて格納した
+ * スティックの値が残ること。krom の InputCPU ROM を使うので、決められた入力
+ * （ボタンとスティック）が joybus を通り、画面を変える。
  */
 
 import { describe, expect, it } from "vitest";
@@ -25,10 +32,14 @@ function hashFrame(m: Machine): number {
   return h >>> 0;
 }
 
-/** Scripted input incl. an analog stick sweep — the word must survive
- *  recording/replay bit-exactly. InputCPU's picture only follows the
- *  D-pad, so the script leans on it: without those presses every frame
- *  is identical and the comparisons below prove nothing. */
+/** Scripted input, including a sweep of the analog stick. The word must survive
+ *  recording and replay bit for bit. InputCPU's picture only follows the D-pad,
+ *  so the script always presses it: without that, every frame is identical and
+ *  the comparisons below prove nothing.
+ *  決められた入力。スティックも端から端まで動かす。この値は、記録と再生を経ても
+ *  1 ビットも変わってはならない。InputCPU の画面は十字ボタンにしか反応しない
+ *  ので、常にどこかを押している。押さないとどのフレームも同じになり、下の比較は
+ *  何の証明にもならない。 */
 function scripted(frame: number): number {
   const dpad = [N64Button.Up, N64Button.Left, N64Button.Down | N64Button.Left, N64Button.Right];
   const buttons =
@@ -103,6 +114,7 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
       replayed.push(hashFrame(play));
     }
     // Every frame, not just the last: the picture has to follow the pad.
+    // 最後だけでなく全フレームを比べる。画面はパッドに反応しなければならない。
     expect(replayed).toEqual(recorded);
     expect(new Set(recorded).size, "input never changed the picture").toBeGreaterThan(2);
   });
@@ -114,11 +126,12 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
       movie.setFrame(f, [packPad(N64Button.A, -84, -84), scripted(f)]);
     }
     const text = exportTsm(movie, "n64");
-    expect(text.split("\n").at(-2)!.split("|")).toHaveLength(5); // as it always was
+    expect(text.split("\n").at(-2)!.split("|")).toHaveLength(5); // as it always was / 以前と同じ形
     const back = importTsm(text);
     expect(back.system).toBe("n64");
     expect(back.movie.length).toBe(40);
     // Against the source words, so truncation on the way in fails too.
+    // 元の値と比べるので、書き出すときに切り捨てが起きても失敗する。
     for (let f = 0; f < 40; f++) {
       expect(back.movie.pads[0][f]).toBe(packPad(N64Button.A, -84, -84));
       expect(back.movie.pads[1][f]).toBe(scripted(f));
@@ -144,9 +157,13 @@ describe("N64 movie files", () => {
   });
 });
 
-// Idle loops are most of what a game's CPU executes, so skipping them is
-// the largest single speedup — and only acceptable if it is invisible.
-// These ROMs between them wait on the beam, on interrupts and on the pad.
+// Most of what a game's CPU executes are idle loops, so skipping them saves
+// more time than anything else. It is only acceptable if nobody can tell the
+// difference. Between them, these ROMs wait for the beam, for interrupts and
+// for the pad.
+// ゲームの CPU が実行するものの大半は待ちループなので、これを飛ばすのが最も時間
+// の節約になる。ただし、結果に違いが出ないことが条件になる。ここにある ROM は、
+// 走査位置、割り込み、パッドのいずれかを待つ。
 describe("N64 idle skipping", () => {
   const roms = [
     ROM,
@@ -174,6 +191,9 @@ describe("N64 idle skipping", () => {
 // Which engine runs the RSP depends on the browser, and a movie or state
 // made with one has to work with the other. n64-rsp-jit.spec.ts compares
 // them instruction by instruction; this is the machine as a whole.
+// RSP をどちらのエンジンで動かすかはブラウザによって変わる。片方で作った
+// ムービーやステートは、もう片方でも使えなければならない。命令ごとの比較は
+// n64-rsp-jit.spec.ts にあり、ここでは本体全体を比べる。
 describe("N64 RSP recompiler", () => {
   const roms = ["N64NICCC/N64NICCC.N64", "RSPTest/XBUS/RSPXBUSRDP.N64", ROM].filter(haveN64Rom);
   it.each(roms)("%s: identical states, interchangeable with the interpreter's", (rel) => {
@@ -189,6 +209,7 @@ describe("N64 RSP recompiler", () => {
       expect(same(), `state after frame ${f}`).toBe(true);
     }
     // Swap states: each engine carries on from the other's.
+    // ステートを交換し、それぞれのエンジンが相手のステートから続ける。
     const [a, b] = [jit.saveState(), plain.saveState()];
     jit.loadState(b);
     plain.loadState(a);

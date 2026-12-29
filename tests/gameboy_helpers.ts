@@ -5,6 +5,13 @@
  * There is no way of reporting that all authors of test ROMs agree on, so there
  * is one function for each of the three in use. All return "" if the test has
  * passed, otherwise what is wrong.
+ *
+ * ゲームボーイのテストに使うもの。自作のカートリッジを作り、テスト ROM（`npm
+ * run download-gameboy-tests`）を動かす。
+ *
+ * テスト ROM の作者たちに共通の報告方法はない。使われている 3 つの方法の
+ * それぞれに、関数を 1 つ用意した。どれも、通れば""、通らなければ何が違うかを
+ * 返す。
  */
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
@@ -21,6 +28,10 @@ const DIR = "gameboy-tests";
  * A cartridge with this program at $0150. `at` puts other pieces elsewhere,
  * such as interrupt handlers. `type`, `ramSize` and `color` go into the header
  * as they are (cart/header.ts). Without a program: an endless loop.
+ *
+ * このプログラムを $0150 に置いたカートリッジ。`at` で、割り込みハンドラなどを
+ * ほかの場所に置ける。`type`、`ramSize`、`color` は、そのままヘッダに入る
+ * （cart/header.ts）。プログラムがなければ無限ループになる。
  */
 export function makeRom(options: {
   program?: readonly number[];
@@ -44,14 +55,15 @@ export function makeRom(options: {
   return rom;
 }
 
-/** `rel` is the path in the collection, such as "blargg/halt_bug.gb". */
+/** `rel` is the path in the collection, such as "blargg/halt_bug.gb".
+ *  `rel` は、テスト集の中でのパス。"blargg/halt_bug.gb"など。 */
 export function readRom(rel: string): Uint8Array {
   return new Uint8Array(readFileSync(romPath(join(DIR, rel))));
 }
 
 export function loadGameBoy(rel: string, model?: Model): GameBoy {
   const gb = new GameBoy(readRom(rel), model);
-  gb.setShades("grey"); // as in the reference pictures
+  gb.setShades("grey"); // as in the reference pictures / 見本の画像と同じ色
   return gb;
 }
 
@@ -59,7 +71,8 @@ export function haveSuite(suite: string): boolean {
   return haveRom(join(DIR, suite));
 }
 
-/** All ROMs in a folder and those below it, sorted. */
+/** All ROMs in a folder and those below it, sorted.
+ *  フォルダとその下にあるすべての ROM を、名前の順に並べたもの。 */
 export function romsIn(folder: string): string[] {
   if (!haveSuite(folder)) return [];
   const found: string[] = [];
@@ -79,7 +92,7 @@ export function havePicture(rel: string): boolean {
 }
 
 // ---------------------------------------------------------------------------
-// The ways of reporting
+// The ways of reporting / 結果の報告のしかた
 // ---------------------------------------------------------------------------
 
 /**
@@ -87,6 +100,10 @@ export function havePicture(rel: string): boolean {
  * Fibonacci numbers are in the registers, it has passed. SameSuite and AGE do
  * it, too. Older tests end with $ED, an opcode that doesn't exist and hangs the
  * CPU.
+ *
+ * Mooneye の方法。ROM が、何もしない命令 `LD B,B` を実行する。そのとき、
+ * レジスタにフィボナッチ数の最初の数個が入っていれば合格。SameSuite と AGE も
+ * 同じ。古いテストは、存在しないオペコード $ED で終わる。これは CPU を止める。
  */
 export function runToBreakpoint(gb: GameBoy, seconds = 10): string {
   let done = false;
@@ -101,7 +118,9 @@ export function runToBreakpoint(gb: GameBoy, seconds = 10): string {
 }
 
 /** GBMicrotest's: $FF82 is 1 if it has passed. $FF80 has the result, and $FF81
- *  what it should be. */
+ *  what it should be.
+ *  GBMicrotest の方法。$FF82 が 1 なら合格。$FF80 に結果、$FF81 に正しい値が
+ *  入る。 */
 export function runForMemory(gb: GameBoy, frames: number): string {
   for (let i = 0; i < frames; i++) gb.runFrame();
   if (gb.peek(0xff82) === 0x01) return "";
@@ -109,7 +128,9 @@ export function runForMemory(gb: GameBoy, frames: number): string {
 }
 
 /** A few pictures have a little noise in them. Colours of the Game Boy Color
- *  are at least 8 apart, so anything closer is meant to be the same. */
+ *  are at least 8 apart, so anything closer is meant to be the same.
+ *  少しノイズの入った画像がいくつかある。ゲームボーイカラーの色は少なくとも 8
+ *  離れているので、それより近い色は同じものとみなす。 */
 function sameColor(a: number, b: number): boolean {
   if (a === b) return true;
   for (let shift = 0; shift < 24; shift += 8) {
@@ -123,6 +144,11 @@ function sameColor(a: number, b: number): boolean {
  *
  * `anyColors` is for a few pictures that come from an emulator with colours of
  * its own. Then it is enough if each colour always stands for the same one.
+ *
+ * ほかのすべての方法。画面が画像と同じでなければならない。
+ *
+ * `anyColors` は、独自の色を使うエミュレーターで作られた、いくつかの画像の
+ * ため。その場合は、どの色も常に同じ色に対応していれば合格とする。
  */
 export function comparePicture(gb: GameBoy, reference: string, anyColors = false): string {
   const wanted = readPng(readFileSync(romPath(join(DIR, reference))));
@@ -158,6 +184,14 @@ export function comparePicture(gb: GameBoy, reference: string, anyColors = false
  * palette, and the IDATs together are one zlib stream with the lines. Each line
  * begins with a byte that says how it was "filtered": instead of the bytes
  * themselves it has their differences from the ones to the left or above.
+ *
+ * 画像を、フレームバッファと同じ ABGR のピクセルとして読む。見本の画像に必要な
+ * 機能しかない。インターレースはなく、1 チャンネル 8 ビットまで。
+ *
+ * PNG は、チャンク（chunk）を並べたもの。IHDR にピクセルの記録方法、PLTE に
+ * パレットがあり、すべての IDAT をつなげると、ラインが入った 1 本の zlib
+ * ストリームになる。各ラインの先頭の 1 バイトは「フィルタ」の種類。バイト
+ * そのものではなく、左や上のバイトとの差が記録されている。
  */
 export function readPng(file: Uint8Array): Uint32Array {
   const view = new DataView(file.buffer, file.byteOffset, file.byteLength);

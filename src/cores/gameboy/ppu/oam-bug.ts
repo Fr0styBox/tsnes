@@ -26,28 +26,61 @@
  * them by comparing OAM before and after. They are from the Pan Docs.
  *
  * Tests: blargg's oam_bug, AGE's oam-write.
+ *
+ * 初代ゲームボーイの「OAM バグ」。CPU が数を 1 増やすだけで、スプライトが
+ * 壊れる。
+ *
+ * == 理由 ==
+ *
+ * OAM は PPU の中の小さなメモリで、8 バイトの行が 20 ある。モード 2 の間、PPU
+ * はこれを M サイクルごとに 1 行ずつ調べていく。その間に CPU が $FE00〜$FEFF の
+ * アドレスを配線に出すと、OAM は自分が呼ばれたと判断し、2 つ目のアクセスが PPU
+ * の邪魔をする。PPU が読んでいる行に、まだ配線に残っている前の行が混ざって
+ * しまう。
+ *
+ * やっかいなのは、CPU が、使うつもりのないアドレスも配線に出すこと。16 ビットの
+ * 数に 1 を足したり引いたりする回路が 1 つあり、それがアドレス線に直接つな
+ * がっている。DE = $FE20 のときに INC DE を実行すれば、メモリとは関係のない命令
+ * なのに、スプライトが壊れる。POP、PUSH、CALL、RET、LD A,(HL+) も、同じ回路で
+ * 数える。
+ *
+ * 任天堂のマニュアルは、このアドレスを避けるように書いている。カラーにこのバグ
+ * はない。
+ *
+ * == 何が起きるか ==
+ *
+ * 16 ビットのワード単位で考える。1 行は 4 ワード。ある行のビットと別の行の
+ * ビットがぶつかると、どちらが勝つかは下の式で決まる。OAM の前後の内容を比べて
+ * 見つけられたもので、式は Pan Docs による。
+ *
+ * テスト: blargg の oam_bug、AGE の oam-write。
  */
 
-/** Words in a row. */
+/** Words in a row. / 1 行のワード数。 */
 const ROW = 4;
 const ROWS = 20;
 
 export const enum OamAccess {
-  /** Also the cycles in which the CPU only counts. */
+  /** Also the cycles in which the CPU only counts.
+   *  CPU が数えるだけのサイクルも含む。 */
   Write,
   Read,
-  /** The CPU reads and counts in the same cycle. */
+  /** The CPU reads and counts in the same cycle.
+   *  CPU が同じサイクルで、読み込みと数える処理の両方をする。 */
   ReadAndCount,
 }
 
-/** The CPU gets in the way while the PPU reads `row`. */
+/** The CPU gets in the way while the PPU reads `row`.
+ *  PPU が `row` を読んでいる間に、CPU が邪魔をする。 */
 export function corruptOam(oam: Uint8Array, row: number, access: OamAccess): void {
   if (row < 1 || row >= ROWS) return; // the first row has none before it
+                                      // 最初の行には、その前の行がない
   const at = row * ROW;
   const before = at - ROW;
 
   if (access === OamAccess.ReadAndCount && row >= 4 && row < ROWS - 1) {
     // Two accesses at once reach back as far as two rows.
+    // 2 つのアクセスが同時に起きると、影響は 2 行前まで及ぶ。
     const a = word(oam, before - ROW);
     const b = word(oam, before);
     const c = word(oam, at);

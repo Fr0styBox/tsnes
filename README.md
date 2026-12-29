@@ -1,9 +1,12 @@
 # tsnes
 
-An emulator for the NES, SNES, N64, Game Boy and Game Boy Color that runs in
-the browser. It is written in TypeScript, and written to be **read**: the
-source explains how these consoles work, at the place where each piece of
-hardware is implemented, and test ROMs check that it tells the truth.
+English | [日本語](README.ja.md)
+
+An emulator for the NES, SNES, N64, GameCube, Game Boy and Game Boy Color that
+runs in the browser. It is written in TypeScript, and written to be **read**:
+the source explains how these consoles work, at the place where each piece of
+hardware is implemented, and test ROMs check that it is right. Comments and
+documents are in English and Japanese.
 
 **[Try it here](https://jake-middleton.github.io/tsnes/)** with a ROM of your
 own, on a computer or a phone. Nothing is uploaded; the emulator runs
@@ -14,6 +17,7 @@ entirely on your device.
 | [NES](src/cores/nes/README.md) | Cycle-accurate | Passes all 147 AccuracyCoin tests, nestest and blargg's suites. Runs six cartridge types, which cover most licensed games. |
 | [SNES](src/cores/snes/README.md) | Exact CPUs, picture drawn line by line | Both CPUs pass every SingleStepTests vector. No games with extra chips in the cartridge, no high-resolution modes. |
 | [N64](src/cores/n64/README.md) | Low-level, compiled to WebAssembly while it runs | Built for the whole standard cartridge library, without per-game hacks. Instruction timing is approximate. |
+| [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee is playable at full speed on a phone. No other game has been tried yet. |
 | [Game Boy, Game Boy Color](src/cores/gameboy/README.md) | Cycle-accurate | Passes every SM83 vector, blargg's suites and Mooneye. Runs the four common cartridge chips, with clock and rumble. No link cable, no Super Game Boy. |
 
 Each core has a README with what it covers, what it leaves out, and how it is
@@ -39,7 +43,7 @@ Needs Node 22 or newer.
 
 ```sh
 npm install
-npm run dev    # then drop a .nes, .sfc, .z64, .gb or .gbc file onto the page
+npm run dev    # then drop a .nes, .sfc, .z64, .gb, .gbc or GameCube .iso file onto the page
 ```
 
 To run the tests, download the test ROMs first. They are not in the
@@ -52,13 +56,16 @@ npm run download-spc700         # SNES sound CPU test vectors
 npm run download-snes-tests     # SNES test ROMs
 npm run download-n64-tests      # N64 test ROMs (about 300 MB)
 npm run download-gameboy-tests  # Game Boy test ROMs and CPU vectors (about 170 MB)
-npm test                        # about 3,300 tests, no browser needed
+npm test                        # about 3,400 tests, no browser needed
 ```
+
+The GameCube's tests need no downloads.
 
 ## Features
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
-all consoles have them:
+the NES, SNES, N64 and Game Boy have all of them. The GameCube is new, and so
+far has only its in-game saves and the controllers.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -70,8 +77,8 @@ all consoles have them:
   Pro Action Replay codes), GameShark on the N64, Game Genie, GameShark and raw
   addresses on the Game Boy.
 - **Controllers**: keyboard and gamepads, all remappable. Two players on the
-  NES and SNES, four on the N64, one on the Game Boy. Rumble where the console
-  or the cartridge has it.
+  NES and SNES, four on the N64 and GameCube, one on the Game Boy. Rumble where
+  the console or the cartridge has it.
 - **Picture filters**: smooth and soft, scanlines and CRT for the consoles that
   were made for a TV set, LCD for the Game Boys. Off by default.
 - **Plugins**: JavaScript modules that read the game's memory, press buttons,
@@ -83,21 +90,36 @@ all consoles have them:
 
 These are the defaults. Change them in Settings.
 
-| | NES, Game Boy | SNES | N64 |
-|---|---|---|---|
-| Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) |
-| X / Z | A / B | A / B | A / B |
-| S / A | | X / Y | |
-| Q / W | | L / R | L / R |
-| C | | | Z |
-| I J K L | | | C buttons |
-| T F G H | | | D-pad |
-| B | | | GameShark button |
-| Enter | Start | Start | Start |
-| Right Shift | Select | Select | |
+| | NES, Game Boy | SNES | N64 | GameCube |
+|---|---|---|---|---|
+| Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) | Stick (hold left Shift to walk) |
+| X / Z | A / B | A / B | A / B | A / B |
+| S | | X | | Y |
+| A | | Y | | |
+| Q / W | | L / R | L / R | L / R |
+| C | | | Z | X |
+| D | | | | Z |
+| I J K L | | | C buttons | C stick |
+| T F G H | | | D-pad | D-pad |
+| B | | | GameShark button | |
+| Enter | Start | Start | Start | Start |
+| Right Shift | Select | Select | | |
 
-For every console: `P` pauses, `\` advances one frame, holding `Tab` fast
-forwards, `F1`-`F4` save a state and `F5`-`F8` load it.
+For every console: `P` pauses, `\` advances one frame, and holding `Tab` fast
+forwards. `F1`-`F4` save a state and `F5`-`F8` load it, except on the GameCube.
+
+## GameCube discs
+
+A disc has 1.4 GB, so it isn't loaded as a whole. Open an `.iso`, `.gcm` or
+`.ciso` file, and tick **Keep on this device** if there is space: the browser
+then stores a copy, which it reads much faster than the file. Next time, you can
+start the game without choosing the file. Without the tick, the game is played
+from the file, and nothing is copied.
+
+The first minute stutters, because the game is being translated for your device.
+That is remembered, so later starts are smoother. If a game is slow all the
+time, check that the browser is allowed to optimize JavaScript (JIT). Some
+privacy-minded browsers turn that off.
 
 ## On a phone
 
@@ -125,9 +147,11 @@ the end of the address force either layout.
   makes it different from a NES. It has a small program to try things with.
 - The core READMEs say where to begin in each one:
   [NES](src/cores/nes/README.md), [SNES](src/cores/snes/README.md),
-  [N64](src/cores/n64/README.md), [Game Boy](src/cores/gameboy/README.md).
+  [N64](src/cores/n64/README.md), [GameCube](src/cores/gamecube/README.md),
+  [Game Boy](src/cores/gameboy/README.md).
 - [docs/WEBASSEMBLY.md](docs/WEBASSEMBLY.md) explains what WebAssembly is good
-  for, and how the N64 core generates it while a game runs.
+  for, and how the N64 core generates it while a game runs. The GameCube core
+  works alike.
 - [docs/PLUGINS.md](docs/PLUGINS.md) is the plugin API.
 - [AGENTS.md](AGENTS.md) has the rules for changing the code. They are written
   for AI agents, and hold for people too.
@@ -158,7 +182,8 @@ tsnes rests on work by others:
   acid tests), Austin Appleby (GBMicrotest), Lior Halphon (SameSuite),
   Christoph Sprenger (AGE), sinamas (Gambatte) and others.
 - **Reference emulators**: ares, angrylion's RDP, parallel-rdp, snes9x, bsnes,
-  blargg's snes_spc and SameBoy. Where a table or list was taken from one of them, the
-  file that has it says so.
+  blargg's snes_spc, [Dolphin](https://dolphin-emu.org/) for the GameCube, and
+  [SameBoy](https://sameboy.github.io/) for the Game Boy. Where a table or list
+  was taken from one of them, the file that has it says so.
 
 No games are included. Bring your own.

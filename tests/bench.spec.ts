@@ -1,6 +1,9 @@
 /**
  * Headless performance probe (BENCH=1 npx vitest run tests/bench.spec.ts).
  * Runs a rendering-heavy workload and reports emulated-fps headroom.
+ *
+ * 画面なしで性能を測る（BENCH=1 npx vitest run tests/bench.spec.ts）。描画の
+ * 重い処理を動かし、実機の速度に対してどれだけ余裕があるかを fps で示す。
  */
 
 import { it } from "vitest";
@@ -12,12 +15,14 @@ import { haveN64Rom, loadN64 } from "./n64_helpers";
 
 const ROM = "nes-test-roms/mmc3_test/4-scanline_timing.nes";
 const N64_ROM = "N64NICCC/N64NICCC.N64";
-/** Changes colours in the middle of every line. */
+/** Changes colours in the middle of every line.
+ *  どのラインでも、途中で色を変える。 */
 const GAME_BOY_ROM = "cgb-acid-hell/cgb-acid-hell.gbc";
 
 it.skipIf(!process.env.BENCH || !haveRom(ROM))("throughput", () => {
   const nes = loadNes(ROM);
   // Warm-up (JIT) then measured run.
+  // JIT を温めてから測る。
   for (let i = 0; i < 120; i++) nes.runFrame();
   const frames = 1200;
   const t0 = performance.now();
@@ -30,14 +35,17 @@ it.skipIf(!process.env.BENCH || !haveRom(ROM))("throughput", () => {
 });
 
 it.skipIf(!process.env.BENCH || !haveN64Rom(N64_ROM))("n64 throughput", async () => {
-  // NICCC streams shaded RDP triangles every frame — a rendering-heavy
-  // probe of the interpreter + rasterizer together.
+  // NICCC draws shaded RDP triangles every frame, so it measures the
+  // interpreter and the rasterizer together under a heavy rendering load.
+  // NICCC は毎フレーム、シェーディングされた RDP の三角形を描く。そのため、描画
+  // の重い状態でインタプリタとラスタライザをまとめて測れる。
   const m = loadN64(N64_ROM);
   console.log(`n64 NICCC: ${describeSpeed(await measureSpeed(m, 180), m.nominalFps())}`);
 });
 
 it.skipIf(!process.env.BENCH || !haveSuite(GAME_BOY_ROM))("game boy throughput", async () => {
   // The most work for the CPU: double speed, and one memory access after the other.
+  // CPU の負荷が最も大きい場合。倍速モードで、メモリへのアクセスが続く。
   const fast = new GameBoy(makeRom({
     color: 0xc0,
     program: [

@@ -1,27 +1,53 @@
 /**
- * The S-PPU (5C77/5C78 pair) — the SNES picture processor.
+ * The S-PPU (a pair of chips, 5C77 and 5C78), the SNES's picture processor.
  *
- * Compared to the NES PPU this is a different philosophy: not one
- * background and a sprite mux, but a COMPOSITOR. Up to four background
- * layers (depth 2/4/8 bpp by mode) plus a 128-sprite layer each produce
- * a pixel; per-mode priority tables interleave them; two WINDOWS can
- * mask any layer with boolean combinations; and the result is actually
- * TWO screens — "main" and "sub" — that COLOR MATH adds or subtracts
- * per pixel (that's every transparency, glow and shadow effect on the
- * console). Mode 7 swaps the tile engines for an affine-transformed
- * 1024x1024 map — the racing-game floor.
+ * The NES PPU has one background and picks between it and the sprites. The
+ * S-PPU combines many more sources. Up to four background layers (2/4/8 bpp,
+ * depending on the mode) and a layer of 128 sprites each produce a pixel, and a
+ * priority table for each mode decides how they are stacked. Two windows can
+ * mask any layer, combined by boolean operations. The result is two screens,
+ * "main" and "sub", and color math adds one to the other or subtracts it, pixel
+ * by pixel. The console's transparency, glow and shadow effects are made this
+ * way. Mode 7 replaces the tile layers with a 1024x1024 map that goes through
+ * an affine transformation, as in the floor of racing games.
  *
  * == Rendering model ==
  *
- * Scanline-at-once: the bus calls renderLine(v) as each visible line
- * begins, after the previous line's HDMA writes landed — which is the
- * granularity games actually program against (HDMA gradients, raster
- * scrolls). Mid-LINE register beats (very rare on SNES; the CPU is too
- * slow for them) only show on the next line.
+ * One scanline at a time: the bus calls renderLine(v) when a visible line
+ * begins, after the HDMA writes of the previous line have arrived. Games are
+ * written for this granularity (HDMA gradients, raster scrolls). Register
+ * writes in the middle of a line only show on the next line. They are very rare
+ * on the SNES, because the CPU is too slow for them.
  *
- * Resolution: 256x224 progressive (the dominant configuration). The
- * hires modes 5/6 and interlace render their 256-wide approximation
- * for now (see "What is missing" in ../README.md).
+ * Resolution: 256x224 progressive, which most games use. The hires modes 5/6
+ * and interlace are rendered as a 256-wide approximation (see "What is missing"
+ * in ../README.md).
+ *
+ * S-PPU（5C77 と 5C78 の 2 チップ）。SNES（スーパーファミコン）の画像処理
+ * チップ。
+ *
+ * NES の PPU は、1 枚の背景とスプライトのどちらかを選ぶだけだった。S-PPU は
+ * もっと多くのものを重ね合わせる。最大 4 枚の背景レイヤー（モードによって 2/4/8
+ * bpp）と、128 個のスプライトのレイヤーがそれぞれピクセルを出し、モードごとの
+ * 優先順位の表で重なり方が決まる。2 つのウィンドウは、論理演算で組み合わせて、
+ * どのレイヤーでも隠せる。結果は「メイン」と「サブ」の 2 枚の画面になり、カラー
+ * 演算が 1 ピクセルごとに両者を足したり引いたりする。半透明、光、影の表現はどれ
+ * もこの仕組みで作られている。モード 7 では、タイルのレイヤーの代わりに、
+ * アフィン変換した 1024x1024 のマップを表示する。レースゲームの路面がその例で
+ * ある。
+ *
+ * == 描画のモデル ==
+ *
+ * 走査線を 1 本ずつまとめて描く。表示される走査線が始まるたびに、バスが
+ * renderLine(v)を呼ぶ。このとき、前の走査線の HDMA の書き込みはもう済んでいる。
+ * ゲームはこの単位を前提に作られている（HDMA によるグラデーションや
+ * ラスタースクロール）。走査線の途中で書き換えたレジスタは、次の走査線から反映
+ * される。SNES の CPU はそうした書き換えをするには遅いので、使われることは非常
+ * にまれである。
+ *
+ * 解像度は 256x224 のプログレッシブで、ほとんどのゲームがこれを使う。高解像度の
+ * モード 5/6 とインターレースは、横 256 ピクセルの近似で描く（../README.ja.md
+ * の「未対応のもの」を参照）。
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
@@ -33,20 +59,29 @@ const H = 224;
  * Per-mode BG bit depths (0 = layer absent).
  *
  * Bits per pixel decide how many colors a tile can use: 2 bpp gives 4, 4 bpp
- * 16, 8 bpp 256 (color 0 is always transparent). The video memory bandwidth
- * is fixed, so a mode offers either many simple layers or few colorful ones.
- * "opt" is offset-per-tile, where BG3's map gives every column its own
- * scroll; composeBgLayer() doesn't implement that yet.
+ * 16, 8 bpp 256 (color 0 is always transparent). The video memory bandwidth is
+ * fixed, so a mode offers either many simple layers or few colorful ones. "opt"
+ * is offset-per-tile, where BG3's map gives every column its own scroll;
+ * composeBgLayer() doesn't implement that.
+ *
+ * モードごとの背景のビット数（0 = そのレイヤーはない）。
+ *
+ * 1 ピクセルのビット数で、1 つのタイルに使える色の数が決まる。2 bpp なら 4 色、
+ * 4 bpp なら 16 色、8 bpp なら 256 色（色 0 は常に透明）。ビデオメモリの帯域は
+ * 決まっているので、各モードは「単純なレイヤーを多く」か「色数の多いレイヤーを
+ * 少なく」のどちらかになる。"opt"はオフセットパータイル（offset-per-tile）で、
+ * BG3 のマップが列ごとに別々のスクロール量を与える。composeBgLayer()はこれを
+ * 実装していない。
  */
 const MODE_BPP: readonly (readonly number[])[] = [
-  [2, 2, 2, 2], // mode 0
-  [4, 4, 2, 0], // mode 1
-  [4, 4, 0, 0], // mode 2 (+opt)
-  [8, 4, 0, 0], // mode 3
-  [8, 2, 0, 0], // mode 4 (+opt)
-  [4, 2, 0, 0], // mode 5 (hires)
-  [4, 0, 0, 0], // mode 6 (hires+opt)
-  [8, 0, 0, 0], // mode 7 (affine)
+  [2, 2, 2, 2], // mode 0 / モード 0
+  [4, 4, 2, 0], // mode 1 / モード 1
+  [4, 4, 0, 0], // mode 2 (+opt) / モード 2（+opt）
+  [8, 4, 0, 0], // mode 3 / モード 3
+  [8, 2, 0, 0], // mode 4 (+opt) / モード 4（+opt）
+  [4, 2, 0, 0], // mode 5 (hires) / モード 5（高解像度）
+  [4, 0, 0, 0], // mode 6 (hires+opt) / モード 6（高解像度+opt）
+  [8, 0, 0, 0], // mode 7 (affine) / モード 7（アフィン変換）
 ];
 
 /**
@@ -55,6 +90,12 @@ const MODE_BPP: readonly (readonly number[])[] = [
  * All sprites on screen choose between two sizes. The last two entries are
  * undocumented rectangles on hardware (16x32 with 32x64, and 16x32 with
  * 32x32), approximated here by squares.
+ *
+ * OBSEL のビット 5〜7 で決まるスプライトのサイズの組: [小, 大]、ピクセル単位。
+ *
+ * 画面上のスプライトは、すべてこの 2 種類のサイズのどちらかになる。最後の 2 つ
+ * の組は、ハードウェアでは資料にない長方形になる（16x32 と 32x64、16x32 と
+ * 32x32）。ここでは正方形で近似している。
  */
 const OBJ_SIZES: readonly (readonly [number, number])[] = [
   [8, 16], [8, 32], [8, 64], [16, 32],
@@ -62,7 +103,9 @@ const OBJ_SIZES: readonly (readonly [number, number])[] = [
 ];
 
 /** Brightness 0-15 × 5-bit channel → 8-bit output. 0 is fully black on
- *  hardware; 15 is unattenuated. */
+ *  hardware; 15 is unattenuated.
+ *  明るさ 0〜15 × 5 ビットのチャンネル → 8 ビットの出力。ハードウェアでは 0 は
+ *  完全な黒、15 は減衰なし。 */
 const LEVELS = new Uint8Array(16 * 32);
 for (let b = 0; b < 16; b++) {
   for (let c = 0; c < 32; c++) LEVELS[b * 32 + c] = Math.round(c * 8.225 * (b / 15));
@@ -72,44 +115,55 @@ for (let b = 0; b < 16; b++) {
  * Three memories describe the picture: VRAM holds tiles and tile maps, OAM
  * the 128 sprites, CGRAM the 256 colors. The CPU can only reach them through
  * the registers below.
+ *
+ * 画面は 3 つのメモリで表される。VRAM はタイルとタイルマップ、OAM は 128 個の
+ * スプライト、CGRAM は 256 色を持つ。CPU からは、下のレジスタを通してしか触れ
+ * ない。
  */
 export class SPpu {
-  readonly vram = new Uint16Array(0x8000); // 32K words
+  readonly vram = new Uint16Array(0x8000); // 32K words / 32K ワード
   // 4 bytes per sprite (x, y, tile, attributes), then a small second table
   // with 2 more bits for each: bit 8 of x, and the size.
+  // スプライト 1 つにつき 4 バイト（x、y、タイル、属性）。そのあとに、それぞれ
+  // 2 ビットを加える小さな 2 つ目の表がある。x のビット 8 とサイズである。
   readonly oam = new Uint8Array(544);
   // 15-bit colors: 5 bits each of blue, green and red, red lowest.
   // Backgrounds use the lower half in most modes, sprites the upper half.
+  // 15 ビットの色。青、緑、赤がそれぞれ 5 ビットで、赤が最下位。ほとんどの
+  // モードで、背景は前半を、スプライトは後半を使う。
   readonly cgram = new Uint16Array(256);
 
   readonly framebuffer: Uint32Array;
 
-  // ---- registers -----------------------------------------------------------
+  // ---- registers / レジスタ ------------------------------------------------
   forceBlank = true;
   brightness = 0;
   private objSel = 0;
   private oamAddrReload = 0;
-  private oamAddr = 0; // byte address 0-543
+  private oamAddr = 0; // byte address 0-543 / バイト単位のアドレス 0〜543
   private oamLatch = 0;
   private bgMode = 0;
   private bg3Priority = false;
-  /** Last byte written to $211C — the live multiplier for $2134-6. */
+  /** Last byte written to $211C, which is the multiplier for $2134-6.
+   *  $211C に最後に書かれたバイト。$2134-6 の乗数になる。 */
   private m7bLatest = 0;
-  private bigTiles = 0; // BGMODE bits 4-7
+  private bigTiles = 0; // BGMODE bits 4-7 / BGMODE のビット 4〜7
   private mosaic = 0;
-  private bgSc = new Uint8Array(4); // tilemap base/size
-  private bgNba = new Uint8Array(4); // chr base
+  private bgSc = new Uint8Array(4); // tilemap base/size / タイルマップの先頭とサイズ
+  private bgNba = new Uint8Array(4); // chr base / タイルデータ（chr）の先頭
   private hofs = new Int32Array(4);
   private vofs = new Int32Array(4);
   private scrollPrev = 0;
   private scrollPrev2 = 0;
   // VRAM port: how the address advances, the address, and the word read ahead
   // for the next read.
+  // VRAM ポート: アドレスの進め方、アドレス、次の読み込みのために先読みした
+  // ワード。
   private vmain = 0;
   private vmaddr = 0;
   private vramPrefetch = 0;
   private m7sel = 0;
-  private m7 = new Int32Array(4); // A,B,C,D (16-bit signed 8.8)
+  private m7 = new Int32Array(4); // A,B,C,D (16-bit signed 8.8) / A、B、C、D（符号付き 16 ビット、8.8）
   private m7x = 0;
   private m7y = 0;
   private m7Prev = 0;
@@ -118,6 +172,8 @@ export class SPpu {
   private cgLow = 0;
   // Windows: which layers use window 1 and 2 and whether inverted, the four
   // edges, and how to combine the two.
+  // ウィンドウ: どのレイヤーがウィンドウ 1 と 2 を使うか、反転するか、4 つの端
+  // の位置、2 つをどう組み合わせるか。
   private w12sel = 0;
   private w34sel = 0;
   private wobjsel = 0;
@@ -126,30 +182,36 @@ export class SPpu {
   private wobjlog = 0;
   // Which layers appear on the main screen and the sub screen (bit 4 =
   // sprites), and on which of them the windows mask.
+  // どのレイヤーをメイン画面とサブ画面に出すか（ビット 4 = スプライト）、
+  // それぞれの画面でどのレイヤーをウィンドウで隠すか。
   private tm = 0;
   private ts = 0;
   private tmw = 0;
   private tsw = 0;
   private cgwsel = 0;
   private cgadsub = 0;
-  private fixedColor = 0; // 15-bit BGR
+  private fixedColor = 0; // 15-bit BGR / 15 ビット BGR
   private setini = 0;
-  /** Sprite range/time overflow flags (STAT77). */
+  /** Sprite range/time overflow flags (STAT77).
+   *  スプライトの数とタイル数があふれたことを示すフラグ（STAT77）。 */
   private rangeOver = false;
   private timeOver = false;
-  /** H/V latches ($2137 → $213C/D). */
+  /** H/V latches ($2137 → $213C/D). / H/V のラッチ（$2137 → $213C/D）。 */
   private latchedH = 0;
   private latchedV = 0;
   private hvLatched = false;
   private ophctFlip = false;
   private opvctFlip = false;
 
-  /** MDR for PPU open bus (PPU1). */
+  /** MDR for PPU open bus (PPU1). / PPU のオープンバス用の MDR（PPU1）。 */
   private ppu1Mdr = 0;
 
   // Scanline work buffers (no per-frame allocation).
   // For every pixel of the line, on each screen: the color so far, the
   // priority of the layer that drew it, and which layer that was.
+  // 走査線を組み立てるバッファ（フレームごとのメモリ確保をしない）。1 ラインの
+  // 全ピクセルについて、画面ごとに、ここまでの色、それを描いたレイヤーの優先
+  // 順位、どのレイヤーだったかを持つ。
   private mainColor = new Uint16Array(W);
   private mainPrio = new Uint8Array(W);
   private mainLayer = new Uint8Array(W);
@@ -160,11 +222,15 @@ export class SPpu {
   private objPrio = new Int8Array(W);
   private objPal = new Uint8Array(W);
   private winBuf = new Uint8Array(W);
-  /** Color window membership per pixel (copied out of winBuf each line;
-   *  transient like the other scanline scratch — never serialized). */
+  /** For each pixel, whether it is inside the color window. Copied out of
+   *  winBuf on every line; like the other scanline buffers it is temporary and
+   *  isn't saved.
+   *  各ピクセルがカラーウィンドウの中にあるかどうか。ラインごとに winBuf から
+   *  写す。他の走査線バッファと同じ一時的なデータなので、保存しない。 */
   private colorWin = new Uint8Array(W);
 
-  /** Current H/V for the latch ($2137) — provided by the bus. */
+  /** Current H/V for the latch ($2137), provided by the bus.
+   *  ラッチ（$2137）のための現在の H/V。バスが提供する。 */
   getCounters: () => { h: number; v: number } = () => ({ h: 0, v: 0 });
 
   constructor(framebuffer: Uint32Array) {
@@ -173,18 +239,26 @@ export class SPpu {
 
   // ==========================================================================
   // Register interface ($2100-$213F)
+  // レジスタの窓口（$2100-$213F）
   // ==========================================================================
 
   read(addr: number): number {
     switch (addr) {
       case 0x2134: case 0x2135: case 0x2136: {
-        // Mode 7 multiply: M7A (16-bit signed) × the most recent BYTE
-        // written to $211C (signed 8) — not the assembled 16-bit M7B!
-        // After the usual "M7A lo, M7A hi, M7B once" sequence the
-        // write-twice latch leaves M7B's low byte holding M7A's high
-        // byte, so using m7[1] multiplies by garbage. Games (ALTTP
-        // among them) use this as a free 16×8 multiplier for ordinary
-        // game math, far from mode 7 rendering.
+        // Mode 7 multiply: M7A (16-bit signed) × the last byte written to $211C
+        // (8-bit signed). The second operand isn't the assembled 16-bit M7B.
+        // After the usual sequence of M7A low, M7A high and one write to M7B,
+        // the write-twice latch leaves M7A's high byte in the low byte of M7B,
+        // so multiplying by m7[1] would give a wrong result. Games (ALTTP among
+        // them) use this as a free 16×8 multiplier for ordinary calculations
+        // that have nothing to do with mode 7.
+        // モード 7 の乗算: M7A（符号付き 16 ビット）× $211C に最後に書かれた
+        // バイト（符号付き 8 ビット）。2 つ目の値は、組み立てた 16 ビットの M7B
+        // ではない。M7A の下位、M7A の上位、M7B に 1 回、という普通の順に書く
+        // と、2 回書きのラッチのせいで、M7B の下位バイトには M7A の上位バイトが
+        // 残る。そのため、m7[1]を掛けると間違った結果になる。神々の
+        // トライフォース（ALTTP）などのゲームは、これを余分な負担なしで使える
+        // 16×8 の乗算器として、モード 7 とは関係のない普通の計算に使っている。
         const a = (this.m7[0] << 16) >> 16;
         const b = (this.m7bLatest << 24) >> 24;
         const r = (a * b) & 0xffffff;
@@ -193,12 +267,14 @@ export class SPpu {
       }
       // The beam moves on between two reads, so both counters are copied at
       // once and the copies are read afterwards.
-      case 0x2137: { // SLHV — latch the counters
+      // 2 回の読み込みの間にもビームは進む。そこで、2 つのカウンタを同時に写し
+      // 取っておき、あとからその写しを読む。
+      case 0x2137: { // SLHV: latch the counters / SLHV: カウンタを写し取る
         const { h, v } = this.getCounters();
         this.latchedH = h;
         this.latchedV = v;
         this.hvLatched = true;
-        return -1; // open bus
+        return -1; // open bus / オープンバス
       }
       case 0x2138: { // OAMDATAREAD
         const v = this.oam[this.oamAddr < 544 ? this.oamAddr : this.oamAddr % 544];
@@ -206,7 +282,7 @@ export class SPpu {
         this.ppu1Mdr = v;
         return v;
       }
-      case 0x2139: { // VMDATALREAD (prefetched)
+      case 0x2139: { // VMDATALREAD (prefetched) / VMDATALREAD（先読み済み）
         const v = this.vramPrefetch & 0xff;
         if ((this.vmain & 0x80) === 0) this.vramStep(true);
         this.ppu1Mdr = v;
@@ -218,7 +294,7 @@ export class SPpu {
         this.ppu1Mdr = v;
         return v;
       }
-      case 0x213b: { // CGDATAREAD (15-bit, two reads)
+      case 0x213b: { // CGDATAREAD (15-bit, two reads) / CGDATAREAD（15 ビット、2 回で読む）
         let v: number;
         if (this.cgLatch === 0) {
           v = this.cgram[this.cgAdd] & 0xff;
@@ -243,6 +319,7 @@ export class SPpu {
       case 0x213e: // STAT77
         return (this.timeOver ? 0x80 : 0) | (this.rangeOver ? 0x40 : 0) | 0x01;
       // Reading this also makes the next counter read start at the low byte.
+      // これを読むと、カウンタの次の読み込みも下位バイトから始まるようになる。
       case 0x213f: { // STAT78
         const v = (this.hvLatched ? 0x40 : 0) | 0x03;
         this.hvLatched = false;
@@ -251,7 +328,7 @@ export class SPpu {
         return v;
       }
       default:
-        return -1; // open bus
+        return -1; // open bus / オープンバス
     }
   }
 
@@ -259,6 +336,8 @@ export class SPpu {
     switch (addr) {
       // Forced blank turns the picture off. VRAM can only be written then or
       // during v-blank, so games use it to load a level.
+      // 強制ブランクは画面を消す。VRAM に書けるのは、強制ブランク中か VBlank 中
+      // だけなので、ゲームはステージの読み込みに使う。
       case 0x2100:
         this.forceBlank = (v & 0x80) !== 0;
         this.brightness = v & 0x0f;
@@ -273,6 +352,7 @@ export class SPpu {
         this.oamAddr = (this.oamAddrReload << 1) % 544;
         break;
       case 0x2104: // OAMDATA: low table writes are latched in pairs
+                   // OAMDATA: 前半の表への書き込みは、2 バイトずつまとめて反映される
         if (this.oamAddr >= 512) {
           this.oam[512 + (this.oamAddr % 32)] = v;
         } else if ((this.oamAddr & 1) === 0) {
@@ -301,12 +381,15 @@ export class SPpu {
         this.bgNba[3] = v >> 4;
         break;
       case 0x210d: case 0x210f: case 0x2111: case 0x2113: {
-        // BGnHOFS: 10-bit, write-twice with the infamous shared latch.
+        // BGnHOFS: 10 bits, written twice, through a latch that all scroll
+        // registers share.
+        // BGnHOFS: 10 ビットで、2 回に分けて書く。すべてのスクロールレジスタが
+        // 1 つのラッチを共用している。
         const i = (addr - 0x210d) >> 1;
         this.hofs[i] = ((v << 8) | (this.scrollPrev & ~7) | (this.scrollPrev2 & 7)) & 0x3ff;
         this.scrollPrev = v;
         this.scrollPrev2 = v;
-        if (addr === 0x210d) this.m7Write(0x210d, v); // also M7HOFS
+        if (addr === 0x210d) this.m7Write(0x210d, v); // also M7HOFS / M7HOFS も兼ねる
         break;
       }
       case 0x210e: case 0x2110: case 0x2112: case 0x2114: {
@@ -344,6 +427,8 @@ export class SPpu {
         this.m7Prev = v;
         // $211C doubles as the multiplier port: every byte written is
         // the new 8-bit operand for $2134-$2136 (see the read side).
+        // $211C は乗算器のポートも兼ねる。書かれたバイトは、そのたびに
+        // $2134-$2136 の新しい 8 ビットの値になる（読み込み側を参照）。
         if (addr === 0x211c) this.m7bLatest = v;
         break;
       }
@@ -357,6 +442,8 @@ export class SPpu {
         break;
       // Palette entries are 15 bits and the bus is 8 wide, so each takes two
       // writes; the pair is stored on the second.
+      // パレットの 1 項目は 15 ビットで、バスは 8 ビット幅なので、1 項目につき
+      // 2 回書く。2 回目の書き込みで、まとめて記録される。
       case 0x2121:
         this.cgAdd = v;
         this.cgLatch = 0;
@@ -385,7 +472,7 @@ export class SPpu {
       case 0x212f: this.tsw = v; break;
       case 0x2130: this.cgwsel = v; break;
       case 0x2131: this.cgadsub = v; break;
-      case 0x2132: { // COLDATA: intensity into selected channels
+      case 0x2132: { // COLDATA: intensity into selected channels / COLDATA: 選んだチャンネルの強さを決める
         const intensity = v & 0x1f;
         if (v & 0x20) this.fixedColor = (this.fixedColor & 0x7fe0) | intensity;
         if (v & 0x40) this.fixedColor = (this.fixedColor & 0x7c1f) | (intensity << 5);
@@ -396,7 +483,9 @@ export class SPpu {
     }
   }
 
-  /** M7HOFS/M7VOFS share $210D/$210E with BG1 scroll (13-bit signed). */
+  /** M7HOFS/M7VOFS share $210D/$210E with BG1 scroll (13-bit signed).
+   *  M7HOFS/M7VOFS は、BG1 のスクロールと同じ $210D/$210E を使う（符号付き 13
+   *  ビット）。 */
   private m7hofs = 0;
   private m7vofs = 0;
   private m7Write(addr: number, v: number): void {
@@ -410,6 +499,10 @@ export class SPpu {
    * Move to the next VRAM word: by 1, or by 32 to write a column of a tile
    * map, or by 128. It happens after the low or the high byte, as VMAIN bit 7
    * says.
+   *
+   * 次の VRAM のワードへ進む。1 ずつか、タイルマップの縦の列を書くために 32
+   * ずつか、128 ずつ。VMAIN のビット 7 に従って、下位バイトまたは上位バイトの
+   * あとで進む。
    */
   private vramStep(prefetch: boolean): void {
     const steps = [1, 32, 128, 128];
@@ -418,16 +511,22 @@ export class SPpu {
   }
 
   /**
-   * Fill the read buffer from the current address. Happens when the address
-   * is set, and on reads BEFORE the address moves on (writes leave the buffer
-   * alone). So the first word after setting an address arrives twice, and
-   * games throw one read away.
+   * Fill the read buffer from the current address. This happens when the
+   * address is set, and on reads before the address moves on (writes leave the
+   * buffer alone). So the first word after setting an address arrives twice,
+   * and games throw one read away.
+   *
+   * 現在のアドレスから読み込みバッファを満たす。アドレスを設定したときと、
+   * 読み込みでアドレスが進む前に起きる（書き込みではバッファは変わらない）。
+   * そのため、アドレスを設定したあとは最初のワードが 2 回読める。ゲームは
+   * そのうちの 1 回を捨てる。
    */
   private prefetchVram(): void {
     this.vramPrefetch = this.vram[this.translateVram(this.vmaddr) & 0x7fff];
   }
 
-  /** VMAIN bits 2-3: address remapping (bitmap-friendly layouts). */
+  /** VMAIN bits 2-3: address remapping (bitmap-friendly layouts).
+   *  VMAIN のビット 2〜3: アドレスの並べ替え（ビットマップに向いた配置）。 */
   private translateVram(a: number): number {
     switch ((this.vmain >> 2) & 3) {
       case 1: return (a & 0xff00) | ((a & 0xe0) >> 5) | ((a & 0x1f) << 3);
@@ -437,7 +536,7 @@ export class SPpu {
     }
   }
 
-  /** Called at the start of each frame (V=0). */
+  /** Called at the start of each frame (V=0). / 各フレームの始まり（V=0）で呼ばれる。 */
   frameStart(): void {
     this.rangeOver = false;
     this.timeOver = false;
@@ -446,11 +545,12 @@ export class SPpu {
 
   // ==========================================================================
   // Scanline rendering
+  // 走査線の描画
   // ==========================================================================
 
   renderLine(line: number): void {
     if (line < 1 || line > H) return;
-    const y = line - 1; // display line 0 = V counter 1
+    const y = line - 1; // display line 0 = V counter 1 / 表示のライン 0 = V カウンタの 1
     const fbBase = y * W;
 
     if (this.forceBlank) {
@@ -459,12 +559,15 @@ export class SPpu {
     }
 
     // Backdrop fills both screens.
+    // 背景色で両方の画面を埋める。
     const backdrop = this.cgram[0];
     this.mainColor.fill(backdrop);
     this.mainPrio.fill(0);
-    this.mainLayer.fill(5); // 5 = backdrop
-    // Sub-screen backdrop is the fixed color (colorMath() falls back
-    // to it for empty sub pixels in add-subscreen mode anyway).
+    this.mainLayer.fill(5); // 5 = backdrop / 5 = 背景色
+    // Sub-screen backdrop is the fixed color (outputLine() falls back to it for
+    // empty sub pixels in add-subscreen mode anyway).
+    // サブ画面の背景は固定色になる（どのみち outputLine()は、サブ画面を足す
+    // モードでサブ画面のピクセルが空なら、これを使う）。
     this.subColor.fill(this.fixedColor);
     this.subPrio.fill(0);
     this.subLayer.fill(5);
@@ -473,20 +576,28 @@ export class SPpu {
     // Every layer compares its priority with what is already there, pixel by
     // pixel. The hardware has all layers' pixels at hand and picks the winner
     // in one step; the result is the same.
+    // レイヤーの合成。優先順位の低いものから描き、あとのものが上になる。どの
+    // レイヤーも、ピクセルごとに、すでにあるものと優先順位を比べる。
+    // ハードウェアには全レイヤーのピクセルが同時にそろっていて、1 回で勝った
+    // ものを選ぶ。結果は同じになる。
     this.composeBackgrounds(y);
     this.composeSprites(y);
 
-    // The color window ($2130 bits 4-7 consult it per pixel). buildWindow
-    // returns the SHARED winBuf scratch, so copy it out.
+    // The color window (consulted for every pixel through $2130 bits 4-7).
+    // buildWindow returns the shared winBuf, so it is copied out here.
+    // カラーウィンドウ（$2130 のビット 4〜7 により、ピクセルごとに調べる）。
+    // buildWindow は共用の winBuf を返すので、ここで写しておく。
     this.colorWin.set(this.buildWindow(5));
 
     // Color math + brightness → RGBA out.
+    // カラー演算と明るさ → RGBA で出力する。
     this.outputLine(fbBase);
   }
 
-  // ---- windows --------------------------------------------------------------
+  // ---- windows / ウィンドウ -------------------------------------------------
 
-  /** Build the window mask for a layer (1 = inside the masking region). */
+  /** Build the window mask for a layer (1 = inside the masking region).
+   *  レイヤーのウィンドウのマスクを作る（1 = 隠す領域の中）。 */
   private buildWindow(layer: number): Uint8Array {
     let sel: number;
     let logShift: number;
@@ -495,11 +606,13 @@ export class SPpu {
       if (layer & 1) sel >>= 4;
       logShift = layer * 2;
     } else {
-      sel = layer === 4 ? this.wobjsel : this.wobjsel >> 4; // OBJ / color
+      sel = layer === 4 ? this.wobjsel : this.wobjsel >> 4; // OBJ / color / OBJ / カラー
       logShift = layer === 4 ? 0 : 2;
     }
     // Two bits per window: enabled, and inverted (mask outside instead of
     // inside).
+    // ウィンドウごとに 2 ビット: 有効かどうかと、反転するか（内側の代わりに外側
+    // を隠す）。
     const w1On = (sel & 0x02) !== 0;
     const w1Inv = (sel & 0x01) !== 0;
     const w2On = (sel & 0x08) !== 0;
@@ -520,6 +633,8 @@ export class SPpu {
       else {
         // A pixel is in both, one or neither window; these four operators
         // decide what counts as masked: OR, AND, XOR, XNOR.
+        // ピクセルが両方、片方、またはどちらのウィンドウにもないとき、何を隠す
+        // とみなすかを、4 つの演算（OR、AND、XOR、XNOR）で決める。
         switch (log) {
           case 0: r = a | b; break;
           case 1: r = a & b; break;
@@ -532,7 +647,7 @@ export class SPpu {
     return buf;
   }
 
-  // ---- background layers ---------------------------------------------------------
+  // ---- background layers / 背景レイヤー ------------------------------------------
 
   private composeBackgrounds(y: number): void {
     if (this.bgMode === 7) {
@@ -547,21 +662,34 @@ export class SPpu {
   }
 
   /**
-   * Priority score for a BG pixel. Sprites score 3/6/9/12 (OBJ0-3);
-   * these tables interleave the BGs to reproduce the hardware layering
-   * exactly (fullsnes "Priority" table, front to back):
+   * Priority score for a BG pixel. Sprites score 3/6/9/12 (OBJ0-3), and the
+   * scores of the BGs fit in between so that the order is the hardware's
+   * (fullsnes "Priority" table, front to back):
    *
    *   modes 0/1: OBJ3 BG1h BG2h OBJ2 BG1l BG2l OBJ1 BG3h BG4h OBJ0 BG3l BG4l
    *   modes 2-6: OBJ3 BG1h OBJ2 BG2h OBJ1 BG1l OBJ0 BG2l
    *
-   * Mode 1's BG3-priority bit ($2105.3) hoists BG3 high-priority tiles
-   * to the very FRONT — above OBJ3 too. That's the standard "HUD on
-   * BG3" trick (ALTTP's hearts/rupees, Secret of Mana's menus): the
-   * status bar must beat every sprite that wanders under it.
+   * Mode 1's BG3-priority bit ($2105.3) moves the high-priority tiles of BG3 to
+   * the very front, even above OBJ3. Games often use it to draw a HUD on BG3
+   * (ALTTP's hearts and rupees, Secret of Mana's menus), where the status bar
+   * has to cover every sprite that passes under it.
+   *
+   * BG のピクセルの優先順位を表す点数。スプライトは 3/6/9/12（OBJ0〜3）で、BG
+   * の点数はその間に入り、順序がハードウェアと同じになる（fullsnes の"Priority"
+   * の表。手前から奥へ）:
+   *
+   *   モード 0/1: OBJ3 BG1h BG2h OBJ2 BG1l BG2l OBJ1 BG3h BG4h OBJ0 BG3l BG4l
+   *   モード 2-6: OBJ3 BG1h OBJ2 BG2h OBJ1 BG1l OBJ0 BG2l
+   *
+   * モード 1 の BG3 優先ビット（$2105.3）を立てると、BG3 の優先タイルがいちばん
+   * 手前、OBJ3 よりも上に来る。HUD を BG3 に描くために、ゲームでよく使われる
+   * （神々のトライフォース（ALTTP）のハートやルピー、聖剣伝説 2 のメニュー）。
+   * ステータスバーは、下を通るスプライトすべてより手前に表示しなければならない
+   * からである。
    */
   private bgPriority(bg: number, tilePrio: boolean): number {
     if (this.bgMode === 1 && bg === 2 && this.bg3Priority && tilePrio) {
-      return 13; // in front of OBJ3's 12
+      return 13; // in front of OBJ3's 12 / OBJ3 の 12 より手前
     }
     if (this.bgMode <= 1) {
       return (bg < 2 ? 8 - bg : 4 - bg) + (tilePrio ? 3 : 0);
@@ -581,6 +709,8 @@ export class SPpu {
     const mosaicOn = (this.mosaic & (1 << bg)) !== 0;
     // Mosaic repeats one line for a block of lines, which makes the picture
     // coarse. Only the vertical half is done here.
+    // モザイクは、1 本のラインを何ラインか繰り返して画像を粗くする。ここで処理
+    // するのは縦方向だけ。
     const mosaicSize = (this.mosaic >> 4) + 1;
     const effY = mosaicOn ? y - (y % mosaicSize) : y;
 
@@ -589,7 +719,10 @@ export class SPpu {
     // The tile map (which tile goes where) and the tiles' pixels can be
     // anywhere in VRAM. A map is 32x32 tiles; one, two or four of them make a
     // background.
-    const scBase = (this.bgSc[bg] & 0xfc) << 8; // word address
+    // タイルマップ（どこにどのタイルを置くか）とタイルの画像データは、VRAM の
+    // どこにでも置ける。1 枚のマップは 32x32 タイルで、1 枚、2 枚、または 4 枚
+    // で 1 つの背景になる。
+    const scBase = (this.bgSc[bg] & 0xfc) << 8; // word address / ワード単位のアドレス
     const scSize = this.bgSc[bg] & 3;
     const chrBase = this.bgNba[bg] << 12;
 
@@ -597,14 +730,18 @@ export class SPpu {
     const voff = this.vofs[bg];
     const vpix = effY + voff;
 
-    // Everything about a tile (map entry, palette, priority, bitplane
-    // rows) is constant across its 8 pixels, so work a tile at a time,
-    // as the hardware's fetch unit does.
+    // Everything about a tile (map entry, palette, priority, bitplane rows) is
+    // the same for its 8 pixels, so this works one tile at a time, like the
+    // fetch unit of the hardware.
+    // タイルの情報（マップの項目、パレット、優先順位、ビットプレーンの行）は 8
+    // ピクセルの間変わらないので、ハードウェアの読み込み回路と同じように、
+    // タイル単位で処理する。
     const vram = this.vram;
     const cgram = this.cgram;
     const { mainColor, mainPrio, mainLayer, subColor, subPrio, subLayer } = this;
     const wordsPerTile = bpp * 4;
     // Mode 0 gives each BG its own 32-color palette region.
+    // モード 0 では、BG ごとに 32 色のパレット領域がある。
     const palBase = this.bgMode === 0 ? bg * 32 : 0;
     const prioLow = this.bgPriority(bg, false);
     const prioHigh = this.bgPriority(bg, true);
@@ -612,6 +749,7 @@ export class SPpu {
     const tileShift = tile16 ? 4 : 3;
     const ty = vpix >> tileShift;
     // Tilemap screen selection (32x32 quadrants).
+    // タイルマップの画面の選択（32x32 の四分割）。
     let rowBase = scBase + ((ty & 31) << 5);
     if ((ty >> 5) & 1) rowBase += scSize === 2 ? 0x400 : scSize === 3 ? 0x800 : 0;
     const rightScreen = scSize & 1 ? 0x400 : 0;
@@ -619,11 +757,15 @@ export class SPpu {
 
     // x is where the current 8-pixel column starts; the first one hangs
     // off the left edge by the fine scroll.
+    // x は、今の 8 ピクセルの列が始まる位置。最初の列は、細かいスクロールの分
+    // だけ左端からはみ出す。
     for (let x = -(hoff & 7); x < W; x += 8) {
       const hpix = x + hoff;
       const tx = hpix >> tileShift;
       // A map entry: v and h flip (bits 15, 14), priority (13), palette
       // (12-10), tile number (9-0).
+      // マップの項目: 縦と横の反転（ビット 15、14）、優先順位（13）、パレット
+      // （12〜10）、タイル番号（9〜0）。
       const entry =
         vram[(rowBase + ((tx >> 5) & 1 ? rightScreen : 0) + (tx & 31)) & 0x7fff];
       const hflip = (entry & 0x4000) !== 0;
@@ -636,16 +778,21 @@ export class SPpu {
       }
 
       // Bitplanes come in pairs, one pair per word.
+      // ビットプレーンは 2 枚で 1 組になり、1 ワードに 1 組が入る。
       const at = chrBase + charNum * wordsPerTile + py;
       // A tile's pixels are stored as bitplanes: one byte has bit 0 of eight
       // neighbouring pixels, the next byte bit 1, and so on. A pixel's color
       // number is put together from one bit of each. The NES stores its tiles
       // in the same way, with two planes.
+      // タイルのピクセルは、ビットプレーンに分けて記録されている。あるバイトに
+      // は並んだ 8 ピクセルのビット 0 が、次のバイトにはビット 1 が入り、以下
+      // 同じように続く。ピクセルの色番号は、それぞれから 1 ビットずつ取って
+      // 組み立てる。NES のタイルも同じ方式で、プレーンは 2 枚。
       const row0 = vram[at & 0x7fff];
       const row1 = bpp >= 4 ? vram[(at + 8) & 0x7fff] : 0;
       const row2 = bpp === 8 ? vram[(at + 16) & 0x7fff] : 0;
       const row3 = bpp === 8 ? vram[(at + 24) & 0x7fff] : 0;
-      if ((row0 | row1 | row2 | row3) === 0) continue; // fully transparent
+      if ((row0 | row1 | row2 | row3) === 0) continue; // fully transparent / すべて透明
 
       const pal = (entry >> 10) & 7;
       const cgBase = bpp === 2 ? palBase + pal * 4 : bpp === 4 ? pal * 16 : 0;
@@ -656,6 +803,8 @@ export class SPpu {
       for (let i = from; i < to; i++) {
         // The leftmost pixel is the top bit. The right-hand shifts move each
         // plane's bit straight to its place in the color number.
+        // 左端のピクセルが最上位ビット。右側のシフトで、各プレーンのビットを色
+        // 番号の中の位置へ直接移す。
         const shift = hflip ? i : 7 - i;
         const pair0 = row0 >> shift;
         let colorIdx = (pair0 & 1) | ((pair0 >> 7) & 2);
@@ -687,19 +836,30 @@ export class SPpu {
     }
   }
 
-  // ---- mode 7 ----------------------------------------------------------------------
+  // ---- mode 7 / モード 7 -----------------------------------------------------------
 
   /**
-   * Mode 7: for each pixel of the screen, a 2x2 matrix computes which point
-   * of a 1024x1024 picture to show, so that picture can be turned and scaled:
+   * Mode 7: for each pixel of the screen, a 2x2 matrix computes which point of
+   * a 1024x1024 picture to show, so that picture can be turned and scaled:
    *
    *   [mx]   [A B]   [x + hofs - cx]   [cx]
    *   [my] = [C D] * [y + vofs - cy] + [cy]
    *
-   * A-D have 8 fraction bits, and (cx, cy) is the point it turns around.
-   * Within one line that is a straight walk through the picture. The famous
-   * perspective floors come from changing the matrix on every line with HDMA:
-   * smaller steps near the bottom, larger ones towards the horizon.
+   * A-D have 8 fraction bits, and (cx, cy) is the point it turns around. Within
+   * one line that is a straight walk through the picture. Floors in perspective
+   * are made by changing the matrix on every line with HDMA: smaller steps near
+   * the bottom, larger ones towards the horizon.
+   *
+   * モード 7 では、画面のピクセルごとに、2x2 の行列で 1024x1024 の画像のどの点
+   * を表示するかを計算する。これで画像を回転、拡大、縮小できる:
+   *
+   *   [mx]   [A B]   [x + hofs - cx]   [cx]
+   *   [my] = [C D] * [y + vofs - cy] + [cy]
+   *
+   * A〜D の小数部は 8 ビットで、(cx, cy)が回転の中心になる。1 本のラインの中
+   * では、画像の上をまっすぐ進むだけである。遠近感のある路面は、HDMA でライン
+   * ごとに行列を変えて作る。手前では歩幅を小さく、地平線に近づくほど大きく
+   * する。
    */
   private composeMode7(y: number): void {
     const onMain = (this.tm & 1) !== 0;
@@ -720,8 +880,8 @@ export class SPpu {
     const cx = this.m7x;
     const cy = this.m7y;
 
-    const sy = yflip ? 255 - (y + 1) : y + 1; // V counter line
-    const dy = clip(vofs - cy) + sy - 0; // hardware adds line later
+    const sy = yflip ? 255 - (y + 1) : y + 1; // V counter line / V カウンタのライン
+    const dy = clip(vofs - cy) + sy - 0; // hardware adds line later / ハードウェアはラインをあとで足す
 
     for (let x = 0; x < W; x++) {
       const sx = xflip ? 255 - x : x;
@@ -736,6 +896,8 @@ export class SPpu {
       if (wrap || (mx >= 0 && mx < 1024 && my >= 0 && my < 1024)) {
         // The low bytes of VRAM hold the map and the high bytes the pixels,
         // so the chip can fetch both at once from its two 8-bit memories.
+        // VRAM の下位バイトにはマップが、上位バイトにはピクセルが入っている。
+        // そのため、2 つの 8 ビットメモリから両方を同時に読み出せる。
         const tile = this.vram[(((ty & 127) << 7) | (tx & 127)) & 0x7fff] & 0xff;
         colorIdx = this.vram[((tile << 6) | ((my & 7) << 3) | (mx & 7)) & 0x7fff] >> 8;
       } else if (!fillZero) {
@@ -744,8 +906,10 @@ export class SPpu {
       }
       if (colorIdx === 0) continue;
       const color = this.cgram[colorIdx];
-      // Mode 7's single BG sits between OBJ1 and OBJ0 — only
-      // priority-0 sprites go behind the plane.
+      // Mode 7's single BG is between OBJ1 and OBJ0, so only sprites of
+      // priority 0 go behind it.
+      // モード 7 の 1 枚だけの BG は OBJ1 と OBJ0 の間にあるので、その後ろに
+      // 隠れるのは優先順位 0 のスプライトだけ。
       const prio = 5;
       if (onMain && !(maskMain && win[x]) && prio > this.mainPrio[x]) {
         this.mainColor[x] = color;
@@ -760,7 +924,7 @@ export class SPpu {
     }
   }
 
-  // ---- sprites ----------------------------------------------------------------------
+  // ---- sprites / スプライト ---------------------------------------------------------
 
   private composeSprites(y: number): void {
     const onMain = (this.tm & 0x10) !== 0;
@@ -777,6 +941,9 @@ export class SPpu {
     // Go through all 128 sprites. The chip can only handle 32 on a line; the
     // rest disappear, which is why crowded scenes flicker. (A second limit,
     // 34 tiles a line, isn't modeled.)
+    // 128 個のスプライトをすべて調べる。チップが 1 ラインで扱えるのは 32 個まで
+    // で、残りは消える。混み合った場面でちらつくのはこのため。（1 ラインに 34
+    // タイルまでという 2 つ目の制限もあるが、ここでは再現していない。）
     let found = 0;
     for (let i = 0; i < 128; i++) {
       const o = i << 2;
@@ -786,6 +953,7 @@ export class SPpu {
       const size = sizes[large ? 1 : 0];
 
       // Y wraps through 256; sprites appear one line below their Y.
+      // Y は 256 で折り返す。スプライトは、Y の値より 1 ライン下に表示される。
       const row = (y - yPos) & 0xff;
       if (row >= size) continue;
       if (++found > 32) {
@@ -794,7 +962,7 @@ export class SPpu {
       }
 
       let xPos = this.oam[o];
-      if (high & 1) xPos -= 256; // 9-bit signed X
+      if (high & 1) xPos -= 256; // 9-bit signed X / 符号付き 9 ビットの X
       const tile = this.oam[o + 2];
       const attr = this.oam[o + 3];
       const pal = (attr >> 1) & 7;
@@ -821,7 +989,10 @@ export class SPpu {
           if (x < 0 || x >= W) continue;
           // Between sprites only the order in OAM matters. The priority bits
           // place the winner among the backgrounds.
+          // スプライトどうしでは、OAM での順番だけが重なり方を決める。優先順位
+          // のビットは、勝ったスプライトを背景の間のどこに置くかを決める。
           if (this.objPrio[x] >= 0) continue; // first sprite wins per pixel
+                                              // ピクセルごとに、最初のスプライトが勝つ
           const shift = hflip ? i : 7 - i;
           const color =
             ((row0 >> shift) & 1) |
@@ -837,16 +1008,19 @@ export class SPpu {
       }
     }
 
-    // Merge the sprite line over the BG buffers. OBJ priorities 0-3
-    // interleave with BG priorities; this monotone mapping reproduces
-    // the documented order for the modes in scope.
+    // Merge the sprite line over the BG buffers. OBJ priorities 0-3 lie between
+    // the BG priorities; this mapping keeps their order and gives the
+    // documented result for the supported modes.
+    // スプライトのラインを BG のバッファに重ねる。OBJ の優先順位 0〜3 は、BG の
+    // 優先順位の間に入る。この対応づけは大小の順序を変えず、対応しているモード
+    // で、資料のとおりの重なり順になる。
     const win = this.buildWindow(4);
     const maskMain = (this.tmw & 0x10) !== 0;
     const maskSub = (this.tsw & 0x10) !== 0;
     for (let x = 0; x < W; x++) {
       const p = this.objPrio[x];
       if (p < 0) continue;
-      const prio = 3 + p * 3; // 3,6,9,12 vs BG 1..12
+      const prio = 3 + p * 3; // 3,6,9,12 vs BG 1..12 / 3,6,9,12 に対し、BG は 1〜12
       const color = this.objColor[x];
       if (onMain && !(maskMain && win[x]) && prio > this.mainPrio[x]) {
         this.mainColor[x] = color;
@@ -861,22 +1035,38 @@ export class SPpu {
     }
   }
 
-  // ---- color math ------------------------------------------------------------------------
+  // ---- color math / カラー演算 -----------------------------------------------------------
 
-  /** Resolve main/sub/window into final colors for one line. */
+  /** Resolve main/sub/window into final colors for one line.
+   *  メイン、サブ、ウィンドウから、1 ライン分の最終的な色を決める。 */
   private outputLine(fbBase: number): void {
     const fb = this.framebuffer;
     const { mainColor, mainLayer, subColor, subLayer, objPal, colorWin } = this;
     // One brightness row: 5-bit channel → attenuated 8-bit.
+    // 明るさ 1 段階分の行: 5 ビットのチャンネル → 減衰後の 8 ビット。
     const level = LEVELS.subarray(this.brightness * 32, this.brightness * 32 + 32);
 
-    // CGWSEL $2130 bits 4-7 gate everything on the COLOR WINDOW. Note the
-    // two fields' value orderings run in opposite directions (the classic
-    // trap — ALTTP's spotlight wipe pinned the polarity empirically: it
-    // plays with $2130=$82, so force-black value 2 must mean "inside"):
+    // CGWSEL $2130 bits 4-7 limit everything by the color window. The values of
+    // the two fields run in opposite directions. ALTTP's spotlight wipe settles
+    // which way round they are: it plays with $2130=$82, so value 2 for
+    // force-black has to mean "inside".
+    //
     //   bits 7-6 force main black: 0=never 1=outside 2=inside 3=always
     //   bits 5-4 math enable:      0=always 1=inside 2=outside 3=never
+    //
     // Reduced here to a yes/no for each side of the window.
+    //
+    // CGWSEL $2130 のビット 4〜7 は、カラーウィンドウによってすべての効果の範囲
+    // を決める。2 つのフィールドでは、値の並びが逆向きになる。どちら向きかは、
+    // 神々のトライフォース（ALTTP）のスポットライトの演出で確かめられる。
+    // $2130=$82 で動くので、メインを黒にするフィールドの 2 は「内側」でなければ
+    // ならない。
+    //
+    //   ビット 7-6 メインを黒にする: 0=しない 1=外側 2=内側 3=常に
+    //   ビット 5-4 演算を有効にする: 0=常に 1=内側 2=外側 3=しない
+    //
+    // ここでは、ウィンドウの内側と外側それぞれについて、するかしないかに直して
+    // いる。
     const black = (this.cgwsel >> 6) & 3;
     const blackIn = black >= 2;
     const blackOut = (black & 1) !== 0;
@@ -886,19 +1076,27 @@ export class SPpu {
 
     // Which layers participate ($2131 bits; bit 5 = backdrop, which is
     // also our layer number for it).
+    // どのレイヤーが演算に加わるか（$2131 の各ビット。ビット 5 は背景色で、この
+    // コアでのレイヤー番号も 5）。
     const layers = this.cgadsub & 0x3f;
     const subtract = (this.cgadsub & 0x80) !== 0;
     // Halving turns addition into an average, the usual 50% transparency.
+    // 半分にすると足し算が平均になり、よくある 50% の半透明になる。
     const half = (this.cgadsub & 0x40) !== 0;
     // "Add subscreen" vs fixed color:
+    // サブ画面を足すか、固定色を足すか:
     const useSub = (this.cgwsel & 0x02) !== 0;
     const fixed = this.fixedColor;
 
     for (let x = 0; x < W; x++) {
       const inside = colorWin[x] !== 0;
-      // Force-black replaces the main pixel BEFORE math, so an enabled math
-      // layer still adds the sub screen onto black (the spotlight/fade path:
-      // black outside the circle, cross-dissolves still work).
+      // Force-black replaces the main pixel before the math, so a layer with
+      // math enabled still adds the sub screen to black. That is how spotlights
+      // and fades work: it is black outside the circle, and cross-fades keep
+      // working.
+      // メインを黒にする処理は演算の前に行われる。そのため、演算が有効な
+      // レイヤーでは、黒の上にサブ画面が足される。スポットライトやフェードは
+      // この仕組みで動く。円の外側は黒く、クロスフェードも正しく動く。
       const c = (inside ? blackIn : blackOut) ? 0 : mainColor[x];
       let r = c & 0x1f;
       let g = (c >> 5) & 0x1f;
@@ -909,9 +1107,11 @@ export class SPpu {
         ((layers >> layer) & 1) !== 0 &&
         (inside ? mathIn : mathOut) &&
         // Sprites with palettes 0-3 never participate.
+        // パレット 0〜3 のスプライトは、演算に加わらない。
         !(layer === 4 && objPal[x] < 4)
       ) {
         // An empty sub pixel falls back to the fixed color, never halved.
+        // サブのピクセルが空なら固定色を使い、半分にはしない。
         const subEmpty = subLayer[x] === 5;
         const operand = useSub && !subEmpty ? subColor[x] : fixed;
         const shift = half && !(useSub && subEmpty) ? 1 : 0;
@@ -928,6 +1128,8 @@ export class SPpu {
           b = (b + ob) >> shift;
           // Each channel stops at full brightness instead of overflowing into
           // the next.
+          // 各チャンネルは、次のチャンネルにあふれないように最大の明るさで
+          // 止まる。
           if (r > 31) r = 31;
           if (g > 31) g = 31;
           if (b > 31) b = 31;
@@ -939,6 +1141,7 @@ export class SPpu {
 
   // ==========================================================================
   // Savestate
+  // ステートセーブ
   // ==========================================================================
 
   saveState(w: StateWriter): void {

@@ -52,6 +52,61 @@
  * acid tests and Mealybug Tearoom. The positions of events below, in clocks from the
  * beginning of a line, are chosen to pass those. A program can only look every
  * fourth clock, so many of them can't be seen directly.
+ *
+ * PPU の時間割。（何をどう描くかは pipeline.ts、メモリとスイッチは
+ * registers.ts。）
+ *
+ * LCD は 144 ライン。PPU は 154 ライン分動き、最後の 10 ラインでは描かない。
+ * その間に、プログラムが次の画面の準備をする。1 ラインは必ず 456 クロック。1
+ * 画面は 70,224 クロックで、1 秒に 59.7 枚になる。
+ *
+ *          0        80           252〜369             456
+ *   0      | モード2 |   モード3    |       モード0         |
+ *   :      |  探す   |    描く      |       休む            |
+ *   143    |         |              |                       |
+ *   144    |---------------------- モード1 -----------------|
+ *   :      |                       VBlank                   |
+ *   153    |                                                |
+ *
+ *   モード 2  40 個のスプライトをすべて調べ、このラインにあるものを探す。最初の
+ *             10 個を採用する。CPU は OAM に触れられない。
+ *   モード 3  描く。スプライトがあると長くなる（pipeline.ts を参照）。CPU は
+ *             OAM、VRAM、カラーのパレットに触れられない。
+ *   モード 0  HBlank。すべてに触れられる。
+ *   モード 1  VBlank。約 1 ミリ秒の間、すべてに触れられる。
+ *
+ * 「触れられない」とは、書き込みが失われ、読み込みが $FF になるということ。NES
+ * では、間違ったときに書き込むと画面が乱れる。こちらは何も起こらないだけ
+ * なので、気づき方としては穏やか。
+ *
+ * == レジスタ ==
+ *
+ *   LCDC $FF40  主なスイッチ（registers.ts）
+ *   STAT $FF41  ビット 0〜1: モード、ビット 2: LY = LYC、ビット 3〜6: 何で割り
+ *               込みを起こすか
+ *   SCY SCX     $FF42 $FF43  スクロール
+ *   LY   $FF44  現在のライン
+ *   LYC  $FF45  比較するライン
+ *   BGP OBP0 OBP1  $FF47〜$FF49  初代ゲームボーイのパレット
+ *   WY WX       $FF4A $FF4B  ウィンドウの位置
+ *
+ * == STAT 割り込み ==
+ *
+ * モード 0、1、2 の始まりや、LY が LYC に達したときに、プログラムを起こすことが
+ * できる。ゲームはこれを使って、決まったラインでスクロールを変える。（NES
+ * では、スプライト 0 を根気よく待つか、カートリッジにチップを載せる必要が
+ * ある。）
+ *
+ * 4 つの条件は 1 本の線にまとめられていて、その線が 0 から 1 になると割り込みが
+ * 起きる。ある条件が終わる前に別の条件が始まると、線は 1 のままなので、何も起き
+ * ない。資料ではこれを「STAT ブロッキング」（STAT blocking）と呼ぶ。
+ *
+ * == テスト ==
+ *
+ * mooneye の acceptance/ppu、GBMicrotest、AGE、Gambatte、それに acid テストと
+ * Mealybug Tearoom の画像。下に出てくる、ラインの始まりから数えたクロックの位置
+ * は、これらに合うように選んである。プログラムは 4 クロックごとにしか見られない
+ * ので、直接は確かめられない位置も多い。
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
@@ -65,30 +120,40 @@ const LINE_CLOCKS = 456;
 const LINES = 154;
 export const PICTURE_CLOCKS = LINE_CLOCKS * LINES;
 
-/** Clock of a line at which mode 3 begins. */
+/** Clock of a line at which mode 3 begins.
+ *  モード 3 が始まる、ラインの中のクロック。 */
 const DRAW_START = 81;
 /** After the LCD is switched on, the first line begins a little late, and
- *  without looking for sprites (mooneye: acceptance/ppu/lcdon_timing). */
+ *  without looking for sprites (mooneye: acceptance/ppu/lcdon_timing).
+ *  LCD をオンにした後の最初のラインは、少し遅れて始まり、スプライトも探さない
+ *  （mooneye: acceptance/ppu/lcdon_timing）。 */
 const FIRST_LINE_START = 4;
 /** And it takes a little longer until it is drawn (GBMicrotest: int_hblank_*
- *  measures this line, hblank_int_* the next one). */
+ *  measures this line, hblank_int_* the next one).
+ *  さらに、描き始めるまでにも少し余分に時間がかかる（GBMicrotest の
+ *  int_hblank_*がこのライン、hblank_int_*が次のラインを測る）。 */
 const FIRST_DRAW_START = DRAW_START + 2;
 
-/** What the fetcher needs to know of LCDC. */
+/** What the fetcher needs to know of LCDC.
+ *  LCDC のうち、フェッチャーに必要な部分。 */
 const FETCHER_BITS = Lcdc.TallObjects | Lcdc.BackgroundMap | Lcdc.Tiles | Lcdc.WindowMap;
 
-/** STAT's switches. */
+/** STAT's switches. / STAT のスイッチ。 */
 const Enable = { HBlank: 0x08, VBlank: 0x10, Objects: 0x20, Lyc: 0x40 } as const;
 
-/** No line to compare with LYC: LY is just changing. */
+/** No line to compare with LYC: LY is just changing.
+ *  LYC と比べるラインがない。LY がちょうど変わるところ。 */
 const NO_LINE = -1;
 
 /** On the Color, OAM closes to writes shortly before the next line begins.
- *  In double speed, it is a little less early (AGE: oam-write). */
+ *  In double speed, it is a little less early (AGE: oam-write).
+ *  カラーでは、次のラインが始まる少し前に、OAM に書き込めなくなる。倍速モード
+ *  では、それほど早くない（AGE: oam-write）。 */
 const OAM_CLOSES = LINE_CLOCKS - 3;
 const OAM_CLOSES_FAST = LINE_CLOCKS - 1;
 
-/** From this clock on, the Color doesn't compare LY with WY any more. */
+/** From this clock on, the Color doesn't compare LY with WY any more.
+ *  このクロックから先、カラーは LY と WY を比べない。 */
 const WINDOW_CHECK_ENDS = 450;
 
 export class Ppu {
@@ -97,46 +162,52 @@ export class Ppu {
   readonly screen = new Uint32Array(SCREEN_W * SCREEN_H);
   readonly pipeline: Pipeline;
 
-  /** Pictures since power-on, also while the LCD is off (see offClock()). */
+  /** Pictures since power-on, also while the LCD is off (see offClock()).
+   *  電源投入からの画面の枚数。LCD がオフの間も数える（offClock()を参照）。 */
   frame = 0;
-  /** The LCD is on. */
+  /** The LCD is on. / LCD がオン。 */
   on = false;
-  /** Position in the current line: the clock that comes next. */
+  /** Position in the current line: the clock that comes next.
+   *  今のラインの中の位置。次に来るクロック。 */
   dot = 0;
-  /** The line, as the PPU itself counts. */
+  /** The line, as the PPU itself counts. / PPU 自身が数えているライン。 */
   line = 0;
-  /** The same for the CPU. Differs at the end of a picture. */
+  /** The same for the CPU. Differs at the end of a picture.
+   *  CPU に見える同じもの。画面の終わりで違いが出る。 */
   private ly = 0;
   private lyc = 0;
-  /** What LYC is compared with at the moment. */
+  /** What LYC is compared with at the moment. / 今、LYC と比べている値。 */
   private compared = NO_LINE;
   private statEnable = 0;
   private mode = 0;
   private lycFlag = false;
 
   /** The mode as far as interrupts are concerned; -1 if none. Not quite the
-   *  one that STAT shows. */
+   *  one that STAT shows.
+   *  割り込みから見たモード。なければ-1。STAT が示すモードとは少し違う。 */
   private irqMode = -1;
   private lycIrq = false;
-  /** The joined interrupt line. */
+  /** The joined interrupt line. / 1 本にまとめられた割り込み線。 */
   private statLine = false;
 
   private drawing = false;
-  /** 1 or 2 in the first two clocks of mode 0, otherwise 0. */
+  /** 1 or 2 in the first two clocks of mode 0, otherwise 0.
+   *  モード 0 の最初の 2 クロックでは 1 か 2、それ以外は 0。 */
   private sinceDrawing = 0;
   private firstLine = false;
   private offClocks = 0;
 
-  // What is closed to the CPU.
+  // What is closed to the CPU. / CPU が触れられないもの。
   private oamReadClosed = false;
   private oamWriteClosed = false;
   private vramReadClosed = false;
   private vramWriteClosed = false;
   private palettesClosed = false;
 
-  /** HBlank, as the Color's DMA sees it. */
+  /** HBlank, as the Color's DMA sees it. / カラーの DMA から見た HBlank。 */
   hblank = false;
-  /** The CPU runs in double speed. The bus keeps this up to date. */
+  /** The CPU runs in double speed. The bus keeps this up to date.
+   *  CPU が倍速モードで動いている。バスが更新する。 */
   fast = false;
 
   constructor(
@@ -149,11 +220,12 @@ export class Ppu {
 
   blankColor = SHADES.green[0] as number;
 
-  /** Only changes how the picture looks. */
+  /** Only changes how the picture looks. / 画面の見た目が変わるだけ。 */
   setShades(shades: Shades): void {
     this.pipeline.setShades(SHADES[shades]);
     if (this.color) return;
     // Repaint what is there, for when the game is paused.
+    // 今ある画像を塗り直す。ゲームが一時停止しているときのため。
     const old = Object.values(SHADES).find((s) => s[0] === this.blankColor)!;
     for (let i = 0; i < this.screen.length; i++) {
       this.screen[i] = SHADES[shades][Math.max(0, (old as readonly number[]).indexOf(this.screen[i]))];
@@ -166,10 +238,10 @@ export class Ppu {
   }
 
   // ==========================================================================
-  // The timetable
+  // The timetable / 時間割
   // ==========================================================================
 
-  /** One clock. */
+  /** One clock. / 1 クロック。 */
   clock(): void {
     if (!this.on) {
       this.offClock();
@@ -205,6 +277,10 @@ export class Ppu {
    * With the LCD off, the PPU stands still at the beginning of a picture. For
    * the emulator, though, time has to be divided into pictures in some way, or
    * runFrame() would never return. So blank ones of the usual length go by.
+   *
+   * LCD がオフの間、PPU は画面の先頭で止まっている。それでもエミュレーターは、
+   * 何かの単位で時間を画面に区切る必要がある。そうしないと、runFrame()が戻って
+   * こない。そこで、何も映らない画面が、いつもの長さで過ぎていくことにする。
    */
   private offClock(): void {
     if (++this.offClocks < PICTURE_CLOCKS) return;
@@ -213,7 +289,9 @@ export class Ppu {
   }
 
   /** One clock in which the console's clock is stopped, by the CPU's STOP. The
-   *  LCD gets nothing and fades. */
+   *  LCD gets nothing and fades.
+   *  CPU の STOP でゲーム機のクロックが止まっている間の、1 クロック分。LCD には
+   *  何も届かず、画面が消えていく。 */
   standStill(): void {
     if (this.offClocks === 0) this.blank();
     this.offClock();
@@ -225,12 +303,16 @@ export class Ppu {
       this.ly = this.line;
       this.oamReadClosed = true;
       // On the Color, the comparison lasts until the next one.
+      // カラーでは、比較は次のものが来るまで続く。
       if (this.line === 0) this.compared = 0;
       else if (!this.color) this.compared = NO_LINE;
       // On the Color, STAT goes from mode 1 to 2 directly (AGE: stat-mode).
+      // カラーでは、STAT はモード 1 から直接モード 2 になる（AGE: stat-mode）。
       if (!this.color || this.line !== 0) this.mode = 0;
       // The interrupt for mode 2 comes a clock before the mode, except in the
       // first line.
+      // モード 2 の割り込みは、モードより 1 クロック早く来る。ただし最初の
+      // ラインは別。
       if (this.line !== 0) this.irqMode = 2;
       this.updateStat();
     } else if (dot === 1) {
@@ -241,6 +323,7 @@ export class Ppu {
       this.oamWriteClosed = true;
       this.updateStat();
       this.irqMode = -1; // it's over at once, so it can't block others
+                         // すぐに終わるので、ほかの割り込みの邪魔にならない
       this.updateStat();
       this.pipeline.objectCount = 0;
       if (!this.color) this.checkWindowLine();
@@ -250,6 +333,9 @@ export class Ppu {
       // Between two modes, the first Game Boy is a little inexact: video
       // memory already gives $FF, and OAM can be written for a moment (mooneye:
       // acceptance/ppu/lcdon_timing and lcdon_write_timing).
+      // 初代ゲームボーイは、2 つのモードの境目が少しあいまい。VRAM はもう $FF
+      // を返し、OAM には一瞬だけ書き込める（mooneye:
+      // acceptance/ppu/lcdon_timing と lcdon_write_timing）。
       this.vramReadClosed = true;
       this.oamWriteClosed = false;
     }
@@ -262,6 +348,8 @@ export class Ppu {
     this.beginDrawing();
     // On the Color, video memory stays open for two more clocks (AGE:
     // vram-read), but not for a CPU in double speed.
+    // カラーでは、VRAM はあと 2 クロックの間触れられる（AGE: vram-read）。
+    // ただし、CPU が倍速モードなら触れられない。
     if (this.color && !this.fast) this.vramReadClosed = this.vramWriteClosed = false;
   }
 
@@ -280,6 +368,16 @@ export class Ppu {
    * last two bytes it got. So it may find the same sprite ten times. No game
    * wants that, but Strikethrough draws a line with it (and Gambatte:
    * oamdma/late_sp39y).
+   *
+   * このスプライトは今のラインにあるか。40 個のそれぞれに 2 クロックかける。
+   *
+   * 該当するものは X の順に並べ、パイプラインがその順に出会うようにする。本物の
+   * チップは、今の X を 10 個すべてと同時に比べている。
+   *
+   * OAM DMA の間は OAM から何も届かず、PPU は最後に受け取った 2 バイトを使い
+   * 続ける。そのため、同じスプライトを 10 回見つけることもある。ゲームには役立
+   * たないが、Strikethrough はこれを使って線を引く（Gambatte の
+   * oamdma/late_sp39y も）。
    */
   private lookAtObject(number: number): void {
     const { pipeline, regs } = this;
@@ -302,7 +400,8 @@ export class Ppu {
     pipeline.objects[at] = number;
   }
 
-  /** The CPU has put an address of OAM on its lines (oam-bug.ts). */
+  /** The CPU has put an address of OAM on its lines (oam-bug.ts).
+   *  CPU が、OAM のアドレスを配線に出した（oam-bug.ts）。 */
   oamBug(access: OamAccess): void {
     if (this.color || !this.on || this.line >= SCREEN_H || this.firstLine) return;
     corruptOam(this.regs.oam, this.dot >> 2, access);
@@ -310,7 +409,7 @@ export class Ppu {
 
   private beginDrawing(): void {
     this.mode = 3;
-    this.irqMode = 3; // there is no interrupt for mode 3
+    this.irqMode = 3; // there is no interrupt for mode 3 / モード 3 の割り込みはない
     this.oamReadClosed = this.oamWriteClosed = true;
     this.vramReadClosed = this.vramWriteClosed = true;
     this.palettesClosed = true;
@@ -324,6 +423,7 @@ export class Ppu {
     this.sinceDrawing = 1;
     // A CPU in double speed sees it together with the interrupt (AGE:
     // stat-mode-ds).
+    // 倍速モードの CPU には、割り込みと同時に見える（AGE: stat-mode-ds）。
     if (!this.fast) this.beginHBlank();
   }
 
@@ -334,7 +434,9 @@ export class Ppu {
   }
 
   /** The interrupt for mode 0 comes a clock after the mode, and one more clock
-   *  later the Color's DMA is told (Mealybug: dma/hdma_timing). */
+   *  later the Color's DMA is told (Mealybug: dma/hdma_timing).
+   *  モード 0 の割り込みは、モードより 1 クロック遅れて来る。カラーの DMA に
+   *  伝わるのは、さらに 1 クロック後（Mealybug: dma/hdma_timing）。 */
   private afterDrawing(): void {
     if (this.sinceDrawing === 2) {
       this.sinceDrawing = 0;
@@ -359,6 +461,9 @@ export class Ppu {
       if (!this.color) this.compared = NO_LINE;
       // Line 144 has an interrupt for mode 2, like any other, though there is
       // no such mode in it (mooneye: acceptance/ppu/vblank_stat_intr).
+      // ライン 144 でも、ほかのラインと同じようにモード 2 の割り込みが起きる。
+      // このラインにモード 2 はないのに（mooneye:
+      // acceptance/ppu/vblank_stat_intr）。
       if (this.line === SCREEN_H) this.irqMode = 2;
       this.updateStat();
     } else if (dot === 1) {
@@ -376,7 +481,9 @@ export class Ppu {
   }
 
   /** LY says 153 only for a moment and then 0 already, a whole line early. On
-   *  the Color, the moment is twice as long (AGE: ly). */
+   *  the Color, the moment is twice as long (AGE: ly).
+   *  LY が 153 になるのは一瞬だけで、1 ラインも早く 0 になる。カラーでは、その
+   *  時間が 2 倍（AGE: ly）。 */
   private lastLine(dot: number): void {
     switch (dot) {
       case 0:
@@ -408,7 +515,8 @@ export class Ppu {
     }
   }
 
-  /** Work out the interrupt line, and what STAT says about LYC. */
+  /** Work out the interrupt line, and what STAT says about LYC.
+   *  割り込み線の値と、STAT が示す LYC の比較結果を求める。 */
   private updateStat(): void {
     if (this.compared !== NO_LINE) {
       this.lycFlag = this.lycIrq = this.compared === this.lyc;
@@ -431,6 +539,12 @@ export class Ppu {
    *
    * It is compared at the beginning of each line and after each change, but on
    * the Color not in a line's last few clocks (Gambatte: window/arg/late_wy_*).
+   *
+   * ウィンドウは、オンの間に WY と等しくなった最初のラインから始まる。それより
+   * 後は、この画面では WY は関係ない。
+   *
+   * 比較するのは、各ラインの始まりと、値が変わるたび。ただしカラーでは、ライン
+   * の最後の数クロックは比べない（Gambatte: window/arg/late_wy_*）。
    */
   private checkWindowLine(): void {
     if (this.color && this.dot > WINDOW_CHECK_ENDS) return;
@@ -438,7 +552,7 @@ export class Ppu {
   }
 
   // ==========================================================================
-  // What the CPU sees
+  // What the CPU sees / CPU から見えるもの
   // ==========================================================================
 
   readVram(addr: number): number {
@@ -457,7 +571,7 @@ export class Ppu {
     if (!this.oamWriteClosed) this.regs.oam[addr] = value;
   }
 
-  /** $FF40-$FF4B, without $FF46. */
+  /** $FF40-$FF4B, without $FF46. / $FF40〜$FF4B。$FF46 は除く。 */
   read(addr: number): number {
     const { regs } = this;
     switch (addr) {
@@ -475,9 +589,10 @@ export class Ppu {
     }
   }
 
-  /** Only used within a single write. */
+  /** Only used within a single write. / 1 回の書き込みの間だけ使う。 */
   private beforeFirstDot = false;
-  /** The address of a write that isn't finished, or 0. */
+  /** The address of a write that isn't finished, or 0.
+   *  まだ終わっていない書き込みのアドレス。なければ 0。 */
   late = 0;
   private lateValue = 0;
 
@@ -499,6 +614,24 @@ export class Ppu {
    * The first three come from the pictures of Mealybug Tearoom and AGE. For the
    * Color that is revision D and E of the chip; C takes the palettes later. The
    * others are from Gambatte (lycEnable, m1, window).
+   *
+   * 上のレジスタのどれかへの書き込み。値は M サイクルの後半の間、配線に出てい
+   * て、PPU の各部分がそれぞれ違う時点で受け取る。ラインを描いている途中なら、
+   * その違いが目に見える。そこでバスは、残りが 2、1、0 クロックになるたびに、
+   * 合わせて 3 回これを呼ぶ（`left`）。その 1 クロック後（-1）には
+   * finishWrite()を呼ぶ。
+   *
+   *                          初代      カラー   カラーの倍速モード
+   *   フェッチャーが使うもの    2          0             1
+   *   ミキサーが使うもの        1          0             1
+   *   パレット               2 と 1        2             2
+   *   STAT、LYC                 0         -1             0
+   *   WY                        0         -1            -1
+   *   WX                        0          0             0
+   *
+   * 上の 3 行は、Mealybug Tearoom と AGE の画像から求めた。カラーの値は、チップ
+   * のリビジョン D と E のもの。C では、パレットの反映がもっと遅い。残りは
+   * Gambatte から（lycEnable、m1、window）。
    */
   write(addr: number, value: number, left: number): void {
     const { regs, color } = this;
@@ -554,7 +687,8 @@ export class Ppu {
     if (left === 1 && !color && this.beforeFirstDot && this.pipeline.lx === 1) this.pipeline.redrawFirstDot();
   }
 
-  /** The first clock after the M-cycle with the write has passed. */
+  /** The first clock after the M-cycle with the write has passed.
+   *  書き込みのあった M サイクルが終わり、1 クロックたった。 */
   finishWrite(): void {
     const addr = this.late;
     this.late = 0;
@@ -562,7 +696,9 @@ export class Ppu {
   }
 
   /** On the first Game Boy, old and new value are both there for a clock, and
-   *  the bits are joined with OR (m3_bgp_change). */
+   *  the bits are joined with OR (m3_bgp_change).
+   *  初代ゲームボーイでは、1 クロックの間、古い値と新しい値の両方が出ていて、OR
+   *  でつながる（m3_bgp_change）。 */
   private newPalette(old: number, value: number, left: number): number {
     if (this.color) return left === 2 ? value : old;
     return left === 2 ? old | value : left === 1 ? value : old;
@@ -574,6 +710,10 @@ export class Ppu {
       // switched on, whatever is being written. If one of the conditions is
       // true just then, that causes an interrupt. Road Rash and Xerd no
       // Densetsu rely on it by accident, and so don't run on a Color.
+      // 初代ゲームボーイの不具合。どんな値を書いても、1 クロックの間、4 つの
+      // 割り込みがすべてオンになる。そのときに条件のどれかが成り立っていると、
+      // 割り込みが起きる。「Road Rash」と「ゼルドの伝説」は偶然これに依存して
+      // いるので、カラーでは動かない。
       this.statEnable = 0x78;
       this.updateStat();
     }
@@ -596,6 +736,7 @@ export class Ppu {
     this.on = true;
     this.line = this.ly = 0;
     // The Color usually notices a clock later, and starts one further on.
+    // カラーはたいてい 1 クロック遅れて気づき、1 つ先の位置から始める。
     this.dot = this.color && !this.fast ? FIRST_LINE_START + 1 : FIRST_LINE_START;
     this.firstLine = true;
     this.compared = 0;
@@ -608,7 +749,9 @@ export class Ppu {
   }
 
   /** Stops at once, wherever the PPU is. Nintendo forbade it outside VBlank:
-   *  a line that keeps its voltage damages the crystals. */
+   *  a line that keeps its voltage damages the crystals.
+   *  PPU がどこにいても、すぐに止まる。任天堂は、VBlank 以外でこれを行うことを
+   *  禁止していた。電圧がかかったままのラインは、液晶を傷めるからだ。 */
   private switchOff(): void {
     this.on = false;
     this.line = this.ly = this.dot = 0;
@@ -621,6 +764,9 @@ export class Ppu {
     // The comparison with LYC freezes as it is. If it was equal, and is again
     // when the LCD comes back on, that isn't a new event (mooneye:
     // acceptance/ppu/stat_lyc_onoff).
+    // LYC との比較の結果は、そのまま固定される。等しい状態で止まり、LCD をオン
+    // に戻したときも等しければ、新しい出来事にはならない（mooneye:
+    // acceptance/ppu/stat_lyc_onoff）。
     this.compared = NO_LINE;
     this.statLine = this.lycIrq && (this.statEnable & Enable.Lyc) !== 0;
     this.oamReadClosed = this.oamWriteClosed = false;
@@ -629,7 +775,7 @@ export class Ppu {
     this.blank();
   }
 
-  // ---- the Color's palette registers, $FF68-$FF6B -----------------------------------
+  // ---- the Color's palette registers, $FF68-$FF6B / カラーのパレットのレジスタ ------
 
   readPalette(addr: number): number {
     const half = (addr >> 1) & 1;
@@ -643,21 +789,23 @@ export class Ppu {
     else this.palettes.writeSelect(half, value);
   }
 
-  // ---- after the boot ROM --------------------------------------------------------------
+  // ---- after the boot ROM / ブート ROM の後 --------------------------------------------
 
   /** The state in which the boot ROM leaves the PPU: running, at this point of
-   *  VBlank. */
+   *  VBlank.
+   *  ブート ROM が終わったときの PPU の状態。動いていて、VBlank のこの位置に
+   *  いる。 */
   startAt(line: number, dot: number): void {
     this.regs.lcdc = 0x91;
     this.on = true;
     this.line = line;
     this.dot = dot;
-    this.ly = this.compared = line === LINES - 1 ? 0 : line; // see lastLine()
+    this.ly = this.compared = line === LINES - 1 ? 0 : line; // see lastLine() / lastLine()を参照
     this.mode = this.irqMode = 1;
     this.updateStat();
   }
 
-  // ---- savestate -----------------------------------------------------------------------
+  // ---- savestate / ステートセーブ ------------------------------------------------------
 
   saveState(w: StateWriter): void {
     this.regs.saveState(w);
@@ -676,6 +824,7 @@ export class Ppu {
       this.oamWriteClosed, this.vramReadClosed, this.vramWriteClosed, this.palettesClosed, this.hblank,
     ]) w.bool(v);
     // The picture too: it is what a paused game shows after loading.
+    // 画像も含める。一時停止したゲームでは、読み込んだ後にこれが表示される。
     w.bytes(new Uint8Array(this.screen.buffer));
   }
 

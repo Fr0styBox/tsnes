@@ -4,6 +4,13 @@
  * M-cycle. Memory is 64 KB of plain RAM here, without any hardware.
  *
  * Only some opcodes:  OPCODES=27,cb_46 npx vitest run tests/gameboy-cpu.spec.ts
+ *
+ * SM83 を SingleStepTests のデータで調べる。オペコードごとに 1,000 通りの
+ * ランダムな CPU の状態があり、実行後の状態と、M サイクルごとのバスの動作が記録
+ * されている。ここでのメモリはただの 64 KB の RAM で、ハードウェアは何もない。
+ *
+ * 一部のオペコードだけ: OPCODES=27,cb_46 npx vitest run
+ * tests/gameboy-cpu.spec.ts
  */
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -20,7 +27,8 @@ interface State {
   a: number; f: number; b: number; c: number; d: number; e: number; h: number; l: number;
   ime: number;
   /** In final states, 1 after EI: interrupts will be on after one more
-   *  instruction. */
+   *  instruction.
+   *  実行後の状態で、EI の後なら 1。あと 1 命令で割り込みがオンになる。 */
   ei?: number;
   ram: [number, number][];
 }
@@ -31,7 +39,8 @@ interface Vector {
   cycles: [addr: number, value: number | null, pins: "r-m" | "-wm" | "---"][];
 }
 
-/** Writes down what the CPU does, in the form the vectors have it. */
+/** Writes down what the CPU does, in the form the vectors have it.
+ *  CPU がしたことを、テストのデータと同じ形で記録する。 */
 class RecordingBus implements CpuBus {
   readonly mem = new Uint8Array(0x10000);
   readonly log: string[] = [];
@@ -107,6 +116,8 @@ describe.skipIf(files.length === 0)("SM83 SingleStepTests", () => {
     const vectors = JSON.parse(gunzipSync(readFileSync(join(DIR, file))).toString()) as Vector[];
     // STOP and HALT are recorded with two more cycles each, in which the CPU
     // sleeps already. How long it does isn't something these can test.
+    // STOP と HALT には、CPU がすでに眠っている 2 サイクルも記録されている。
+    // どれだけ眠るかは、このデータでは調べられない。
     const sleeps = file.startsWith("10.") || file.startsWith("76.");
     const failures = vectors.flatMap((v) => {
       const difference = run(cpu, bus, v, !sleeps);

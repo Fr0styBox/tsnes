@@ -41,50 +41,110 @@
  *   bit 7 in front of sprites
  *
  * On the first Game Boy only sprites could be turned around.
+ *
+ * VRAM と、それをどう使うかを決めるレジスタ。
+ *
+ * == タイル ==
+ *
+ * NES と同じように、画面は 8 x 8 ドットのタイルでできている。1 枚は 16 バイト
+ * で、1 行に 2 バイト。1 ドットは 2 ビットなので、4 色まで使える。2 バイトの
+ * 一方に 8 ドット分の下位ビット、もう一方に上位ビットが入っている。左端のドット
+ * がビット 7。
+ *
+ *   $8000〜$87FF  スプライト用のタイル 0〜127
+ *   $8800〜$8FFF  タイル 128〜255。スプライトと背景の両方で使う
+ *   $9000〜$97FF  LCDC のビット 4 が 0 のとき、背景用のタイル 0〜127
+ *   $9800〜$9BFF  32 x 32 個のタイル番号が入ったマップ
+ *   $9C00〜$9FFF  もう 1 つのマップ
+ *
+ * LCDC のビット 4 が 1 なら、背景もタイル 0〜127 を $8000 から取る。0 なら、
+ * タイル番号は符号付きで、$9000 から数える。2 つの方式は、中央の 3 分の 1 で
+ * 重なる。
+ *
+ * NES と違い、これはすべて RAM で、本体の中にある。プログラムは、好きなときに
+ * カートリッジからタイルをコピーすることも、自分で作ることもできる。
+ *
+ * == 3 つの層 ==
+ *
+ *   背景        マップの 1 つ。256 x 256 ドットのうち、SCX、SCY から始まる
+ *               160 x 144 が画面に映る。端まで来ると反対側に続く。
+ *   ウィンドウ  マップで作るもう 1 つの層。スクロールはせず、WX - 7、WY から
+ *               始まって、その右と下をすべて覆う。たいてい、スコアや残機の表
+ *               示に使う。
+ *   スプライト  8 x 8 か 8 x 16 ドットのもの 40 個。1 ラインに 10 個まで。
+ *               マニュアルでは「object」の略で OBJ といい、レジスタの名前もそ
+ *               うなっている。
+ *
+ * == ゲームボーイカラー ==
+ *
+ * VRAM が 2 倍ある。2 つ目のバンクは同じアドレスにあり、タイルをさらに 384 枚
+ * 置ける。また、マップの各タイル番号と同じ場所には、2 つ目のバンクに、その場所
+ * の属性のバイトがある。
+ *
+ *   ビット 0〜2 パレット   ビット 3 タイルのバンク   ビット 5 左右反転
+ *   ビット 6 上下反転      ビット 7 スプライトより手前
+ *
+ * 初代ゲームボーイで反転できるのは、スプライトだけだった。
  */
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
 
-/** LCDC, $FF40: the main switches. */
+/** LCDC, $FF40: the main switches. / LCDC、$FF40。主なスイッチ。 */
 export const Lcdc = {
-  /** Background on. On the Color: background and window may cover sprites. */
+  /** Background on. On the Color: background and window may cover sprites.
+   *  背景をオン。カラーでは、背景とウィンドウがスプライトを隠せるかどうか。 */
   Background: 0x01,
   Objects: 0x02,
-  /** Sprites are 16 dots tall, made of two tiles. */
+  /** Sprites are 16 dots tall, made of two tiles.
+   *  スプライトを縦 16 ドットにする。タイル 2 枚でできている。 */
   TallObjects: 0x04,
-  /** Background map at $9C00 rather than $9800. */
+  /** Background map at $9C00 rather than $9800.
+   *  背景のマップを、$9800 ではなく $9C00 にする。 */
   BackgroundMap: 0x08,
-  /** Tiles counted from $8000 rather than, with a sign, from $9000. */
+  /** Tiles counted from $8000 rather than, with a sign, from $9000.
+   *  タイルを、$9000 からの符号付きではなく、$8000 から数える。 */
   Tiles: 0x10,
   Window: 0x20,
-  /** Window map at $9C00 rather than $9800. */
+  /** Window map at $9C00 rather than $9800.
+   *  ウィンドウのマップを、$9800 ではなく $9C00 にする。 */
   WindowMap: 0x40,
-  /** The whole LCD. Games switch it off to fill video memory in peace. */
+  /** The whole LCD. Games switch it off to fill video memory in peace.
+   *  LCD 全体。ゲームは、これをオフにして、VRAM に落ち着いて書き込む。 */
   On: 0x80,
 } as const;
 
-/** Attributes of a sprite, and on the Color also of a place in a map. */
+/** Attributes of a sprite, and on the Color also of a place in a map.
+ *  スプライトの属性。カラーでは、マップの各場所の属性でもある。 */
 export const Attribute = {
-  ColorPalette: 0x07, // Color
-  Bank: 0x08, //         Color
-  Palette: 0x10, //      first Game Boy: OBP0 or OBP1
+  ColorPalette: 0x07, // Color / カラー
+  Bank: 0x08, //         Color / カラー
+  Palette: 0x10, //      first Game Boy: OBP0 or OBP1 / 初代ゲームボーイ: OBP0 か OBP1
   FlipX: 0x20,
   FlipY: 0x40,
   /** For a sprite: behind the background, except where that has colour 0.
-   *  For a place in a map: in front of sprites. */
+   *  For a place in a map: in front of sprites.
+   *  スプライトでは、背景の後ろになる。ただし、背景が色 0 のところは除く。
+   *  マップの場所では、スプライトより手前になる。 */
   Behind: 0x80,
 } as const;
 
 export class VideoRegisters {
-  /** Both banks. The first Game Boy uses only the first half. */
+  /** Both banks. The first Game Boy uses only the first half.
+   *  2 つのバンク。初代ゲームボーイは前半だけを使う。 */
   readonly vram = new Uint8Array(0x4000);
   /** "Object attribute memory": Y, X, tile number and attributes for each of
-   *  40 sprites. X and Y are 8 and 16 too big, so that 0 is off screen. */
+   *  40 sprites. X and Y are 8 and 16 too big, so that 0 is off screen.
+   *  「オブジェクト属性メモリ」（object attribute memory）。40 個のスプライトの
+   *  Y、X、タイル番号、属性。X は 8、Y は 16 だけ大きくしてあるので、0 なら画面
+   *  の外になる。 */
   readonly oam = new Uint8Array(0xa0);
-  /** Where in there OAM DMA is writing right now, or -1. The bus sets it. */
+  /** Where in there OAM DMA is writing right now, or -1. The bus sets it.
+   *  OAM DMA が今書き込んでいる場所。なければ-1。バスが設定する。 */
   dmaAddress = -1;
   /** The PPU reads OAM two bytes at a time, and these are the last two: Y and X
-   *  in mode 2, tile number and attributes in mode 3. */
+   *  in mode 2, tile number and attributes in mode 3.
+   *  PPU は OAM を 2 バイトずつ読む。これは最後の 2 バイト。モード 2 では Y と
+   *  X、モード 3 ではタイル番号と属性。 */
   oamLow = 0;
   oamHigh = 0;
 
@@ -94,7 +154,9 @@ export class VideoRegisters {
   wy = 0;
   wx = 0;
   /** Palettes of the first Game Boy: for each of the four colours in a tile,
-   *  two bits that say which shade it gets. */
+   *  two bits that say which shade it gets.
+   *  初代ゲームボーイのパレット。タイルの 4 色のそれぞれについて、どの濃さに
+   *  するかを 2 ビットで表す。 */
   bgp = 0;
   obp0 = 0;
   obp1 = 0;

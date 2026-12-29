@@ -35,10 +35,27 @@
  *   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
  *   FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
  *   DEALINGS IN THE SOFTWARE.
+ *
+ * 色を持たないゲームのための色。
+ *
+ * ゲームボーイカラーでは古い白黒のゲームも動き、色が付いて表示される。色を選ぶ
+ * のはブート ROM で、ゲームが始まる前に決まる。全部で 10 色。背景に 4 色、2
+ * 種類のスプライトに 3 色ずつ。任天堂は、自社のゲームの約 90 本に、よく合う色を
+ * 用意した。
+ *
+ * ゲームを見分けるために、ブート ROM はタイトルの 16 バイトを合計する。合計が
+ * 同じゲームがあるときは、タイトルの 4 文字目で決める。調べるのは、発売元が
+ * 任天堂の場合だけ。ほかの会社のゲームや知らないゲームでは、緑と青に、赤い
+ * スプライトになる。（ロゴが出ている間に方向とボタンを押していると、12 種類から
+ * 自分で選べる。ここでは省いた。）
+ *
+ * 下の表は、SameBoy エミュレーターに付属するブート ROM（BootROMs/cgb_boot.asm）
+ * のもの。選ばれる色は、本物と同じ。ライセンスは上に示したとおり。
  */
 
 /** Sum of the title, its fourth letter if that matters, and a number in
- *  COMBINATIONS. */
+ *  COMBINATIONS.
+ *  タイトルの合計、必要ならその 4 文字目、COMBINATIONS での番号。 */
 const GAMES: readonly (readonly [sum: number, letter: string, combination: number])[] = [
   [0x88, "", 4], // ALLEY WAY
   [0x16, "", 5], // YAKUMAN
@@ -137,7 +154,10 @@ const GAMES: readonly (readonly [sum: number, letter: string, combination: numbe
 
 /** Three places in COLORS: where the four colours of OBJ palette 0, OBJ
  *  palette 1 and the background start. Mostly multiples of four, but some
- *  begin a colour earlier, so that they overlap. */
+ *  begin a colour earlier, so that they overlap.
+ *  COLORS の中の 3 つの位置。OBJ パレット 0、OBJ パレット 1、背景の 4 色が、
+ *  それぞれどこから始まるか。ほとんどは 4 の倍数だが、1 色手前から始まり、隣と
+ *  重なるものもある。 */
 const COMBINATIONS: readonly (readonly [obj0: number, obj1: number, bg: number])[] = [
   [16, 16, 116], [72, 72, 72], [80, 80, 80], [96, 96, 96], [36, 36, 36], [0, 0, 0],
   [108, 108, 108], [20, 20, 20], [48, 48, 48], [104, 104, 104], [64, 32, 32], [16, 112, 112],
@@ -150,7 +170,8 @@ const COMBINATIONS: readonly (readonly [obj0: number, obj1: number, bg: number])
   [16, 12, 112], [112, 12, 24], [16, 112, 116],
 ];
 
-/** Fifteen bits each: blue, green, red, from high to low. */
+/** Fifteen bits each: blue, green, red, from high to low.
+ *  1 色 15 ビット。上位から順に青、緑、赤。 */
 const COLORS: readonly number[] = [
   0x7fff, 0x32bf, 0x00d0, 0x0000,
   0x639f, 0x4279, 0x15b0, 0x04cb,
@@ -185,15 +206,18 @@ const COLORS: readonly number[] = [
 ];
 
 /** Two games of unknown name expect the logo still to be in video memory. The
- *  boot ROM otherwise clears it on this console. */
+ *  boot ROM otherwise clears it on this console.
+ *  名前のわからない 2 つのゲームは、ロゴがまだ VRAM に残っていることを前提にし
+ *  ている。カラーのブート ROM は、ほかのゲームではロゴを消す。 */
 const NEED_LOGO = [0x58, 0x43];
 
 export interface OldGameColors {
-  /** Four colours each. */
+  /** Four colours each. / それぞれ 4 色。 */
   readonly bg: readonly number[];
   readonly obj0: readonly number[];
   readonly obj1: readonly number[];
-  /** The sum of the title, or 0. The boot ROM leaves it in register B. */
+  /** The sum of the title, or 0. The boot ROM leaves it in register B.
+   *  タイトルの合計か 0。ブート ROM はこれをレジスタ B に残す。 */
   readonly titleSum: number;
   readonly needsLogo: boolean;
 }

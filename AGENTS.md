@@ -1,20 +1,23 @@
 # Notes for agents
 
-tsnes emulates the NES, SNES, N64, Game Boy and Game Boy Color in the browser.
-TypeScript, Preact, Vite and Tailwind v4; the cores have no dependencies. The
-code doubles as a guide to how these consoles work, so being readable counts as
-much as being correct.
+English | [日本語](AGENTS.ja.md)
+
+tsnes emulates the NES, SNES, N64, GameCube, Game Boy and Game Boy Color in the
+browser. TypeScript, Preact, Vite and Tailwind v4; the cores have no
+dependencies. The code doubles as a guide to how these consoles work, so being
+readable counts as much as being correct.
 
 ## Where things are
 
-- `src/cores/{nes,snes,n64,gameboy}/`: one folder per core, each with a README on
-  scope, design, tests and known gaps. Both Game Boys share one. **Read the core's README before
-  changing it.**
+- `src/cores/{nes,snes,n64,gamecube,gameboy}/`: one folder per core, each with a
+  README on scope, design, tests and known gaps. Both Game Boys share one.
+  **Read the core's README before changing it.**
 - `src/cores/machine.ts`: the interface all cores implement. Savestates, TAS,
   cheats, plugins and the page only know this.
 - `src/cores/shared/`: serialization, movies, the cheat engine.
 - `src/web/`: the page, the phone layout, audio, video, input, and the N64's
-  worker.
+  worker. `src/web/gamecube/`: the GameCube's workers, its renderer, and pages
+  for measuring it.
 - `public/plugins/`: the example plugins. `docs/PLUGINS.md` is their API.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.
   `docs/GAMEBOY.md`: the same for the Game Boy. `docs/WEBASSEMBLY.md`: how the
@@ -32,9 +35,10 @@ npx vitest run tests/n64     # only the files whose path contains this
 ```
 
 The tests need downloads: `npm run download-roms` (NES), `download-65816`,
-`download-spc700` and `download-snes-tests` (SNES), `download-n64-tests`
-(N64), `download-gameboy-tests` (Game Boy). **Tests skip themselves if their files are missing**, so a green run
-with skipped suites proves nothing about those.
+`download-spc700` and `download-snes-tests` (SNES), `download-n64-tests` (N64),
+`download-gameboy-tests` (Game Boy). The GameCube's need none. **Tests skip
+themselves if their files are missing**, so a green run with skipped suites
+proves nothing about those.
 
 Tools for debugging:
 
@@ -50,6 +54,9 @@ npx vite-node scripts/accuracycoin-page.ts -- <suite>
 # or those with this in their path
 npx vite-node scripts/gambatte.ts
 npx vite-node scripts/gambatte.ts -- <part of the path>
+# GameCube: draw the same graphics commands here and in Dolphin, and compare.
+# Needs Dolphin and a disc; the head of the file has the arguments.
+npx vite-node scripts/compare-gx.ts
 ```
 
 ## Rules for the cores
@@ -61,14 +68,18 @@ npx vite-node scripts/gambatte.ts -- <part of the path>
 - **Savestates contain everything.** A new field that changes while running
   has to be in `saveState()` and `loadState()`, in the same order. Then raise
   the version: `NES_STATE_FORMAT` in `nes.ts`, `N64_STATE_FORMAT` in `n64.ts`,
-  `GAMEBOY_STATE_FORMAT` in `gameboy.ts`, or `STATE_VERSION` in `shared/serialize.ts` for the SNES and shared parts
-  (this one invalidates the states of all consoles).
+  `GAMEBOY_STATE_FORMAT` in `gameboy.ts`, or `STATE_VERSION` in
+  `shared/serialize.ts` for the SNES and shared parts (this one invalidates the
+  states of all consoles). The GameCube has no savestates yet.
 - **`peek()` has no side effects.** Plugins and debuggers call it all the
   time.
 - **No allocation in hot loops**: CPU step, PPU dot, pixel, sound sample.
 - **No per-game hacks.** If a game misbehaves, find out what the hardware does.
-  The one list by game is `n64/library.ts`: which chips a cartridge has can't
-  be read from its ROM.
+  There are three lists by game. `n64/library.ts`: which chips a cartridge has
+  can't be read from its ROM. `IDLE_JUMPS` in `gamecube/cpu/idle.ts`: loops
+  that only wait, but are too complicated to be recognized.
+  `gameboy/old-game-colors.ts`: the Game Boy Color itself has this one, in its
+  boot ROM.
 
 How time works is different in each core:
 
@@ -84,6 +95,10 @@ How time works is different in each core:
   between blocks of code (`cpu/blocks.ts`). For everything that is compiled
   there is an interpreter or reference renderer that defines what is right.
   Change both, and let the `n64-*-jit` tests compare them.
+- **GameCube**: as on the N64, with an interpreter (`cpu/gekko.ts`) that
+  defines what the compiled code has to do. The graphics chip only receives
+  commands, and the game never sees the picture. Nothing that the page or the
+  renderer does may change what the game sees.
 
 ## Accuracy
 
@@ -95,19 +110,50 @@ How time works is different in each core:
   the ROM explains the failure codes.
 - `UPDATE_GOLDEN=1` records new reference pictures for the RDP. Only use it if
   you know why they changed.
+- Reference results for the GameCube come from Dolphin
+  (`scripts/record-{gekko,ax}-golden.ts`), not from our own core.
 - Report what you ran and what came out. If something is untested or was
   skipped, say so.
 
 ## Comments
 
 Comments are part of the product. Explain what the hardware does where it is
-implemented, in the terms of the NESDev, SNES or N64brew documentation, for
-someone who is learning. In `n64/jit/`, also explain the WebAssembly being
+implemented, in the terms of the NESDev, SNES or N64brew documentation, or the
+Pan Docs for the Game Boy, for someone who is learning. In `n64/jit/`, also explain the WebAssembly being
 used. When behavior is odd on purpose, name the test ROM or game that needs
 it.
 
 Describe how things are, not how they came about. Milestones and status
 reports don't belong in comments.
+
+## Two languages
+
+**Every comment and every document is in English and Japanese**, so that people
+who read only one of them can learn from this code. Whoever adds or changes a
+text does both, in the same change.
+
+- In a comment, the English comes first and the Japanese right after it, in the
+  same comment: below it, or after ` / ` if both fit on the line. Comments
+  without words to translate (`// bit 7`) stay as they are.
+- A document `NAME.md` has its Japanese version next to it, as `NAME.ja.md`.
+  Each links to the other below the title.
+- The Japanese says the same as the English, but is written as a Japanese
+  engineer would put it, not translated word by word. Comments are in plain
+  style (だ・である), documents in polite style (です・ます). Punctuation and
+  parentheses are full-width. There is a space between Japanese and Latin
+  letters or digits. Register names, code and test ROM names stay as they are.
+- Look at how neighbouring files translate a term, and use the same word.
+
+## Writing style
+
+**Never write em dashes (U+2014).** That goes for all text: comments, docs, the
+app's interface, commit messages, pull requests, and replies to the human. Use
+a comma, a colon, parentheses, or two sentences. Don't put an en dash or a
+double hyphen in its place. Japanese text has no dashes (U+2015, U+2500) either.
+
+Write plainly, like an engineer explaining something to a colleague. Say what
+happens instead of finding a metaphor for it. Leave out drama ("the infamous
+part"), slogans, and words that only add weight.
 
 ## What doesn't go into the repository
 
@@ -122,7 +168,10 @@ reports don't belong in comments.
 
 - A person decides what gets built and reviews it. Ask before widening the
   task.
-- Commit and push only when asked. **A push to `main` publishes the site.**
+- Commit and push only when asked, and never push to `main`. Changes get there
+  through a pull request, which a person reviews and merges. **Every merge
+  into `main` publishes the site.**
 - No `Co-Authored-By` or "Generated with" lines in commits and pull requests.
   The README says how the project is made.
-- If a change makes a README or a doc wrong, fix it in the same change.
+- If a change makes a README or a doc wrong, fix it in the same change, in both
+  languages.

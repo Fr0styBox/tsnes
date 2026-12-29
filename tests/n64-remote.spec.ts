@@ -4,6 +4,12 @@
  * that delivers messages the way browsers do: later, in order, and as copies
  * (structuredClone is that same algorithm; it empties what is transferred
  * and shares what is shared).
+ *
+ * ワーカーで動く N64 は、ページ上で動く N64 とまったく同じ動作をしなければなら
+ * ない。ここでは接続の両端を 1 つのスレッドで動かし、Worker の代役でつなぐ。
+ * 代役はブラウザと同じように、メッセージを後から、順番どおりに、コピーとして
+ * 届ける（structuredClone はブラウザが使うものと同じアルゴリズムで、転送した
+ * ものは元が空になり、共有したものは共有されたままになる）。
  */
 
 import { describe, expect, it } from "vitest";
@@ -18,6 +24,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
 // Streams triangles, so every frame looks different.
+// 三角形を送り続けるので、どのフレームも絵が違う。
 const ROM = "N64NICCC/N64NICCC.N64";
 
 class FakeWorker implements WorkerLike {
@@ -48,7 +55,7 @@ const rom = (): Uint8Array => new Uint8Array(readFileSync(join(N64_ROMS, ROM)));
 const start = (shared: boolean, worker = new FakeWorker()): Promise<RemoteN64> =>
   RemoteN64.start(worker, rom(), null, shared);
 
-/** Order a frame and wait for it. */
+/** Order a frame and wait for it. / 1 フレームを注文し、届くまで待つ。 */
 function frame(m: RemoteN64): Promise<FrameReply> {
   return new Promise((resolve) => {
     m.onFrame = resolve;
@@ -56,7 +63,8 @@ function frame(m: RemoteN64): Promise<FrameReply> {
   });
 }
 
-/** The first thing that differs, instead of megabytes of output. */
+/** The first thing that differs, instead of megabytes of output.
+ *  何 MB もの出力の代わりに、最初に違っている点を示す。 */
 function expectSame(a: Uint8Array | Uint32Array, b: Uint8Array | Uint32Array): void {
   expect(a.length).toBe(b.length);
   expect(a.findIndex((v, i) => v !== b[i])).toBe(-1);
@@ -85,6 +93,7 @@ describe.skipIf(!haveN64Rom(ROM)).each([
     }
     expectSame(await there.saveState(), here.saveState());
     // What plugins read: RAM, SP memory, cartridge.
+    // プラグインが読む場所: RAM、SP メモリ、カートリッジ。
     for (let a = 0; a < 0x800000; a += 4099) {
       expect(there.peek(0x80000000 + a)).toBe(here.peek(0x80000000 + a));
       expect(there.peek(0x10000000 + (a & 0xffff))).toBe(here.peek(0x10000000 + (a & 0xffff)));
@@ -108,6 +117,7 @@ describe.skipIf(!haveN64Rom(ROM)).each([
     here.runFrame();
 
     // The same without waiting for anything, not even for the state.
+    // 同じことを、何も待たずに実行する。ステートも待たない。
     for (let f = 0; f < 8; f++) order(there);
     const saved = there.saveState();
     for (let f = 0; f < 4; f++) order(there);
@@ -152,6 +162,7 @@ describe.skipIf(!haveN64Rom(ROM)).each([
     await frame(there);
     expect(api.mem.read(0x80700000)).toBe(0x77);
     // The state was saved without the cheat, so loading it removes it.
+    // このステートはチートなしで保存したので、読み込むとチートがなくなる。
     api.state.load(handle);
     await frame(there);
     expect(api.cheats.list()).toHaveLength(0);
@@ -165,7 +176,7 @@ describe.skipIf(!haveN64Rom(ROM)).each([
     loaded.batteryRam()![3] = 99;
     await there.loadState(loaded.saveState());
     expect(there.batteryRam()![3]).toBe(99);
-    await there.powerOn(); // as for a movie: nothing saved
+    await there.powerOn(); // as for a movie: nothing saved / ムービーのときと同じで、セーブデータは空
     expect(there.batteryRam()![3]).not.toBe(99);
   });
 });
@@ -187,6 +198,7 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
     }
     expectSame(await there.saveState(), here.saveState());
     // A state from a console with other chips can't be loaded.
+    // チップの構成が違う本体のステートは読み込めない。
     await expect(there.loadState(new N64(rom()).saveState())).rejects.toThrow(/save hardware/);
   });
 
@@ -202,7 +214,7 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
       here.runFrame();
       expected += here.drainSamples(new Float32Array(16384));
     }
-    expect(ring.waiting).toBe(expected / 2); // pairs
+    expect(ring.waiting).toBe(expected / 2); // pairs / 左右の組の数
   });
 
   it("tells a bad ROM from a broken worker", async () => {
@@ -221,7 +233,7 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
     const there = await start(true);
     await frame(there);
     const state = await there.saveState();
-    state[8] ^= 1; // the N64 format number, behind the common header
+    state[8] ^= 1; // the N64 format number, behind the common header / N64 の形式番号。共通ヘッダの後ろにある
     await expect(there.loadState(state)).rejects.toThrow();
     expect((await frame(there)).count).toBe(2);
   });
@@ -230,12 +242,13 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
 describe("audio ring", () => {
   it("wraps around, drops what doesn't fit, and flushes", () => {
     const ring = AudioRing.withRoomFor(8);
-    /** Left and right, so that it shows if they are ever swapped. */
+    /** Left and right, so that it shows if they are ever swapped.
+     *  左と右。入れ替わっていれば分かるようにしてある。 */
     const pairs = (...left: number[]) => Float32Array.from(left.flatMap((v) => [v, -v]));
     ring.push(pairs(1, 2, 3, 4, 5), 5);
     expect(ring.waiting).toBe(5);
     ring.push(pairs(6, 7, 8, 9), 4);
-    expect(ring.waiting).toBe(7); // one slot stays free
+    expect(ring.waiting).toBe(7); // one slot stays free / 1 つは空けておく
     ring.flush();
     expect(ring.waiting).toBe(0);
     ring.push(pairs(10, 11), 2);

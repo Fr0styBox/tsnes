@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
-# Fetches the SingleStepTests 65816 vectors (formerly TomHarte's
-# ProcessorTests): per-opcode JSON files with initial/final CPU state and
-# cycle-by-cycle bus activity — the golden data our 65816 is diffed
-# against. ~3 GB raw, so each file is gzipped on arrival (~10x smaller);
-# the test harness reads .json.gz directly.
+# Downloads the SingleStepTests vectors for the 65816 (formerly TomHarte's
+# ProcessorTests), which our 65816 is compared with. There is a JSON file per
+# opcode, with the state of the CPU before and after and what happens on the bus
+# in each cycle. That is about 3 GB, so each file is compressed as it arrives
+# (about 10 times smaller). The tests read the .json.gz files directly.
+#
+# SingleStepTests（以前は TomHarte 氏の ProcessorTests）の 65816 用テストベクタを
+# ダウンロードする。このエミュレーターの 65816 をこれと比較する。オペコードごとに
+# JSON ファイルがあり、実行前後の CPU の状態と、各サイクルのバスの動きが入って
+# いる。全部で約 3 GB あるので、受け取りながら圧縮する（約 1/10 になる）。テストは
+# .json.gz を直接読む。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -21,7 +27,9 @@ fetch() {
 export -f fetch
 export BASE
 
-# 256 opcodes x {e,n} modes, fetched with bounded parallelism.
+# 256 opcodes in both modes (e: emulation, n: native), 8 downloads at a time.
+# 256 個のオペコードを両方のモード（e: エミュレーション、n: ネイティブ）で。
+# 同時に 8 個ずつダウンロードする。
 for i in $(seq 0 255); do
   hex=$(printf "%02x" "$i")
   echo "$hex.e.json"

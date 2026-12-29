@@ -1,5 +1,7 @@
 # How the Game Boy works: a tour through its emulator
 
+English | [日本語](GAMEBOY.ja.md)
+
 This is a guide to the [Game Boy core](../src/cores/gameboy/README.md), in the
 order in which the code runs. Each section names the file it is about. The
 details are in the comments there; here is the overview, and the reasons.
@@ -67,7 +69,7 @@ the right calls in the right order, the timing is right.
 [cart/header.ts](../src/cores/gameboy/cart/header.ts))
 
 A NES jumps right into the cartridge. A Game Boy first runs a program of its
-own, the *boot ROM*. It scrolls the logo down, plays the famous two notes and
+own, the *boot ROM*. It scrolls the logo down, plays two notes and
 checks the cartridge. The logo comes from the cartridge, not from the
 console, and the boot ROM refuses to go on if it isn't exactly right. That was
 meant to keep out games without a licence: to sell one, you had to copy a
@@ -259,8 +261,8 @@ It prints the first twelve lines of the screen, every other dot:
 ......#####################...................#####################.............
 ```
 
-You are looking at time. The loop takes ten M-cycles (3 + 1 + 3 + 3), which is
-40 clocks, and the PPU draws one dot per clock, so each stripe is about 40
+The stripes show how long the loop takes: ten M-cycles (3 + 1 + 3 + 3), which
+is 40 clocks. The PPU draws one dot per clock, so each stripe is about 40
 dots wide. A line takes 456 clocks. That is not a multiple of the 80 that a
 light and a dark stripe take together, so every line begins at another point
 of the pattern.

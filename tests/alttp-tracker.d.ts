@@ -2,6 +2,10 @@
  * Types for the ALTTP tracker plugin's testable exports. Plugins are
  * plain ES modules (user-authored JavaScript), so the specs that pin the
  * decode/logic layers declare the shape they rely on here.
+ *
+ * ALTTP トラッカーのプラグインがエクスポートするもののうち、テストで使うものの
+ * 型。プラグインは普通の ES モジュール（ユーザーが書く JavaScript）なので、
+ * デコードとロジックの部分を確かめるテストのために、必要な型をここで宣言する。
  */
 declare module "*/alttp-tracker.js" {
   type Read = (addr: number) => number;

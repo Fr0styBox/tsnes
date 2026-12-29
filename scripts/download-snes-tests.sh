@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# PeterLemon's SNES test ROMs (krom): real programs assembled for the
-# console, each printing PASS/FAIL tables through the PPU — our
-# integration battery for the whole SNES stack.
+# PeterLemon's (krom's) SNES test ROMs, programs written for the real console.
+# Each shows a table of PASS and FAIL on the screen, so they test the CPU, the
+# bus and the PPU together.
+# PeterLemon（krom）氏の SNES 用テスト ROM。実機向けに書かれたプログラムで、どれも
+# PASS と FAIL の表を画面に表示する。そのため、CPU、バス、PPU をまとめてテストできる。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p roms/snes-tests/cpu

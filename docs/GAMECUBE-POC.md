@@ -375,14 +375,51 @@ These don't explain it all, and measuring on the M4 showed why:
   moved evenly: in a simulation, 15% with 4 visible gaps in two minutes.
 
 `gamecube.html` now reports how often the picture stood still, and what the
-game's worker needed the time for. In the first minute on the M4: 5 times, 0.4
-s in total. The phone hasn't been measured again yet.
+game's worker needed the time for.
 
-Not done: compiling ahead. A GameCube game has no list of shaders, as a PC game
-may have, but the settings it uses could be written down, and compiled when it
-is started the next time. The same goes for the places in its code that got
-hot. WebGL can't hand out compiled shaders, so keeping those is up to the
-browser.
+**The second run** on the same phone, again 12 minutes, with the file on the
+phone itself:
+
+| | First run | Second run |
+|---|---|---|
+| Time per field | median 12.0 ms, 19 of 20 under 16.4 ms | 12.1 and 22.1 ms |
+| The same in minutes 10 to 12 | about 11.4 and 14 ms | 11.3 to 11.9 and 14.1 to 14.8 ms |
+| Waiting for the disc | 151 times, 13.1 s | **308 times, 27.0 s** |
+| Everything waited for shaders | 442, 16.8 s | 489, 9.7 s |
+| Picture stood still | not measured | 436 times, 48.2 s; 1.5 to 3.6 s in most minutes |
+
+So the disc had become worse. A piece of 256 KB took about 90 ms, even from a
+file on the phone. (Why is not known. On the M4, 20 waits took less than 0.1 s together.) And the game
+was stopped at the next field after a command, although the emulated drive
+needed the data only later. Slowing down the file on the M4 by 90 ms (`#slow=90`)
+showed the same: 3.4 s of waiting in the first minute. Two changes brought that
+down to 0.1 s:
+
+- The game is stopped only before a field in which the drive will be done, and
+  only if the data isn't there yet.
+- The drive needs 100 ms for moving its head, about as long as a real one,
+  instead of 30. The game goes on meanwhile, so nobody sees it. Fights appear
+  0.8 to 0.9 s after a change of scene instead of 0.3 to 0.4 s.
+
+**Compiling ahead.** A GameCube game has no list of shaders, as a PC game may
+have. So we write one ourselves while it runs, and another one of the places in
+its code that got hot, and keep both in the browser (`web/gamecube/remember.ts`).
+The next time, everything on them is compiled before the game starts. WebGL
+can't hand out compiled shaders, so keeping those is up to the browser. The
+first minute on the M4, with other programs running:
+
+| | First time | Second time |
+|---|---|---|
+| Shaders to compile while it runs | 147 | 0 |
+| Draws left out, as their shader wasn't ready | 2,565 | 0 |
+| Compiling game code while it runs | 2.1 s | 0.6 s |
+| Before the start | | 3.6 s |
+
+The game does exactly the same: over 2,400 fields, all of RAM was identical
+every 300 fields, with and without.
+
+Two runs of 12 minutes showed no slowdown from heat, so the page now stops
+after 3 minutes, unless told otherwise.
 
 ### Is the picture right?
 

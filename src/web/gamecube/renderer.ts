@@ -63,13 +63,15 @@ void main() {
 
 export class Renderer {
   /** For measurements. `blocked`: milliseconds in which everything waited for
-   *  a compiler. `slowest`: the longest it took until a program could be used.
+   *  a compiler. `fresh`: programs that weren't compiled ahead. `slowest`: the longest it took until a program could be used.
    *  `left`: draws left out because their program wasn't ready. */
-  stats = { programs: 0, blocked: 0, slowest: 0, left: 0, draws: 0, textures: 0 };
+  stats = { fresh: 0, blocked: 0, slowest: 0, left: 0, draws: 0, textures: 0 };
   readonly problems = new Set<string>();
   readonly gl: WebGL2RenderingContext;
 
   private readonly programs = new Map<number, Program>();
+  /** The same by their settings, as text (JSON). */
+  private readonly known = new Map<string, Program>();
   private readonly images = new Map<number, Image>();
   private readonly samplers = new Map<number, WebGLSampler>();
   private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: WebGLTexture; rows: number }[];
@@ -140,12 +142,41 @@ export class Renderer {
   }
 
   private add(id: number, key: ProgramKey): void {
-    this.programs.set(id, {
+    const settings = JSON.stringify(key);
+    if (!this.known.has(settings)) {
+      this.compile(settings);
+      this.stats.fresh++;
+    }
+    this.programs.set(id, this.known.get(settings)!);
+  }
+
+  private compile(settings: string): void {
+    const key = JSON.parse(settings) as ProgramKey;
+    const program: Program = {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
       transform: 64 + 96 * Math.max(key.coordinates.length, 1), since: performance.now(),
-    });
-    this.pending.push(this.programs.get(id)!);
-    this.stats.programs++;
+    };
+    this.known.set(settings, program);
+    this.pending.push(program);
+  }
+
+  /** The settings of all programs, for the next time (remember.ts). */
+  get learned(): string[] {
+    return [...this.known.keys()];
+  }
+  get programCount(): number {
+    return this.known.size;
+  }
+  /** Compile what was used the last time. Returns how to go on: call that now
+   *  and then, until it says that it's done, which is 1. */
+  compileAhead(all: readonly string[]): () => number {
+    for (const settings of all) if (!this.known.has(settings)) this.compile(settings);
+    return () => {
+      this.finishPrograms(30);
+      if (this.pending.length) return 1 - this.pending.length / this.known.size;
+      this.stats.blocked = this.stats.slowest = 0; // of interest is what comes now
+      return 1;
+    };
   }
 
   /**
@@ -160,17 +191,17 @@ export class Renderer {
    * the picture is copied to a texture just then, and that is kept, it stays
    * incomplete. We accept that here.
    */
-  private readonly parallel: { COMPLETION_STATUS_KHR: number } | null;
+  readonly parallel: { COMPLETION_STATUS_KHR: number } | null;
   /** Programs that aren't ready, oldest first. */
   private readonly pending: Program[] = [];
 
   /** Get those ready that are compiled. The questions take time as well, so
-   *  only ask for some, and stop after a few milliseconds. */
-  private finishPrograms(): void {
+   *  only ask for some, and stop after `most` milliseconds. */
+  private finishPrograms(most: number): void {
     const { gl, parallel, pending } = this;
     const start = performance.now();
     let busy = 0;
-    for (let i = 0; i < pending.length && busy < 4 && performance.now() - start < 4;) {
+    for (let i = 0; i < pending.length && busy < 4 && performance.now() - start < most;) {
       if (parallel && !gl.getProgramParameter(pending[i].program, parallel.COMPLETION_STATUS_KHR)) {
         busy++;
         i++;
@@ -258,8 +289,10 @@ export class Renderer {
 
   draw(p: Picture): void {
     const { gl, stats } = this;
+    // Before anything new is sent: a question may have to wait until the
+    // browser's graphics process is done with all that was sent before.
+    this.finishPrograms(4);
     for (const { id, key } of p.programs) this.add(id, key);
-    this.finishPrograms();
     for (const t of p.textures) {
       const texture = this.newTexture(t.width, t.height);
       const texels = decodeTexture(t.format, t.width, t.height, t.bytes, t.palette, t.paletteFormat);

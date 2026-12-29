@@ -165,6 +165,42 @@ describe("disc images", () => {
   });
 });
 
+describe("compiling ahead", () => {
+  it("does the same as compiling when it's hot, and leaves nothing to compile", () => {
+    // Two loops, one in the other, and a function.
+    const main = [
+      A.addi(3, 0, 0), A.addi(4, 0, 200),
+      A.addi(5, 0, 30),
+      A.addi(3, 3, 7), A.addi(5, 5, -1), A.add(6, 3, 5),
+      A.cmpwi(5, 0), A.bc(4, 2, -4),
+      A.addi(4, 4, -1), A.cmpwi(4, 0), A.bc(4, 2, -8),
+      0x48000000,
+    ];
+    const machine = (): { gc: GameCube; jit: CpuJit } => {
+      const gc = new GameCube(discOf(image(0x1000)));
+      main.forEach((op, i) => gc.mem.writePhysical(START + 4 * i, op));
+      gc.cpu.pc = START;
+      const jit = new CpuJit(gc.cpu, gc.mem);
+      jit.batch = 1;
+      gc.runner = jit;
+      return { gc, jit };
+    };
+    const [first, second] = [machine(), machine()];
+    first.gc.run(200_000);
+    const { learned } = first.jit;
+    expect(learned.places.length).toBeGreaterThan(0);
+    expect(second.jit.hasFormats(learned)).toBe(true);
+    expect([...second.jit.compileAhead(learned)].at(-1)).toBe(1);
+    const { regions } = second.jit.stats;
+    expect(regions).toBeGreaterThan(0);
+    second.gc.run(200_000);
+    expect(second.jit.stats.regions).toBe(regions);
+    expect(second.jit.stats.interpreted).toBeLessThan(first.jit.stats.interpreted);
+    expect(gpr(second.gc)).toEqual(gpr(first.gc));
+    expect(second.gc.now).toBe(first.gc.now);
+  });
+});
+
 describe("the disc drive", () => {
   it("needs time to move its head, but not for what comes next on the disc", () => {
     const gc = new GameCube(discOf(image(0x100000)));

@@ -52,6 +52,16 @@ interface Compiled {
   readonly gqrs: ReadonlySet<number>;
 }
 
+/** What a run found out that helps the next one of the same game. */
+export interface Learned {
+  /** Where compiling began, in this order. */
+  places: number[];
+  /** See `careful` below. */
+  careful: number[];
+  /** Registers with number formats, which compiled code relies on. */
+  formats: number[];
+}
+
 export class CpuJit {
   /** Times a place is reached before it gets compiled. */
   hot = 50;
@@ -189,6 +199,43 @@ export class CpuJit {
     return true;
   }
 
+  // ---- ahead of time ---------------------------------------------------------------
+
+  private readonly places = new Set<number>();
+  get learned(): Learned {
+    return { places: [...this.places], careful: [...this.careful], formats: [...this.formats] };
+  }
+
+  /** Is it time for compileAhead()? The game's code is in memory from the
+   *  start, but it has to set the number formats first: when they change,
+   *  code that relies on them is thrown away. */
+  hasFormats({ formats }: Learned): boolean {
+    this.checkGqrs();
+    return formats.every((x, i) => x === this.formats[i]);
+  }
+
+  /**
+   * Compile what was hot the last time, before it's needed. Results don't
+   * depend on it: interpreted and compiled code do the same. It takes a while,
+   * so it's done in steps; each returns how much is done, from 0 to 1.
+   */
+  *compileAhead({ places, careful }: Learned): Generator<number> {
+    for (const pc of careful) this.careful.add(pc);
+    const word = (pc: number): number => (pc & RAM_MASK) >> 2;
+    for (const pc of places) this.heat[word(pc)] = this.hot;
+    for (let i = 0; i < places.length; i += this.batch) {
+      const some = places.slice(i, i + this.batch);
+      // It was given a region of its own, although it's inside another one.
+      for (const pc of some) if (this.inside[word(pc)] === 1) this.inside[word(pc)] = 2;
+      this.queue.push(...some);
+      this.flush();
+      yield Math.min(i + this.batch, places.length) / places.length;
+    }
+    // There may be no code yet at some places, or something else. They have
+    // to get hot like all others.
+    for (const pc of places) if (!this.mem.u32[(CODE >> 2) + word(pc)]) this.heat[word(pc)] = 0;
+  }
+
   /** Compile what is waiting. Call it between frames. */
   flush(): void {
     while (this.queue.length) this.compileQueue();
@@ -232,6 +279,7 @@ export class CpuJit {
       const from = first === pc ? [pc] : [first, pc];
       const region = compileRegion(from, fetch, gqr, this.options, (at) => this.careful.has(at), (at) => this.slotOf(at), this.cpu.idleJumps);
       if (!region) continue;
+      this.places.add(pc);
       for (const r of from) roots.add(r);
       regions.push(region);
       for (const at of region.code.keys()) this.inside[(at & RAM_MASK) >> 2] ||= 1;

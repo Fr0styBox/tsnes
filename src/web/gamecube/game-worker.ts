@@ -10,9 +10,10 @@ import { Disc, type ReadFile } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
 import { buffersOf, type Buffers, PictureMaker } from "../../cores/gamecube/gx/picture";
 import { CLOCK } from "../../cores/gamecube/hw/machine";
-import { CpuJit } from "../../cores/gamecube/jit/cpu";
+import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
 import { optimizerWarning } from "./optimized";
-import type { Sent } from "./render-worker";
+import { recall, remember } from "./remember";
+import type { Hello, Sent } from "./render-worker";
 
 export interface StartGame {
   source: File | string;
@@ -153,11 +154,36 @@ function reader(source: File | string, slow: number): {
   };
 }
 
+/** For lists of what to remember. Other versions of a game have other code. */
+const nameOf = (gc: GameCube): string => `${gc.disc.id}-${gc.disc.read(7, 1)[0]}`;
+
+/** Compile the code that was hot the last time (remember.ts). */
+async function compileAhead(gc: GameCube, jit: CpuJit, bench: GameBench): Promise<void> {
+  const learned = await recall<Learned>(`${nameOf(gc)}/code`);
+  if (!learned) return;
+  const start = performance.now();
+  // Two seconds are enough for a game to set itself up. If a format changes
+  // later (one does in Melee, at field 327), code that relies on it is compiled
+  // again, but that isn't much.
+  while (!jit.hasFormats(learned) && bench.field < 120) bench.run();
+  for (const done of jit.compileAhead(learned)) {
+    send({ type: "now", text: `getting ready: the game's code, ${Math.floor(100 * done)}%` });
+    await sleep(0);
+  }
+  send({
+    type: "line",
+    text: `compiled ahead, at field ${bench.field}: ${(jit.stats.instructions / 256).toFixed(0)} KB of code, in ${((performance.now() - start) / 1000).toFixed(1)} s`,
+  });
+  jit.stats.time = jit.stats.longest = jit.stats.instructions = 0; // of interest is what comes now
+}
+
 /** Pictures that may be on their way or being drawn at the same time. */
 const AHEAD = 2;
 
 /** `field`: the current one's number. */
-function startDrawing(gc: GameCube, port: MessagePort, field: () => number): { maker: PictureMaker; ready: () => Promise<void> } {
+function startDrawing(gc: GameCube, port: MessagePort, field: () => number): {
+  maker: PictureMaker; ready: () => Promise<void>; prepared: Promise<void>;
+} {
   const maker = new PictureMaker(gc.mem, gc.parser);
   let ahead = 0;
   let wake = (): void => {};
@@ -168,14 +194,21 @@ function startDrawing(gc: GameCube, port: MessagePort, field: () => number): { m
     const message: Sent = { picture: p, field: field() };
     port.postMessage(message, [...buffersOf(p), ...p.textures.map((t) => t.bytes.buffer)]);
   };
-  port.onmessage = (e: MessageEvent<Buffers>) => {
+  let isPrepared = (): void => {};
+  const prepared = new Promise<void>((resolve) => (isPrepared = resolve));
+  port.onmessage = (e: MessageEvent<Buffers | "ready">) => {
+    if (e.data === "ready") return isPrepared();
     ahead--;
     maker.spare.push(e.data);
     wake();
   };
   gc.parser.drawing = maker;
+  const hello: Hello = { game: nameOf(gc) };
+  port.postMessage(hello);
   return {
     maker,
+    /** Shaders from the last time are compiled. */
+    prepared,
     /** If drawing doesn't keep up, the game has to wait. Pictures can't be
      *  left out: the next ones may use a texture that was drawn in them. */
     async ready() {
@@ -214,6 +247,7 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
   if (warning) send({ type: "line", text: warning });
   send({ type: "line", text: `${gc.disc.id}. Times are per field (60 per second), of fields with many draw calls only.` });
   const bench = new GameBench(gc, jit, () => performance.now(), () => waited);
+  await compileAhead(gc, jit, bench);
   for (let i = 0; i < skip; i++) {
     bench.run();
     if (i % 100 === 0) {
@@ -223,11 +257,18 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
   }
   if (skip) bench.lap();
   const drawing = pictures && startDrawing(gc, pictures, () => bench.field);
+  if (drawing) {
+    send({ type: "now", text: "getting ready: shaders" });
+    const start = performance.now();
+    await drawing.prepared;
+    send({ type: "line", text: `waited ${((performance.now() - start) / 1000).toFixed(1)} s for shaders before the start` });
+  }
   const start = performance.now();
   let due = start; //    when the next field should start
   let shown = start;
   let minute = 1;
   let late = 0;
+  let kept = { places: jit.learned.places.length, at: start };
   const pauses = new Pauses();
   let recent = new Pauses();
   while (!stopped) {
@@ -253,6 +294,11 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
         text: `${Math.floor((now - start) / 1000)} s, last field ${bench.ms.toFixed(1)} ms.` +
           (s ? ` Busy scenes: median ${s.median.toFixed(1)}, slowest 5% from ${s.slow.toFixed(1)} ms` : " No busy scene yet."),
       });
+    }
+    if (now - kept.at > 10_000) {
+      const { learned } = jit;
+      if (learned.places.length > kept.places) void remember(`${nameOf(gc)}/code`, learned);
+      kept = { places: learned.places.length, at: now };
     }
     if (now - start > minute * 60_000) {
       const s = bench.lap();

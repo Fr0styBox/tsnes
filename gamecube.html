@@ -9,6 +9,7 @@
       :root { color-scheme: light dark; }
       body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 42rem; padding: 1rem; }
       h1 { font-size: 1.3rem; }
+      select { font: inherit; }
       button, .file { font: inherit; padding: 0.7rem 1rem; margin: 0 0.5rem 0.5rem 0; border-radius: 0.5rem; border: 1px solid; display: inline-block; }
       .file:focus-within { outline: 2px solid Highlight; }
       .file input { position: absolute; opacity: 0; width: 1px; }
@@ -23,9 +24,15 @@
     <p>
       Runs a real game without sound, at its normal speed, and measures how much time that takes.
       Melee starts by itself and shows its demo fights. Unplug the charger, close other apps, and keep this page in
-      front. It stops after 12 minutes.
+      front. The first run writes down what had to be compiled. The next one compiles it before it starts.
     </p>
-    <p id="options"><label><input type="checkbox" id="draw" checked /> Draw the picture</label></p>
+    <p id="options">
+      <label><input type="checkbox" id="draw" checked /> Draw the picture</label><br />
+      <label>Stop after <select id="minutes">
+        <option value="3" selected>3 minutes</option>
+        <option value="12">12 minutes (shows if heat slows it down)</option>
+      </select></label>
+    </p>
     <label class="file" id="choose">Choose a disc image<input type="file" id="file" /></label>
     <button id="served" hidden>Use the one on the computer</button>
     <button id="stop" hidden>Stop</button>

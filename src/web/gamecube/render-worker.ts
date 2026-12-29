@@ -31,6 +31,7 @@
  */
 
 import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/picture";
+import { recall, remember } from "./remember";
 import { Renderer } from "./renderer";
 
 export interface Start {
@@ -38,7 +39,12 @@ export interface Start {
   pictures: MessagePort;
   scale: number;
 }
-/** What comes from the game's worker. */
+/** What comes from the game's worker. First of all, which game it is. The
+ *  answer to that is "ready", when all programs are compiled that it used the
+ *  last time. */
+export interface Hello {
+  game: string;
+}
 export interface Sent {
   picture: Picture;
   /** Counts the emulated 60ths of a second. */
@@ -116,6 +122,27 @@ onmessage = (e: MessageEvent<Start>) => {
   /** The last picture, and when it was drawn. */
   let last = { at: NaN, field: 0 };
 
+  // Programs from the last time, and for the next time (remember.ts).
+  let list = "";
+  let kept = 0;
+  let keptAt = 0;
+  const compileAhead = async ({ game }: Hello): Promise<void> => {
+    list = `${game}/shaders`;
+    const goOn = renderer.compileAhead((await recall<string[]>(list)) ?? []);
+    for (let done = 0; (done = goOn()) < 1;) {
+      send({ type: "drawing", text: `getting ready: shaders, ${Math.floor(100 * done)}%` });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    kept = renderer.programCount;
+    pictures.postMessage("ready");
+  };
+  const keep = (): void => {
+    const now = performance.now();
+    if (renderer.programCount === kept || now - keptAt < 10_000) return;
+    [kept, keptAt] = [renderer.programCount, now];
+    void remember(list, renderer.learned);
+  };
+
   const draw = (p: Picture, delay: number): void => {
     const start = performance.now();
     try {
@@ -136,11 +163,13 @@ onmessage = (e: MessageEvent<Start>) => {
     if (second.age >= 1000) {
       send({
         type: "drawing",
-        text: `${((1000 * second.work.length) / second.age).toFixed(1)} pictures per second, ${second.text(refresh)}; ${stats.draws} draws, ${stats.textures} textures; ${stats.programs} programs, the slowest ready after ${stats.slowest.toFixed(0)} ms, ` +
+        text: `${((1000 * second.work.length) / second.age).toFixed(1)} pictures per second, ${second.text(refresh)}; ${stats.draws} draws, ${stats.textures} textures; ${renderer.programCount} programs, ${stats.fresh} of them new` +
+          `${renderer.parallel ? "" : " (this browser can't compile in the background)"}, the slowest ready after ${stats.slowest.toFixed(0)} ms, ` +
           `everything waited ${stats.blocked.toFixed(0)} ms for them, ${stats.left} draws left out` +
           (problems.size ? `; PROBLEMS: ${[...problems].slice(0, 3).join(" / ").slice(0, 1500)}` : ""),
       });
       second = new Pace();
+      keep();
     }
     if (minute.age >= 60_000) {
       send({ type: "minute", text: `${minute.text(refresh)}; ${minute.gaps}; screen ${(1000 / refresh).toFixed(0)} per second; all so far: ${all.text(refresh)}; ${all.gaps}` });
@@ -178,7 +207,11 @@ onmessage = (e: MessageEvent<Start>) => {
     }
   };
   requestAnimationFrame(tick);
-  pictures.onmessage = (m: MessageEvent<Sent>) => {
+  pictures.onmessage = (m: MessageEvent<Hello | Sent>) => {
+    if ("game" in m.data) {
+      void compileAhead(m.data);
+      return;
+    }
     if (Number.isNaN(zero)) zero = performance.now() + (1 - m.data.field) * FIELD; // the first one
     waiting.push(m.data);
   };

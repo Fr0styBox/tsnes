@@ -21,13 +21,13 @@ const file = find<HTMLInputElement>("file");
 const served = find<HTMLButtonElement>("served");
 const stop = find<HTMLButtonElement>("stop");
 const draw = find<HTMLInputElement>("draw");
+const minutes = find<HTMLSelectElement>("minutes");
 const options = find("options");
 const screenPlace = find("screen");
 const drawingNow = find("drawing");
 
 /** Where the development server offers a disc image (vite.config.ts). */
 const DISC = "/gamecube-disc";
-const MINUTES = 12;
 /** The limit agreed on before measuring, for a game with 60 pictures per
  *  second; twice that for 30. */
 const LIMIT = 12;
@@ -35,7 +35,7 @@ const LIMIT = 12;
 function verdict(slow: number, minutes: number): string {
   if (Number.isNaN(slow)) return "No result.";
   const meaning = slow <= LIMIT ? "fast enough" : slow <= 2 * LIMIT ? "fast enough for games with 30 pictures per second" : "too slow";
-  return `19 of 20 fields took less than ${slow.toFixed(1)} ms: ${meaning}.` + (minutes >= 10 ? "" : " Only 10 minutes or more decide.");
+  return `19 of 20 fields took less than ${slow.toFixed(1)} ms: ${meaning}.` + (minutes >= 10 ? "" : " (A short run: it doesn't show if the device slows down when it gets hot.)");
 }
 
 let hasServed = false;
@@ -95,7 +95,7 @@ function start(source: File | string): void {
   stop.onclick = () => worker.postMessage("stop");
   const pictures = drawing?.pictures ?? null;
   const option = (name: string): number => Number(new RegExp(`${name}=(\\d+)`).exec(location.hash)?.[1] ?? 0);
-  const message: StartGame = { source, minutes: MINUTES, pictures, skip: option("skip"), slow: option("slow") };
+  const message: StartGame = { source, minutes: Number(minutes.value), pictures, skip: option("skip"), slow: option("slow") };
   worker.postMessage(message, pictures ? [pictures] : []);
 }
 

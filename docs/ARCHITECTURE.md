@@ -173,14 +173,13 @@ by breaking them — are the curriculum.
 
 This tour covers the NES core; the same philosophy — deterministic,
 serializable, DOM-free, comments-at-the-hardware-site — carries the
-SNES core (`src/cores/snes/`, plan and status in
-[SNES-PLAN.md](SNES-PLAN.md)) and the N64 core (`src/cores/n64/`,
-[N64-PLAN.md](N64-PLAN.md)). Two shapes worth knowing before reading
-them:
+[SNES core](../src/cores/snes/README.md) and the
+[N64 core](../src/cores/n64/README.md). Two shapes worth knowing before
+reading them:
 
 - **SNES**: same timing atom (one CPU memory access), but accesses map
   to 6/8/12 master clocks and the APU is a second computer synced by a
-  nominal crystal ratio. The PPU renders per scanline with catch-up.
+  nominal crystal ratio. The PPU renders a whole scanline at a time.
 - **N64**: the accuracy bar shifts from cycle-accurate to
   **game-accurate** (exact architectural state, approximate memory/DMA
   timing — each approximation documented where it lives). The RSP runs

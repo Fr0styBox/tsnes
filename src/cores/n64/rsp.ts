@@ -3,7 +3,7 @@
  * multiply/divide/exceptions, plus the 8-lane 16-bit vector unit that
  * all N64 microcode (graphics AND audio) actually runs on. Executing
  * it faithfully is what makes every ucode variant work without
- * per-game hacks (docs/N64-PLAN.md, "LLE, not HLE").
+ * per-game hacks (README.md, "LLE, not HLE").
  *
  * Semantics for the vector unit — accumulator wrapping, saturation
  * rules, the VCO/VCC/VCE flag dances in VCH/VCL/VCR, the reciprocal

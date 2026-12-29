@@ -22,8 +22,8 @@
  * through the XOR, or swap whole words.
  */
 
-/** RDRAM size with the Expansion Pak (always present — see
- *  docs/N64-PLAN.md, Scope). A power of two: DMA addresses wrap by mask. */
+/** RDRAM size with the Expansion Pak, which is always present. A power of
+ *  two: DMA addresses wrap by mask. */
 export const RDRAM_SIZE = 8 * 1024 * 1024;
 export const RDRAM_MASK = RDRAM_SIZE - 1;
 

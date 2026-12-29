@@ -11,7 +11,7 @@
  * manually. Only DMULT/DDIV drop to BigInt — they're rare and their
  * 128-/64-bit exact results aren't worth hand-rolling.
  *
- * == Timing model (documented approximation, see docs/N64-PLAN.md) ==
+ * == Timing model (an approximation on purpose, see ../README.md) ==
  *
  * Each instruction costs a fixed number of PCLK cycles: one for most,
  * more for multiplying, dividing and floating point (cyclesOf() in

@@ -28,7 +28,9 @@ export class Disc {
   /** For each block, which one of the file it is; -1 if it's left out. */
   private readonly blocks: Int32Array = new Int32Array(0);
 
-  constructor(private readonly file: ReadFile) {
+  /** `ahead`: these bytes will be needed soon. Whoever reads a slow file can
+   *  begin to fetch them. */
+  constructor(private readonly file: ReadFile, private readonly ahead: (offset: number, length: number) => void = () => {}) {
     const head = file(0, CISO_HEADER);
     if (String.fromCharCode(...head.subarray(0, 4)) === "CISO") {
       this.blockSize = new DataView(head.buffer, head.byteOffset).getUint32(4, true);
@@ -48,14 +50,33 @@ export class Disc {
   read(offset: number, length: number): Uint8Array {
     if (!this.blockSize) return this.file(offset, length);
     const out = new Uint8Array(length);
+    this.pieces(offset, length, (at, n, done) => {
+      if (at >= 0) out.set(this.file(at, n), done);
+    });
+    return out;
+  }
+
+  /** read() will be called with the same numbers later. */
+  prepare(offset: number, length: number): void {
+    this.pieces(offset, length, (at, n) => {
+      if (at >= 0) this.ahead(at, n);
+    });
+  }
+
+  /** Where a part of the disc is in the file, piece by piece: -1 if it's left
+   *  out. `done`: bytes before this piece. */
+  private pieces(offset: number, length: number, each: (at: number, n: number, done: number) => void): void {
+    if (!this.blockSize) {
+      each(offset, length, 0);
+      return;
+    }
     for (let done = 0; done < length;) {
       const block = Math.floor((offset + done) / this.blockSize);
       const inside = (offset + done) % this.blockSize;
       const n = Math.min(length - done, this.blockSize - inside);
       const at = this.blocks[block] ?? -1;
-      if (at >= 0) out.set(this.file(CISO_HEADER + at * this.blockSize + inside, n), done);
+      each(at < 0 ? -1 : CISO_HEADER + at * this.blockSize + inside, n, done);
       done += n;
     }
-    return out;
   }
 }

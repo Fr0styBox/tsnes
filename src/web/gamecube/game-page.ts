@@ -46,7 +46,8 @@ function startDrawing(): { worker: Worker; pictures: MessagePort } {
   screenPlace.replaceChildren(canvas);
   const worker = new Worker(new URL("./render-worker.ts", import.meta.url), { type: "module" });
   worker.onmessage = (e: MessageEvent<RenderMessage>) => {
-    drawingNow.textContent = e.data.text;
+    if (e.data.type === "minute") report.textContent += `  pictures in time? ${e.data.text}\n`;
+    else drawingNow.textContent = e.data.text;
     if (e.data.type === "failed") report.textContent += `drawing failed: ${e.data.text}\n`;
   };
   worker.onerror = (e) => (drawingNow.textContent = `Drawing failed: ${e.message}`);

@@ -19,10 +19,14 @@ const ANSWER = 0x20;
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
-/** A real drive reads 2 to 3 MB per second, after moving its head for up to
- *  a fifth of a second. This one is faster, for shorter waits. */
-const BYTES_PER_SECOND = 8_000_000;
-const DELAY = CLOCK * 0.0002;
+/** A real drive reads 2 to 3 MB per second, after moving its head, which takes
+ *  a tenth of a second or so. Games are made for that. We could be faster, but
+ *  the time is useful: the file with the disc's contents may be slow as well,
+ *  and we ask it at the start of the command (Disc.prepare). */
+const BYTES_PER_SECOND = 3_000_000;
+const DELAY = CLOCK * 0.03;
+/** Commands that don't read. */
+const SHORT = CLOCK * 0.0002;
 
 export class DiscInterface implements Device {
   readonly width = 4;
@@ -54,8 +58,16 @@ export class DiscInterface implements Device {
 
   private start(): void {
     const { regs } = this;
-    const bytes = regs[COMMAND >> 2] >>> 24 === 0xa8 ? regs[LENGTH >> 2] : 0;
-    this.m.events.at(Event.Disc, this.m.now + DELAY + (bytes / BYTES_PER_SECOND) * CLOCK);
+    const reads = regs[COMMAND >> 2] >>> 24 === 0xa8;
+    const bytes = regs[LENGTH >> 2];
+    if (reads) this.disc.prepare(this.offset(), bytes);
+    this.m.events.at(Event.Disc, this.m.now + (reads ? DELAY + (bytes / BYTES_PER_SECOND) * CLOCK : SHORT));
+  }
+
+  /** Where to read. The register counts in words, for discs of up to 16 GB.
+   *  With bit 6 in the command, it's the disc's header. */
+  private offset(): number {
+    return this.regs[COMMAND >> 2] & 0x40 ? 0 : 4 * this.regs[(COMMAND >> 2) + 1];
   }
 
   private finish(): void {
@@ -69,10 +81,9 @@ export class DiscInterface implements Device {
         mem.writePhysical(regs[ADDRESS >> 2] + 8, 0x61000000);
         break;
       }
-      case 0xa8: { // read. Offsets are in words, for discs of up to 16 GB
+      case 0xa8: { // read
         const length = regs[LENGTH >> 2];
-        const offset = command & 0x40 ? 0 : 4 * regs[(COMMAND >> 2) + 1]; // 0x40: the disc's header
-        mem.store(regs[ADDRESS >> 2], this.disc.read(offset, length));
+        mem.store(regs[ADDRESS >> 2], this.disc.read(this.offset(), length));
         this.total += length;
         break;
       }

@@ -37,47 +37,85 @@ const FIELD = 1000 / 59.94;
 const send = (m: Message): void => postMessage(m);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
+/** Milliseconds spent waiting for the disc, and how often. */
 let waited = 0;
+let waits = 0;
 let stopped = false;
 
 /**
- * Workers may read files and URLs synchronously, which pages may not. The
- * emulated disc drive needs that (see ReadFile). Pieces of 256 KB are kept,
- * as games read neighbouring things.
+ * The file with the disc's contents, in pieces of 256 KB, which are kept, as
+ * games read neighbouring things.
+ *
+ * The emulated drive needs its data at a fixed time, or the game would not
+ * run the same way each time. So `read` has to have it at once. Workers may
+ * read files and URLs synchronously, which pages may not, but then everything
+ * stands still, for a tenth of a second if it comes through a network. That
+ * is only the last resort: `ahead` is called when the drive gets the command,
+ * and fetches the piece, and the two after it, in the background.
  */
-function reader(source: File | string): ReadFile {
+function reader(source: File | string): { read: ReadFile; ahead: (offset: number, length: number) => void } {
   const PIECE = 0x40000;
+  const MOST = 256;
   const pieces = new Map<number, Uint8Array>();
+  const coming = new Set<number>();
   const files = new FileReaderSync();
-  const load = (at: number): Uint8Array => {
-    const from = at * PIECE;
-    if (typeof source !== "string") return new Uint8Array(files.readAsArrayBuffer(source.slice(from, from + PIECE)));
-    const request = new XMLHttpRequest();
-    request.open("GET", source, false);
-    request.responseType = "arraybuffer";
-    request.setRequestHeader("Range", `bytes=${from}-${from + PIECE - 1}`);
-    request.send();
-    if (request.status !== 206) throw new Error(`reading the disc: status ${request.status}`);
-    return new Uint8Array(request.response as ArrayBuffer);
+  const keep = (at: number, piece: Uint8Array): Uint8Array => {
+    if (pieces.size >= MOST) pieces.delete(pieces.keys().next().value!);
+    pieces.set(at, piece);
+    return piece;
   };
-  return (offset, length) => {
+  const range = (at: number): string => `bytes=${at * PIECE}-${(at + 1) * PIECE - 1}`;
+  const now = (at: number): Uint8Array => {
     const start = performance.now();
-    const out = new Uint8Array(length);
-    for (let done = 0; done < length;) {
-      const at = Math.floor((offset + done) / PIECE);
-      let piece = pieces.get(at);
-      if (!piece) {
-        if (pieces.size >= 128) pieces.delete(pieces.keys().next().value!);
-        pieces.set(at, (piece = load(at)));
-      }
-      const inside = (offset + done) % PIECE;
-      const part = piece.subarray(inside, inside + length - done);
-      if (!part.length) break; // past the end
-      out.set(part, done);
-      done += part.length;
+    let result: ArrayBuffer;
+    if (typeof source !== "string") result = files.readAsArrayBuffer(source.slice(at * PIECE, (at + 1) * PIECE));
+    else {
+      const request = new XMLHttpRequest();
+      request.open("GET", source, false);
+      request.responseType = "arraybuffer";
+      request.setRequestHeader("Range", range(at));
+      request.send();
+      if (request.status !== 206) throw new Error(`reading the disc: status ${request.status}`);
+      result = request.response as ArrayBuffer;
     }
     waited += performance.now() - start;
-    return out;
+    waits++;
+    return new Uint8Array(result);
+  };
+  const later = async (at: number): Promise<void> => {
+    coming.add(at);
+    try {
+      let result: ArrayBuffer;
+      if (typeof source !== "string") result = await source.slice(at * PIECE, (at + 1) * PIECE).arrayBuffer();
+      else {
+        const response = await fetch(source, { headers: { Range: range(at) } });
+        if (response.status !== 206) return;
+        result = await response.arrayBuffer();
+      }
+      if (!pieces.has(at)) keep(at, new Uint8Array(result));
+    } catch { // then `read` tries again, and says what is wrong
+    } finally {
+      coming.delete(at);
+    }
+  };
+  return {
+    read(offset, length) {
+      const out = new Uint8Array(length);
+      for (let done = 0; done < length;) {
+        const at = Math.floor((offset + done) / PIECE);
+        const piece = pieces.get(at) ?? keep(at, now(at));
+        const inside = (offset + done) % PIECE;
+        const part = piece.subarray(inside, inside + length - done);
+        if (!part.length) break; // past the end
+        out.set(part, done);
+        done += part.length;
+      }
+      return out;
+    },
+    ahead(offset, length) {
+      const last = Math.floor((offset + length - 1) / PIECE) + 2;
+      for (let at = Math.floor(offset / PIECE); at <= last; at++) if (!pieces.has(at) && !coming.has(at)) void later(at);
+    },
   };
 }
 
@@ -111,7 +149,8 @@ function startDrawing(gc: GameCube, port: MessagePort): { maker: PictureMaker; r
 }
 
 async function test({ source, minutes, pictures, skip }: StartGame): Promise<void> {
-  const gc = new GameCube(new Disc(reader(source)));
+  const file = reader(source);
+  const gc = new GameCube(new Disc(file.read, file.ahead));
   const jit = new CpuJit(gc.cpu, gc.mem);
   gc.runner = jit;
   boot(gc);
@@ -166,7 +205,7 @@ async function test({ source, minutes, pictures, skip }: StartGame): Promise<voi
   send({
     type: "line",
     text: `compiled ${(stats.instructions / 256).toFixed(0)} KB of code in ${stats.time.toFixed(0)} ms, longest pause ` +
-      `${stats.longest.toFixed(1)} ms; ${(late / 1000).toFixed(1)} s behind in total; reading took ${(waited / 1000).toFixed(1)} s`,
+      `${stats.longest.toFixed(1)} ms; ${(late / 1000).toFixed(1)} s behind in total; waited ${waits} times for the disc, ${(waited / 1000).toFixed(1)} s`,
   });
   send({ type: "done", slow: s?.slow ?? NaN, minutes: (performance.now() - start) / 60_000 });
 }

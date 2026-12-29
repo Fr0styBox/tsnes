@@ -23,22 +23,24 @@ const BUSY = 1000;
  */
 type Player = (field: number, memory: (at: number) => number) => number;
 
-/** Pressed for a few fields, from `at` on. */
+/** Pressed for a few fields, from `at` on. How long it takes to get anywhere
+ *  depends on the disc drive, so count from something that the game shows. */
 const press = (field: number, at: number): number => (field >= at && field < at + 4 ? Button.A : 0);
 
 /** By game and version. */
 const PLAYERS: Readonly<Record<string, () => Player>> = {
-  // Melee, USA, 1.02. Say yes to two questions about the missing memory
-  // card. Then the title screen, left alone, shows two demo fights and then a
+  // Melee, USA, 1.02. Say yes to the questions about the missing memory card.
+  // Then the title screen, left alone, shows two demo fights and then a
   // movie: the opening, or "How to Play". Skip those, as they are long.
   "GALE01-2": () => {
     let movie = 0; // fields since it began
     return (field, memory) => {
-      // The game's own numbers for its scenes: 0x18 is what comes in between
-      // title screens, and of that, 0 and 4 are the movies.
-      const part = memory(0x479d33);
-      movie = memory(0x479d30) === 0x18 && (part === 0 || part === 4) ? movie + 1 : 0;
-      return press(field, 150) | press(field, 220) | press(movie, 70);
+      // The game's own numbers for its scenes: 0x28 is the start; 0x18 is what
+      // comes in between title screens, and of that, 0 and 4 are the movies.
+      const [scene, part] = [memory(0x479d30), memory(0x479d33)];
+      if (scene === 0x28) return press(field % 60, 0);
+      movie = scene === 0x18 && (part === 0 || part === 4) ? movie + 1 : 0;
+      return press(movie % 70, 66); // again and again: it may still be loading
     };
   },
 };

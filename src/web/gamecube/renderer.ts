@@ -266,6 +266,24 @@ export class Renderer {
     for (const id of p.gone) this.remove(id);
   }
 
+  // ---- not too far ahead ---------------------------------------------------------------
+
+  /** One mark in the graphics chip's queue behind each picture. */
+  private readonly fences: WebGLSync[] = [];
+  /** Call this after draw(). */
+  mark(): void {
+    const { gl } = this;
+    this.fences.push(gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!);
+    gl.flush();
+  }
+  /** Is the graphics chip done with all but the last one? Results only change
+   *  between tasks, so don't ask in a loop without `await`. */
+  keepsUp(): boolean {
+    const { gl, fences } = this;
+    while (fences.length && gl.getSyncParameter(fences[0], gl.SYNC_STATUS) === gl.SIGNALED) gl.deleteSync(fences.shift()!);
+    return fences.length < 2;
+  }
+
   /** What was last set, so as not to set it again. */
   private last = { program: -1, state: "" };
   private toScreen(): void {

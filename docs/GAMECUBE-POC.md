@@ -8,7 +8,7 @@ measuring. Nothing of it is in the app yet.
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
-| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | a Pixel 7a can draw as much as Melee does; writing the renderer, with WebGL 2 |
+| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | **Melee is drawn**, at 60 pictures per second on an M4; phone not measured yet |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
@@ -229,8 +229,6 @@ Anyone in the same network can read the image while that is running. Or leave
 - The first fight stutters: 2,300 regions are compiled in it. Ideas:
   remember from the last time what gets hot, and compile it on another thread
   while the game starts.
-- The disc is read when the emulated drive is done, and everything waits for
-  it. Reading should begin when the drive is asked, so that it's there in time.
 - Movies are skipped in the measurement. They take up to 7.7 million
   instructions per picture.
 - Graphics commands are parsed in TypeScript on the same thread. In stage 3
@@ -307,3 +305,41 @@ adb reverse tcp:4173 tcp:4173   # the phone's localhost:4173 is now this compute
 ```
 
 Then open `http://localhost:4173/webgpu.html` on the phone.
+
+### The renderer
+
+Melee's title screen, demo fights and menus are drawn. How it goes from
+commands to a picture:
+
+| Where | What | File |
+|---|---|---|
+| Game's worker | follows the commands, joins what can be joined, collects matrices, constants and textures in a "picture" | `gx/parser.ts`, `gx/picture.ts` |
+| | takes vertices apart, with WebAssembly generated for each format | `gx/vertices.ts` |
+| Drawing worker | makes shader programs from the settings | `gx/shader.ts` |
+| | decodes textures | `gx/texture.ts` |
+| | draws with WebGL 2, in step with the screen | `web/gamecube/renderer.ts`, `render-worker.ts` |
+
+What Melee's fights don't use isn't there: indirect textures, smaller versions
+of textures for the distance, lines, logic operations. Missing although the
+title screen uses it: depth from textures. The report of `gamecube.html` lists
+what a game asked for in vain.
+
+On an M4 (Brave, other programs running), in the first minute of fights:
+
+| | |
+|---|---|
+| Time per field, with making the pictures | median 5.9 ms, 19 of 20 under 10.6 ms (first fights, much is compiled) |
+| Of that, graphics commands | 27%; without drawing it was 10% |
+| The same in node, once warm | 3.7 ms, 2.4 ms without drawing |
+| Drawing worker | 0.6 ms per picture |
+| Pictures later than a quarter of a field | 1.2%; once warm 0% |
+
+Before vertices were taken apart by generated code, making the pictures took
+5 ms per field instead of 1.3.
+
+Reading the disc no longer stops the game: it begins when the drive gets the
+command, and the drive is as slow as a real one.
+
+### Is the picture right?
+
+It looks right. Nobody has compared it with Dolphin yet.

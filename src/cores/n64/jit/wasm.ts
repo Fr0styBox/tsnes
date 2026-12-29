@@ -2,17 +2,89 @@
  * A minimal WebAssembly assembler: just enough of the binary format for
  * the recompilers in this directory to emit code at runtime.
  *
- * Wasm is a stack machine with structured control flow. Instructions
- * pop operands and push results; there is no goto, only branches to the
- * end of an enclosing `block` (forward) or the start of an enclosing
- * `loop` (backward). Branch targets are encoded as "how many constructs
- * out", which changes as code nests, so block()/loop()/if_() hand back a
- * Label and br() works out the distance.
+ * If you have never seen WebAssembly from the inside, start here; if you
+ * want to know what it is for in this project, docs/WEBASSEMBLY.md.
+ *
+ * == What WebAssembly is ==
+ *
+ * A portable machine language. A browser takes a MODULE (a block of
+ * bytes), checks it, and turns it into real machine code for the
+ * processor it runs on. Usually the bytes come from a C++ or Rust
+ * compiler, but nothing says they can't be produced in the browser, a
+ * moment before they run. That is what an emulator wants: the program it
+ * has to translate only exists once somebody has inserted a cartridge.
+ *
+ * Compared to JavaScript, Wasm gives us
+ *  - types that never change: an i32 is a 32-bit integer and compiles to
+ *    one machine register. JavaScript engines guess, check, and sometimes
+ *    guess wrong;
+ *  - 64-bit integers, which JavaScript only has as slow BigInts, and
+ *    128-bit SIMD vectors, which it doesn't have at all;
+ *  - precise rules: overflow wraps, shifts mask their count, float
+ *    arithmetic is rounded once. An emulator needs exactly that.
+ *
+ * What it doesn't give us is a way to touch anything outside. A module
+ * can only use what it IMPORTS (memory, functions, tables) and only
+ * offers what it EXPORTS. JavaScript connects the two.
+ *
+ * == A stack machine ==
+ *
+ * Instructions don't name registers. They take operands from a stack and
+ * leave their result there. `a + b * 2`, with a and b in local variables
+ * 0 and 1, is
+ *
+ *     local.get 0      stack: a
+ *     local.get 1      stack: a b
+ *     i32.const 2      stack: a b 2
+ *     i32.mul          stack: a (b*2)
+ *     i32.add          stack: (a + b*2)
+ *
+ * The stack is only a notation: it makes the code compact and quick to
+ * check. At any point in the code its depth and types are known in
+ * advance, so the browser's compiler turns it into ordinary registers,
+ * and none of the pushing and popping happens when it runs.
+ *
+ * With this file, the same is written
+ *
+ *     f.get(0).get(1).i32(2).op(Op.i32_mul, Op.i32_add);
+ *
+ * and becomes the bytes 20 00 20 01 41 02 6c 6a.
+ *
+ * == Structured control flow ==
+ *
+ * There is no goto. Code nests like braces do, in `block`, `loop` and
+ * `if`, and a branch names one of the constructs around it, by counting
+ * outwards from 0. Branching to a `block` or `if` goes to its END,
+ * branching to a `loop` to its START:
+ *
+ *     block            ; 1
+ *       loop           ; 0
+ *         ...
+ *         br_if 1      ; leaves both: "break"
+ *         br 0         ; goes round again: "continue"
+ *       end
+ *     end
+ *
+ * This is what lets a browser check and compile a module in one pass. It
+ * makes life harder for a recompiler, as machine code jumps wherever it
+ * likes; cpu-code.ts explains how to get that into this shape. Counting
+ * outwards is error-prone too, as the count changes with the nesting, so
+ * block(), loop() and if_() return a Label, and br() does the counting.
+ *
+ * == Linear memory ==
+ *
+ * One big array of bytes, which JavaScript sees as an ArrayBuffer. Loads
+ * and stores take an address from the stack and add a constant offset. An
+ * access outside of it is a TRAP, which ends the call with an exception
+ * in JavaScript; browsers do that check with the processor's memory
+ * protection, so it costs nothing. ../memory.ts has our layout.
  *
  * https://webassembly.github.io/spec/core/binary/ is the reference for
  * every byte below.
  */
 
+/** The types a value can have. Numbers in this file that look arbitrary
+ *  are simply how the binary format spells things. */
 export type ValType = 0x7f | 0x7e | 0x7d | 0x7c | 0x7b;
 export const I32: ValType = 0x7f;
 export const I64: ValType = 0x7e;
@@ -22,23 +94,77 @@ export const V128: ValType = 0x7b;
 /** Block type for "leaves nothing on the stack". */
 const VOID = 0x40;
 
-/** Single-byte opcodes, by their text-format names. */
+/**
+ * Single-byte opcodes, by their names in the text format (with _ for the
+ * dot). Each operates on one type and exists per type: i32_add and i64_add
+ * are different instructions.
+ *
+ * _s and _u mean signed and unsigned. As in real machine code that is a
+ * property of the operation, not of the value: the bits are the same, and
+ * only comparing, dividing, widening and shifting right care.
+ */
 export const Op = {
-  unreachable: 0x00, return_: 0x0f, call: 0x10, drop: 0x1a, select: 0x1b,
+  // Control, and juggling the stack. `select` is `c ? a : b` without a
+  // jump: it takes a, b and c, having computed both.
+  unreachable: 0x00, return_: 0x0f, call: 0x10, call_indirect: 0x11, drop: 0x1a, select: 0x1b,
+  // 32-bit integers. Comparisons leave 0 or 1, as an i32.
   i32_eqz: 0x45, i32_eq: 0x46, i32_ne: 0x47, i32_lt_s: 0x48, i32_lt_u: 0x49, i32_gt_s: 0x4a,
   i32_gt_u: 0x4b, i32_le_s: 0x4c, i32_le_u: 0x4d, i32_ge_s: 0x4e, i32_ge_u: 0x4f,
   i32_clz: 0x67, i32_popcnt: 0x69, i32_add: 0x6a, i32_sub: 0x6b, i32_mul: 0x6c, i32_and: 0x71, i32_or: 0x72,
   i32_xor: 0x73, i32_shl: 0x74, i32_shr_s: 0x75, i32_shr_u: 0x76, i32_rotl: 0x77,
+  // Division traps on what has no answer: x / 0, and -2^31 / -1.
+  i32_div_s: 0x6d, i32_div_u: 0x6e, i32_rem_s: 0x6f, i32_rem_u: 0x70,
+  // 64-bit integers: the VR4300's registers.
+  i64_eqz: 0x50, i64_eq: 0x51, i64_ne: 0x52, i64_lt_s: 0x53, i64_lt_u: 0x54, i64_gt_s: 0x55,
+  i64_le_s: 0x57, i64_ge_s: 0x59, i64_add: 0x7c, i64_sub: 0x7d, i64_mul: 0x7e,
+  i64_and: 0x83, i64_or: 0x84, i64_xor: 0x85, i64_shl: 0x86, i64_shr_s: 0x87, i64_shr_u: 0x88, i64_rotl: 0x89,
+  // Between the two: drop the upper half, or fill it in.
+  i32_wrap_i64: 0xa7, i64_extend_i32_s: 0xac, i64_extend_i32_u: 0xad,
+  // Floats, single and double. `nearest` rounds to an integer, ties to
+  // even, which is what the N64 does too (and Math.round() doesn't).
+  f32_eq: 0x5b, f32_ne: 0x5c, f32_lt: 0x5d, f32_abs: 0x8b, f32_neg: 0x8c, f32_ceil: 0x8d,
+  f32_floor: 0x8e, f32_trunc: 0x8f, f32_nearest: 0x90, f32_sqrt: 0x91, f32_add: 0x92, f32_sub: 0x93,
+  f32_mul: 0x94, f32_div: 0x95,
+  f64_eq: 0x61, f64_ne: 0x62, f64_lt: 0x63, f64_abs: 0x99, f64_neg: 0x9a, f64_ceil: 0x9b,
+  f64_floor: 0x9c, f64_trunc: 0x9d, f64_nearest: 0x9e, f64_sqrt: 0x9f, f64_add: 0xa0, f64_sub: 0xa1,
+  f64_mul: 0xa2, f64_div: 0xa3,
+  // "convert", "promote" and "demote" keep the number and change the
+  // bits; "reinterpret" keeps the bits and changes the type.
+  f32_convert_i32_s: 0xb2, f32_demote_f64: 0xb6, f64_convert_i32_s: 0xb7, f64_promote_f32: 0xbb,
+  i32_reinterpret_f32: 0xbc, i64_reinterpret_f64: 0xbd, f32_reinterpret_i32: 0xbe, f64_reinterpret_i64: 0xbf,
 } as const;
 
-/** Memory access opcodes: [opcode, natural alignment log2]. */
+/**
+ * Memory access: [opcode, natural alignment as a power of two].
+ *
+ * The alignment is a hint for the compiler and never a requirement: an
+ * access that doesn't honor it still works, if perhaps more slowly.
+ * i64_load8_s and friends load less than a whole value and extend it,
+ * just like the MIPS instructions LB and LBU.
+ */
 export const Mem = {
   i32_load: [0x28, 2], i32_load8_s: [0x2c, 0], i32_load8_u: [0x2d, 0],
   i32_load16_s: [0x2e, 1], i32_load16_u: [0x2f, 1],
   i32_store: [0x36, 2], i32_store8: [0x3a, 0], i32_store16: [0x3b, 1],
+  i64_load: [0x29, 3], i64_load8_s: [0x30, 0], i64_load8_u: [0x31, 0], i64_load16_s: [0x32, 1],
+  i64_load16_u: [0x33, 1], i64_load32_s: [0x34, 2], i64_load32_u: [0x35, 2],
+  i64_store: [0x37, 3], i64_store8: [0x3c, 0], i64_store16: [0x3d, 1], i64_store32: [0x3e, 2],
+  f32_load: [0x2a, 2], f32_store: [0x38, 2], f64_load: [0x2b, 3], f64_store: [0x39, 3],
 } as const;
 
-/** SIMD opcodes (all prefixed with 0xfd). */
+/**
+ * SIMD: single instruction, multiple data. A v128 is 128 bits that each
+ * instruction treats as so many equal lanes, all at once: i8x16_add adds
+ * sixteen bytes to sixteen others, i32x4_add four words to four. The
+ * hardware underneath is NEON on ARM and SSE on x86.
+ *
+ * Lanes can't branch separately. A choice between two results is made by
+ * computing both and mixing them: a comparison fills each lane with all
+ * ones or all zeros, and v128_bitselect picks bit by bit with that.
+ *
+ * There were more than 256 opcodes by the time SIMD was added, so these
+ * are a prefix byte, 0xfd, and then a number.
+ */
 export const Simd = {
   v128_load: 0x00, v128_load8_splat: 0x07, v128_load16_splat: 0x08, v128_load32_splat: 0x09,
   v128_store: 0x0b, v128_const: 0x0c, i8x16_shuffle: 0x0d, i8x16_swizzle: 0x0e,
@@ -72,7 +198,13 @@ export interface Label {
   readonly depth: number;
 }
 
-/** One function body under construction. */
+/**
+ * One function body under construction.
+ *
+ * Every method appends to it and returns `this`, so that a sequence of
+ * instructions reads like one. Nothing is checked here; the browser does
+ * that, thoroughly, when the module is compiled.
+ */
 export class Func {
   private buf = new Uint8Array(1024);
   private len = 0;
@@ -88,6 +220,11 @@ export class Func {
   }
 
   // ---- raw encoding --------------------------------------------------------
+  //
+  // Numbers are stored as LEB128: seven bits per byte, lowest first, and
+  // the top bit says that more follow. Small numbers, which most are, take
+  // a single byte. Signed ones stop when what is left is only copies of
+  // the sign bit, and the reader fills those in again.
 
   byte(b: number): this {
     if (this.len === this.buf.length) {
@@ -121,6 +258,7 @@ export class Func {
 
   // ---- instructions --------------------------------------------------------
 
+  /** Instructions that are nothing but their opcode. */
   op(...ops: number[]): this {
     for (const o of ops) this.byte(o);
     return this;
@@ -135,9 +273,38 @@ export class Func {
     return this.simd(op).byte(lane);
   }
 
+  /** Push a constant. */
   i32(n: number): this {
     return this.byte(0x41).s(n | 0);
   }
+
+  /** Signed LEB128 again, for 64 bits. */
+  i64(n: bigint | number): this {
+    let v = BigInt.asIntN(64, BigInt(n));
+    this.byte(0x42);
+    for (;;) {
+      const b = Number(v & 0x7fn);
+      v >>= 7n;
+      if ((v === 0n && !(b & 0x40)) || (v === -1n && b & 0x40)) return this.byte(b);
+      this.byte(b | 0x80);
+    }
+  }
+
+  /** Float to 32-bit integer, saturating instead of trapping. */
+  truncToI32(double: boolean): this {
+    return this.byte(0xfc).u(double ? 2 : 0);
+  }
+
+  /** Call through the module's table, with an index popped last. `type`
+   *  is the index of a function with the same signature (see buildModule:
+   *  each function brings its own type). */
+  callIndirect(type: number): this {
+    return this.byte(Op.call_indirect).u(type).u(0);
+  }
+
+  // Local variables. There can be any number: the browser's compiler
+  // decides which live in registers, as for any language. set() takes the
+  // value off the stack, tee() leaves it there too.
 
   get(local: number): this {
     return this.byte(0x20).u(local);
@@ -151,6 +318,7 @@ export class Func {
     return this.byte(0x22).u(local);
   }
 
+  /** Call a function; its arguments are on the stack, in order. */
   call(funcIndex: number): this {
     return this.byte(Op.call).u(funcIndex);
   }
@@ -190,6 +358,9 @@ export class Func {
     return { depth: this.depth++ };
   }
 
+  // A construct can leave a value: `if_(I32) ... else_() ... end()` is the
+  // `? :` of Wasm. By default it leaves nothing.
+
   block(type: number = VOID): Label {
     return this.open(0x02, type);
   }
@@ -224,7 +395,8 @@ export class Func {
     return this.byte(0x0d).u(this.distance(l));
   }
 
-  /** Pops an index; branches to targets[index], or to `other` beyond. */
+  /** Pops an index; branches to targets[index], or to `other` beyond. This
+   *  is what `switch` compiles to: one indirect jump, however many cases. */
   brTable(targets: readonly Label[], other: Label): this {
     this.byte(0x0e).u(targets.length);
     for (const t of targets) this.u(this.distance(t));
@@ -269,6 +441,7 @@ export class Func {
   }
 }
 
+/** A function the module expects to be given. */
 export interface ImportedFunc {
   name: string;
   params: readonly ValType[];
@@ -277,13 +450,32 @@ export interface ImportedFunc {
 
 /**
  * Assemble a module that imports the machine's memory (as env.memory)
- * plus some functions, and exports each of `funcs` by name. Function
+ * plus some functions (and env.table if `table`), and exports each of
+ * `funcs` by name. Function
  * indices for call(): imports first, in order, then `funcs` in order.
+ *
+ * A module is a header and a series of numbered sections, each prefixed
+ * with its length so that a reader can skip what it doesn't know:
+ *
+ *    1 types      signatures, referred to by number from then on
+ *    2 imports    what must be supplied to create an instance
+ *    3 functions  the signature of each function defined here
+ *    7 exports    names for the outside
+ *   10 code       the function bodies, in the same order
+ *
+ * The result is for `new WebAssembly.Module(bytes)`, which compiles it,
+ * and `new WebAssembly.Instance(module, { env: {...} })`, which connects
+ * the imports; `instance.exports` then has plain JavaScript functions.
+ *
+ * (There are asynchronous versions of both, which compile on another
+ * thread. Web pages normally use those. We want the code now, and it is
+ * small: a function of a few kilobytes takes well under a millisecond.)
  */
 export function buildModule(
   imports: readonly ImportedFunc[],
   funcs: Readonly<Record<string, Func>>,
   pages: number,
+  table = false,
 ): Uint8Array<ArrayBuffer> {
   const out: Uint8Array[] = [];
   const text = new TextEncoder();
@@ -302,16 +494,23 @@ export function buildModule(
   const defs = Object.entries(funcs);
   const signatures = [...imports, ...defs.map(([, f]) => f)];
 
-  out.push(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]));
+  out.push(new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])); // "\0asm", version 1
   section(1, enc((f) => { // one type per function; duplicates are harmless
     f.u(signatures.length);
     for (const s of signatures) f.byte(0x60).u(s.params.length).op(...s.params).u(s.results.length).op(...s.results);
   }));
   section(2, enc((f) => {
-    f.u(imports.length + 1);
+    // Importing the memory is what makes all of this work: every module
+    // gets the SAME one, the machine's, instead of having its own.
+    f.u(imports.length + (table ? 2 : 1));
     name(f, "env");
     name(f, "memory");
     f.op(0x02, 0x01).u(pages).u(pages); // memory, with a maximum
+    if (table) {
+      name(f, "env");
+      name(f, "table");
+      f.op(0x01, 0x70, 0x00).u(1); // table of functions, any size
+    }
     imports.forEach((imp, i) => {
       name(f, "env");
       name(f, imp.name);

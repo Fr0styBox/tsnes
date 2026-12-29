@@ -15,13 +15,23 @@
  * the explicit ROUND/TRUNC/CEIL/FLOOR forms). For float arithmetic we
  * always round to nearest-even (the JS/hardware default); directed-
  * rounding arithmetic is a documented approximation — games leave RM=0.
+ * NaN: every operation that produces one produces the VR4300's own
+ * (MIPS of that age has "quiet" the other way round from everyone else).
+ * It must not be left to the host, where the bits differ between
+ * processors, or a movie could replay differently on another machine.
+ *
  * FP exceptions (FCR31 enables) are not raised in v1 — libultra runs
  * with them masked; the unimplemented-operation quirk is deferred and
  * noted in docs/N64-PLAN.md.
  */
 
-import { CPU_FPR } from "../memory";
+import { CODE_TABLE_SIZE, CPU_FCR31, CPU_FPR } from "../memory";
 import { EXC_CPU, type VR4300 } from "./cpu";
+
+/** The VR4300's NaN: single, and the two halves of the double. */
+export const NAN_S = 0x7fbfffff;
+export const NAN_D_HI = 0x7ff7ffff;
+export const NAN_D_LO = 0xffffffff;
 
 export class Cop1 {
   private readonly f64: Float64Array; // 32 doubles
@@ -29,16 +39,29 @@ export class Cop1 {
   private readonly u32: Uint32Array; //  64 words
   private readonly i32: Int32Array;
 
+  /** FCR31, then Status.FR in the form compiled code wants (memory.ts). */
+  private readonly control: Uint32Array;
   /** Status.FR — 32 independent 64-bit regs when set. */
-  fr = false;
+  get fr(): boolean {
+    return this.control[1] !== 0;
+  }
+  set fr(on: boolean) {
+    this.control[1] = on ? CODE_TABLE_SIZE / 2 : 0;
+  }
   /** FCR31 (control/status): RM, flags/enables/cause, C (bit 23). */
-  fcr31 = 0;
+  get fcr31(): number {
+    return this.control[0];
+  }
+  set fcr31(v: number) {
+    this.control[0] = v;
+  }
 
   constructor(private readonly cpu: VR4300, private readonly buf: ArrayBuffer) {
     this.f64 = new Float64Array(buf, CPU_FPR, 32);
     this.f32 = new Float32Array(buf, CPU_FPR, 64);
     this.u32 = new Uint32Array(buf, CPU_FPR, 64);
     this.i32 = new Int32Array(buf, CPU_FPR, 64);
+    this.control = new Uint32Array(buf, CPU_FCR31, 2);
   }
 
   // ---- register addressing ---------------------------------------------------
@@ -64,7 +87,27 @@ export class Cop1 {
   }
 
   setD(i: number, v: number): void {
-    this.f64[this.dblIndex(i)] = v;
+    if (v === v) this.f64[this.dblIndex(i)] = v;
+    else this.setL(i, NAN_D_LO, NAN_D_HI);
+  }
+
+  /** `v` need not be rounded yet: storing it does that. */
+  private setS(i: number, v: number): void {
+    if (v === v) this.f32[this.sIdx(i)] = v;
+    else this.u32[this.sIdx(i)] = NAN_S;
+  }
+
+  /** MOV, ABS and NEG only copy bits, apart from the sign. */
+  private copyBits(from: number, to: number, single: boolean, keep: number, flip: number): void {
+    const { i32 } = this;
+    if (single) {
+      i32[this.sIdx(to)] = (i32[this.sIdx(from)] & keep) ^ flip;
+    } else {
+      const a = 2 * this.dblIndex(from);
+      const b = 2 * this.dblIndex(to);
+      i32[b] = i32[a];
+      i32[b + 1] = (i32[a + 1] & keep) ^ flip;
+    }
   }
 
   getW(i: number): number {
@@ -185,7 +228,7 @@ export class Cop1 {
     const a = single ? this.f32[this.sIdx(fs)] : this.getD(fs);
     const b = single ? this.f32[this.sIdx(ft)] : this.getD(ft);
     const out = (v: number) => {
-      if (single) this.f32[this.sIdx(fd)] = v;
+      if (single) this.setS(fd, v);
       else this.setD(fd, v);
     };
     switch (fn) {
@@ -194,9 +237,9 @@ export class Cop1 {
       case 0x02: out(single ? Math.fround(a * b) : a * b); return; // MUL
       case 0x03: out(single ? Math.fround(a / b) : a / b); return; // DIV
       case 0x04: out(single ? Math.fround(Math.sqrt(a)) : Math.sqrt(a)); return; // SQRT
-      case 0x05: out(Math.abs(a)); return; // ABS
-      case 0x06: out(a); return; // MOV
-      case 0x07: out(-a); return; // NEG
+      case 0x05: this.copyBits(fs, fd, single, 0x7fffffff, 0); return; // ABS
+      case 0x06: this.copyBits(fs, fd, single, -1, 0); return; // MOV
+      case 0x07: this.copyBits(fs, fd, single, -1, 0x80000000); return; // NEG
       case 0x08: this.toL(fd, this.roundDir(a, 0)); return; // ROUND.L
       case 0x09: this.toL(fd, Math.trunc(a)); return; // TRUNC.L
       case 0x0a: this.toL(fd, Math.ceil(a)); return; // CEIL.L
@@ -207,7 +250,7 @@ export class Cop1 {
       case 0x0f: this.setW(fd, this.clampW(Math.floor(a))); return; // FLOOR.W
       case 0x20: // CVT.S
         if (single) { this.cpu.exception(10, faultPc); return; }
-        this.f32[this.sIdx(fd)] = Math.fround(a);
+        this.setS(fd, a);
         return;
       case 0x21: // CVT.D
         if (!single) { this.cpu.exception(10, faultPc); return; }

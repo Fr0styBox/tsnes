@@ -47,9 +47,18 @@ import { type FilterId, isFilterId } from "./filters";
  * or 0) when drift pushes the buffer outside it. On a 60 Hz display
  * the NES's 60.0988 fps drains ~1.6 ms/s, so the double-frame
  * correction happens roughly every 15-20 s instead of oscillating.
+ *
+ * The bottom of the band is AUDIO_LOW plus the time the slowest recent
+ * frame took to emulate, because nothing refills the buffer meanwhile.
+ * N64 games often do all their work in every other frame, so a frame
+ * can take 30 ms or more even when the average is well within budget.
  */
 const AUDIO_LOW = 0.03;
-const AUDIO_HIGH = 0.09;
+const AUDIO_BAND = 0.06;
+/** Longest frame to allow for: a bigger buffer means later sound. */
+const MAX_FRAME_ALLOWANCE = 0.1;
+/** How fast a slow frame is forgotten: halves in ~140 frames. */
+const ALLOWANCE_DECAY = 0.995;
 /** Most emulated frames per rAF tick (spiral-of-death guard). */
 const MAX_FRAMES_PER_TICK = 5;
 
@@ -94,6 +103,8 @@ export class EmuHost {
    *  bottleneck is elsewhere. */
   frameMs = 0;
   private workMs = 0;
+  /** Seconds the slowest recent frame took (see AUDIO_LOW). */
+  private frameAllowance = 0;
   /** Result of the last measureSpeed(), or its progress. */
   speedReport = "";
   private measuring = false;
@@ -201,6 +212,7 @@ export class EmuHost {
     this.state = "running";
     this.timeDebt = 0;
     this.lastTime = 0;
+    this.frameAllowance = 0;
     this.notice = "";
     this.movieSession.stop();
     this.tasSlots.clear();
@@ -428,6 +440,7 @@ export class EmuHost {
 
   private runOneFrame(pushAudio: boolean): void {
     const machine = this.machine!;
+    const start = performance.now();
     // Plugin overrides land BEFORE recording: a bot's inputs are real
     // movie inputs (and during playback the movie still wins below).
     let p1 = this.pluginOverrides.consume(0, this.input.poll(0));
@@ -457,6 +470,10 @@ export class EmuHost {
     const n = machine.drainSamples(this.drainBuf);
     if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n);
     this.onPluginFrame();
+    this.frameAllowance = Math.min(
+      Math.max((performance.now() - start) / 1000, this.frameAllowance * ALLOWANCE_DECAY),
+      MAX_FRAME_ALLOWANCE,
+    );
   }
 
   // ---- TAS ---------------------------------------------------------------------
@@ -538,7 +555,8 @@ export class EmuHost {
       // 2 when the buffer runs low (incl. initial fill), 0 when over-
       // full (e.g. a 120 Hz display ticking twice per NES frame).
       const buffered = this.audio.bufferedSeconds();
-      const frames = buffered < AUDIO_LOW ? 2 : buffered > AUDIO_HIGH ? 0 : 1;
+      const low = AUDIO_LOW + this.frameAllowance;
+      const frames = buffered < low ? 2 : buffered > low + AUDIO_BAND ? 0 : 1;
       for (let i = 0; i < frames; i++) {
         this.runOneFrame(true);
         ran++;

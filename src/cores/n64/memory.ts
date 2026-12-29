@@ -58,6 +58,16 @@ export const CPU_FPR = CPU_GPR + 0x200;
  *  down as instructions execute; the current time is derived from it
  *  (N64Bus.cycles), so it is always exact, even mid-block. */
 export const CPU_LEFT = CPU_GPR + 0x300;
+/** Where compiled code goes on or stopped, and for an instruction in a
+ *  delay slot what comes after it (see jit/cpu.ts). */
+export const CPU_PC = CPU_GPR + 0x304;
+export const CPU_NEXT_PC = CPU_GPR + 0x308;
+/** FCR31, the FPU's control and status register. */
+export const CPU_FCR31 = CPU_GPR + 0x30c;
+/** Which half of each code table applies: 0, or 4096 if Status.FR is set. */
+export const CPU_FR_HALF = CPU_GPR + 0x310;
+/** 64-bit value on its way between compiled code and the bus. */
+export const CPU_VALUE = CPU_GPR + 0x318;
 
 // ---- RDP -------------------------------------------------------------------
 
@@ -85,7 +95,23 @@ export const VI_ROWS = SPMEM_BASE + 0x20000;
 export const HIDDEN_BASE = SPMEM_BASE + 0x30000;
 export const HIDDEN_SIZE = RDRAM_SIZE / 2;
 
-export const PAGES = (HIDDEN_BASE + HIDDEN_SIZE) >>> 16;
+/**
+ * Address translation for compiled CPU code (jit/cpu.ts), one word per
+ * 4KB page of the 32-bit address space, for loads and for stores: what to
+ * add to a virtual address to get its offset in this memory, or 0 if the
+ * page needs the long way round. Large, but nearly all of it is never
+ * touched, and untouched pages take up no real memory.
+ */
+export const CPU_LOAD_MAP = HIDDEN_BASE + HIDDEN_SIZE;
+export const CPU_STORE_MAP = CPU_LOAD_MAP + 0x400000;
+/** Likewise per page: the offset of its code table, or 0. */
+export const CPU_CODE_MAP = CPU_STORE_MAP + 0x400000;
+/** Code tables: a word per instruction, for FR=0 and then for FR=1. */
+export const CODE_TABLES = CPU_CODE_MAP + 0x400000;
+export const CODE_TABLE_SIZE = 0x2000;
+export const CODE_TABLE_COUNT = 512;
+
+export const PAGES = (CODE_TABLES + CODE_TABLE_SIZE * CODE_TABLE_COUNT) >>> 16;
 
 export class N64Memory {
   readonly memory: WebAssembly.Memory;

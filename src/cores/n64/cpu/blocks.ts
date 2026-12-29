@@ -13,14 +13,21 @@
  *  - an instruction that changes how later ones execute: MTC0, ERET,
  *    TLB writes, SYSCALL/BREAK;
  *  - any instruction that raises an exception;
- *  - the last instruction of a 4KB page (the next page may be mapped
- *    elsewhere), or MAX_BLOCK instructions.
+ *  - the last instruction before a multiple of BLOCK_SPAN. This keeps
+ *    blocks short, and inside one 4KB page (the next page may be mapped
+ *    elsewhere). It goes by address, not by length, so that where a
+ *    block ends doesn't depend on where it began: compiled code can then
+ *    share the end of a block between all the ways into it.
  *
  * A pleasant consequence: an interrupt can never land between a branch
  * and its delay slot, so only genuine faults have to deal with Cause.BD.
  */
 
-export const MAX_BLOCK = 128;
+export const BLOCK_SPAN = 512;
+
+/** Branches sitting in each other's delay slots (undefined on hardware)
+ *  could go on forever: end the block after this many. */
+export const MAX_CHAIN = 1024;
 
 /** Longest loop worth testing for idleness; real ones are 2-6 long. */
 const MAX_IDLE = 12;
@@ -84,3 +91,50 @@ export function isIdleLoop(ops: readonly number[]): boolean {
   }
   return (readFirst & written) === 0;
 }
+
+/**
+ * How long an instruction takes, in PCLK cycles.
+ *
+ * The VR4300 has a five-stage pipeline: five instructions are in flight
+ * at once, each a stage further than the next, and one finishes every
+ * cycle. That holds as long as each can do its work in one cycle.
+ * Multiplying, dividing and most floating point can't, and as there is
+ * only one execution unit, everything behind waits (the manual calls it a
+ * "multi-cycle interlock"). So these simply cost their full length,
+ * whatever surrounds them.
+ *
+ * Numbers from the VR4300 user's manual (table 3-12 for integers, 7-14
+ * for the FPU). What we leave out depends on context: a cycle when an
+ * instruction uses the result of the load right before it, and cache
+ * misses, which take 40 cycles or more. Real programs therefore run
+ * somewhat slower than ours.
+ */
+export function cyclesOf(op: number): number {
+  const major = op >>> 26;
+  if (major === 0x00) return SPECIAL_CYCLES[op & 0x3f];
+  if (major !== 0x11) return 1;
+  const format = (op >>> 21) & 31;
+  if (format === 0x10) return SINGLE_CYCLES[op & 0x3f];
+  if (format === 0x11) return DOUBLE_CYCLES[op & 0x3f];
+  return format === 0x14 || format === 0x15 ? 5 : 1; // from an integer
+}
+
+/** By the low six bits of the instruction, 1 unless listed. */
+const cycles = (list: Readonly<Record<number, number>>): Uint8Array => {
+  const table = new Uint8Array(64).fill(1);
+  for (const fn of Object.keys(list)) table[+fn] = list[+fn];
+  return table;
+};
+const SPECIAL_CYCLES = cycles({
+  0x18: 5, 0x19: 5, //    MULT, MULTU
+  0x1a: 37, 0x1b: 37, //  DIV, DIVU
+  0x1c: 8, 0x1d: 8, //    DMULT, DMULTU
+  0x1e: 69, 0x1f: 69, //  DDIV, DDIVU
+});
+/** Rounding to an integer: ROUND, TRUNC, CEIL, FLOOR (.L, .W), CVT.W/L. */
+const TO_INTEGER = {
+  0x08: 5, 0x09: 5, 0x0a: 5, 0x0b: 5, 0x0c: 5, 0x0d: 5, 0x0e: 5, 0x0f: 5, 0x24: 5, 0x25: 5,
+};
+/** ADD, SUB, MUL, DIV, SQRT, then CVT.S or CVT.D. */
+const SINGLE_CYCLES = cycles({ 0: 3, 1: 3, 2: 5, 3: 29, 4: 29, 0x21: 1, ...TO_INTEGER });
+const DOUBLE_CYCLES = cycles({ 0: 3, 1: 3, 2: 8, 3: 58, 4: 58, 0x20: 2, ...TO_INTEGER });

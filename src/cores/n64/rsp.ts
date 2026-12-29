@@ -227,6 +227,7 @@ export class Rsp {
         else u32[m] = u32[d];
         mem += 4;
       }
+      if (toDram) this.bus.ramWritten(dram & RDRAM_MASK, len);
       dram += len + skip;
     }
     this.memAddr = (this.memAddr & 0x1000) | (mem & 0xfff);

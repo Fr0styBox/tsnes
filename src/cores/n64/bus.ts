@@ -111,6 +111,21 @@ export class N64Bus {
   /** The RDP consumes DPC command buffers and draws into RDRAM. */
   readonly rdp: Rdp;
 
+  /** Pages of RDRAM with compiled code made from them (jit/cpu.ts). A
+   *  write to one has to be reported. */
+  readonly codePages = new Uint8Array(RDRAM_SIZE >>> 12);
+  onCodeWrite: (addr: number, length: number) => void = () => {};
+
+  /** RDRAM was changed by something other than a CPU store. */
+  ramWritten(addr: number, length: number): void {
+    const last = Math.min(addr + length, RDRAM_SIZE) - 1;
+    for (let p = addr >>> 12; p <= last >>> 12; p++) {
+      if (!this.codePages[p]) continue;
+      this.onCodeWrite(addr, last + 1 - addr);
+      return;
+    }
+  }
+
   /** The cartridge as the PI sees it: big-endian, unlike `mem`. */
   private readonly romView: DataView;
 
@@ -166,8 +181,7 @@ export class N64Bus {
       }
       this.deadline = Math.min(this.nextEvent, end);
       i32[LEFT] = this.deadline - now;
-      do cpu.runBlock();
-      while (i32[LEFT] > 0);
+      cpu.run();
     }
   }
 
@@ -332,6 +346,7 @@ export class N64Bus {
     const dram = this.piDramAddr & RDRAM_MASK;
     if (cart >= 0 && cart + len <= this.rom.length && dram + len <= RDRAM_SIZE) {
       this.mem.copyIn(dram, this.romView, cart, len);
+      this.ramWritten(dram, len);
       return;
     }
     for (let b = 0; b < len; b++) {
@@ -339,6 +354,8 @@ export class N64Bus {
       this.mem.u8[((dram + b) & RDRAM_MASK) ^ 3] =
         src >= 0 && src < this.rom.length ? this.rom[src] : 0;
     }
+    if (dram + len <= RDRAM_SIZE) this.ramWritten(dram, len);
+    else this.ramWritten(0, RDRAM_SIZE); // it wrapped around
   }
 
   // ---- PIF joybus ---------------------------------------------------------------
@@ -483,6 +500,7 @@ export class N64Bus {
     const v = value >>> 0;
     if (a < RDRAM_SIZE) {
       this.mem.u32[a >> 2] = v;
+      if (this.codePages[a >>> 12]) this.onCodeWrite(a, 4);
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {
@@ -568,6 +586,7 @@ export class N64Bus {
             for (let b = 0; b < 64; b++) {
               this.mem.u8[((this.siDramAddr + b) & RDRAM_MASK) ^ 3] = this.pifRam[b];
             }
+            this.ramWritten(this.siDramAddr & RDRAM_MASK, 64);
             this.raise(MI_SI);
             return;
           }
@@ -692,6 +711,7 @@ export class N64Bus {
     const a = paddr >>> 0;
     if (a < RDRAM_SIZE) {
       this.mem.u8[a ^ 3] = value;
+      if (this.codePages[a >>> 12]) this.onCodeWrite(a, 1);
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {
@@ -722,6 +742,7 @@ export class N64Bus {
     const a = paddr >>> 0;
     if (a < RDRAM_SIZE) {
       this.mem.u16[(a ^ 2) >> 1] = value;
+      if (this.codePages[a >>> 12]) this.onCodeWrite(a, 2);
       return;
     }
     if (a >= 0x04000000 && a < 0x04002000) {

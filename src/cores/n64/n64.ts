@@ -21,6 +21,7 @@ import {
 import { N64Bus } from "./bus";
 import { cheatWidth, parseN64Cheat } from "./cheats";
 import { VR4300 } from "./cpu/cpu";
+import { CpuJit } from "./jit/cpu";
 import { simdSupported } from "./jit/rsp";
 import { ViJit } from "./jit/vi";
 import { N64Memory, RDRAM_SIZE, SPMEM_BASE } from "./memory";
@@ -108,6 +109,9 @@ export class N64 implements Machine {
     this.bus.readPad = (ch) => this.pads[ch & 3];
     this.video = new VideoOutput(this.mem);
     if (simdSupported()) this.video.jit = new ViJit(this.mem);
+    // Generated code uses SIMD only for graphics and sound, but where there
+    // is no SIMD, WebAssembly is too old for the rest as well.
+    if (simdSupported()) this.cpu.jit = new CpuJit(this.cpu, this.bus, this.mem);
     this.hleBoot();
   }
 
@@ -176,6 +180,7 @@ export class N64 implements Machine {
     c.cop1.fr = true;
     c.pc = this.rom.entryPC >>> 0;
     c.nextPc = (c.pc + 4) >>> 0;
+    c.jit?.revalidate();
   }
 
   frameCount(): number {
@@ -189,6 +194,7 @@ export class N64 implements Machine {
 
   runFrame(): void {
     this.frame++;
+    this.cpu.jit?.beginFrame();
     // Absolute, not relative to where the last frame stopped: frames
     // stay in step with the VI beam however far blocks overshoot.
     this.bus.runUntil(this.frame * this.bus.cyclesPerFrame, this.cpu);
@@ -248,7 +254,7 @@ export class N64 implements Machine {
   pokeRam(addr: number, value: number): void {
     let phys = addr >>> 0;
     if (phys >= 0x80000000 && phys < 0xc0000000) phys &= 0x1fffffff;
-    if (phys < RDRAM_SIZE) this.mem.u8[phys ^ 3] = value;
+    if (phys < RDRAM_SIZE) this.bus.write8(phys, value);
   }
 
   gfxView(): null {

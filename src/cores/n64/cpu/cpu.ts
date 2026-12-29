@@ -13,8 +13,9 @@
  *
  * == Timing model (documented approximation, see docs/N64-PLAN.md) ==
  *
- * One instruction = one PCLK cycle (the VR4300 is scalar, mostly
- * 1 IPC), no pipeline interlock/stall modeling, memory at fixed cost.
+ * Each instruction costs a fixed number of PCLK cycles: one for most,
+ * more for multiplying, dividing and floating point (cyclesOf() in
+ * blocks.ts). Load interlocks and cache misses are not modeled.
  * COP0 Count increments every OTHER PCLK (hardware behavior), so the
  * timer sees ~46.875 MHz. Games rely on Count/Compare for scheduling;
  * they don't generally rely on exact per-instruction stalls.
@@ -31,7 +32,8 @@
 
 import type { StateReader, StateWriter } from "../../shared/serialize";
 import { CPU_COP0, CPU_GPR, CPU_HILO, CPU_LEFT, type N64Memory, RDRAM_SIZE } from "../memory";
-import { isIdleLoop, MAX_BLOCK } from "./blocks";
+import { BLOCK_SPAN, cyclesOf, isIdleLoop, MAX_CHAIN } from "./blocks";
+import type { CpuJit } from "../jit/cpu";
 import { Cop1 } from "./cop1";
 
 /** The physical-address side of the CPU. The real machine's bus (RCP
@@ -148,6 +150,8 @@ export class VR4300 {
   /** Count = (bus cycles / 2 + countBase) mod 2^32. Writing Count moves
    *  the base; the machine's own timebase never jumps. */
   private countBase = 0;
+  /** Compiled code (jit/cpu.ts); null interprets everything. */
+  jit: CpuJit | null = null;
   /** An enabled interrupt is waiting; the event loop takes it. */
   irqPending = false;
   /** Set by anything that ends the current block early. */
@@ -307,9 +311,8 @@ export class VR4300 {
     throw MEM_FAULT;
   }
 
-  /** Side-effect-free translate for peek(): returns -1 instead of
-   *  faulting. */
-  translatePeek(vaddr: number): number {
+  /** Side-effect-free translate: returns -1 instead of faulting. */
+  translatePeek(vaddr: number, write = false): number {
     const va = vaddr >>> 0;
     if (va >= 0x80000000 && va < 0xc0000000) return va & 0x1fffffff;
     const asid = this.cop0[C0_ENTRYHI] & 0xff;
@@ -320,7 +323,7 @@ export class VR4300 {
       if (!e.global && (e.entryHi & 0xff) !== asid) continue;
       const odd = va & ((mask + 1) >>> 1);
       const lo = odd ? e.entryLo1 : e.entryLo0;
-      if (!(lo & 2)) return -1;
+      if (!(lo & 2) || (write && !(lo & 4))) return -1;
       return (((lo >>> 6) << 12) | (va & (mask >>> 1))) >>> 0;
     }
     return -1;
@@ -346,6 +349,7 @@ export class VR4300 {
     e.entryLo1 = this.cop0[C0_ENTRYLO1] >>> 0;
     // G is the AND of both EntryLo G bits (hardware quirk).
     e.global = !!(e.entryLo0 & e.entryLo1 & 1);
+    this.jit?.tlbChanged();
   }
 
   // ---- memory access (virtual, alignment-checked) ---------------------------
@@ -370,7 +374,7 @@ export class VR4300 {
 
   // ---- COP0 register access --------------------------------------------------
 
-  private mfc0(reg: number): number {
+  readCop0(reg: number): number {
     switch (reg) {
       case C0_COUNT:
         return this.count();
@@ -406,6 +410,10 @@ export class VR4300 {
         this.cop1.fr = !!(v & SR_FR);
         this.updateIrq();
         break;
+      case C0_ENTRYHI: // holds the current address space's number (ASID)
+        this.cop0[C0_ENTRYHI] = v >>> 0;
+        this.jit?.tlbChanged();
+        break;
       default:
         this.cop0[reg] = v >>> 0;
     }
@@ -430,29 +438,63 @@ export class VR4300 {
 
   // ---- the interpreter -------------------------------------------------------
 
+  /** Run whole blocks until the next event is due. */
+  run(): void {
+    if (this.jit) {
+      this.jit.run();
+      return;
+    }
+    do this.runBlock();
+    while (this.i32[CPU_LEFT >> 2] > 0);
+  }
+
   /** Execute one basic block (blocks.ts), charging cycles as it goes. */
   runBlock(): void {
-    const { i32 } = this;
     const entry = this.pc;
+    const n = this.finishBlock();
+    if (this.pc === entry && this.inDelaySlot && n) this.skipIfIdle(entry, n);
+  }
+
+  /** Go on from the middle of a block to its end. `slot`: the instruction
+   *  at `pc` is a delay slot, with `nextPc` following it. */
+  resumeBlock(pc: number, nextPc: number, slot: boolean): void {
+    this.pc = pc;
+    this.nextPc = nextPc;
+    this.branchNext = slot;
+    this.finishBlock();
+  }
+
+  /** Returns the number of instructions executed, or 0 if a branch sat in
+   *  another's delay slot: they weren't executed in order then. */
+  private finishBlock(): number {
+    const { i32 } = this;
     this.blockEnd = false;
     let n = 0;
+    let chain = 0;
     for (;;) {
-      this.step();
-      i32[CPU_LEFT >> 2]--;
+      // Not `i32[...] -= this.step()`: that reads the old value first, and
+      // an instruction can change it, by moving the next event.
+      const cycles = this.step();
+      i32[CPU_LEFT >> 2] -= cycles;
       n++;
       // A branch still owes its delay slot, whatever else happened.
-      // Never stop between a branch and its delay slot, unless branches
-      // sit in each other's slots (undefined on hardware) and never end.
-      if (this.branchNext && n < 8 * MAX_BLOCK) continue;
-      if (this.blockEnd || this.inDelaySlot || (this.pc & 0xfff) === 0 || n >= MAX_BLOCK) break;
+      if (this.branchNext) {
+        if (++chain < MAX_CHAIN) continue;
+        // Give up on the last one, so that the block ends like any other:
+        // nothing outside of here can represent half a jump.
+        this.branchNext = false;
+        this.nextPc = (this.pc + 4) >>> 0;
+        return 0;
+      }
+      if (this.blockEnd || this.inDelaySlot || this.pc % BLOCK_SPAN === 0) return chain > 1 ? 0 : n;
     }
-    if (this.pc === entry && this.inDelaySlot && this.idleSkipping) this.skipIfIdle(entry, n);
   }
 
   /** The block just run jumped back to its own start. If it is only
    *  waiting for something, wait efficiently: charge the cycles for as
    *  many further passes as are certain to go the same way. */
-  private skipIfIdle(entry: number, n: number): void {
+  skipIfIdle(entry: number, n: number): void {
+    if (!this.idleSkipping) return;
     const ops = this.idleOps;
     ops.length = 0;
     const base = this.translatePeek(entry);
@@ -487,8 +529,8 @@ export class VR4300 {
     if (passes > 0) this.i32[CPU_LEFT >> 2] = left - passes * n;
   }
 
-  /** Execute one instruction. */
-  private step(): void {
+  /** Execute one instruction; returns the cycles it took. */
+  private step(): number {
     const faultPc = this.pc;
     this.inDelaySlot = this.branchNext;
     this.branchNext = false;
@@ -512,7 +554,7 @@ export class VR4300 {
         }
         op = this.bus.read32(this.translate(faultPc, false, faultPc));
       } catch (e) {
-        if (e === MEM_FAULT) return;
+        if (e === MEM_FAULT) return 1;
         throw e;
       }
     }
@@ -527,6 +569,7 @@ export class VR4300 {
     } catch (e) {
       if (e !== MEM_FAULT) throw e;
     }
+    return cyclesOf(op);
   }
 
   /** Shared branch semantics (also used by COP1's BC1 family). */
@@ -990,8 +1033,8 @@ export class VR4300 {
 
   private cop0Op(op: number, rs: number, rt: number, rd: number, faultPc: number): void {
     switch (rs) {
-      case 0x00: this.set32(rt, this.mfc0(rd) | 0); return; // MFC0
-      case 0x01: this.set64(rt, this.mfc0(rd) | 0, 0); return; // DMFC0 (32-bit regs)
+      case 0x00: this.set32(rt, this.readCop0(rd) | 0); return; // MFC0
+      case 0x01: this.set64(rt, this.readCop0(rd) | 0, 0); return; // DMFC0 (32-bit regs)
       case 0x04: // MTC0
       case 0x05: // DMTC0
         this.mtc0(rd, this.gpr[2 * rt]);
@@ -1002,7 +1045,7 @@ export class VR4300 {
         switch (op & 0x3f) {
           case 0x01: this.tlbRead(); return; // TLBR
           case 0x02: this.tlbWrite(this.cop0[C0_INDEX] & 31); return; // TLBWI
-          case 0x06: this.tlbWrite(this.mfc0(C0_RANDOM)); return; // TLBWR
+          case 0x06: this.tlbWrite(this.readCop0(C0_RANDOM)); return; // TLBWR
           case 0x08: { // TLBP
             const i = this.tlbProbe();
             this.cop0[C0_INDEX] = i >= 0 ? i : 0x80000000;
@@ -1031,6 +1074,7 @@ export class VR4300 {
     const e = this.tlb[this.cop0[C0_INDEX] & 31];
     this.cop0[C0_PAGEMASK] = e.pageMask >>> 0;
     this.cop0[C0_ENTRYHI] = e.entryHi >>> 0;
+    this.jit?.tlbChanged();
     const g = e.global ? 1 : 0;
     this.cop0[C0_ENTRYLO0] = ((e.entryLo0 & ~1) | g) >>> 0;
     this.cop0[C0_ENTRYLO1] = ((e.entryLo1 & ~1) | g) >>> 0;
@@ -1089,6 +1133,7 @@ export class VR4300 {
     r.bytes(this.cop1.regsBytes());
     this.cop1.fcr31 = r.u32();
     this.cop1.fr = r.bool();
+    this.jit?.revalidate();
     this.updateIrq();
   }
 }

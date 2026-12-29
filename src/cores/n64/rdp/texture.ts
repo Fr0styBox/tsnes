@@ -6,32 +6,47 @@
  *
  * Coordinates are 10.5 fixed point: five fraction bits, used as filter
  * weights.
+ *
+ * テクスチャユニット: 補間された S、T、W から、フィルタリング済みの色を求める。
+ *
+ *   透視補正の除算 -> ミップマップの選択（LOD） -> シフト、クランプ、
+ *   繰り返し -> 最大 4 テクセルの読み込み -> フィルタリング、または
+ *   YUV からの変換
+ *
+ * 座標は 10.5 固定小数点。5 ビットの小数部が、フィルタリングの重みになる。
  */
 
 import { type N64Memory, TMEM_BASE } from "../memory";
 import * as S from "./setup";
 import { PERSPECTIVE } from "./tables";
 
-/** The intensity of a 4-bit IA texel: the top 3 bits, as 8. */
+/** The intensity of a 4-bit IA texel: the top 3 bits, as 8.
+ *  4 ビットの IA テクセルの輝度: 上位 3 ビットを 8 ビットに広げる。 */
 const intensity3 = (v: number): number => ((v & 14) << 4) | ((v & 14) << 1) | ((v & 14) >> 2);
 
-/** Sign-extend the low 9 bits. */
+/** Sign-extend the low 9 bits. / 下位 9 ビットを符号拡張する。 */
 const sext9 = (v: number): number => (v << 23) >> 23;
 
 export class TextureUnit {
   // Results of divide().
+  // divide()の結果。
   s = 0;
   t = 0;
-  /** Sticky: a divide went out of range since this was last cleared. */
+  /** Sticky: a divide went out of range since this was last cleared.
+   *  一度立つと残るフラグ。最後にクリアしてから、除算の結果が範囲を外れたことを
+   *  示す。 */
   overflow = false;
 
   // Results of selectLevel().
+  // selectLevel()の結果。
   tile0 = 0;
   tile1 = 0;
   lodFraction = 0;
 
   /** The four texels around the sample point, RGBA each: this one, one
-   *  to the right, one down, and the diagonal. */
+   *  to the right, one down, and the diagonal.
+   *  サンプル点を囲む 4 テクセル。それぞれ RGBA。順に、そのテクセル、右、下、
+   *  斜め。 */
   private readonly t00 = new Int32Array(4);
   private readonly t10 = new Int32Array(4);
   private readonly t01 = new Int32Array(4);
@@ -42,13 +57,17 @@ export class TextureUnit {
     private readonly modes: S.Modes,
   ) {}
 
-  // ---- perspective -----------------------------------------------------------
+  // ---- perspective / 透視補正 ------------------------------------------------
 
   /**
    * S/W and T/W, for the integer parts of the interpolated values. There
    * is no divider: W is normalized, its reciprocal looked up, and the
    * product shifted back into place. Without perspective correction S and
    * T pass straight through.
+   *
+   * 補間された値の整数部から、S/W と T/W を求める。除算器はない。W を正規化して
+   * 逆数を表から引き、積をシフトして元の桁に戻す。透視補正なしのときは、S と T
+   * がそのまま通る。
    */
   divide(s: number, t: number, w: number): void {
     if (!this.modes.perspective) {
@@ -72,6 +91,7 @@ export class TextureUnit {
 
   private scale(product: number, shift: number): number {
     // The bits that shifting back would lose must all equal the sign.
+    // シフトで戻すときに失われるビットは、すべて符号と同じでなければならない。
     const lost = 0x3fffffff & -(0x20000000 >> shift);
     const high = product & lost;
     const shifted = shift === 14 ? product << 1 : product >> (13 - shift);
@@ -82,13 +102,18 @@ export class TextureUnit {
     return Math.min(Math.max(shifted, -0x10000), 0xffff);
   }
 
-  // ---- level of detail ---------------------------------------------------------
+  // ---- level of detail / 詳細度（LOD） -----------------------------------------
 
   /**
    * Choose mipmaps from how far apart neighbouring pixels land in the
    * texture. Each level is its own tile; the fraction left over blends
    * two of them (that is up to the combiner). Takes the coordinates of
    * this pixel, its horizontal neighbour and the one below.
+   *
+   * 隣り合うピクセルがテクスチャ上でどれだけ離れるかによって、ミップマップを
+   * 選ぶ。各レベルは別々のタイルになっている。余った小数部は、2 つのレベルを
+   * ブレンドするのに使う（混ぜるのはコンバイナの役目）。引数は、このピクセル、
+   * 横の隣、1 つ下の座標。
    */
   selectLevel(
     tile: number, maxLevel: number,
@@ -97,6 +122,7 @@ export class TextureUnit {
     const { modes } = this;
     const minLevel = this.mem.i32[S.MIN_LEVEL];
     // One less than the absolute value if negative.
+    // 負の値なら、絶対値より 1 小さくなる。
     const size = (d: number): number => d ^ (d >> 31);
     const step = Math.max(size(sx - s), size(tx - t), size(sy - s), size(ty - t));
     const extrapolate = modes.sharpen || modes.detail;
@@ -111,6 +137,7 @@ export class TextureUnit {
       level = maxLevel;
     } else if (step < 32) {
       // Less than one texel per pixel.
+      // 1 ピクセルあたり 1 テクセル未満。
       magnified = true;
       distant = maxLevel === 0;
       if (extrapolate) fraction = (Math.max(minLevel, step) << 3) - (modes.sharpen ? 0x100 : 0);
@@ -130,6 +157,7 @@ export class TextureUnit {
     if (distant) level = maxLevel;
     if (modes.detail) {
       // Tile 0 is the detail texture, so the levels start one further.
+      // タイル 0 は細部用のテクスチャなので、レベルは 1 つ後ろから始まる。
       this.tile1 = (tile + level + (distant || magnified ? 1 : 2)) & 7;
       this.tile0 = (tile + level + (magnified ? 0 : 1)) & 7;
     } else {
@@ -138,9 +166,10 @@ export class TextureUnit {
     }
   }
 
-  // ---- coordinates within a tile ---------------------------------------------------
+  // ---- coordinates within a tile / タイル内の座標 ----------------------------------
 
-  /** Scale by the tile's shift: right for 0-10, left for 11-15. */
+  /** Scale by the tile's shift: right for 0-10, left for 11-15.
+   *  タイルの shift で座標を拡大縮小する。0〜10 は右シフト、11〜15 は左シフト。 */
   private shifted(v: number, shift: number): number {
     v = Math.min(Math.max(v, -0x8000), 0x7fff);
     return shift < 11 ? v >> shift : (v << (32 - shift)) >> 16;
@@ -149,15 +178,19 @@ export class TextureUnit {
   /**
    * Texture coordinate to position in the tile: apply the shift, subtract the
    * tile's corner, clamp to its bounds. `lo` and `hi` are in quarter texels.
+   *
+   * テクスチャ座標を、タイル内の位置に変える。シフトを適用し、タイルの角を
+   * 引き、範囲内に収める。`lo` と `hi` は 1/4 テクセル単位。
    */
   private position(v: number, shift: number, clamp: number, lo: number, hi: number): number {
     v = this.shifted(v, shift);
     if (!clamp) return v - (lo << 3);
-    if (v >> 3 >= hi) return (((hi >> 2) - (lo >> 2)) & 0x3ff) << 5; // fraction gone too
+    if (v >> 3 >= hi) return (((hi >> 2) - (lo >> 2)) & 0x3ff) << 5; // fraction gone too / 小数部も消える
     return Math.max(v - (lo << 3), 0);
   }
 
-  /** Repeat every 2^mask texels, optionally turning around each time. */
+  /** Repeat every 2^mask texels, optionally turning around each time.
+   *  2^mask テクセルごとに繰り返す。設定によっては、繰り返すたびに反転する。 */
   private wrap(v: number, mask: number, mirror: number): number {
     if (!mask) return v;
     const size = 1 << mask;
@@ -165,9 +198,10 @@ export class TextureUnit {
     return v & (size - 1);
   }
 
-  // ---- texels ---------------------------------------------------------------------
+  // ---- texels / テクセル ----------------------------------------------------------
 
-  /** 5-5-5-1. Repeating the top bits at the bottom turns 31 into 255. */
+  /** 5-5-5-1. Repeating the top bits at the bottom turns 31 into 255.
+   *  5-5-5-1 形式。上位ビットを下にも繰り返すことで、31 が 255 になる。 */
   private rgba16(out: Int32Array, v: number): void {
     const r = v >> 11;
     const g = (v >> 6) & 31;
@@ -183,7 +217,9 @@ export class TextureUnit {
     out[3] = a;
   }
 
-  /** Fetch one texel. `bank` picks among a palette entry's four copies. */
+  /** Fetch one texel. `bank` picks among a palette entry's four copies.
+   *  1 テクセルを読み込む。`bank` は、パレットの各色に 4 つあるコピーのどれを
+   *  使うか。 */
   private fetch(out: Int32Array, tile: number, s: number, t: number, bank: number): void {
     const { i32, u8, u16 } = this.mem;
     const { modes } = this;
@@ -194,7 +230,12 @@ export class TextureUnit {
     // that each deliver one value per clock, and exchanging the word halves
     // on odd rows puts neighbouring texels in different banks. LoadBlock and
     // LoadTile store them that way (see tmem.ts).
+    // フィルタリングでは、2 つの行のテクセルが同時に必要になる。TMEM は複数の
+    // バンクからなり、それぞれが 1 クロックに 1 つの値を出す。奇数行でワードの
+    // 前半と後半を入れ替えると、隣り合うテクセルが別々のバンクに入る。LoadBlock
+    // と LoadTile は、この形で格納する（tmem.ts を参照）。
     const swap = (t & 1) << 2; // odd rows have their word halves exchanged
+                               // 奇数行ではワードの前半と後半が入れ替わっている
     const byte = (o: number, mask: number): number => u8[TMEM_BASE + (((o & mask) ^ swap) ^ 3)];
     const half = (o: number, mask: number): number =>
       u16[(TMEM_BASE + ((((o & mask) ^ swap) ^ 2) & ~1)) >> 1];
@@ -206,6 +247,11 @@ export class TextureUnit {
       // up. Palettes hold 256 colors, each stored four times so that all
       // corners of a filtered lookup can read one at the same time. 4-bit
       // textures use one of 16 palettes of 16 colors.
+      // TMEM の上位半分はパレットが使うので、テクセルに使えるのは下位半分。
+      // パレット（「TLUT」）を使う場合、テクスチャに入っているのは、表を引く
+      // ための番号。パレットは 256 色で、各色は 4 回ずつ格納されている。これ
+      // は、フィルタリングで使う 4 つの角が、同時に 1 つずつ読めるようにする
+      // ため。4 ビットのテクスチャは、16 色のパレット 16 個のうち 1 つを使う。
       const index = size === 0
         ? i32[tile + S.T_PALETTE] | nibble(0x7ff)
         : size === 1 ? byte(row + s, 0x7ff) : half(row + s * 2, 0x7ff) >> 8;
@@ -227,9 +273,10 @@ export class TextureUnit {
           out[3] = high & 0xff;
           return;
         }
-        break; // 4 and 8 bits read as intensity
+        break; // 4 and 8 bits read as intensity / 4 ビットと 8 ビットは輝度として読まれる
       case S.CI_FORMAT:
         // A palette format without the palette: the raw index.
+        // パレット用の形式なのにパレットを使わない場合は、番号をそのまま使う。
         if (size === 0) {
           const v = i32[tile + S.T_PALETTE] | nibble(0xfff);
           return this.gray(out, v, v);
@@ -263,7 +310,8 @@ export class TextureUnit {
     }
   }
 
-  /** YUV: one U and V per two texels, in the lower half of TMEM. */
+  /** YUV: one U and V per two texels, in the lower half of TMEM.
+   *  YUV: U と V は 2 テクセルに 1 つずつで、TMEM の下位半分にある。 */
   private fetchYuv(out: Int32Array, tile: number, s: number, t: number, pair: number): void {
     const { i32, u8 } = this.mem;
     const row = i32[tile + S.T_ADDR] + i32[tile + S.T_STRIDE] * t;
@@ -274,11 +322,15 @@ export class TextureUnit {
     out[2] = out[3] = u8[TMEM_BASE + 0x800 + ((((row + s) & 0x7ff) ^ swap) ^ 3)];
   }
 
-  // ---- filtering --------------------------------------------------------------------
+  // ---- filtering / フィルタリング ---------------------------------------------------
 
   /**
    * One texture lookup at (s, t). `bilerp` says whether this cycle filters
    * or converts. `previous` is cycle 0's result if this cycle converts it.
+   *
+   * (s, t) でのテクスチャ参照 1 回。`bilerp` は、このサイクルでフィルタリングと
+   * 変換のどちらをするかを示す。`previous` は、このサイクルがサイクル 0 の結果
+   * を変換する場合に、その結果を渡す。
    */
   sample(
     out: Int32Array, tileIndex: number, s: number, t: number,
@@ -307,6 +359,7 @@ export class TextureUnit {
     let t0 = this.wrap(t, maskT, mirrorT);
     let t1 = this.wrap(t + 1, maskT, mirrorT);
     // Rows are addressed with 8 bits; the next row is relative to that.
+    // 行は 8 ビットで指定される。次の行は、そこからの相対位置になる。
     const down = Math.max(t1 - t0, -255);
     t0 &= 0xff;
     t1 = t0 + down;
@@ -318,15 +371,20 @@ export class TextureUnit {
 
     // Three texels are enough: the ones on this side of the diagonal. The
     // corner weight comes from the other two.
+    // テクセルは 3 つで足りる。対角線のこちら側にある 3 つを使う。角の重みは、
+    // ほかの 2 つの重みから決まる。
     const middle = modes.midTexel && bilerp && fs === 16 && ft === 16;
     const beyond = fs + ft >= 32;
     const upper = beyond && !middle;
     if (modes.tlut && !modes.quad) {
       // Palettes always look up four; without filtering, all the same.
+      // パレットは常に 4 回引かれる。フィルタリングしないときは、4 つとも同じ
+      // テクセル。
       s1 = s0;
       t1 = t0;
     }
     // Which copy of the palette each corner reads.
+    // それぞれの角が、パレットのどのコピーを読むか。
     const flip = beyond ? 3 : 0;
     if (upper) this.fetch(t11, tile, s1, t1, 3 ^ flip);
     else this.fetch(t00, tile, s0, t0, flip);
@@ -349,7 +407,9 @@ export class TextureUnit {
   }
 
   /** Chroma has half the horizontal resolution, so it is filtered with
-   *  its own fraction and may be on the other side of the diagonal. */
+   *  its own fraction and may be on the other side of the diagonal.
+   *  色差は水平解像度が半分なので、専用の小数部でフィルタリングする。対角線の
+   *  どちら側かが、輝度と違うこともある。 */
   private sampleYuv(
     out: Int32Array, tile: number, s0: number, s1: number, t0: number, t1: number,
     fs: number, ft: number, bilerp: boolean, previous: Int32Array | null,
@@ -385,7 +445,9 @@ export class TextureUnit {
   }
 
   /** base + (right - base) * fs + (down - base) * ft. On the far side of
-   *  the diagonal everything is measured from the opposite corner. */
+   *  the diagonal everything is measured from the opposite corner.
+   *  base + (right - base) * fs + (down - base) * ft。対角線の向こう側では、
+   *  すべて反対側の角を基準に計算する。 */
   private triangle(out: Int32Array, from: number, to: number, base: Int32Array, upper: boolean, fs: number, ft: number): void {
     const x = upper ? 32 - ft : fs;
     const y = upper ? 32 - fs : ft;
@@ -399,6 +461,10 @@ export class TextureUnit {
    * MID_TEXEL: at the exact middle of four texels, take all of them. That is
    * where every pixel lands when a texture is drawn at half its size, which
    * would show the triangles of the usual filter.
+   *
+   * MID_TEXEL: 4 テクセルのちょうど真ん中では、4 つすべてを使う。テクスチャを
+   * 半分の大きさで描くと、どのピクセルもこの位置に来て、通常のフィルタでは
+   * 三角形の形が見えてしまうため。
    */
   private average(out: Int32Array, from: number, to: number): void {
     for (let i = from; i < to; i++) {
@@ -406,7 +472,8 @@ export class TextureUnit {
     }
   }
 
-  /** CONVERT_ONE with filtering: cycle 0's color supplies the weights. */
+  /** CONVERT_ONE with filtering: cycle 0's color supplies the weights.
+   *  CONVERT_ONE でフィルタリングもする場合: サイクル 0 の色が重みになる。 */
   private filterByPrevious(
     out: Int32Array, from: number, to: number, base: Int32Array,
     upper: boolean, middle: boolean, previous: Int32Array,
@@ -427,7 +494,9 @@ export class TextureUnit {
   }
 
   /** YUV to RGB, with the factors from SET_CONVERT. Runs whenever a cycle
-   *  doesn't filter, whatever the texture format. */
+   *  doesn't filter, whatever the texture format.
+   *  SET_CONVERT の係数で、YUV を RGB に変換する。フィルタリングしないサイクル
+   *  では、テクスチャの形式に関係なく必ず動く。 */
   private convert(out: Int32Array, yuv: Int32Array): void {
     const { i32 } = this.mem;
     const u = sext9(yuv[0]);
@@ -439,13 +508,18 @@ export class TextureUnit {
     out[3] = y;
   }
 
-  // ---- copy mode -------------------------------------------------------------------
+  // ---- copy mode / コピーモード ----------------------------------------------------
 
   /**
    * Copy mode moves 64 bits per clock from TMEM to the image, four 16-bit
    * pixels or eight 8-bit ones, with no filtering. (s, t) is where the
    * group starts, `offset` the 16-bit unit within it. (YUV textures would
    * read differently; nothing copies those.)
+   *
+   * コピーモードは、1 クロックに 64 ビットを TMEM からイメージへ移す。16 ビット
+   * なら 4 ピクセル、8 ビットなら 8 ピクセルで、フィルタリングはしない。(s, t)
+   * はグループの開始位置、`offset` はその中の位置で、16 ビット単位。（YUV の
+   * テクスチャなら読み方が変わるが、それをコピーするものはない。）
    */
   copyWord(tileIndex: number, s: number, t: number, offset: number): number {
     const { i32, u16 } = this.mem;
@@ -459,13 +533,15 @@ export class TextureUnit {
     t = this.wrap(t, i32[tile + S.T_MASK_T], i32[tile + S.T_MIRROR_T]);
     const row = (i32[tile + S.T_ADDR] + i32[tile + S.T_STRIDE] * t) * 2;
     const mask = size === 3 || modes.tlut ? 0x3ff : 0x7ff;
-    /** Position in TMEM, counted in 4-bit units. */
+    /** Position in TMEM, counted in 4-bit units.
+     *  TMEM 内の位置。4 ビット単位で数える。 */
     const place = (at: number): number =>
       ((row + (this.wrap(at, i32[tile + S.T_MASK_S], i32[tile + S.T_MIRROR_S]) << scale)) & 0x1fff) ^ ((t & 1) << 3);
     const read = (at: number): number => u16[(TMEM_BASE >> 1) + (((at >> 2) & mask) ^ 1)];
 
     if (offset < 2 && size !== 2 && !modes.tlut) {
       // The first half of the group widens small texels to 8 bits each.
+      // グループの前半では、小さいテクセルを 8 ビットずつに広げる。
       const texel = (at: number): number => {
         const v = read(at);
         if (size === 3) return v >> 8;

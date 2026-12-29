@@ -1,12 +1,12 @@
 /**
- * ALTTP Tracker — an EmoTracker-style auto-tracker for the standard
- * A Link to the Past randomizer (open/standard, no glitches; not
- * inverted, entrance or door shuffle).
+ * ALTTP Tracker: an auto-tracker in the style of EmoTracker, for the standard A
+ * Link to the Past randomizer (open/standard, no glitches; not inverted,
+ * entrance or door shuffle).
  *
  * The item grid, map squares, colors and logic follow EmoSaru's official
- * EmoTracker ALTTPR pack (MIT). The art doesn't: item icons and world
- * maps are decoded from the loaded ROM (see "Art" below), so nothing of
- * Nintendo's ships with the tracker.
+ * EmoTracker ALTTPR pack (MIT). The art doesn't: item icons and world maps are
+ * decoded from the loaded ROM (see "Art" below), so nothing of Nintendo's ships
+ * with the tracker.
  *
  * == How it fits together ==
  *
@@ -15,15 +15,43 @@
  *   what you clicked (overrides) ───────┘
  *
  * Everything up to the model is pure and exported for
- * tests/plugins-alttp.spec.ts; tests/alttp-rom.spec.ts checks the
- * addresses against a real seed.
+ * tests/plugins-alttp.spec.ts; tests/alttp-rom.spec.ts checks the addresses
+ * against a real seed.
  *
  * == No spoilers ==
  *
- * The ROM knows everything, so the tracker only shows what the game has
- * already told you: dungeon prizes (they're on the in-game map, unless
- * the seed says you need the dungeon's map first), and the Misery Mire /
- * Turtle Rock medallions only once you've stood on that screen.
+ * The ROM contains the whole solution, so the tracker only shows what the game
+ * has already told you: dungeon prizes (they're on the in-game map, unless the
+ * seed says you need the dungeon's map first), and the Misery Mire / Turtle
+ * Rock medallions only once you've stood on that screen.
+ *
+ * ALTTP Tracker: 「ゼルダの伝説 神々のトライフォース」（A Link to the Past、略
+ * して ALTTP）の標準的なランダマイザーに対応した、EmoTracker 風の自動
+ * トラッカー。対象は open/standard のグリッチなしで、inverted、entrance
+ * shuffle、door shuffle には対応しない。
+ *
+ * アイテムの並び、マップ上の四角、色、ロジックは、EmoSaru による EmoTracker
+ * 公式の ALTTPR パック（MIT ライセンス）に合わせてある。絵だけは別で、アイテム
+ * のアイコンとワールドマップは、読み込んだ ROM からデコードする（下の「絵」の節
+ * を参照）。そのため、任天堂の素材はトラッカーに一切含まれない。
+ *
+ * == 全体の流れ ==
+ *
+ *   セーブデータの写し（$7EF000、0x500 バイト） ─┐
+ *   ランダマイザーが ROM に書いた表             ─┼─► compute() ─► model ─► 描画
+ *   クリックした内容（自動の値を上書き）        ─┘
+ *
+ * model までの処理はすべて副作用のない関数で、tests/plugins-alttp.spec.ts から
+ * 使えるようにエクスポートしてある。アドレスが正しいかどうかは、
+ * tests/alttp-rom.spec.ts が本物のシードで確かめる。
+ *
+ * == ネタバレをしない ==
+ *
+ * ROM には答えがすべて入っている。そこで、ゲームがすでにプレイヤーに見せたもの
+ * だけを表示する。ダンジョンの賞品は、ゲーム内のマップに載っているので表示する
+ * （先にそのダンジョンのマップが必要なシードでは、手に入れるまで表示しない）。
+ * 悪魔の沼とカメイワに必要なメダルは、その入口の画面に立ったことがある場合だけ
+ * 表示する。
  */
 
 const SAVE = 0x7ef000;
@@ -31,7 +59,10 @@ const SAVE_LEN = 0x500;
 
 /** Game modules ($7E0010) during which the save mirror is live: not the
  *  title/file select ($00-$04), attract demo ($14), save-and-quit ($17),
- *  credits ($1A) or spawn select ($1B). */
+ *  credits ($1A) or spawn select ($1B).
+ *  セーブデータの写しが有効なときのゲームモジュール（$7E0010）。タイトルと
+ *  ファイル選択（$00〜$04）、デモ（$14）、セーブして終了（$17）、エンディング
+ *  （$1A）、開始地点の選択（$1B）は含まない。 */
 export function moduleInGame(m) {
   return (m >= 0x05 && m <= 0x13) || m === 0x15 || m === 0x16 || m === 0x18 || m === 0x19;
 }
@@ -44,6 +75,7 @@ function popcount(v) {
 
 // ===========================================================================
 // Item grid
+// アイテム一覧
 // ===========================================================================
 
 /**
@@ -54,6 +86,16 @@ function popcount(v) {
  * Several slots only remember what is currently *equipped* (flute vs
  * shovel, mushroom vs powder, blue vs red boomerang), so the
  * randomizer's "ever owned" bits at $7EF38C/$38E are OR'd in.
+ *
+ * 各マスは小さな整数を持つ。0 = 持っていない、1〜max = 段階。
+ *   read(b)  自動で決まる値。b(off) でセーブデータの写しを読む
+ *   view(v)  描画する内容: { img, dim, tag, badge }。img は decodeArt が
+ *            作る絵の名前、tag と badge は隅に出す文字。img がなければ
+ *            文字だけになる
+ *
+ * セーブデータの一部の欄には、いま装備しているほうしか残らない（オカリナと
+ * スコップ、キノコと魔法の粉、青と赤のブーメラン）。そのため、ランダマイザーが
+ * $7EF38C/$38E に持つ「一度でも手に入れたか」のビットも OR で合わせる。
  */
 const toggle = (id, name, img, off) => ({
   id, name, max: 1,
@@ -65,7 +107,8 @@ const staged = (id, name, off, imgs) => ({
   read: (b) => Math.min(b(off), imgs.length),
   view: (v) => ({ img: imgs[Math.max(v, 1) - 1], dim: !v }),
 });
-/** `marks`: bit 0 = opens Misery Mire, bit 1 = opens Turtle Rock. */
+/** `marks`: bit 0 = opens Misery Mire, bit 1 = opens Turtle Rock.
+ *  `marks`: ビット 0 = 悪魔の沼を開ける、ビット 1 = カメイワを開ける。 */
 const medallion = (id, name, off) => ({
   id, name, max: 1, medallion: true,
   read: (b) => (b(off) ? 1 : 0),
@@ -77,12 +120,12 @@ export const ITEMS = [
     read: (b) => {
       const bow = b(0x340) > 0 || (b(0x38e) & 0x80) !== 0;
       const silver = b(0x340) >= 3 || (b(0x38e) & 0x40) !== 0;
-      return bow ? (silver ? 2 : 1) : silver ? 3 : 0; // 3: arrows but no bow
+      return bow ? (silver ? 2 : 1) : silver ? 3 : 0; // 3: arrows but no bow / 3: 銀の矢だけで弓がない
     },
     view: (v) => ({
       img: v >= 2 ? "silverbow" : "bow", dim: !v || v === 3, tag: v === 3 && "silvers",
     }) },
-  { id: "boomerangs", name: "Boomerangs", max: 3, // bit 0 blue, bit 1 red
+  { id: "boomerangs", name: "Boomerangs", max: 3, // bit 0 blue, bit 1 red / ビット 0 が青、ビット 1 が赤
     read: (b) =>
       (b(0x341) === 1 || b(0x38c) & 0x80 ? 1 : 0) | (b(0x341) === 2 || b(0x38c) & 0x40 ? 2 : 0),
     view: (v) => ({
@@ -126,7 +169,7 @@ export const ITEMS = [
   toggle("byrna", "Cane of Byrna", "byrna", 0x351),
   toggle("cape", "Magic Cape", "cape", 0x352),
   { id: "mirror", name: "Magic Mirror", max: 1,
-    read: (b) => (b(0x353) === 2 ? 1 : 0), // 1 is the scroll: escape only
+    read: (b) => (b(0x353) === 2 ? 1 : 0), // 1 is the scroll: escape only / 1 は巻物で、脱出にしか使えない
     view: (v) => ({ img: "mirror", dim: !v }) },
   { id: "gomode", name: "Go Mode! (click it yourself)", max: 1,
     read: () => 0, view: (v) => ({ text: "GO", dim: !v }) },
@@ -137,7 +180,7 @@ export const ITEMS = [
   { id: "halfmagic", name: "Half / Quarter Magic", max: 2,
     read: (b) => Math.min(b(0x37b), 2), view: (v) => ({ text: v === 2 ? "¼" : "½", dim: !v }) },
   { id: "sword", name: "Sword", max: 4,
-    read: (b) => (b(0x359) <= 4 ? b(0x359) : 0), // $FF = swordless placeholder
+    read: (b) => (b(0x359) <= 4 ? b(0x359) : 0), // $FF = swordless placeholder / $FF = 剣なし設定での仮の値
     view: (v, _m, _d, rom) => ({
       img: `sword${v || 1}`, dim: !v, tag: !v && rom.swordless && "✕",
     }) },
@@ -155,8 +198,18 @@ export const ITEMS = [
  *   bit    its bit in the 16-bit map/compass/big-key fields ($7EF368)
  *   items  non-dungeon items in a standard seed (what EmoTracker counts)
  *   chests [room, how many]; chest n in a room is save bit $10 << n
- *   extra  [room, mask, ROM address of its item]: boss drops, torches,
- *          the Hera cage — items that aren't chests
+ *   extra  [room, mask, ROM address of its item]: items that aren't in
+ *          chests, i.e. boss drops, torches and the Hera cage
+ *
+ * 賞品のある 10 個のダンジョンと、中にある全アイテムの場所。
+ *   prize  ROM にある賞品の表での番号
+ *   bit    マップ、コンパス、大きなカギを表す 16 ビットの欄（$7EF368）での
+ *          ビット
+ *   items  標準的なシードで、ダンジョン専用品を除いたアイテムの数
+ *          （EmoTracker が数えるもの）
+ *   chests [部屋, 個数]。部屋の n 番目の宝箱はセーブのビット $10 << n
+ *   extra  [部屋, マスク, アイテムの ROM アドレス]。宝箱に入っていない
+ *          もの。ボスが落とすもの、燭台、ヘラの塔の檻
  */
 export const DUNGEONS = [
   { id: "ep", name: "Eastern Palace", prize: 0, bit: 0x2000, items: 3,
@@ -190,11 +243,12 @@ export const DUNGEONS = [
     chests: [[0x04, 1], [0x14, 1], [0x24, 1], [0xb6, 1], [0xb7, 2], [0xd5, 4], [0xd6, 1]],
     extra: [[0xa4, 0x800, 0x180159]] },
 ];
-/** Dungeons with items to find but no prize. */
+/** Dungeons with items to find but no prize. / アイテムはあるが賞品はないダンジョン。 */
 export const PRIZELESS = [
   { id: "hc", name: "Hyrule Castle & Sanctuary", items: 6, extra: [],
     chests: [[0x11, 3], [0x12, 1], [0x32, 1], [0x71, 1], [0x72, 1], [0x80, 1]] },
   // Nothing but its two keys, until those are shuffled out.
+  // カギが外に混ぜられていないかぎり、中にあるのは自分のカギ 2 個だけ。
   { id: "ct", name: "Castle Tower", items: 0, extra: [], chests: [[0xe0, 1], [0xd0, 1]] },
   { id: "gt", name: "Ganon's Tower", items: 20, extra: [[0x8c, 0x400, 0x180161]],
     chests: [[0x1c, 3], [0x3d, 3], [0x4d, 1], [0x7b, 4], [0x7c, 4], [0x7d, 1], [0x8b, 1],
@@ -208,6 +262,12 @@ const ALL_DUNGEONS = [...DUNGEONS, ...PRIZELESS];
  *         unlike the on-hand count at $7EF37C doesn't drop on use
  *   small how many small keys the item pool holds for it
  *   big   its big key's bit at $7EF366 (0: has none)
+ *
+ * カギ。カギをダンジョンの外にも混ぜるシードで使う。
+ *   slot  $7EF4E0 にあるカウンタの番号。見つけた小さなカギの数で、
+ *         $7EF37C の手持ちの数と違い、使っても減らない
+ *   small アイテム全体の中にある、このダンジョン用の小さなカギの数
+ *   big   大きなカギを表す $7EF366 のビット（0 なら大きなカギはない）
  */
 export const KEYS = [
   { id: "hc", label: "HC", name: "Hyrule Castle", slot: 1, small: 1, big: 0 },
@@ -225,7 +285,8 @@ export const KEYS = [
   { id: "gt", label: "GT", name: "Ganon's Tower", slot: 13, small: 4, big: 0x0004 },
 ];
 
-/** Rows exactly as in the pack's layouts/items.json. */
+/** Rows exactly as in the pack's layouts/items.json.
+ *  パックの layouts/items.json と同じ並び。 */
 export const GRID = [
   ["bow", "boomerangs", "hookshot", "bombs", "powder", "mushroom", "ep"],
   ["firerod", "icerod", "bombos", "ether", "quake", "shovel", "dp"],
@@ -235,7 +296,9 @@ export const GRID = [
   ["pd", "sp", "sw", "tt", "ip", "mm", "tr"],
 ];
 /** The same for its keysanity variant, where each dungeon gets a row of
- *  its own (prize, small keys, big key) beside this grid. */
+ *  its own (prize, small keys, big key) beside this grid.
+ *  同じくキーサニティ（keysanity）版の並び。ダンジョンごとの行（賞品、小さな
+ *  カギ、大きなカギ）が、この一覧の横に付く。 */
 export const KEY_GRID = [
   [...GRID[0].slice(0, 6), "gt_crystals"],
   [...GRID[1].slice(0, 6), "ganon_crystals"],
@@ -246,23 +309,29 @@ export const KEY_GRID = [
 
 // ===========================================================================
 // ROM tables written by the randomizer
+// ランダマイザーが ROM に書き込んだ表
 // ===========================================================================
 
-/** LoROM: file offset → 24-bit bus address. */
+/** LoROM: file offset → 24-bit bus address.
+ *  LoROM: ファイル内の位置 → 24 ビットのバスアドレス。 */
 const lorom = (off) => ((off >> 15) << 16) | 0x8000 | (off & 0x7fff);
 
-/** Every item location in a dungeon as [room, mask, itemAddress?]. */
+/** Every item location in a dungeon as [room, mask, itemAddress?].
+ *  ダンジョン内でアイテムがある場所をすべて、[room, mask, itemAddress?] の形で
+ *  返す。 */
 function dungeonSpots(d) {
   const out = [];
   for (const [room, n] of d.chests) for (let i = 0; i < n; i++) out.push([room, 0x10 << i]);
   return [...out, ...d.extra];
 }
 
-/** Maps, compasses and keys: generic ids, or the per-dungeon $70-$AE. */
+/** Maps, compasses and keys: generic ids, or the per-dungeon $70-$AE.
+ *  マップ、コンパス、カギの ID。共通のものと、ダンジョン別の $70〜$AE がある。 */
 const isDungeonItem = (id) =>
   id === 0x24 || id === 0x25 || id === 0x32 || id === 0x33 || (id >= 0x70 && id <= 0xae);
 
-/** Before a ROM loads, or for one that isn't a randomizer seed. */
+/** Before a ROM loads, or for one that isn't a randomizer seed.
+ *  ROM を読み込む前、またはランダマイザーのシードではない ROM のときに使う。 */
 export const NO_ROM = {
   valid: false, prizes: {}, medallions: [null, null], gtCrystals: 7, ganonCrystals: 7,
   mapReveals: false, swordless: false,
@@ -272,6 +341,10 @@ export const NO_ROM = {
 /**
  * `read` is any 24-bit byte reader. Addresses are those the randomizer's
  * generator writes (sporchia/alttp_vt_randomizer, app/Rom.php).
+ *
+ * `read` は 24 ビットのアドレスから 1 バイト読む関数なら何でもよい。アドレス
+ * は、ランダマイザーの生成プログラム（sporchia/alttp_vt_randomizer の
+ * app/Rom.php）が書き込む場所。
  */
 export function decodeRom(read) {
   const rom = (off) => read(lorom(off));
@@ -279,6 +352,10 @@ export function decodeRom(read) {
   // Prizes: award bitmask at 0x1209D+i, pendant ($00) / crystal ($40) at
   // 0x180052+i. A real seed is a permutation of 3 pendants + 7 crystals;
   // anything else isn't a seed and we'd be showing noise.
+  // 賞品。0x1209D+i に、もらえるもののビットマスク、0x180052+i に紋章（$00）か
+  // クリスタル（$40）かの区別がある。本物のシードなら、紋章 3 個とクリスタル 7
+  // 個の並べ替えになっている。そうでなければシードではなく、表示しても意味の
+  // ない値になる。
   const prizes = {};
   let pendants = 0, crystals = 0, count = 0;
   for (const d of DUNGEONS) {
@@ -287,6 +364,7 @@ export function decodeRom(read) {
       crystals |= mask;
       count++;
       // Crystals 5 and 6, the red ones the Fat Fairy wants.
+      // クリスタル 5 と 6。太った妖精（Fat Fairy）に必要な、赤いクリスタル。
       prizes[d.id] = { crystal: true, mask, kind: mask === 0x04 || mask === 0x01 ? 1 : 0 };
     } else {
       pendants |= mask;
@@ -297,10 +375,12 @@ export function decodeRom(read) {
 
   // The game's chest table: 168 × (room word, item). A room's nth entry
   // is its nth chest, hence save bit $10 << n.
+  // ゲームが持つ宝箱の表。（部屋番号のワード, アイテム）が 168 個並ぶ。同じ部屋
+  // の n 番目の項目が n 番目の宝箱なので、セーブのビットは $10 << n になる。
   const chestItem = new Map(), seen = new Map();
   for (let i = 0; i < 168; i++) {
     const at = 0xe96c + i * 3;
-    const room = (rom(at) | (rom(at + 1) << 8)) & 0x7fff; // bit 15 = big chest
+    const room = (rom(at) | (rom(at + 1) << 8)) & 0x7fff; // bit 15 = big chest / ビット 15 = 大きな宝箱
     const n = seen.get(room) ?? 0;
     seen.set(room, n + 1);
     chestItem.set(`${room}:${0x10 << n}`, rom(at + 2));
@@ -311,6 +391,11 @@ export function decodeRom(read) {
   // same number automatically. If dungeon items are shuffled out (or the
   // item table is scrambled, as in race ROMs) the totals won't match and
   // we count every location instead.
+  // EmoTracker はダンジョンの役に立つ宝箱だけを数え、カギ以外のアイテムを取る
+  // たびにクリックで減らしてもらう。ここでは、すでに開けた宝箱の中身がわかる
+  // ので、同じ数を自動で出せる。ダンジョン専用のアイテムが外に混ぜられている
+  // 場合や、レース用 ROM のようにアイテムの表が暗号化されている場合は、合計が合
+  // わない。そのときは全部の場所を数える。
   const spots = {};
   for (const d of ALL_DUNGEONS) {
     const all = dungeonSpots(d);
@@ -323,15 +408,19 @@ export function decodeRom(read) {
 
   // Which dungeon items the seed lets out of their dungeon: bit 0 small
   // keys, 3 big keys. Generic small keys open any dungeon's doors.
+  // ダンジョンの外に出してよいアイテムをシードが指定する。ビット 0 が小さな
+  // カギ、ビット 3 が大きなカギ。共通の小さなカギ（generic small key）は、どの
+  // ダンジョンの扉にも使える。
   const wild = rom(0x18016a), genericKeys = rom(0x180172) === 1;
   const wildKeys = (wild & 1) !== 0 && !genericKeys, wildBigKeys = (wild & 8) !== 0;
 
   const med = (v) => (v <= 2 ? ["bombos", "ether", "quake"][v] : null);
   // Older bases have no configurable crystal counts and always want 7.
+  // 古い版の ROM では必要なクリスタルの数を変えられず、常に 7 個。
   const need = (mode, v) => (mode && v <= 7 ? v : 7);
   return {
     valid: true, prizes, spots,
-    medallions: [med(rom(0x180022)), med(rom(0x180023))], // Mire, Turtle Rock
+    medallions: [med(rom(0x180022)), med(rom(0x180023))], // Mire, Turtle Rock / 悪魔の沼、カメイワ
     gtCrystals: need(rom(0x18019c) === 1, rom(0x18019a)),
     ganonCrystals: need(rom(0x1801a8) === 3 || rom(0x1801a8) === 4, rom(0x1801a6)),
     mapReveals: (rom(0x18003b) & 1) !== 0,
@@ -342,12 +431,17 @@ export function decodeRom(read) {
 
 // ===========================================================================
 // Art, decoded from the ROM
+// 絵（ROM からデコードする）
 // ===========================================================================
 
 /**
  * Inventory icons: file offsets into the item menu's tilemap table. Each
  * entry is four BG tilemap words (top left, top right, bottom left,
  * bottom right): vhopppcc cccccccc, i.e. flips, palette and tile number.
+ *
+ * 持ち物のアイコン。アイテム画面のタイルマップの表の中での、ファイル内の位置。1
+ * つの項目は背景のタイルマップ 4 ワード（左上、右上、左下、右下）。各ワードは
+ * vhopppcc cccccccc、つまり反転、パレット、タイル番号でできている。
  */
 const ICONS = {
   bow: 0x6f651, silverbow: 0x6f669, boomerangblue: 0x6f679, boomerangred: 0x6f681,
@@ -362,13 +456,18 @@ const ICONS = {
   redpendant: 0x6f8f9, bluependant: 0x6f909, greenpendant: 0x6f919,
 };
 
-/** 15-bit BGR → [r, g, b], each 5-bit channel stretched to 8. */
+/** 15-bit BGR → [r, g, b], each 5-bit channel stretched to 8.
+ *  15 ビットの BGR → [r, g, b]。5 ビットの各成分を 8 ビットに広げる。 */
 const bgr = (c) => [c & 31, (c >> 5) & 31, (c >> 10) & 31].map((v) => (v << 3) | (v >> 2));
 
 /**
  * The game's LZ format. A command byte holds the operation (top 3 bits)
  * and length - 1; operation 7 is an escape to a 10-bit length. $FF ends.
  * `next` returns the next compressed byte.
+ *
+ * ゲームで使われている LZ 圧縮の形式。コマンドのバイトは、上位 3 ビットが操作、
+ * 残りが長さ - 1。操作 7 は、長さを 10 ビットに延ばすための特別な値。$FF で
+ * 終わる。`next` は圧縮データの次の 1 バイトを返す。
  */
 function decompress(next, limit) {
   const out = [];
@@ -380,11 +479,12 @@ function decompress(next, limit) {
       op = (head >> 2) & 7;
       n = (((head & 3) << 8) | next()) + 1;
     }
-    if (op === 0) while (n--) out.push(next()); // literal bytes
+    if (op === 0) while (n--) out.push(next()); // literal bytes / そのままのバイト列
     else if (op <= 3) { // one byte repeated, two alternating, or counting up
+                        // 1 バイトの繰り返し、2 バイトの交互、または 1 ずつ増える列
       const a = next(), b = op === 2 ? next() : a;
       for (let i = 0; i < n; i++) out.push(op === 3 ? (a + i) & 0xff : i & 1 ? b : a);
-    } else { // copy from earlier output
+    } else { // copy from earlier output / すでに出力した部分からコピー
       let from = next() | (next() << 8);
       while (n--) out.push(out[from++] ?? 0);
     }
@@ -395,6 +495,9 @@ function decompress(next, limit) {
 /**
  * All pictures as { size, px } (square RGBA), or null if the graphics
  * aren't where the randomizer's base ROM has them.
+ *
+ * すべての絵を { size, px }（正方形の RGBA）で返す。グラフィックが、
+ * ランダマイザーの元になる ROM と同じ場所にない場合は null。
  */
 export function decodeArt(read) {
   const rom = (off) => read(lorom(off));
@@ -402,6 +505,9 @@ export function decodeArt(read) {
 
   // Tiles are stored as compressed sheets, found through pointer tables
   // (bank, high and low bytes stored apart, one byte per sheet).
+  // タイルは圧縮されたシートとして入っていて、ポインタの表から場所がわかる。表
+  // はバンク、上位バイト、下位バイトに分かれていて、それぞれシート 1 枚につき 1
+  // バイト。
   const sheet = (n, [bank, high, low], size) => {
     const ptr = (rom(bank + n) << 16) | (rom(high + n) << 8) | rom(low + n);
     let at = ((ptr & 0x7f0000) >> 1) | (ptr & 0x7fff);
@@ -409,9 +515,11 @@ export function decodeArt(read) {
     return tiles.length === size ? tiles : null;
   };
   // The HUD and item menu: three sheets of 128 2bpp tiles.
+  // HUD とアイテム画面: 2bpp のタイル 128 枚のシートが 3 つ。
   const SPRITES = [0x5033, 0x5112, 0x51f1], BACKGROUNDS = [0x4fc0, 0x509f, 0x517e];
   const menu = [0x6a, 0x6b, 0x69].map((n) => sheet(n, SPRITES, 0x800));
   // Dungeon furniture, chests included: 64 3bpp tiles.
+  // ダンジョンの家具（宝箱を含む）: 3bpp のタイル 64 枚。
   const furniture = sheet(0x0f, BACKGROUNDS, 0x600);
   if (!furniture || menu.includes(null)) return null;
   const hud = menu.flat();
@@ -427,12 +535,15 @@ export function decodeArt(read) {
       const c = ((hud[row] >> col) & 1) | (((hud[row + 1] >> col) & 1) << 1);
       const color = word(0xdd660 + (((entry >> 10) & 7) * 4 + c) * 2);
       // The menu's backdrop is opaque black; leave it out along with color 0.
+      // アイテム画面の背景は不透明な黒。色 0 と一緒に取り除く。
       if (c && color) px.set([...bgr(color), 255], i * 4);
     }
     art[name] = { size: 16, px };
   }
   // Pictures one tile big, as [name, tile, HUD palette, x offset]. The
   // menu's crystals straddle the seam between tiles $144 and $145.
+  // タイル 1 枚分の大きさの絵。[名前, タイル, HUD のパレット, x のずれ]。
+  // アイテム画面のクリスタルは、タイル $144 と $145 の境目をまたいでいる。
   for (const [name, tile, palette, shift] of [
     ["crystal", 0x144, 3, 4], ["redcrystal", 0x144, 1, 4], ["smallkey", 0x10, 2, 0],
   ]) {
@@ -448,6 +559,9 @@ export function decodeArt(read) {
   // Chests are one column of two tiles and its mirror image. 3bpp tiles
   // interleave planes 0 and 1, then store plane 2. Colors: the palette of
   // Link's house (it differs per dungeon).
+  // 宝箱は、縦に並んだタイル 2 枚と、それを左右反転したものでできている。3bpp
+  // のタイルは、プレーン 0 と 1 を交互に並べたあとにプレーン 2 を置く。色は
+  // リンクの家のパレットを使う（ダンジョンごとに違う）。
   for (const [name, top] of [["chest", 0x21], ["openchest", 0x22]]) {
     const px = new Uint8ClampedArray(16 * 16 * 4);
     for (let i = 0; i < 256; i++) {
@@ -460,6 +574,7 @@ export function decodeArt(read) {
     art[name] = { size: 16, px };
   }
   // Both boomerangs in one tile, red in front.
+  // 2 つのブーメランを 1 つのマスに描く。手前が赤。
   const both = new Uint8ClampedArray(20 * 20 * 4);
   for (const [{ px }, shift] of [[art.boomerangblue, 0], [art.boomerangred, 4]]) {
     for (let i = 0; i < 256; i++) {
@@ -474,6 +589,10 @@ export function decodeArt(read) {
   // byte per map cell in 32x32 blocks. The light world's is 2x2 blocks
   // with a border of clouds; its middle 256x256 pixels cover the same
   // ground as the single dark world block.
+  // ワールドマップはモード 7 の絵で、圧縮されていない 8bpp のタイルと、32x32 の
+  // ブロックごとに 1 マス 1 バイトの表でできている。光の世界は 2x2 ブロックで、
+  // まわりを雲が囲む。その中央の 256x256 ピクセルが、1 ブロックだけの闇の世界と
+  // 同じ範囲に当たる。
   const map = (cells, blocks, crop, palette) => {
     const colors = Array.from({ length: 128 }, (_, i) => bgr(word(palette + i * 2)));
     const px = new Uint8ClampedArray(256 * 256 * 4);
@@ -494,10 +613,11 @@ export function decodeArt(read) {
 }
 
 // ===========================================================================
-// Logic — EmoTracker's rule language
+// Logic: EmoTracker's rule language
+// ロジック（EmoTracker のルールの書き方）
 // ===========================================================================
 
-/** Accessibility levels, worst to best. */
+/** Accessibility levels, worst to best. / 行けるかどうかの段階。悪いものから順に並ぶ。 */
 export const LEVEL = { NONE: 0, INSPECT: 1, BREAK: 2, OK: 3 };
 
 /**
@@ -506,6 +626,13 @@ export const LEVEL = { NONE: 0, INSPECT: 1, BREAK: 2, OK: 3 };
  *   [lamp]      logic wants it, but it's possible without → "out of logic"
  *   crystal56:2 must have at least 2
  *   {book}      (whole rule) enough to *see* the item, not to take it
+ *
+ * ルールのリストは、どれか 1 つを満たせばよい。1 つのルールは、カンマで区切った
+ * 条件の並び。
+ *   hammer      持っていなければならない
+ *   [lamp]      ロジックでは必要だが、なくても可能 → 「ロジック外」
+ *   crystal56:2 2 個以上必要
+ *   {book}      （ルール全体を囲む）アイテムが見えるだけで、取れはしない
  */
 export function evalRules(rules, has) {
   let best = rules.length ? LEVEL.NONE : LEVEL.OK;
@@ -513,7 +640,7 @@ export function evalRules(rules, has) {
     const inspect = rule.startsWith("{");
     let level = LEVEL.OK;
     for (let term of (inspect ? rule.slice(1, -1) : rule).split(",")) {
-      if (!term) continue; // "{}" = always visible
+      if (!term) continue; // "{}" = always visible / "{}" = いつでも見える
       const optional = term.startsWith("[");
       if (optional) term = term.slice(1, -1);
       const [code, n] = term.split(":");
@@ -526,7 +653,8 @@ export function evalRules(rules, has) {
   return best;
 }
 
-/** Regions, shared by the locations inside them. */
+/** Regions, shared by the locations inside them.
+ *  地域ごとの条件。その中の場所が共通で使う。 */
 const NW_DARK = ["lift2,pearl", "lift1,hammer,pearl", "aga1,hookshot,flippers,pearl",
   "aga1,hookshot,lift1,pearl", "aga1,hookshot,hammer,pearl"];
 const S_DARK = [...NW_DARK, "aga1,hammer,pearl"];
@@ -542,6 +670,7 @@ const TURTLE = [DM, EAST_DM, ["pearl,hammer,lift2,somaria"], TR_OPEN];
 
 // ===========================================================================
 // Dungeon logic, chest by chest
+// ダンジョン内のロジック（宝箱ごと）
 // ===========================================================================
 
 /**
@@ -556,98 +685,113 @@ const TURTLE = [DM, EAST_DM, ["pearl,hammer,lift2,somaria"], TR_OPEN];
  *   bigkey        this dungeon's big key
  *   keys:n:w:s    n small keys, counting doors you could waste one on;
  *                 w in keysanity, s if this very chest holds a key
+ *
+ * ダンジョンに入ったあと、中の各場所に何が必要か。生成プログラム自身のロジック
+ * （sporchia/alttp_vt_randomizer の app/Region/Standard、ハイラル城は Open）
+ * から取った。EmoTracker のパックには、ダンジョン全体を取り尽くすためのルールが
+ * ダンジョンごとに 1 つあるだけ。それだと、カンテラが必要な宝箱は 1 つなのに、
+ * カンテラがないだけで東の神殿全体がロジック外になる。
+ *
+ * 場所の名前は「部屋.何番目の宝箱」、"boss"、"item"（燭台、ヘラの塔の檻）。ここ
+ * に載っていない場所には条件がない。evalRules の書き方に、次の 2 つが加わる。
+ *   bigkey        このダンジョンの大きなカギ
+ *   keys:n:w:s    小さなカギ n 個。無駄に使ってしまえる扉の分も数える。
+ *                 キーサニティでは w 個、この宝箱自身にカギが入っている
+ *                 なら s 個
  */
 const GT_SIDES = (rest) => [`hammer,hookshot,${rest}`, `firerod,somaria,${rest}`];
 const EYE_BRIDGE = ["advanced", "[cape]", "[byrna]", "[mirrorshield]"]
   .map((safe) => `[lamp],bigkey,keys:3,${safe}`);
 const DUNGEON_LOGIC = {
   hc: {
-    "11.0 11.1 11.2": ["lift1", "[lamp],keys:1", "firerod,advanced,keys:1"], // secret room
-    "32.0": ["[lamp]", "firerod,advanced"], // dark cross
-    "71.0 80.0": ["keys:1"], // boomerang chest, Zelda's cell
+    "11.0 11.1 11.2": ["lift1", "[lamp],keys:1", "firerod,advanced,keys:1"], // secret room / 秘密の部屋
+    "32.0": ["[lamp]", "firerod,advanced"], // dark cross / 暗い十字路
+    "71.0 80.0": ["keys:1"], // boomerang chest, Zelda's cell / ブーメランの宝箱、ゼルダの牢屋
   },
   ct: {
-    "d0.0": ["[lamp],keys:1"], // dark maze
+    "d0.0": ["[lamp],keys:1"], // dark maze / 暗い迷路
     boss: ["[lamp],curtains,sword,keys:2", "[lamp],curtains,hammer,keys:2", "[lamp],curtains,net,keys:2"],
   },
   ep: {
     "a9.0": ["bigkey"],
-    "b8.0": ["[lamp]"], // big key chest, past the dark room
+    "b8.0": ["[lamp]"], // big key chest, past the dark room / 大きなカギの宝箱（暗い部屋の先）
     boss: ["bow,[lamp],bigkey", "bow,[firerod],advanced,bigkey"],
   },
   dp: {
     "73.0": ["bigkey"],
     "75.0 85.0": ["keys:1"],
-    item: ["boots"], // torch
+    item: ["boots"], // torch / 燭台
     boss: ["sword", "hammer", "firerod", "icerod", "bow", "somaria", "byrna", "[sword]"]
       .map((w) => `lift1,firesource,bigkey,keys:1,${w}`),
   },
   th: {
-    "87.0": ["firesource,keys:1"], // big key chest, behind the torches
+    "87.0": ["firesource,keys:1"], // big key chest, behind the torches / 大きなカギの宝箱（燭台の先）
     "27.0 27.1": ["bigkey"],
     boss: ["sword,bigkey", "hammer,bigkey"],
   },
   pd: {
-    "2a.0 2b.0": ["[bow]"], // arena ledge, map chest
+    "2a.0 2b.0": ["[bow]"], // arena ledge, map chest / 闘技場の高台、マップの宝箱
     "2a.1 0a.0": ["keys:1", "bow,hammer"], // arena bridge, stalfos basement
-    "3a.0": ["keys:5:6:1"], // big key chest
-    "1a.1": ["keys:3:4"], // compass chest
-    "1a.2": ["keys:5:6:3"], // harmless hellway
-    "6a.0 6a.1": ["[lamp],keys:3:4", "firerod,advanced,keys:3:4"], // dark basement
-    "19.0 19.1": ["[lamp],keys:5:6"], // dark maze
+                                           // 闘技場の橋、スタルフォスの地下室
+    "3a.0": ["keys:5:6:1"], // big key chest / 大きなカギの宝箱
+    "1a.1": ["keys:3:4"], // compass chest / コンパスの宝箱
+    "1a.2": ["keys:5:6:3"], // harmless hellway / 通称 harmless hellway の部屋
+    "6a.0 6a.1": ["[lamp],keys:3:4", "firerod,advanced,keys:3:4"], // dark basement / 暗い地下室
+    "19.0 19.1": ["[lamp],keys:5:6"], // dark maze / 暗い迷路
     "1a.0": ["[lamp],bigkey,keys:5:6"],
     boss: ["bow,hammer,[lamp],bigkey,keys:6"],
   },
   sp: {
-    "37.0": ["keys:1"], // map chest
-    "34.0 35.0 46.0": ["hammer,keys:1"], // west, big key, compass
+    "37.0": ["keys:1"], // map chest / マップの宝箱
+    "34.0 35.0 46.0": ["hammer,keys:1"], // west, big key, compass / 西、大きなカギ、コンパス
     "36.0": ["hammer,bigkey,keys:1"],
-    "76.0 76.1 66.0": ["hammer,hookshot,keys:1"], // flooded and waterfall rooms
+    "76.0 76.1 66.0": ["hammer,hookshot,keys:1"], // flooded and waterfall rooms / 水没した部屋と滝の部屋
     boss: ["hammer,hookshot,keys:1"],
   },
   sw: {
     "58.0": ["bigkey"],
-    "59.0": ["firerod"], // bridge room
+    "59.0": ["firerod"], // bridge room / 橋の部屋
     boss: ["firerod,curtains,keys:3"],
   },
   tt: {
-    "65.0": ["bigkey,keys:1"], // attic
+    "65.0": ["bigkey,keys:1"], // attic / 屋根裏
     "44.0": ["hammer,bigkey,keys:1:1:0"],
-    "45.0": ["bigkey"], // Blind's cell
+    "45.0": ["bigkey"], // Blind's cell / ブラインドの牢屋
     boss: ["sword", "hammer", "somaria", "byrna"].map((w) => `bigkey,keys:1,${w}`),
   },
   ip: {
-    "5f.0": ["[hookshot]"], // spike room
-    "1f.0 3f.0": ["hammer,lift1,[hookshot]"], // big key and map chests
+    "5f.0": ["[hookshot]"], // spike room / トゲの部屋
+    "1f.0 3f.0": ["hammer,lift1,[hookshot]"], // big key and map chests / 大きなカギとマップの宝箱
     "9e.0": ["bigkey"],
     boss: ["hammer,lift1,bigkey,somaria,keys:1", "hammer,lift1,bigkey,keys:2"],
   },
   mm: {
     "c3.0": ["bigkey"],
-    "c2.0 c3.1": ["keys:1", "bigkey"], // lobby, map chest
-    "c1.0 d1.0": ["firesource,keys:3:3:2"], // compass and big key chests
+    "c2.0 c3.1": ["keys:1", "bigkey"], // lobby, map chest / 入口の広間、マップの宝箱
+    "c1.0 d1.0": ["firesource,keys:3:3:2"], // compass and big key chests / コンパスと大きなカギの宝箱
     boss: ["somaria,[lamp],bigkey"],
   },
   tr: {
-    "b6.0": ["keys:1"], // chain chomps
-    "b7.0 b7.1": ["firerod"], // roller room
-    "24.0 04.0": ["bigkey,keys:2"], // big chest, crystaroller room
-    "14.0": ["keys:2:4"], // big key chest
+    "b6.0": ["keys:1"], // chain chomps / ワンワンの部屋
+    "b7.0 b7.1": ["firerod"], // roller room / ローラーの部屋
+    "24.0 04.0": ["bigkey,keys:2"], // big chest, crystaroller room / 大きな宝箱、crystaroller の部屋
+    "14.0": ["keys:2:4"], // big key chest / 大きなカギの宝箱
     "d5.0 d5.1 d5.2 d5.3": EYE_BRIDGE,
     boss: ["firerod,icerod,[lamp],bigkey,keys:4"],
   },
   gt: {
-    item: ["boots"], // Bob's torch
-    "7b.0 7b.1 7b.2 7b.3": ["hammer,hookshot"], // DMs room
-    "7c.0 7c.1 7c.2 7c.3": ["hammer,hookshot,keys:4:4:3"], // randomizer room
-    "7d.0": ["hammer,hookshot,keys:3:3:2"], // firesnakes
-    "8b.0": ["hammer,hookshot,keys:4:4:3", "hammer,boots,advanced,keys:4:4:3"], // map chest
-    "8d.0": ["somaria"], // tile room
-    "9d.0 9d.1 9d.2 9d.3": ["firerod,somaria,keys:4:4:3"], // compass room
+    item: ["boots"], // Bob's torch / Bob の燭台
+    "7b.0 7b.1 7b.2 7b.3": ["hammer,hookshot"], // DMs room / 通称 DMs room
+    "7c.0 7c.1 7c.2 7c.3": ["hammer,hookshot,keys:4:4:3"], // randomizer room / 通称 randomizer room
+    "7d.0": ["hammer,hookshot,keys:3:3:2"], // firesnakes / 火のヘビの部屋
+    "8b.0": ["hammer,hookshot,keys:4:4:3", "hammer,boots,advanced,keys:4:4:3"], // map chest / マップの宝箱
+    "8d.0": ["somaria"], // tile room / タイルの部屋
+    "9d.0 9d.1 9d.2 9d.3": ["firerod,somaria,keys:4:4:3"], // compass room / コンパスの部屋
     "8c.0": GT_SIDES("bigkey,keys:3"),
-    "8c.3 1c.0 1c.1 1c.2": GT_SIDES("keys:3"), // Bob's chest, big key room
+    "8c.3 1c.0 1c.1 1c.2": GT_SIDES("keys:3"), // Bob's chest, big key room / Bob の宝箱、大きなカギの部屋
     "3d.0 3d.1 3d.2": ["bow,firesource,bigkey,keys:3"], // mini Helmasaur, pre-Moldorm
-    "4d.0": ["bow,firesource,hookshot,bigkey,keys:4"], // Moldorm
+                                                        // mini Helmasaur の部屋、デグテールの手前
+    "4d.0": ["bow,firesource,hookshot,bigkey,keys:4"], // Moldorm / デグテール
   },
 };
 const spotName = ([room, mask]) =>
@@ -655,7 +799,8 @@ const spotName = ([room, mask]) =>
 const spotRules = (d, name) =>
   Object.entries(DUNGEON_LOGIC[d]).find(([names]) => names.split(" ").includes(name))?.[1] ?? [];
 
-/** An inventory with everything, to ask what keys alone hold up. */
+/** An inventory with everything, to ask what keys alone hold up.
+ *  何でも持っている持ち物。カギだけが理由で進めない場所を調べるために使う。 */
 const EVERYTHING = new Proxy({}, { get: () => 99 });
 const withKeys = (has, keys, bigkey) =>
   new Proxy(has, { get: (h, c) => (c === "keys" ? keys : c === "bigkey" ? bigkey : h[c]) });
@@ -671,6 +816,17 @@ const withKeys = (has, keys, bigkey) =>
  * interchangeable, which keeps the number of ways small.
  *
  * Returns { level: spot name → LEVEL, keys: small keys you're sure of }.
+ *
+ * ダンジョンのまだ開けていない場所のうち、ロジック内なのはどれか。
+ *
+ * まだダンジョンの中にあるカギは途中で拾えるが、どこにあるかを教えてはいけ
+ * ない。そこで、生成プログラムがカギを置けた配置（全部の持ち物があれば
+ * ダンジョンを取り尽くせる配置）をすべて試す。それぞれについて、いまの持ち物で
+ * 行けるところまで進み、どの配置でも必ず届く場所だけをロジック内とする。必要な
+ * ものが同じ場所は入れ替えても結果が同じなので、まとめて扱う。これで試す配置の
+ * 数が少なくて済む。
+ *
+ * 戻り値は { level: 場所の名前 → LEVEL, keys: 確実に手に入る小さなカギの数 }。
  */
 export function solveDungeon(id, spots, has, rom, held, heldBig) {
   const k = KEYS.find((x) => x.id === id);
@@ -685,6 +841,10 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
   // Group spots by what opens them: bit (small keys * 2 + big key) says
   // whether they open with that many, for [you, everything] × [holding
   // no key, holding one].
+  // 場所を、何があれば開くかで分類する。ビット（小さなカギの数 * 2 + 大きな
+  // カギ）は、その数のカギで開くかどうかを表す。これを［プレイヤーの持ち物、
+  // 全部の持ち物］×［その場所にカギがない場合、ある場合］の組み合わせごとに
+  // 作る。
   const classes = new Map();
   for (const spot of spots) {
     const name = spotName(spot);
@@ -705,7 +865,8 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
   const missing = rom.wildKeys ? 0 : k.small - held;
   const missingBig = rom.wildBigKeys || !k.big ? 0 : 1 - heldBig;
 
-  /** Collect keys until nothing new opens; returns the bit to test. */
+  /** Collect keys until nothing new opens; returns the bit to test.
+   *  新しく開く場所がなくなるまでカギを集める。調べるべきビットの番号を返す。 */
   const walk = (full) => {
     for (let small = held, big = heldBig; ;) {
       let s = held, b = heldBig;
@@ -747,6 +908,9 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
 
   // Out of logic for want of a key: possible if it may be in here, or if
   // you have one to spend; otherwise that door stays shut.
+  // カギが足りずロジック外の場所。そのカギがこのダンジョンの中にあるかもしれ
+  // ないか、使えるカギを持っているなら、可能性がある。どちらでもなければ、その
+  // 扉は開かない。
   const soft = (rule) => {
     if (!rom.wildKeys || held > 0) rule = rule.replace(/keys:\d+/, "[$&]");
     return rom.wildBigKeys ? rule : rule.replace("bigkey", "[bigkey]");
@@ -763,25 +927,36 @@ export function solveDungeon(id, spots, has, rom, held, heldBig) {
 
 // ===========================================================================
 // Locations
+// 場所
 // ===========================================================================
 
-/** Save flags as [offset from $7EF000, mask]. */
+/** Save flags as [offset from $7EF000, mask].
+ *  セーブのフラグを [$7EF000 からの位置, マスク] で表す。 */
 const room = (r, mask) => (mask < 0x100 ? [r * 2, mask] : [r * 2 + 1, mask >> 8]);
 const chests = (r, from, n) => Array.from({ length: n }, (_, i) => room(r, 0x10 << (from + i)));
-const screen = (s) => [[0x280 + s, 0x40]]; // overworld pickup on screen s
+const screen = (s) => [[0x280 + s, 0x40]]; // overworld pickup on screen s / 地上の画面 s に落ちているアイテム
 const npc = (mask) => [mask < 0x100 ? [0x410, mask] : [0x411, mask >> 8]];
 
 const lw = (x, y) => ["lw", x, y];
 const dw = (x, y) => ["dw", x, y];
 
 /**
- * Map squares. `gates` are rule lists that must ALL pass (region first);
- * each section adds its own `rules`. Sections are one of
+ * Map squares. `gates` are rule lists that must all pass (region first); each
+ * section adds its own `rules`. Sections are one of
  *   flags    overworld checks, counted off by save flags
  *   dungeon  the item count of that dungeon
  *   prize    the boss: cleared with that dungeon's (or Agahnim's) tile;
  *            `lair` is the dungeon it's in
  * Positions are pixels on the pack's 2007×2007 maps.
+ *
+ * マップ上の四角。`gates` はルールのリストの並びで、全部を満たす必要がある
+ * （最初が地域の条件）。各セクションは、さらに自分の `rules` を持つ。セクション
+ * は次のどれか。
+ *   flags    地上のチェック場所。セーブのフラグで残りを数える
+ *   dungeon  そのダンジョンに残るアイテムの数
+ *   prize    ボス。そのダンジョン（またはアグニム）のマスが付くと
+ *            クリアになる。`lair` はボスがいるダンジョン
+ * 位置は、パックの 2007×2007 ピクセルのマップでの座標。
  */
 const loc = (name, at, gates, ...sections) => ({ name, at, gates, sections });
 const sec = (name, flags, rules = []) => ({ name, flags, rules });
@@ -789,7 +964,7 @@ const inside = (dungeon) => ({ name: "Dungeon", dungeon, rules: [] });
 const boss = (name, prize, lair = prize) => ({ name, prize, lair, rules: [] });
 
 export const LOCATIONS = [
-  // -- Dungeons (gates only: the insides are DUNGEON_LOGIC's) ----------------
+  // -- Dungeons (gates only: the insides are DUNGEON_LOGIC's) / ダンジョン（入る条件だけ。中は DUNGEON_LOGIC） ---
   loc("Hyrule Castle & Sanctuary", [lw(1003, 906), lw(925, 536)], [], inside("hc")),
   loc("Agahnim's Tower", [lw(1003, 807)], [["barrier"]], inside("ct"), boss("Agahnim", "aga1", "ct")),
   loc("Eastern Palace", [lw(1925, 791)], [], inside("ep"), boss("Armos Knights", "ep")),
@@ -811,7 +986,7 @@ export const LOCATIONS = [
   loc("Turtle Rock", [dw(1890, 144)], TURTLE, inside("tr"), boss("Trinexx", "tr")),
   loc("Ganon's Tower", [dw(1126, 68)], [DM, EAST_DM, ["lift2,pearl"], ["gt_open"]], inside("gt")),
 
-  // -- Light World ----------------------------------------------------------
+  // -- Light World / 光の世界 -----------------------------------------------
   loc("Master Sword Pedestal", [lw(83, 101)], [],
     sec("Pedestal", screen(0x80),
       ["greenpendant,pendant:2,advanced", "greenpendant,pendant:2,[book]", "{book}"])),
@@ -866,7 +1041,7 @@ export const LOCATIONS = [
   loc("Checkerboard Cave", [lw(354, 1560), dw(334, 1557)], [MIRE, ["mirror"]],
     sec("Cave", [room(0x126, 0x200)])),
 
-  // -- Death Mountain -------------------------------------------------------
+  // -- Death Mountain / ヘブラ山 --------------------------------------------
   loc("Old Man", [lw(816, 378)], [DM], sec("Bring Him Home", npc(0x01), ["[lamp]"])),
   loc("Spectacle Rock", [lw(980, 178)], [DM],
     sec("Cave", [room(0xea, 0x400)]), sec("Up On Top", screen(0x03), ["mirror", "{}"])),
@@ -880,7 +1055,7 @@ export const LOCATIONS = [
   loc("Mimic Cave", [lw(1694, 190), dw(1693, 205)], [...TURTLE, ["mirror"], ["[tr_keys:2]"]],
     sec("Cave", chests(0x10c, 0, 1))),
 
-  // -- Dark World -----------------------------------------------------------
+  // -- Dark World / 闇の世界 ------------------------------------------------
   loc("Spike Cave", [dw(1151, 294)], [DM],
     sec("Cave", chests(0x117, 0, 1), ["pearl,hammer,lift1,[byrna]",
       "pearl,hammer,lift1,[cape],[halfmagic]", "pearl,hammer,lift1,[cape],[bottle]"])),
@@ -916,28 +1091,40 @@ export const LOCATIONS = [
 
 // ===========================================================================
 // The model
+// モデル
 // ===========================================================================
 
-/** What you've clicked, plus what the game has shown you. Saved per ROM. */
+/** What you've clicked, plus what the game has shown you. Saved per ROM.
+ *  クリックした内容と、ゲームが見せてくれたもの。ROM ごとに保存する。 */
 export const freshUser = () => ({
   tiles: {},      // id → { v, auto }: holds until the game changes that item
+                  // id → { v, auto }: ゲーム側でそのアイテムが変わるまで有効
   sections: {},   // "Location/Section" → items left: holds until undone
-  pins: [],       // pinned location names
+                  // 「場所/セクション」→ 残りのアイテム数。取り消すまで有効
+  pins: [],       // pinned location names / ピン留めした場所の名前
   seen: [false, false], // been to Misery Mire / Turtle Rock's entrance
+                        // 悪魔の沼、カメイワの入口に行ったことがあるか
   advanced: true, // "advanced" item placement, the pack's default
+                  // アイテム配置が"advanced"か（パックの初期値）
 });
 
-/** A tile's value after your clicks. The game wins as soon as it moves. */
+/** A tile's value after your clicks. The game wins as soon as it moves.
+ *  クリックを反映したあとのマスの値。ゲーム側の値が変わったら、すぐそちらを優先
+ *  する。 */
 function effective(user, key, auto) {
   const o = user.tiles[key];
   return o && o.auto === auto ? o.v : auto;
 }
 
 const solved = new Map(); // dungeon id → its last { inputs, result }
+                          // ダンジョンの id → 前回の { inputs, result }
 
 /**
  * The whole tracker state from a save snapshot. `save` is a byte array of
  * $7EF000.., `rom` from decodeRom, `user` from freshUser.
+ *
+ * セーブデータの写しから、トラッカーの状態をすべて求める。`save` は $7EF000
+ * からのバイト配列、`rom` は decodeRom の結果、`user` は freshUser の結果。
  */
 export function compute(save, rom, user) {
   const b = (off) => save[off] ?? 0;
@@ -961,6 +1148,8 @@ export function compute(save, rom, user) {
     const got = p ? (b(p.crystal ? 0x37a : 0x374) & p.mask) !== 0 : false;
     put(d.id, got ? 1 : 0);
     // kind: 0 crystal, 1 red crystal, 2 blue pendant, 3 green, 4 red, -1 unknown
+    // kind: 0 クリスタル、1 赤いクリスタル、2 青の紋章、3 緑の紋章、4 赤の
+    // 紋章、-1 不明
     put(`${d.id}:kind`, p && (got || !rom.mapReveals || maps & d.bit) ? p.kind : -1);
   }
 
@@ -971,8 +1160,9 @@ export function compute(save, rom, user) {
   }
 
   // The codes rules can ask for.
+  // ルールの中で使える名前。
   const has = { ...val, advanced: user.advanced ? 1 : 0 };
-  has.bow = val.bow === 1 || val.bow === 2 ? 1 : 0; // silvers alone don't shoot
+  has.bow = val.bow === 1 || val.bow === 2 ? 1 : 0; // silvers alone don't shoot / 銀の矢だけでは撃てない
   has.lift1 = val.gloves;
   has.lift2 = val.gloves === 2 ? 1 : 0;
   has.firesource = val.lamp || val.firerod;
@@ -993,12 +1183,14 @@ export function compute(save, rom, user) {
   const dungeons = {};
   for (const d of ALL_DUNGEONS) {
     const all = dungeonSpots(d);
-    if (d.id === "ct") all.push([0, 0x800]); // Agahnim, who drops nothing
+    if (d.id === "ct") all.push([0, 0x800]); // Agahnim, who drops nothing / アグニム。何も落とさない
     const closed = all.filter(([r, m]) => {
       const [off, bit] = room(r, m);
       return !(b(off) & bit) || (m === 0x800 && !val[d.id === "ct" ? "aga1" : d.id]);
     });
     // The save changes all the time (hearts, rupees); this rarely does.
+    // セーブデータはハートやルピーで絶えず変わるが、この入力はめったに変わら
+    // ない。
     const inputs = [closed.map(spotName), Object.values(has), val[`${d.id}:keys`], val[`${d.id}:bigkey`],
       rom.wildKeys, rom.wildBigKeys, rom.genericKeys].join("|");
     if (solved.get(d.id)?.inputs !== inputs) {
@@ -1028,18 +1220,23 @@ export function compute(save, rom, user) {
       if (!s.dungeon) return { ...base, level: Math.min(gate, evalRules(s.rules, has)) };
       // Judge by every closed chest, not just the ones we know hold
       // something useful: that would give away which those are.
+      // 役に立つものが入っているとわかっている宝箱だけでなく、閉じている宝箱
+      // すべてで判定する。そうしないと、どの宝箱が当たりなのかがわかって
+      // しまう。
       const levels = Object.entries(dungeons[s.dungeon].level)
         .filter(([name]) => s.dungeon !== "ct" || name !== "boss")
         .map(([, v]) => Math.min(gate, v));
       return { ...base, level: Math.max(LEVEL.NONE, ...levels), closed: levels.length,
         inLogic: levels.filter((v) => v === LEVEL.OK).length };
     }).filter((s) => s.total > 0); // Castle Tower when it holds only keys
+                                   // カギしか入っていないときのアグニムの塔
     return { name: l.name, sections, status: squareStatus(sections) };
   });
   return { auto, val, has, locations };
 }
 
-/** One color for a square: what's left there, and can you get it? */
+/** One color for a square: what's left there, and can you get it?
+ *  四角 1 つ分の色。何が残っていて、それを取れるか。 */
 function squareStatus(sections) {
   const open = sections.filter((s) => s.left > 0).map((s) => s.level);
   if (sections.some((s) => s.left > 0 && sectionStatus(s) === "partial")) return "partial";
@@ -1054,6 +1251,7 @@ const sectionStatus = (s) =>
 
 // ===========================================================================
 // Panel
+// パネル
 // ===========================================================================
 
 const STATUS_TEXT = {
@@ -1062,7 +1260,9 @@ const STATUS_TEXT = {
 };
 
 /** The panel moves between the plugin column and its own window, so it
- *  carries its stylesheet along and sizes itself by container query. */
+ *  carries its stylesheet along and sizes itself by container query.
+ *  パネルはプラグイン欄と専用ウィンドウの間を移動する。そのためスタイルシートを
+ *  自分で持ち歩き、大きさはコンテナクエリで決める。 */
 const CSS = `
 .zt{container-type:inline-size;position:relative;background:#877373;color:#fff;
   font:12px/1.3 system-ui,sans-serif;user-select:none;-webkit-user-select:none}
@@ -1096,7 +1296,8 @@ const CSS = `
 .keysanity .zt-grid .zt-icon{width:auto;height:auto;aspect-ratio:1}
 .keysanity .zt-opts{grid-area:2/1;padding:0 4px 6px 8px}
 .keysanity .zt-note{grid-area:3/1}
-/* One row per dungeon; the first holds the two without prize or big key. */
+/* One row per dungeon; the first holds the two without prize or big key.
+   ダンジョンごとに 1 行。最初の行には、報酬も大きなカギもない 2 つを入れる。 */
 .keysanity .zt-dungeons{--k:20px;display:grid;grid-template-columns:auto auto;gap:3px 2px;
   grid-area:1/2/span 3;padding:5px 5px 5px 2px}
 .zt-key{display:flex;align-items:center;gap:2px;font:600 11px/1 system-ui,sans-serif}
@@ -1107,7 +1308,7 @@ const CSS = `
 .zt-key .small img{inset:calc(50% - 8px) auto auto 0;width:16px;height:16px}
 .zt-key .small b{right:auto;left:15px;bottom:calc(50% - 6px);font-size:12px;line-height:1}
 .zt-key em{display:none}
-.zt-key .low img{inset:0;width:100%;height:100%} /* no label to make room for */
+.zt-key .low img{inset:0;width:100%;height:100%} /* no label to make room for / ラベルがないので場所を空けなくてよい */
 .keysanity .zt-grid em{left:auto;right:0;font-size:9px}
 .keysanity:not(.compact) .zt-grid .big{font-size:11px}
 .keysanity:not(.compact) .zt-grid em{font-size:8px}
@@ -1138,7 +1339,8 @@ const CSS = `
 .zt-sec i{display:block;height:3px;width:100%}
 .zt-tip{position:absolute;z-index:9;pointer-events:none;width:210px;box-shadow:0 2px 10px #000;display:none}
 .zt-tip small{display:block;padding:0 6px 4px;color:#bbb}
-/* Compact (phone): one tab at a time, filling the panel. */
+/* Compact (phone): one tab at a time, filling the panel.
+   コンパクト表示（スマートフォン）: タブを 1 つずつ、パネルいっぱいに表示する。 */
 .zt-tabs{display:none}
 .zt.compact{height:100%;container-type:size;overflow:hidden;background:#212121;
   -webkit-touch-callout:none;touch-action:manipulation}
@@ -1159,7 +1361,7 @@ const CSS = `
 .compact.keysanity .zt-dungeons{--k:min(28px,(100cqh - 34px - 8px)/12 - 2px);gap:2px;padding:4px 4px 4px 0}
 .compact .zt-key .zt-icon.small{width:42px}
 .compact .zt-key .small b{left:17px;font-size:13px}
-@container (max-width:359px){ /* too narrow side by side: dungeons go below */
+@container (max-width:359px){ /* too narrow side by side: dungeons go below / 横に並べるには狭いので、ダンジョンは下に置く */
   .compact.keysanity .zt-body{grid-template-columns:1fr}
   .compact.keysanity .zt-items{width:100%;box-sizing:border-box;padding:3px 4px}
   .compact.keysanity .zt-grid{gap:2px}
@@ -1185,7 +1387,8 @@ const CSS = `
   .zt-maps{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
 }`;
 
-/** Picture → data URL. Each picture object is converted once. */
+/** Picture → data URL. Each picture object is converted once.
+ *  絵 → data URL。変換は絵のオブジェクトごとに 1 回だけ。 */
 const urls = new WeakMap();
 function pictureUrl(pic) {
   if (!urls.has(pic)) {
@@ -1213,7 +1416,7 @@ export default {
     api.onCleanup(() => {
       clearInterval(this.watch);
       this.popup?.close();
-      this.root.remove(); // re-enabling builds a new one
+      this.root.remove(); // re-enabling builds a new one / 再び有効にすると新しく作られる
     });
   },
 
@@ -1223,15 +1426,17 @@ export default {
     this.live = false;
     const read = (a) => api.mem.read(a);
     if ("L" in api.input.BUTTON) this.rom = decodeRom(read); // SNES pads have L/R
+                                                             // SNES のパッドには L/R がある
     this.art = (this.rom.valid && decodeArt(read)) || {};
     for (const [world, img] of Object.entries(this.mapImages)) {
-      img.hidden = !this.art[world]; // the tinted background remains
+      img.hidden = !this.art[world]; // the tinted background remains / 色を付けた背景だけが残る
       if (this.art[world]) img.src = pictureUrl(this.art[world]);
     }
     this.user = { ...freshUser(), ...api.storage.get(this.key()) };
     this.advancedBox.checked = this.user.advanced;
     this.update();
     this.poll(api); // don't wait for a frame: the game may be paused
+                    // フレームを待たない（ゲームが一時停止中かもしれない）
   },
 
   onFrame(api) {
@@ -1241,6 +1446,8 @@ export default {
   poll(api) {
     if (!this.rom.valid) return;
     // A real save has ≥ 3 hearts; that rejects zeroed RAM on power-up.
+    // 本物のセーブデータならハートが 3 個以上ある。これで、電源投入直後の 0 で
+    // 埋まった RAM を除外できる。
     const live = moduleInGame(api.mem.read(0x7e0010)) && api.mem.read(SAVE + 0x36c) >= 0x18;
     let dirty = live !== this.live;
     this.live = live;
@@ -1251,6 +1458,7 @@ export default {
         dirty = true;
       }
       // Standing on the entrance screen shows you its medallion.
+      // 入口の画面に立つと、必要なメダルが見える。
       if (api.mem.read(0x7e001b) === 0) {
         const at = [0x70, 0x47].indexOf(api.mem.read(0x7e008a));
         if (at >= 0 && !this.user.seen[at]) {
@@ -1260,7 +1468,7 @@ export default {
         }
       }
     }
-    if (dirty) this.update(); // otherwise the DOM is left alone
+    if (dirty) this.update(); // otherwise the DOM is left alone / 変化がなければ DOM には触らない
   },
 
   key() {
@@ -1269,13 +1477,14 @@ export default {
   persist() {
     if (this.rom.valid) this.api.storage.set(this.key(), this.user);
   },
-  /** After a click: remember it and redraw (works while paused too). */
+  /** After a click: remember it and redraw (works while paused too).
+   *  クリックのあとに、内容を保存して描き直す（一時停止中でも動く）。 */
   changed() {
     this.persist();
     this.update();
   },
 
-  // ---- building the DOM ---------------------------------------------------
+  // ---- building the DOM / DOM の組み立て ----------------------------------
 
   build() {
     const { el, panel } = this.api.ui;
@@ -1289,6 +1498,7 @@ export default {
     this.div = div;
 
     // Items
+    // アイテム
     const grid = div("zt-grid");
     this.tiles = new Map();
     for (const id of GRID.flat()) {
@@ -1314,8 +1524,9 @@ export default {
       }
     }
     // Which tile goes where; update() switches when the seed calls for it.
+    // どのマスをどこに置くか。シードに応じて update()が切り替える。
     const side = div("zt-side"), dungeons = div("zt-dungeons");
-    const at = (id) => this.tiles.get(id)?.el ?? div("zt-icon"); // or a gap
+    const at = (id) => this.tiles.get(id)?.el ?? div("zt-icon"); // or a gap / なければ空きにする
     this.arrange = (keysanity) => {
       this.keysanity = keysanity;
       this.root.classList.toggle("keysanity", keysanity);
@@ -1326,6 +1537,7 @@ export default {
         small.classList.add("small");
         const row = div("zt-key", el("span", { title: k.name }, k.label));
         // Castle and tower have only small keys.
+        // ハイラル城とアグニムの塔には、小さなカギしかない。
         row.append(...(k.big ? [at(k.id), small, at(`${k.id}:bigkey`)] : [small]));
         return row;
       }));
@@ -1349,14 +1561,16 @@ export default {
     const { compact } = this.api.ui;
     const opts = div("zt-opts", label);
     if (compact) opts.append(reset); // the header it normally sits in is hidden
+                                     // 普段このボタンがある見出しは隠れている
     const items = group("Items",
       div("zt-body", div("zt-items", grid, side), dungeons, opts, this.note),
       ...(compact ? [] : [reset, this.popButton]));
 
     // Maps
+    // マップ
     this.squares = [];
     const maps = {};
-    this.mapImages = {}; // filled in from the ROM
+    this.mapImages = {}; // filled in from the ROM / ROM から読んだ絵が入る
     for (const world of ["lw", "dw"]) {
       const img = (this.mapImages[world] = el("img", { alt: "", hidden: true }));
       maps[world] = div(`zt-map ${world}`, img);
@@ -1365,6 +1579,7 @@ export default {
       for (const [world, x, y] of l.at) {
         const sq = div("zt-sq");
         // Keep edge squares fully on the map.
+        // 端にある四角もマップからはみ出さないようにする。
         const pct = (v) => Math.min(97.5, Math.max(2.5, (v / 2007) * 100));
         sq.style.left = `${pct(x)}%`;
         sq.style.top = `${pct(y)}%`;
@@ -1388,6 +1603,9 @@ export default {
     if (compact) {
       // Squares are too small for fingers: the map takes the tap and picks
       // the nearest one, whose card then does what hover and clicks do.
+      // 四角は指で押すには小さすぎる。そこで、タップはマップが受け取り、
+      // いちばん近い四角を選ぶ。マウスを重ねたりクリックしたりする代わりは、
+      // その四角のカードが務める。
       for (const world of ["lw", "dw"]) {
         this.onClick(maps[world],
           (e) => {
@@ -1417,7 +1635,10 @@ export default {
   },
 
   /** Left and right click, EmoTracker style. On touch, holding is the
-   *  right click; done by timer because iOS sends no contextmenu event. */
+   *  right click; done by timer because iOS sends no contextmenu event.
+   *  左クリックと右クリック（EmoTracker と同じ操作）。タッチでは長押しが右
+   *  クリックになる。iOS は contextmenu イベントを送らないので、タイマーで判定
+   *  する。 */
   onClick(node, left, right) {
     let timer = 0, held = false, touch = false, from = null;
     node.onpointerdown = (e) => {
@@ -1440,11 +1661,12 @@ export default {
     };
     node.oncontextmenu = (e) => {
       e.preventDefault();
-      if (!touch) right(e); // Android also sends this for a hold
+      if (!touch) right(e); // Android also sends this for a hold / Android は長押しでもこれを送る
     };
   },
 
-  /** The square closest to a tap, within a fingertip. */
+  /** The square closest to a tap, within a fingertip.
+   *  タップした位置にいちばん近い四角。指先ほどの範囲内だけを探す。 */
   nearest(world, e) {
     let best = null, reach = 24;
     for (const sq of this.squares) {
@@ -1460,7 +1682,9 @@ export default {
   },
 
   /** A tile: picture (or text), corner texts. set() only touches the DOM
-   *  when something changed. */
+   *  when something changed.
+   *  マス。絵（または文字）と、隅の文字でできている。set()は、何かが変わった
+   *  ときだけ DOM に触る。 */
   icon() {
     const { el } = this.api.ui;
     const node = el("div", { className: "zt-icon" });
@@ -1481,14 +1705,16 @@ export default {
           ? el("img", { src: pictureUrl(pic), alt: "" })
           : el("span", { className: text?.length <= 3 ? "big" : "" }, text ?? title ?? img));
         if (tag && (pic || !low)) node.append(el("em", {}, tag)); // else the text says it
+                                                                  // なければ本文の文字でわかる
         if (badge !== undefined) node.append(el("b", {}, String(badge)));
       },
     };
   },
 
-  // ---- clicks -------------------------------------------------------------
+  // ---- clicks / クリック --------------------------------------------------
 
-  /** Advance a tile's value, wrapping within lo..hi. */
+  /** Advance a tile's value, wrapping within lo..hi.
+   *  マスの値を進める。lo〜hi の範囲で折り返す。 */
   step(key, by, lo, hi) {
     const span = hi - lo + 1;
     const v = ((((this.model.val[key] + by - lo) % span) + span) % span) + lo;
@@ -1505,7 +1731,8 @@ export default {
     this.changed();
   },
 
-  /** Right-click a square: clear it, or go back to auto-tracking it. */
+  /** Right-click a square: clear it, or go back to auto-tracking it.
+   *  四角を右クリックしたとき: クリア済みにするか、自動追跡に戻す。 */
   toggleCleared(i) {
     const { sections, status } = this.model.locations[i];
     for (const s of sections) {
@@ -1522,24 +1749,28 @@ export default {
     else this.user.tiles[id] = { v, auto };
   },
 
-  /** Click a chest in a card: one fewer left; right-click: one more. */
+  /** Click a chest in a card: one fewer left; right-click: one more.
+   *  カードの宝箱をクリックすると残りが 1 つ減り、右クリックすると 1 つ増える。 */
   stepSection(s, by) {
     if (s.prize) this.flipPrize(s.prize);
     else this.user.sections[s.key] = Math.min(s.total, Math.max(0, s.left + by));
     this.changed();
   },
 
-  // ---- drawing ------------------------------------------------------------
+  // ---- drawing / 描画 -----------------------------------------------------
 
   update() {
     const m = (this.model = compute(this.save, this.rom, this.user));
     if (this.keysanity !== this.rom.keysanity) this.arrange(this.rom.keysanity);
     // Cleared places unpin themselves.
+    // クリアした場所は、自動でピン留めを外す。
     this.user.pins = this.user.pins.filter((n) =>
       m.locations.some((l) => l.name === n && l.status !== "cleared"));
 
     const done = (name) => m.locations.find((l) => l.name === name).status === "cleared";
     // Dot whatever a click has changed, so it can't pass for tracking.
+    // クリックで変えたものには点を付け、自動追跡の結果と見分けられるように
+    // する。
     const mine = (...keys) => keys.some((k) => m.val[k] !== m.auto[k]);
     for (const it of ITEMS) {
       const view = it.view(m.val[it.id], m.val[`${it.id}:mark`], done, this.rom);
@@ -1578,6 +1809,7 @@ export default {
     const label = d.id === "pd" ? "PD" : d.id.toUpperCase();
     return {
       img: ["crystal", "redcrystal", "bluependant", "greenpendant", "redpendant"][kind], // none if unknown
+                                                                                         // 不明なら undefined
       low: true,
       tag: kind < 0 ? undefined : label,
       dim: !this.model.val[d.id],
@@ -1593,7 +1825,9 @@ export default {
       : !this.live ? "Waiting for a save file to be loaded…" : "";
   },
 
-  /** A location's name and its chests, as pinned or hovered. */
+  /** A location's name and its chests, as pinned or hovered.
+   *  場所の名前とその宝箱。ピン留めしたとき、またはマウスを重ねたときに表示
+   *  する。 */
   card(l) {
     const { el } = this.api.ui;
     const head = el("h4", { title: "Unpin" });
@@ -1628,6 +1862,7 @@ export default {
     const above = s.top - r.top - h - 6;
     this.tip.style.left = `${Math.max(2, Math.min(r.width - w - 2, x))}px`;
     // Above if it fits (below the tabs, on a phone), else below.
+    // 入るなら上（スマートフォンではタブより下）、入らなければ下に出す。
     const top = this.api.ui.compact ? 34 : 0;
     const y = above > top ? above : s.bottom - r.top + 6;
     this.tip.style.top = `${this.api.ui.compact ? Math.max(top, Math.min(r.height - h - 2, y)) : y}px`;
@@ -1635,7 +1870,7 @@ export default {
   fillTip() {
     const l = this.model.locations[this.tipFor];
     const card = this.card(l);
-    card.firstChild.lastChild.remove(); // no ✕ on a tooltip
+    card.firstChild.lastChild.remove(); // no ✕ on a tooltip / ツールチップには✕を付けない
     if (this.api.ui.compact) {
       const { el } = this.api.ui;
       const pinned = this.user.pins.includes(l.name);
@@ -1655,7 +1890,8 @@ export default {
     this.tip.style.display = "none";
   },
 
-  /** Move the live panel into its own window, and back when it closes. */
+  /** Move the live panel into its own window, and back when it closes.
+   *  動いているパネルを専用ウィンドウに移し、ウィンドウが閉じたら元に戻す。 */
   popOut() {
     if (this.popup && !this.popup.closed) return this.popup.focus();
     const w = window.open("", "alttp-tracker", "popup,width=1440,height=570");
@@ -1671,6 +1907,9 @@ export default {
     const home = this.api.ui.panel;
     // Poll rather than listen: this also catches the window being
     // reloaded, which throws its document (but not our panel) away.
+    // イベントを待たず、定期的に調べる。こうすると、ウィンドウの再読み込みにも
+    // 気づける。再読み込みではウィンドウの document が捨てられるが、パネルは
+    // 残る。
     this.watch = setInterval(() => {
       if (!w.closed && w.document.contains(this.root)) return;
       clearInterval(this.watch);
@@ -1680,6 +1919,8 @@ export default {
       home.append(this.root);
     }, 300);
     // Closing or reloading the emulator shouldn't leave a dead window.
+    // エミュレーターを閉じたり再読み込みしたりしたとき、動かなくなった
+    // ウィンドウを残さない。
     window.addEventListener("pagehide", () => w.close(), { once: true });
   },
 };

@@ -1,19 +1,33 @@
 /**
- * Determinism & savestate integrity.
+ * Tests that the NES core is deterministic, and that savestates are complete.
  *
- * Two invariants the whole feature set leans on:
+ * Movies, savestates and rewinding depend on two things:
  *
- *  1. Same ROM + same per-frame inputs ⇒ bit-identical execution.
- *     (TAS replay is just this invariant plus a recorded input list.)
+ * 1. The same ROM with the same input per frame runs identically, bit for bit.
+ *    (Replaying a TAS movie is this plus a recorded list of inputs.)
  *
- *  2. saveState() captures EVERYTHING mutable: restoring a snapshot and
- *     re-running must produce the exact same future as the first run.
- *     A single forgotten field in any component's saveState shows up
- *     here as a hash divergence — this test is the tripwire that keeps
- *     serialization honest as the core evolves.
+ * 2. saveState() contains everything that can change. After loading a snapshot,
+ *    running on must give the same result as it did the first time. If a
+ *    component forgets a field in its saveState, the hashes here start to
+ *    differ.
  *
- * The workload ROM is MMC3-based on purpose: it exercises mapper
- * banking, its IRQ counter, rendering, and APU state all at once.
+ * The ROM uses the MMC3 on purpose: that way bank switching, the mapper's IRQ
+ * counter, rendering and the APU's state are all covered at once.
+ *
+ * NES コアが決定的であることと、ステートセーブに漏れがないことを確かめる。
+ *
+ * ムービー、ステートセーブ、巻き戻しは、次の 2 つに支えられている。
+ *
+ * 1. 同じ ROM にフレームごとに同じ入力を与えれば、1 ビットの違いもなく同じ動作
+ *    をする。（TAS ムービーの再生は、これに入力の記録を加えたもの。）
+ *
+ * 2. saveState()には、変化するものがすべて入っている。スナップショットを読み込
+ *    んで先へ進めると、最初に実行したときと同じ結果にならなければならない。
+ *    どこかの部品が saveState でフィールドを 1 つでも忘れると、ここのハッシュが
+ *    食い違う。
+ *
+ * ROM には、わざと MMC3 を使うものを選んだ。バンク切り替え、マッパーの IRQ
+ * カウンタ、描画、APU の状態を一度に確かめられる。
  */
 
 import { describe, expect, it } from "vitest";
@@ -23,7 +37,10 @@ import { haveRom, loadNes } from "./helpers";
 
 const ROM = "nes-test-roms/mmc3_test/4-scanline_timing.nes";
 
-/** FNV-1a over the framebuffer — cheap, order-sensitive. */
+/** FNV-1a over the framebuffer: cheap, and it depends on the order of the
+ *  pixels.
+ *  フレームバッファの FNV-1a ハッシュ。計算が軽く、ピクセルの順番にも左右さ
+ *  れる。 */
 function hashFrame(nes: Nes): number {
   const fb = nes.framebuffer;
   let h = 0x811c9dc5;
@@ -34,7 +51,8 @@ function hashFrame(nes: Nes): number {
   return h >>> 0;
 }
 
-/** Deterministic scripted input: mash around with a varying pattern. */
+/** Deterministic scripted input: mash around with a varying pattern.
+ *  毎回同じになる入力の台本。パターンを変えながらボタンを押す。 */
 function scriptedButtons(frame: number): number {
   if (frame % 7 === 0) return Button.A | Button.Right;
   if (frame % 11 === 0) return Button.B | Button.Left | Button.Down;
@@ -61,7 +79,7 @@ describe.skipIf(!haveRom(ROM))("determinism", () => {
 
   it("savestate roundtrip reproduces the exact future", () => {
     const nes = loadNes(ROM);
-    runFrames(nes, 0, 90); // get deep into the ROM's work
+    runFrames(nes, 0, 90); // get deep into the ROM's work / ROM の処理がかなり進むまで
 
     const snapshot = nes.saveState();
     const future1 = runFrames(nes, 90, 90);

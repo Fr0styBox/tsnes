@@ -40,6 +40,49 @@
  *
  * Not covered: the RDP drawing over code. That only happens to code that
  * is no longer in use, and whatever is loaded there next gets noticed.
+ *
+ * CPU の再コンパイラ、その 2: 何をコンパイルするか、後でどう見つけるか、内容が
+ * 古くなったことにどう気づくか。
+ *
+ * == 実行 ==
+ *
+ * どのコードも、最初はインタプリタで実行する。その間に、各ブロックの先頭の命令
+ * に何回到達したかを数える。`hot` 回になったら、それを含む関数と一緒に待ち行列
+ * に入れる。待ち行列は、いくつかずつまとめてコンパイルする（cpu-code.ts）。
+ * WebAssembly のモジュールは、1 つ作るごとに一定の手間がかかるからだ。
+ *
+ * コンパイルされたコードは、実機の TLB と同じように 2 段階で探す。まず
+ * CPU_CODE_MAP で、仮想ページからコードテーブルを引く。コードテーブルには命令
+ * ごとに 1 ワードがあり、値は 0 か (function << 10 | entry)。生成した小さな
+ * ループ（ディスパッチャ、dispatcher）が、この方法で、コンパイルされた関数を
+ * 次々に呼び出す。JavaScript に戻るのは、時間が来たときか、コンパイルされてい
+ * ない場所に着いたときだけだ。
+ *
+ * == メモリ ==
+ *
+ * CPU_LOAD_MAP と CPU_STORE_MAP は、生成したコードのためにアドレスを変換する。
+ * KSEG0 と KSEG1 から見える RDRAM は、いつも登録されている。TLB で割り当てられ
+ * たページは、最初に使ったときに登録し、TLB が変わったら全部消す。
+ *
+ * == 変化するコード ==
+ *
+ * 実機の CPU には命令キャッシュがあり、プログラムがコードを書き換えたときは、
+ * キャッシュを無効にしなければならない。インタプリタにはキャッシュがなく、
+ * 書き換えはすぐに反映される。コンパイルされたコードも、同じ結果にする必要が
+ * ある。そこで、コンパイルされたコードがあるページは、CPU_STORE_MAP から外して
+ * おく。そのページへのストアはすべて N64Bus を通るので、バスから知らせを受け
+ * られる（DMA のときも同じ）。ページにはデータも入っていることが多いので、命令
+ * が本当に変わったかどうかまで調べる。
+ *
+ * == リピートモード ==
+ *
+ * MI_MODE に書き込むと、次のストアがまったく別の動作に変わることがある
+ * （N64Bus.repeat）。すべてのストアで調べる代わりに、コンパイルされたコードを休
+ * ませる。write()がすぐに抜けさせ、run()は、そのストアが終わるまで、すべてを
+ * インタプリタで実行する。
+ *
+ * 対応していないこと: RDP がコードの上に描画する場合。そうなるのは、もう使われ
+ * ていないコードだけで、次にそこへ何かが読み込まれれば検出できる。
  */
 
 import type { N64Bus } from "../bus";
@@ -64,29 +107,39 @@ import { buildModule, F32, F64, Func, I32, Mem, Op } from "./wasm";
 
 const RDRAM_PAGES = RDRAM_SIZE >>> 12;
 const ENTRY_BITS = 10;
-/** Stop following jumps once a region has this many instructions. */
+/** Stop following jumps once a region has this many instructions.
+ *  リージョン（region、まとめてコンパイルする範囲）の命令がこの数に達したら、
+ *  ジャンプの先を追うのをやめる。 */
 const REGION_LIMIT = 800;
 /** Regions per module, and MIPS instructions compiled per frame, at most:
- *  a new scene should not cost a visible pause. */
+ *  a new scene should not cost a visible pause.
+ *  1 つのモジュールに入れるリージョンの数と、1 フレームにコンパイルする MIPS
+ *  命令の数の上限。新しい場面に変わったときに、目に見えて止まらないようにする
+ *  ため。 */
 const BATCH = 16;
 const FRAME_BUDGET = 6000;
-/** How far back to look for the start of a function. */
+/** How far back to look for the start of a function.
+ *  関数の先頭を探して、どこまで前に戻るか。 */
 const LOOK_BACK = 1024;
 const JR_RA = 0x03e00008;
 
-/** A compiled region, with what it takes to remove it again. */
+/** A compiled region, with what it takes to remove it again.
+ *  コンパイルされたリージョンと、後で取り除くために必要な情報。 */
 interface Compiled {
-  readonly slot: number; // in the table
-  /** Code table words that lead here, and what they hold. */
+  readonly slot: number; // in the table / テーブルの中の番号
+  /** Code table words that lead here, and what they hold.
+   *  ここを指しているコードテーブルのワードと、その値。 */
   readonly links: { at: number; value: number }[];
-  /** The instructions it was made from, by RDRAM word. */
+  /** The instructions it was made from, by RDRAM word.
+   *  元になった命令と、その RDRAM での位置（ワード単位）。 */
   readonly words: Uint32Array;
   readonly values: Uint32Array;
   readonly pages: readonly number[];
 }
 
 export class CpuJit {
-  /** Times a block is interpreted before it gets compiled. */
+  /** Times a block is interpreted before it gets compiled.
+   *  ブロックをこの回数インタプリタで実行したら、コンパイルする。 */
   hot = 60;
   readonly stats = { regions: 0, instructions: 0, dropped: 0, modules: 0 };
 
@@ -96,26 +149,39 @@ export class CpuJit {
    * it was compiled: regions go in here as they are made, and the dispatcher
    * finds them. It can grow, and entries can be replaced at any time. This is
    * also what C++ function pointers become in Wasm.
+   *
+   * Table は関数の配列で、Wasm のコードから、call_indirect を使って番号で
+   * 呼び出せる。モジュールがコンパイルされた時点ではまだなかった関数も、これで
+   * 呼び出せる。リージョンは作るたびにここへ入れ、ディスパッチャがそれを
+   * 見つける。テーブルは大きくでき、中身はいつでも入れ替えられる。C++ の関数
+   * ポインタも、Wasm ではこれになる。
    */
   private readonly table = new WebAssembly.Table({ initial: 1024, element: "anyfunc" });
   private readonly free: number[] = [];
-  private slots = 1; // 0 stays empty
+  private slots = 1; // 0 stays empty / 0 は空けておく
   private readonly dispatch: (pc: number) => number;
   private readonly imports: WebAssembly.ModuleImports;
 
-  /** Per RDRAM word: times a block started here; compiled code using it. */
+  /** Per RDRAM word: times a block started here; compiled code using it.
+   *  RDRAM のワードごとに、そこからブロックが始まった回数と、そこを使っている、
+   *  コンパイルされたコードの数。 */
   private readonly heat = new Uint8Array(RDRAM_SIZE / 4);
   private readonly uses = new Uint8Array(RDRAM_SIZE / 4);
-  /** Blocks that were hot when a region around them existed already. */
+  /** Blocks that were hot when a region around them existed already.
+   *  頻繁に実行されるようになった時点で、すでにそれを含むリージョンがあった
+   *  ブロック。 */
   private readonly covered = new Set<number>();
   private readonly byPage = new Map<number, Set<Compiled>>();
-  /** Code tables by "virtual page, physical page". */
+  /** Code tables by "virtual page, physical page".
+   *  コードテーブル。キーは「仮想ページ,物理ページ」。 */
   private readonly tables = new Map<string, number>();
-  /** Virtual pages in the maps because of the TLB, and where they lead. */
+  /** Virtual pages in the maps because of the TLB, and where they lead.
+   *  TLB のためにマップに登録した仮想ページと、その行き先。 */
   private readonly mapped = new Map<number, number>();
   private queue: number[] = [];
   private budget = FRAME_BUDGET;
-  /** Compiled code was dropped during the current store. */
+  /** Compiled code was dropped during the current store.
+   *  現在のストアの間に、コンパイルされたコードが捨てられた。 */
   private codeChanged = false;
 
   constructor(
@@ -126,6 +192,9 @@ export class CpuJit {
     // All modules get the same objects. The functions close over `this`, so
     // Wasm calls right into this class. i32 values arrive as signed numbers,
     // hence the >>> 0 on addresses.
+    // どのモジュールにも同じオブジェクトを渡す。関数は `this` をクロージャで
+    // 持っているので、Wasm からこのクラスを直接呼び出せる。i32 の値は符号つきの
+    // 数として届くので、アドレスには>>> 0 をつける。
     this.imports = {
       memory: mem.memory,
       table: this.table,
@@ -142,14 +211,17 @@ export class CpuJit {
     bus.onCodeWrite = (addr, length) => this.written(addr, length);
   }
 
-  /** Go on until the next event is due. */
+  /** Go on until the next event is due. / 次のイベントの時刻が来るまで進める。 */
   run(): void {
     const { cpu } = this;
     const { i32 } = this.mem;
     const LEFT = CPU_LEFT >> 2;
     // Compiled code as far as it goes, then one block interpreted, and again.
+    // コンパイルされたコードを行けるところまで実行し、1 ブロックだけ
+    // インタプリタで実行する。これを繰り返す。
     for (;;) {
       while (cpu.special || this.bus.repeating) { // see "Addressing" in cpu.ts, and above
+                                                  // cpu.ts の「アドレス」と、上の「リピートモード」を参照
         cpu.runBlock();
         if (i32[LEFT] <= 0) return;
       }
@@ -162,14 +234,18 @@ export class CpuJit {
     }
   }
 
-  /** Compile at the start of a frame what the last one found worth it. */
+  /** Compile at the start of a frame what the last one found worth it.
+   *  フレームの始めに、前のフレームでコンパイルする価値があると分かったものを
+   *  コンパイルする。 */
   beginFrame(): void {
     this.budget = FRAME_BUDGET;
     if (this.queue.length) this.compileQueue();
   }
 
   /** Nothing is compiled at `pc`: count, and see to it that it will be.
-   *  True if there is something there after all. */
+   *  True if there is something there after all.
+   *  `pc` にはコンパイルされたコードがない。回数を数え、いずれコンパイルされる
+   *  ようにする。実はもうあった場合は true を返す。 */
   private warm(pc: number): boolean {
     if (pc & 3) return false;
     const phys = this.cpu.translatePeek(pc);
@@ -178,6 +254,7 @@ export class CpuJit {
     if (this.queue.length >= BATCH && this.budget > 0) this.compileQueue();
     if (isMapped(pc)) {
       // The TLB changed since; the code may still be there.
+      // その後 TLB が変わっているが、コードはまだ残っているかもしれない。
       const table = this.tables.get(tableKey(pc, phys));
       if (table !== undefined) {
         this.map(CPU_LOAD_MAP, pc >>> 12, phys >>> 12);
@@ -193,7 +270,8 @@ export class CpuJit {
     return false;
   }
 
-  /** The code table word for an address, if it has a table. */
+  /** The code table word for an address, if it has a table.
+   *  アドレスに対応する、コードテーブルのワード（テーブルがある場合）。 */
   private linkAt(pc: number): number {
     const { u32 } = this.mem;
     const table = u32[(CPU_CODE_MAP >> 2) + (pc >>> 12)];
@@ -204,7 +282,7 @@ export class CpuJit {
     return at && this.mem.u32[at];
   }
 
-  // ---- compiling -----------------------------------------------------------------
+  // ---- compiling / コンパイル ----------------------------------------------------
 
   private compileQueue(): void {
     if (this.tables.size === CODE_TABLE_COUNT) this.clear();
@@ -215,11 +293,16 @@ export class CpuJit {
       const pc = this.queue.shift()!;
       if (this.entryAt(pc) || roots.some((r) => r.has(pc))) continue;
       const fetch = this.fetcher(pc);
-      if (fetch(pc) < 0) continue; // unmapped by now
+      if (fetch(pc) < 0) continue; // unmapped by now / 割り当てがもうなくなっている
       // The blocks of a loop all get hot at about the same time, and the
       // first one's region usually has the others inside. They can't be
       // entered directly, but will rarely need to be: only give this one
       // a region of its own if it gets hot all over again.
+      // 1 つのループの中のブロックは、どれもほぼ同時に、頻繁に実行されるように
+      // なる。最初のブロックのリージョンに、たいていほかのブロックも入って
+      // いる。それらに直接入ることはできないが、必要になることはめったにない。
+      // もう一度最初から数え直して、また規定の回数に達したときだけ、専用の
+      // リージョンを作る。
       const w = this.cpu.translatePeek(pc) >> 2;
       if (!this.covered.has(w) && (this.uses[w] || batch.some((r) => r.code.has(pc)))) {
         this.covered.add(w);
@@ -238,6 +321,9 @@ export class CpuJit {
     // Many regions in one module: a module has overhead of its own, for its
     // header, for connecting its imports and for memory pages with permission
     // to execute.
+    // 1 つのモジュールに多くのリージョンを入れる。モジュールには、ヘッダ、
+    // インポートの接続、実行を許可したメモリページといった、それ自体の手間が
+    // かかるから。
     const funcs: Record<string, Func> = { oddSingles: oddTest(F32), oddDoubles: oddTest(F64) };
     batch.forEach((r, i) => (funcs[`f${i}`] = r.func));
     const module = new WebAssembly.Module(buildModule(IMPORTS, funcs, this.mem));
@@ -247,7 +333,9 @@ export class CpuJit {
   }
 
   /** How to read instructions at and around `pc`. Mapped code stays on
-   *  its own page: what is behind it depends on the TLB. */
+   *  its own page: what is behind it depends on the TLB.
+   *  `pc` とその周辺の命令の読み方。TLB で割り当てられたコードでは、同じページ
+   *  の中だけを読む。その先に何があるかは TLB しだいだから。 */
   private fetcher(pc: number): (at: number) => number {
     const { u32 } = this.mem;
     if (isMapped(pc)) {
@@ -262,7 +350,11 @@ export class CpuJit {
   /** Loops get hot before the function they are in. Compiling from the
    *  function's start avoids doing it all again when that gets hot too. A
    *  function starts behind the previous one's return, usually; if not,
-   *  nothing breaks. */
+   *  nothing breaks.
+   *  ループは、それを含む関数より先に、頻繁に実行されるようになる。関数の先頭
+   *  からコンパイルしておけば、関数のほうも同じようになったときに、やり直さずに
+   *  済む。関数は、たいてい 1 つ前の関数のリターンのすぐ後ろから始まる。そうで
+   *  なくても、問題は起きない。 */
   private functionStart(pc: number, fetch: (at: number) => number): number {
     for (let at = pc - 8; at > pc - LOOK_BACK * 4 && at >= 0; at -= 4) {
       const op = fetch(at);
@@ -279,6 +371,9 @@ export class CpuJit {
   /**
    * Enter a region in the code tables, and remember which words of memory it
    * depends on.
+   *
+   * リージョンをコードテーブルに登録し、メモリのどのワードに依存しているかを
+   * 記録する。
    */
   private install(region: Region, run: () => number, roots: ReadonlySet<number>): void {
     const { u32 } = this.mem;
@@ -300,7 +395,7 @@ export class CpuJit {
     for (const { pc, entry } of region.entries) {
       if (!this.addTable(pc)) continue;
       const at = this.linkAt(pc);
-      if (u32[at] && !roots.has(pc)) continue; // other code covers it
+      if (u32[at] && !roots.has(pc)) continue; // other code covers it / 別のコードがすでに対応している
       const value = (slot << ENTRY_BITS) | entry;
       u32[at] = value;
       links.push({ at, value });
@@ -319,7 +414,9 @@ export class CpuJit {
   }
 
   /** Make sure that there is a code table for an address. False if there
-   *  is no room for another: compileQueue() then starts afresh. */
+   *  is no room for another: compileQueue() then starts afresh.
+   *  アドレスに対応するコードテーブルがあるようにする。もう空きがなければ false
+   *  を返す。その場合は、compileQueue()がすべてを消してやり直す。 */
   private addTable(pc: number): boolean {
     const { u32 } = this.mem;
     const vpage = pc >>> 12;
@@ -337,7 +434,7 @@ export class CpuJit {
     return true;
   }
 
-  /** Forget everything. */
+  /** Forget everything. / すべて忘れる。 */
   private clear(): void {
     for (const here of [...this.byPage.values()]) for (const c of here) this.drop(c);
     this.tables.clear();
@@ -360,6 +457,12 @@ export class CpuJit {
    *
    * It could be written that way, too. Being Wasm itself, it goes from one
    * function to the next without a trip through JavaScript each time.
+   *
+   * コンパイルされた関数から次の関数へ進むループ。TypeScript で書けば、上の
+   * コードのようになる。
+   *
+   * 実際にそう書いてもよい。Wasm にしてあるのは、関数から関数へ移るたびに、
+   * JavaScript を経由しなくて済むようにするため。
    */
   private makeDispatcher(): (pc: number) => number {
     const f = new Func([I32], [I32]);
@@ -382,10 +485,12 @@ export class CpuJit {
     return exports.run as (pc: number) => number;
   }
 
-  // ---- called by compiled code -----------------------------------------------------
+  // ---- called by compiled code / コンパイルされたコードから呼ばれる関数 ------------
 
   /** A load that isn't plain RDRAM. Leaves the register's new value in
-   *  CPU_VALUE; returns 1 if the interpreter should see to it. */
+   *  CPU_VALUE; returns 1 if the interpreter should see to it.
+   *  普通の RDRAM ではない場所からのロード。レジスタの新しい値を CPU_VALUE に
+   *  入れる。インタプリタに任せるべきときは 1 を返す。 */
   private read(vaddr: number, op: number): number {
     if (vaddr & (sizeOf(op) - 1)) return 1;
     const phys = this.cpu.translatePeek(vaddr);
@@ -410,7 +515,10 @@ export class CpuJit {
   }
 
   /** The same for stores. 2: done, but go on without compiled code: some of
-   *  it is now wrong, or repeat mode is on. */
+   *  it is now wrong, or repeat mode is on.
+   *  ストアの場合も同じ。2 は、ストアは済んだが、コンパイルされたコードでは続
+   *  けられないことを示す。コードの一部が古くなったか、リピートモードがオンに
+   *  なっている。 */
   private write(vaddr: number, op: number): number {
     if (vaddr & (sizeOf(op) - 1)) return 1;
     const phys = this.cpu.translatePeek(vaddr, true);
@@ -431,7 +539,7 @@ export class CpuJit {
     return this.codeChanged || bus.repeating ? 2 : 0;
   }
 
-  /** See the constants in cpu-code.ts. */
+  /** See the constants in cpu-code.ts. / cpu-code.ts の定数を参照。 */
   private finish(info: number): void {
     const { cpu } = this;
     const { u32 } = this.mem;
@@ -445,10 +553,12 @@ export class CpuJit {
     u32[CPU_PC >> 2] = cpu.pc;
   }
 
-  // ---- the maps --------------------------------------------------------------------
+  // ---- the maps / マップ -----------------------------------------------------------
 
   /** Enter a page. An entry of 0 would mean "none", so a virtual address
-   *  equal to its physical one stays on the slow path. */
+   *  equal to its physical one stays on the slow path.
+   *  ページを登録する。0 は「なし」の意味になるので、物理アドレスと等しい仮想
+   *  アドレスは、遅い経路のままになる。 */
   private map(map: number, vpage: number, page: number): void {
     this.mem.u32[(map >> 2) + vpage] = ((page - vpage) << 12) >>> 0;
   }
@@ -459,7 +569,8 @@ export class CpuJit {
     this.mapped.set(vaddr >>> 12, phys >>> 12);
   }
 
-  /** Let stores to an RDRAM page go directly to memory, or not. */
+  /** Let stores to an RDRAM page go directly to memory, or not.
+   *  RDRAM のページへのストアを、直接メモリに書かせるかどうか。 */
   private allowStores(page: number, on: boolean): void {
     const { u32 } = this.mem;
     this.bus.codePages[page] = on ? 0 : 1;
@@ -468,10 +579,12 @@ export class CpuJit {
       else u32[(CPU_STORE_MAP >> 2) + segment + page] = 0;
     }
     if (on) return; // mapped pages come back by themselves
+                    // TLB で割り当てられたページは、自然に登録し直される
     for (const [vpage, p] of this.mapped) if (p === page) u32[(CPU_STORE_MAP >> 2) + vpage] = 0;
   }
 
-  /** The TLB or the current address space changed. */
+  /** The TLB or the current address space changed.
+   *  TLB か、現在のアドレス空間が変わった。 */
   tlbChanged(): void {
     const { u32 } = this.mem;
     for (const vpage of this.mapped.keys()) {
@@ -480,9 +593,10 @@ export class CpuJit {
     this.mapped.clear();
   }
 
-  // ---- changing code -----------------------------------------------------------------
+  // ---- changing code / コードの変化 --------------------------------------------------
 
-  /** RDRAM was written, on a page that has compiled code. */
+  /** RDRAM was written, on a page that has compiled code.
+   *  コンパイルされたコードがあるページで、RDRAM に書き込みがあった。 */
   private written(addr: number, length: number): void {
     const first = addr >> 2;
     const last = (addr + length - 1) >> 2;
@@ -491,13 +605,15 @@ export class CpuJit {
     if (used) this.check(addr >>> 12, (addr + length - 1) >>> 12);
   }
 
-  /** All of memory may have changed (savestate, reset). */
+  /** All of memory may have changed (savestate, reset).
+   *  メモリ全体が変わったかもしれない（ステートセーブの読み込み、リセット）。 */
   revalidate(): void {
     this.tlbChanged();
     this.check(0, RDRAM_PAGES - 1);
   }
 
-  /** Drop whatever no longer matches memory. */
+  /** Drop whatever no longer matches memory.
+   *  メモリの内容と合わなくなったものを捨てる。 */
   private check(firstPage: number, lastPage: number): void {
     const { u32 } = this.mem;
     for (let p = firstPage; p <= lastPage; p++) {
@@ -514,6 +630,11 @@ export class CpuJit {
    * from the function table, so that the browser can free it. If the code is
    * still running, because it has just overwritten itself, it leaves right
    * after (`codeChanged`, see write()).
+   *
+   * コンパイルされたコードを取り除く。誰にも見つからないようにコードテーブル
+   * から消し、ブラウザが解放できるように関数のテーブルからも消す。自分自身を
+   * 書き換えたために、そのコードがまだ実行中のこともある。その場合は、この直後
+   * に抜ける（`codeChanged`。write()を参照）。
    */
   private drop(c: Compiled): void {
     const { u32 } = this.mem;
@@ -540,7 +661,8 @@ export class CpuJit {
 const isMapped = (vaddr: number): boolean => vaddr < 0x80000000 || vaddr >= 0xc0000000;
 const tableKey = (pc: number, phys: number): string => `${pc >>> 12},${phys >>> 12}`;
 
-/** Bytes a load or store moves, by major opcode. */
+/** Bytes a load or store moves, by major opcode.
+ *  ロードやストアが移すバイト数。主オペコードで決まる。 */
 function sizeOf(op: number): number {
   switch (op) {
     case 0x20: case 0x24: case 0x28: return 1;

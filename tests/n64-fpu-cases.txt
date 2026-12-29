@@ -6,6 +6,15 @@
 #   operands = reported cause and result, or E for "unimplemented operation"
 #
 # All values are bits, in hex.
+#
+# 難しい入力に対して VR4300 の FPU が返す値。n64-systemtest の作者たちが実機で
+# 測定したもの（https://github.com/lemmy-64/n64-systemtest,
+# src/tests/cop1/mod.rs、MIT ライセンス）を、1 ケース 1 行に変換した。
+#
+#   命令、入力と結果の型、FCR31.FS、丸めモード（- は全モード）、
+#   オペランド = 報告された原因ビットと結果。E は「未実装の演算」
+#
+# 値はすべてビット列で、16 進数。
 DivS f32 f32 0 0 0 40000000 = 0 0
 DivS f32 f32 0 0 ff7fffff bf800000 = 0 7f7fffff
 DivS f32 f32 0 0 800000 bf800000 = 0 80800000

@@ -1,12 +1,21 @@
 /**
- * The console: owns every component, wires them together, and exposes
- * the API the frontend and tests drive (step, run a frame, savestates).
+ * The console: it owns all the components, connects them, and has the API that
+ * the frontend and the tests use (step, run a frame, savestates).
  *
- * Determinism contract: given the same ROM, the same reset, and the same
- * per-frame controller bytes, a Nes instance produces bit-identical
- * framebuffers and state forever. Nothing in src/cores reads wall-clock
- * time or randomness; all timing derives from clock.cpuCycles. TAS
- * replay and the savestate tests are built on this guarantee.
+ * Determinism: given the same ROM, the same reset and the same controller bytes
+ * for each frame, a Nes always produces bit-identical framebuffers and state.
+ * Nothing in src/cores reads the time of day or uses random numbers; all timing
+ * comes from clock.cpuCycles. TAS replay and the savestate tests depend on
+ * this.
+ *
+ * NES（ファミコン）の本体。すべての部品を持ち、互いにつなぎ、フロントエンドと
+ * テストが使う API（1 命令の実行、1 フレームの実行、ステートセーブ）を提供
+ * する。
+ *
+ * 決定性: ROM、リセット、フレームごとのコントローラーのバイトが同じなら、
+ * フレームバッファも内部の状態も、いつも 1 ビットも違わず同じになる。src/cores
+ * の中では、現在時刻も乱数も使わない。タイミングはすべて clock.cpuCycles から
+ * 決まる。TAS の再生とステートセーブのテストは、これを前提にしている。
  */
 
 import { Apu } from "./apu/apu";
@@ -27,9 +36,12 @@ import {
   writeEnvelope,
 } from "../shared/serialize";
 
-/** NES-only layout version ("NE" + a counter), checked on load, so that NES
- *  changes don't invalidate SNES states. Bump on ANY change to what the NES
- *  components serialize. */
+/** Version of the NES part of a savestate ("NE" + a counter), checked on load.
+ *  It is separate so that NES changes don't invalidate SNES states. Raise it on
+ *  any change to what the NES components serialize.
+ *  ステートセーブのうち、NES の部分のバージョン（"NE" + 番号）。読み込むときに
+ *  確認する。NES の変更で SNES のステートまで使えなくならないように、別にして
+ *  ある。NES の部品が保存する内容を少しでも変えたら、番号を上げること。 */
 const NES_STATE_FORMAT = 0x4e450001;
 
 export class Nes implements Machine {
@@ -51,6 +63,8 @@ export class Nes implements Machine {
   ) {
     // Build the console from its chips. The mapper comes first because the
     // PPU and the bus both read the cartridge through it.
+    // チップを組み合わせて本体を作る。PPU もバスも、マッパーを通して
+    // カートリッジを読むので、マッパーを最初に作る。
     this.mapper = createMapper(rom, this.clock, opts);
     this.ppu = new Ppu(this.mapper);
     this.apu = new Apu();
@@ -66,36 +80,45 @@ export class Nes implements Machine {
     this.bus.attachCpu(this.cpu);
     this.bus.cheats = this.cheats;
 
-    // Power-on: run the CPU's 7-cycle reset sequence (the PPU/APU tick
-    // along inside it — nestest's first line reads CYC:7, PPU 0,21).
+    // Power-on: run the CPU's 7-cycle reset sequence. The PPU and APU advance
+    // along with it, so nestest's first line reads CYC:7, PPU 0,21.
+    // 電源投入: CPU の 7 サイクルのリセット手順を実行する。その間に PPU と APU
+    // も進むので、nestest の最初の行は CYC:7、PPU 0,21 になる。
     this.cpu.reset();
   }
 
-  /** Soft reset (the console's RESET button). RAM survives. */
+  /** Soft reset (the console's RESET button). RAM survives.
+   *  ソフトリセット（本体の RESET ボタン）。RAM の内容は残る。 */
   reset(): void {
     this.ppu.reset();
     this.apu.reset();
     this.cpu.reset();
   }
 
-  /** Execute one CPU instruction (or interrupt sequence). */
+  /** Execute one CPU instruction (or interrupt sequence).
+   *  CPU の 1 命令（または割り込みの手順）を実行する。 */
   stepInstruction(): void {
     this.cpu.step();
   }
 
-  /** Run until the PPU finishes the current frame. */
+  /** Run until the PPU finishes the current frame.
+   *  PPU が今のフレームを描き終わるまで実行する。 */
   runFrame(): void {
     const frame = this.ppu.frame;
     while (this.ppu.frame === frame) {
       this.cpu.step();
     }
-    // PAR-style RAM freezes re-assert their bytes once per frame.
+    // RAM freezes, in the style of the Pro Action Replay (PAR), write their
+    // bytes again once per frame.
+    // プロアクションリプレイ（PAR）方式の RAM 固定は、フレームごとに 1 回、値を
+    // 書き直す。
     this.cheats.applyRamFreezes((addr, value) => {
       this.bus.ram[addr & 0x7ff] = value;
     });
   }
 
-  /** Convenience for tests: run approximately n CPU cycles. */
+  /** Convenience for tests: run approximately n CPU cycles.
+   *  テスト用: CPU をおよそ n サイクル実行する。 */
   runCycles(n: number): void {
     const end = this.clock.cpuCycles + n;
     while (this.clock.cpuCycles < end) {
@@ -103,7 +126,9 @@ export class Nes implements Machine {
     }
   }
 
-  /** Buttons held from now on; the game sees them when it next strobes $4016. */
+  /** Buttons held from now on; the game sees them when it next strobes $4016.
+   *  これ以降、押したままになるボタン。ゲームに見えるのは、次に $4016 で
+   *  ストローブしたとき。 */
   setButtons(player: number, buttons: number): void {
     this.controllers[player & 1].buttons = buttons & 0xff;
   }
@@ -116,17 +141,20 @@ export class Nes implements Machine {
     return Button;
   }
 
-  /** The PPU's 256x240 ABGR output, updated as each frame renders. */
+  /** The PPU's 256x240 ABGR output, updated as each frame renders.
+   *  PPU が出力する 256x240 の ABGR 画像。フレームを描くにつれて更新される。 */
   get framebuffer(): Uint32Array {
     return this.ppu.framebuffer;
   }
 
-  /** NTSC PPU grid: 341x262 dots (minus the odd-frame skip) at 21.477272/4 MHz. */
+  /** NTSC PPU grid: 341x262 dots (minus the odd-frame skip) at 21.477272/4 MHz.
+   *  NTSC の PPU のドット数は 341x262（奇数フレームで省かれるドットを引く）、速
+   *  さは 21.477272/4 MHz。 */
   nominalFps(): number {
     return 60.0988;
   }
 
-  // ---- Machine façade ---------------------------------------------------
+  // ---- Machine interface / Machine インターフェース ---------------------
 
   frameCount(): number {
     return this.ppu.frame;
@@ -136,7 +164,9 @@ export class Nes implements Machine {
     return this.bus.peek(addr & 0xffff);
   }
 
-  /** Plugin-facing write: internal RAM and cartridge PRG-RAM only. */
+  /** Plugin-facing write: internal RAM and cartridge PRG-RAM only.
+   *  プラグイン用の書き込み。書けるのは、内蔵 RAM とカートリッジの PRG-RAM
+   *  だけ。 */
   pokeRam(addr: number, value: number): void {
     addr &= 0xffff;
     if (addr < 0x2000) this.bus.ram[addr & 0x7ff] = value & 0xff;
@@ -145,8 +175,11 @@ export class Nes implements Machine {
     }
   }
 
-  /** The plugin graphics view is a SNES-shaped (VRAM/CGRAM) capability;
-   *  the NES PPU has no equivalent, so trackers fall back to text. */
+  /** The graphics view for plugins has the shape of the SNES (VRAM/CGRAM). The
+   *  NES PPU has no equivalent, so trackers fall back to text.
+   *  プラグイン用のグラフィックスビューは、SNES（スーパーファミコン）の
+   *  VRAM/CGRAM に合わせた形をしている。NES の PPU には相当するものがないので、
+   *  トラッカーは代わりに文字で表示する。 */
   gfxView(): null {
     return null;
   }
@@ -159,7 +192,8 @@ export class Nes implements Machine {
     return this.apu.drainSamples(out);
   }
 
-  /** Save RAM on the cartridge, if a battery keeps it alive. */
+  /** Save RAM on the cartridge, if a battery keeps it alive.
+   *  カートリッジのセーブ用 RAM。電池で内容が保たれるものだけ。 */
   batteryRam(): Uint8Array | null {
     return this.rom.battery ? this.mapper.prgRam : null;
   }
@@ -177,7 +211,7 @@ export class Nes implements Machine {
     return `mapper ${this.rom.mapperId}`;
   }
 
-  // ---- savestates -----------------------------------------------------------
+  // ---- savestates / ステートセーブ ------------------------------------------
 
   saveState(): Uint8Array {
     const w = new StateWriter();
@@ -185,6 +219,8 @@ export class Nes implements Machine {
     w.u32(NES_STATE_FORMAT);
     // Every chip writes its own fields. loadState() must go through them in
     // the same order.
+    // 各チップが自分のフィールドを書く。loadState()も、同じ順序で読まなければ
+    // ならない。
     w.f64(this.clock.cpuCycles);
     this.cpu.saveState(w);
     this.ppu.saveState(w);

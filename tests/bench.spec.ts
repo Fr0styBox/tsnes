@@ -1,6 +1,9 @@
 /**
  * Headless performance probe (BENCH=1 npx vitest run tests/bench.spec.ts).
  * Runs a rendering-heavy workload and reports emulated-fps headroom.
+ *
+ * 画面なしで性能を測る（BENCH=1 npx vitest run tests/bench.spec.ts）。描画の
+ * 重い処理を動かし、実機の速度に対してどれだけ余裕があるかを fps で示す。
  */
 
 import { it } from "vitest";
@@ -14,6 +17,7 @@ const N64_ROM = "N64NICCC/N64NICCC.N64";
 it.skipIf(!process.env.BENCH || !haveRom(ROM))("throughput", () => {
   const nes = loadNes(ROM);
   // Warm-up (JIT) then measured run.
+  // JIT を温めてから測る。
   for (let i = 0; i < 120; i++) nes.runFrame();
   const frames = 1200;
   const t0 = performance.now();
@@ -26,8 +30,10 @@ it.skipIf(!process.env.BENCH || !haveRom(ROM))("throughput", () => {
 });
 
 it.skipIf(!process.env.BENCH || !haveN64Rom(N64_ROM))("n64 throughput", async () => {
-  // NICCC streams shaded RDP triangles every frame — a rendering-heavy
-  // probe of the interpreter + rasterizer together.
+  // NICCC draws shaded RDP triangles every frame, so it measures the
+  // interpreter and the rasterizer together under a heavy rendering load.
+  // NICCC は毎フレーム、シェーディングされた RDP の三角形を描く。そのため、描画
+  // の重い状態でインタプリタとラスタライザをまとめて測れる。
   const m = loadN64(N64_ROM);
   console.log(`n64 NICCC: ${describeSpeed(await measureSpeed(m, 180), m.nominalFps())}`);
 });

@@ -1,15 +1,25 @@
 /**
- * N4: RDP verification via krom's ROMs.
+ * The RDP, tested with krom's ROMs.
  *
- *  - RDPTestCPU: the CPU feeds a DPC command buffer (scissor, fill
- *    rects) and self-checks DPC register readback (PASS/FAIL rows).
- *    We also assert the rectangles actually rasterized.
- *  - RSPXBUSRDP: the RSP feeds the RDP through the XBUS (DMEM
- *    command buffer) — exercises SP+DPC+RDP together.
- *  - HelloWorldRDP: draws font glyphs via RDP texture rectangles —
- *    TMEM load + copy-mode sampling end-to-end. Verified against the
- *    CPU-drawn HelloWorld variant of the same scene: both must render
- *    the same text into the same framebuffer layout.
+ * - RDPTestCPU: the CPU fills a DPC command buffer (scissor, fill rectangles),
+ *   and the ROM checks what it reads back from the DPC registers (rows of
+ *   PASS/FAIL). We also check that the rectangles were drawn.
+ * - RSPXBUSRDP: the RSP feeds the RDP through the XBUS (a command buffer in
+ *   DMEM), which needs SP, DPC and RDP together.
+ * - HelloWorldRDP: draws the characters of a font as texture rectangles, from
+ *   loading TMEM to sampling in copy mode. We check the color of the background
+ *   and of each line of text.
+ *
+ * krom の ROM を使った RDP のテスト。
+ *
+ * - RDPTestCPU: CPU が DPC のコマンドバッファ（シザー、長方形の塗りつぶし）を
+ *   用意し、DPC レジスタから読み戻した値を ROM 自身が判定する（PASS/FAIL の
+ *   行）。ここではさらに、長方形が描かれたことも確認する。
+ * - RSPXBUSRDP: RSP が XBUS 経由（DMEM のコマンドバッファ）で RDP にコマンドを
+ *   渡す。SP、DPC、RDP がそろって動く必要がある。
+ * - HelloWorldRDP: フォントの文字をテクスチャ付き長方形として描く。TMEM への
+ *   読み込みからコピーモードでのサンプリングまでを通して使う。背景の色と、文字
+ *   の各行の色を確認する。
  */
 
 import { describe, expect, it } from "vitest";
@@ -24,6 +34,8 @@ describe.skipIf(!haveN64Rom("RDPTest/CPU/RDPTestCPU.N64"))("n64 krom RDP tests",
     expect(cells.pass).toBeGreaterThan(0);
     // The command list fills the screen then draws a bright rectangle
     // at (192..312, 160..224): its center must differ from the border.
+    // コマンドリストは画面を塗りつぶしてから、(192..312, 160..224)に明るい
+    // 長方形を描く。その中央は周辺と違う色でなければならない。
     const fb = m.framebuffer;
     const w = m.screenWidth;
     expect(fb[190 * w + 250]).not.toBe(fb[100 * w + 20]);
@@ -41,11 +53,15 @@ describe.skipIf(!haveN64Rom("RDPTest/CPU/RDPTestCPU.N64"))("n64 krom RDP tests",
     },
   );
 
-  // The RDP HelloWorlds draw "Hello World!" five times with different
-  // TLUTs (black/red/green/blue/alpha rows) over a yellow fill — TMEM
-  // TLUT loads, CI4 sampling, and per-glyph texture rectangles all in
-  // one scene. Assert the background fill color and each row's text
-  // color at its known position.
+  // The RDP HelloWorlds draw "Hello World!" five times over a yellow fill, each
+  // time with a different TLUT (black/red/green/blue/alpha rows). So one scene
+  // has TLUT loads into TMEM, CI4 sampling, and a texture rectangle for each
+  // character. We check the color of the background and the color of the text
+  // in each row, at its known position.
+  // RDP 版の HelloWorld は、黄色で塗りつぶした上に"Hello World!"を 5 回、毎回
+  // 違う TLUT で描く（黒、赤、緑、青、アルファの行）。1 つの場面に、TMEM への
+  // TLUT の読み込み、CI4 のサンプリング、文字ごとのテクスチャ付き長方形がすべて
+  // 含まれる。背景の色と、決まった位置にある各行の文字の色を確認する。
   const rdpHellos = [
     "HelloWorld/16BPP/HelloWorldRDP320x240/HelloWorldRDP16BPP320X240.N64",
     "HelloWorld/32BPP/HelloWorldRDP320x240/HelloWorldRDP32BPP320X240.N64",
@@ -61,11 +77,13 @@ describe.skipIf(!haveN64Rom("RDPTest/CPU/RDPTestCPU.N64"))("n64 krom RDP tests",
       return { r: p & 0xff, g: (p >>> 8) & 0xff, b: (p >>> 16) & 0xff };
     };
     // Yellow background from the initial fill.
+    // 最初の塗りつぶしによる黄色の背景。
     const bg = px(5, 5);
     expect(bg.r, "background red channel").toBeGreaterThan(200);
     expect(bg.g, "background green channel").toBeGreaterThan(180);
     expect(bg.b, "background blue channel").toBeLessThan(60);
     // Count text pixels per row band by color class.
+    // 行ごとの帯の中で、文字のピクセルを色の種類別に数える。
     const count = (y0: number, cls: (r: number, g: number, b: number) => boolean): number => {
       let n = 0;
       for (let y = y0; y < y0 + 8; y++) {

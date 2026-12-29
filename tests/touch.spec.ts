@@ -25,7 +25,7 @@ describe("on-screen controls", () => {
     expect(input.poll(0)).toBe(NesButton.A | NesButton.Left);
     expect(input.poll(1)).toBe(0);
     input.setSystem("snes");
-    expect(input.poll(0)).toBe(0); // nothing carries over
+    expect(input.poll(0)).toBe(0); // nothing carries over / 前の本体での入力は残らない
     input.setTouch(SnesButton.Y | SnesButton.B, 0.7, -0.7);
     expect(input.poll(0)).toBe(SnesButton.Y | SnesButton.B | SnesButton.Up | SnesButton.Right);
   });

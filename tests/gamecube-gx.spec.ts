@@ -1,17 +1,31 @@
 /**
  * The GameCube's graphics commands, as far as they can be tested without a
- * graphics chip: taking vertices apart, texture formats, joining, and what
- * a picture consists of. If the pictures look right is for scripts/compare-gx.ts
- * to find out, with a real game and Dolphin.
+ * graphics chip: taking vertices apart, texture formats, joining, and what a
+ * picture consists of. Whether the pictures look right is for
+ * scripts/compare-gx.ts to find out, with a real game and Dolphin.
  *
- * What the commands and registers mean, whose numbers are all over this file, is
- * in src/cores/gamecube/gx/: parser.ts for commands and CP (cp), picture.ts for
- * XF (xf) and BP (bp). Some that appear everywhere:
+ * What the commands and registers mean, whose numbers are all over this file,
+ * is in src/cores/gamecube/gx/: parser.ts for commands and CP (cp), picture.ts
+ * for XF (xf) and BP (bp). Some that appear everywhere:
  *
  *   cp 50, 70   what a vertex consists of, and in which format
  *   bp 28       bit 6: the first stage reads a texture
  *   bp 41       how to blend. In here, just something that makes a difference
  *   bp 52       0x4000: the picture is complete. Otherwise, a copy to a texture
+ *
+ * ゲームキューブの描画コマンドのうち、グラフィックスチップがなくても試せる部分
+ * のテスト。頂点の分解、テクスチャの形式、ドローコールの結合、1 画面分のデータ
+ * の中身を調べる。絵が正しく見えるかどうかは、scripts/compare-gx.ts が実際の
+ * ゲームと Dolphin を使って調べる。
+ *
+ * このファイルにはコマンドやレジスタの番号が数多く出てくる。その意味は
+ * src/cores/gamecube/gx/にあり、コマンドと CP（cp）は parser.ts、XF（xf）と BP
+ * （bp）は picture.ts を参照。よく出てくるものは次のとおり。
+ *
+ *   cp 50, 70   頂点が何でできていて、どの形式か
+ *   bp 28       ビット 6: 最初のステージがテクスチャを読む
+ *   bp 41       ブレンドの方法。ここでは、違いを作るために使うだけ
+ *   bp 52       0x4000: 画面の完成。それ以外はテクスチャへのコピー
  */
 
 import { describe, expect, it } from "vitest";
@@ -23,7 +37,7 @@ import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/
 import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
 
-/** The same random whole numbers every time. */
+/** The same random whole numbers every time. / 毎回同じ並びになる整数の乱数。 */
 function random(seed: number): (below: number) => number {
   let x = seed | 1;
   return (below) => {
@@ -37,6 +51,9 @@ function random(seed: number): (below: number) => number {
 describe("vertices", () => {
   // Random formats, random vertices in random memory: both must write the same
   // words. One word more is compared, to see if anything is written behind them.
+  // ランダムな形式と、ランダムなメモリに置いたランダムな頂点を使う。両者は同じ
+  // ワードを書かなければならない。後ろに余計なものを書いていないかを見るため、1
+  // ワード多く比較する。
   it("generated code does the same as decodeSlowly()", () => {
     const mem = new GameCubeMemory();
     const next = random(20261229);
@@ -45,7 +62,7 @@ describe("vertices", () => {
     const decoders = new Decoders(mem, find);
     const kinds = new Set<string>();
     for (let round = 0; round < 1500; round++) {
-      const type = (): number => next(5); // 5 to 7 don't exist
+      const type = (): number => next(5); // 5 to 7 don't exist / 5〜7 は存在しない
       const format = {
         parts: next(2) | (next(4) === 0 ? next(256) << 1 : 0) | ((1 + next(3)) << 9) | (next(4) << 11) | (next(4) << 13) | (next(4) << 15),
         textures: next(16),
@@ -61,6 +78,8 @@ describe("vertices", () => {
       const size = parser.vertexSize(0);
       for (let i = 0; i < 6; i++) {
         // Whole numbers of 16 bits and floats have to be where they belong.
+        // 16 ビットの整数と浮動小数点数は、それぞれの境界に揃っていなければなら
+        // ない。
         mem.u32[(ARRAYS >> 2) + 2 * i] = next(0x1000) * 4;
         mem.u32[(ARRAYS >> 2) + 2 * i + 1] = next(16) * 4;
       }
@@ -75,6 +94,7 @@ describe("vertices", () => {
       decoders.get(format, size)(from, b, count, 7);
       const result = (at: number): number[] => Array.from(mem.u32.subarray(at >> 2, (at >> 2) + words + 1), (v, i) => {
         // Not every NaN is the same, and none of them matters.
+        // NaN はビット列がいつも同じとは限らないが、どれであっても問題はない。
         const float = i % VERTEX_WORDS < 3 || i % VERTEX_WORDS > 7;
         return float && (v & 0x7f800000) === 0x7f800000 && v & 0x7fffff ? NaN : v;
       });
@@ -82,6 +102,7 @@ describe("vertices", () => {
       kinds.add(`${format.parts >> 9 & 3}${format.a >> 1 & 7}`);
     }
     expect(kinds.size).toBe(15); // every way to give a position, in every format
+                                 // 位置の指定方法とその形式の、すべての組み合わせ
   });
 });
 
@@ -89,10 +110,12 @@ describe("textures", () => {
   const bytes = (...b: number[]): Uint8Array => Uint8Array.from(b);
   it("have the right size in RAM", () => {
     expect(textureBytes(0, 8, 8)).toBe(32);
-    expect(textureBytes(0, 9, 8)).toBe(64); // a second tile
+    expect(textureBytes(0, 9, 8)).toBe(64); // a second tile / 2 つ目のタイル
     expect(textureBytes(6, 4, 4)).toBe(64);
     expect(textureBytes(14, 256, 256)).toBe(32768);
     // 16 x 8, 8 x 4, 4 x 2, 2 x 1, 1 x 1: the last three fill a tile each.
+    // 16 x 8、8 x 4、4 x 2、2 x 1、1 x 1。最後の 3 つは、それぞれタイル 1 つを
+    // 占める。
     expect([1, 2, 3, 5].map((levels) => levelsBytes(1, 16, 8, levels))).toEqual([128, 160, 192, 256]);
   });
   it("of 16 bits: with alpha only if the first bit is 0", () => {
@@ -108,7 +131,7 @@ describe("textures", () => {
   });
   it("with palettes", () => {
     const palette = new Uint16Array(256);
-    palette[5] = 0x07e0; // green in 565
+    palette[5] = 0x07e0; // green in 565 / 565 形式の緑
     const b = new Uint8Array(32);
     b[1] = 5;
     expect(decodeTexture(9, 8, 4, b, palette, 1)[1]).toBe(0xff00ff00);
@@ -117,6 +140,7 @@ describe("textures", () => {
     const b = new Uint8Array(32);
     // White and black; in the second block, black comes first: then the
     // fourth colour is transparent.
+    // 白と黒。2 つ目のブロックは黒が先で、その場合は 4 番目の色が透明になる。
     b.set(bytes(0xff, 0xff, 0, 0, 0b00011011, 0, 0, 0), 0);
     b.set(bytes(0, 0, 0xff, 0xff, 0b00011011, 0, 0, 0), 8);
     const out = decodeTexture(14, 8, 8, b, null, 0);
@@ -125,7 +149,9 @@ describe("textures", () => {
 });
 
 /** Writes commands into RAM and has them executed: call what is needed one after
- *  the other, and then run(). `pictures` has what came out. */
+ *  the other, and then run(). `pictures` has what came out.
+ *  コマンドを RAM に書いて実行させる。必要なメソッドを順に呼び、最後に run()を
+ *  呼ぶ。できた画面は `pictures` に入る。 */
 class Commands {
   readonly mem = new GameCubeMemory();
   readonly parser = new Parser(this.mem, { pixel: () => {} });
@@ -154,13 +180,15 @@ class Commands {
     values.forEach((v) => this.word(v));
     return this;
   }
-  /** Vertices with nothing but a position, three bytes. */
+  /** Vertices with nothing but a position, three bytes.
+   *  位置だけを持つ頂点。1 つ 3 バイト。 */
   draw(kind: number, count: number): this {
     this.bytes.push(0x80 | (kind << 3), 0, count);
     for (let i = 0; i < 3 * count; i++) this.bytes.push(i);
     return this;
   }
-  /** In pieces of 32 bytes, as they come from the processor. */
+  /** In pieces of 32 bytes, as they come from the processor.
+   *  プロセッサから届くときと同じように、32 バイトずつ渡す。 */
   run(): this {
     while (this.bytes.length % 32) this.bytes.push(0);
     this.mem.store(0x1000, Uint8Array.from(this.bytes));
@@ -169,9 +197,11 @@ class Commands {
     return this;
   }
 }
-/** Vertices have nothing but a position, written directly: x, y, z as bytes. */
+/** Vertices have nothing but a position, written directly: x, y, z as bytes.
+ *  頂点には位置しかなく、x、y、z をそれぞれ 1 バイトで直接書く。 */
 const setup = (): Commands => new Commands().cp(0x50, 1 << 9).cp(0x70, 1);
-/** The records of a picture, see DRAW, COPY and SHOW in picture.ts. */
+/** The records of a picture, see DRAW, COPY and SHOW in picture.ts.
+ *  1 画面分のレコード。picture.ts の DRAW、COPY、SHOW を参照。 */
 const recordsOf = (p: Picture): Int32Array[] =>
   Array.from({ length: p.recordCount }, (_, i) => new Int32Array(p.records, 4 * RECORD * i, RECORD));
 
@@ -183,7 +213,7 @@ describe("pictures", () => {
     expect(records.map((r) => r[0])).toEqual([DRAW, SHOW]);
     expect(records[0][R.count]).toBe(3 * (3 + 2 + 2 + 1));
     expect([...new Uint32Array(p.indices, 0, p.indexCount)]).toEqual([
-      0, 1, 2, 2, 1, 3, 2, 3, 4, // every second one turned around
+      0, 1, 2, 2, 1, 3, 2, 3, 4, // every second one turned around / 1 つおきに向きが逆
       5, 6, 7, 5, 7, 8,
       9, 10, 11, 9, 11, 12,
       13, 14, 15,
@@ -200,15 +230,17 @@ describe("pictures", () => {
     const [p] = c.pictures;
     expect(recordsOf(p).map((r) => r[0])).toEqual([DRAW, SHOW]);
     // Word 7 of each vertex: which matrix (and which colours).
+    // 各頂点のワード 7: どの行列を使うか（どの色の組を使うかも入る）。
     const which = Array.from({ length: 9 }, (_, i) => new Uint32Array(p.vertices)[12 * i + 7]);
     expect(which).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1]);
     expect(new Float32Array(p.matrices)[24 + 1]).toBe(1);
   });
   it("nor do colours, and what is set and taken back changes nothing", () => {
     // e2 and e3: the register c0; with bit 23, the constant of that number.
+    // e2 と e3 はレジスタ c0。ビット 23 が立っていれば、その番号の定数。
     const red = (v: number): [number, number] => [0xe2, v];
     const c = setup().bp(...red(10)).draw(2, 3).bp(...red(20)).bp(0xe3, 0x80_0007).draw(2, 3);
-    c.xf(0, 0x3f800000).draw(2, 3); // a new matrix with the same colours
+    c.xf(0, 0x3f800000).draw(2, 3); // a new matrix with the same colours / 行列は新しく、色は同じ
     c.bp(...red(30)).bp(...red(20)).bp(0x41, 8).bp(0x41, 0).bp(0x30, 5).bp(0x30, 0).draw(2, 3).bp(0x52, 0x4000).run();
     const [p] = c.pictures;
     expect(recordsOf(p).map((r) => [r[0], r[R.count]])).toEqual([[DRAW, 12], [SHOW, 0]].map(([op, n]) => [op, op === DRAW ? n : expect.anything()]));
@@ -217,9 +249,12 @@ describe("pictures", () => {
     expect(p.colourCount).toBe(2);
     const second = new Int32Array(p.colours, 4 * COLOUR_WORDS, COLOUR_WORDS);
     expect([second[4], second[17]]).toEqual([20, 7 << 16]); // red of c0, blue of constant 1
+                                                            // c0 の赤、定数 1 の青
   });
   // f5: 2 is a texture with 24 bits of depth; + 8, it replaces the triangle's own,
   // + 4, it's added. 43 with bit 6: compared early.
+  // f5: 2 は 24 ビットの深度を持つテクスチャ。+ 8 なら三角形自身の深度と置き
+  // 換え、+ 4 なら足す。43 のビット 6: 深度を先に比較する。
   it("depth from a texture, unless it's compared before that", () => {
     const using = (type: number, screen: number): number | undefined =>
       setup().bp(0xf5, type).bp(0x43, screen).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0].key.depth;
@@ -231,12 +266,13 @@ describe("pictures", () => {
   it("the screen has alpha only in one format; in the others, it counts as 1", () => {
     const using = (screen: number): number[] => {
       const c = setup().bp(0x43, screen).bp(0x41, 1 | (6 << 8) | (7 << 5)).draw(2, 3); // screen's alpha, 1 minus it
+                                                                                       // 画面側のアルファ、1 からそれを引いた値
       const [draw, copy] = recordsOf(c.bp(0x52, 6 << 4).bp(0x52, 0x4000).run().pictures[0]);
       return [(draw[R.blend] >> 8) & 7, (draw[R.blend] >> 5) & 7, copy[C.format]];
     };
     expect(using(0)).toEqual([1, 0, 6]);
     expect(using(1)).toEqual([6, 7, 6 | 64]);
-    expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth
+    expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth / 深度のコピー
   });
   it("BP register fe lets the next write change only some bits", () => {
     const c = setup().bp(0x41, 0xff).bp(0xfe, 0x0f).bp(0x41, 0).run();
@@ -247,7 +283,7 @@ describe("pictures", () => {
   it("a texture that was copied from the screen comes from there, until its RAM changes", () => {
     const c = setup();
     const at = 0x200000;
-    c.bp(0x4a, 7 | (7 << 10)).bp(0x4b, at >> 5).bp(0x52, 0x0800); // 8 x 8, and clear
+    c.bp(0x4a, 7 | (7 << 10)).bp(0x4b, at >> 5).bp(0x52, 0x0800); // 8 x 8, and clear / 8 x 8、そしてクリア
     c.bp(0x28, 64).bp(0x88, 7 | (7 << 10)).bp(0x94, at >> 5).draw(2, 3).bp(0x52, 0x4000).run();
     c.mem.writePhysical(at, 0x12345678);
     c.draw(2, 3).bp(0x52, 0x4000).run();
@@ -264,6 +300,9 @@ describe("pictures", () => {
     const [none, nearest, mixed] = [0, 1 << 5, 2 << 5];
     // Map 5 has the registers a1, a5, a9 and b5: how to read it, levels, size, place.
     // 32 x 16 in format I8: 512 bytes, then 128, 32, and 32 for each of the rest.
+    // マップ 5 のレジスタは a1、a5、a9、b5 で、順に読み方、レベル、サイズ、
+    // 場所。I8 形式の 32 x 16 なら 512 バイトで、その後に 128、32、残りは 1 つ
+    // につき 32 バイト。
     const using = (mode: number, lowest: number, highest: number): [number, number, number, number] => {
       const c = setup().bp(0x28, 64 | 5).bp(0xa1, mode).bp(0xa5, lowest | (highest << 8));
       c.bp(0xa9, 31 | (15 << 10) | (1 << 20)).bp(0xb5, 0x200000 >> 5).draw(2, 3).bp(0x52, 0x4000).run();
@@ -278,6 +317,7 @@ describe("pictures", () => {
     expect(using(smooth | nearest | (softer << 9), 0, 16)).toEqual([2, 640, smooth | nearest | (16 << 16), -9]);
     expect(using(smooth | mixed, 8, 40)).toEqual([4, 704, smooth | mixed | (8 << 8) | (40 << 16), 0]);
     expect(using(smooth | mixed, 0, 160)).toEqual([6, 768, smooth | mixed | (160 << 16), 0]); // down to 1 x 1
+                                                                                              // 1 x 1 まで
   });
   it("the same settings give the same program, and it is text", () => {
     const c = setup().bp(0xc0, 0x8ffff).draw(2, 3).bp(0xc0, 0x8fff8).draw(2, 3).bp(0xc0, 0x8ffff).draw(2, 3).bp(0x52, 0x4000).run();
@@ -297,7 +337,9 @@ describe("recordings", () => {
   it("make the same pictures when they are played", () => {
     const [RING, ARRAY, LISTED] = [0x10000, 0x200000, 0x201000];
     /** Draws four pictures of a triangle that moves, from an array in RAM, with
-     *  a display list. The commands don't fit in lines of 32 bytes. */
+     *  a display list. The commands don't fit in lines of 32 bytes.
+     *  RAM にある配列とディスプレイリストを使い、動く三角形を 4 画面描く。
+     *  コマンドの長さは 32 バイトの区切りに合っていない。 */
     const game = (mem: GameCubeMemory, parser: Parser, before: (n: number) => void): void => {
       const word = (v: number): number[] => [v >>> 24, (v >>> 16) & 255, (v >>> 8) & 255, v & 255];
       let rest: number[] = [];
@@ -338,9 +380,10 @@ describe("recordings", () => {
     const [a, b, c] = [machine(), machine(), machine()];
     const real = pictures(a[1], a[0]);
     game(a[0], a[1], () => {});
-    expect(new Set(real).size).toBe(4); // they do differ
+    expect(new Set(real).size).toBe(4); // they do differ / 実際に違っている
 
     // The same game three times: drawn directly, recorded, and played from that.
+    // 同じゲームを 3 回使う。直接描画、記録、その記録の再生。
     const log = new LogWriter(b[0], b[1], 2);
     game(b[0], b[1], (n) => (log.begin = n >= 1));
     expect(log.done).toBe(true);
@@ -348,15 +391,18 @@ describe("recordings", () => {
     playLog(log.file("TEST01", { start: RING, end: RING + 0x1000 }), c[0], c[1]);
     // The end of picture 0 only arrives with the next commands, when `begin`
     // is set already.
+    // 画面 0 の終わりは、次のコマンドと一緒にようやく届く。そのとき `begin` は
+    // もう設定されている。
     expect(played).toEqual(real.slice(1, 3));
   });
 });
 
 describe("colour stages", () => {
-  /** What the chip calculates for one number, in small steps. */
+  /** What the chip calculates for one number, in small steps.
+   *  チップが 1 つの数について計算する内容。細かい段階に分けてある。 */
   function stage(e: number, [a, b, c, d]: number[]): number {
     const [bias, minus, clamped, scale] = [(e >> 16) & 3, (e >> 18) & 1, (e >> 19) & 1, (e >> 20) & 3];
-    [a, b, c] = [a & 255, b & 255, c & 255]; // only d has a sign
+    [a, b, c] = [a & 255, b & 255, c & 255]; // only d has a sign / 符号を持つのは d だけ
     const part = c === 255 ? 256 : c + (c >= 128 ? 1 : 0);
     const factor = [1, 2, 4, 1][scale];
     let mixed = (a * (256 - part) + b * part) * factor;
@@ -370,6 +416,8 @@ describe("colour stages", () => {
   it("add, subtract, multiply and round as the chip does", () => {
     // For alpha, the generated line is also valid JavaScript, which has the
     // same rules for what is calculated first. That for colours is the same.
+    // アルファ用に生成される行は JavaScript としても正しく、計算の優先順位の
+    // 規則も同じ。色用の行も同じ内容になっている。
     const mix8 = (a: number, b: number, c: number): number => {
       [a, b, c] = [a & 255, b & 255, c & 255];
       return (a << 8) + (b - a) * (c + (c >> 7));

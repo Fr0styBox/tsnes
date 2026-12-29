@@ -4,6 +4,12 @@
  * What to expect from odd accesses was measured on consoles by the authors of
  * n64-systemtest (lemmy-64, MIT licence; src/tests/cart_memory, pif_memory and
  * sp_memory). Its rules are written out here again, so no ROM is needed.
+ *
+ * カートリッジのテスト。バス、DMA、各種のセーブメモリを調べる。
+ *
+ * 変則的なアクセスの結果は、n64-systemtest の作者たちが実機で測定したもの
+ * （lemmy-64、MIT ライセンス。src/tests/cart_memory、pif_memory、sp_memory）。
+ * その規則をここに書き直してあるので、ROM は必要ない。
  */
 
 import { describe, expect, it } from "vitest";
@@ -31,7 +37,8 @@ function makeRom(code = "    ", fill: (i: number) => number = (i) => i): Uint8Ar
 const console64 = (save: SaveType) =>
   new N64(makeRom(), false, { save, paks: ["none", "none", "none", "none"] });
 
-/** DMA, and wait for it. Returns how many cycles it took. */
+/** DMA, and wait for it. Returns how many cycles it took.
+ *  DMA を始め、終わるまで待つ。戻り値はかかったサイクル数。 */
 function dma(m: N64, length: number, dram: number, cart: number, toCart = false): number {
   const { bus } = m;
   bus.write32(PI_DRAM_ADDR, dram);
@@ -43,7 +50,8 @@ function dma(m: N64, length: number, dram: number, cart: number, toCart = false)
 }
 
 describe("n64 cartridge DMA", () => {
-  /** What a transfer leaves in memory, and how far both addresses move. */
+  /** What a transfer leaves in memory, and how far both addresses move.
+   *  転送後のメモリの内容と、2 つのアドレスがどれだけ進むかを調べる。 */
   function check(crooked: number, page: number, size: number, bytes: (number | null)[], cart: number, dram: number) {
     const m = new N64(makeRom());
     const to = 0x10000 + page + crooked;
@@ -68,6 +76,7 @@ describe("n64 cartridge DMA", () => {
 
   it("loses bytes if the address in RDRAM isn't a multiple of 8", () => {
     // `first`: how much fits into the first load, up to 128 bytes or the end of a row.
+    // `first`: 最初の読み込みに入る量。128 バイトまで、または行の終わりまで。
     for (const [page, first, sizes] of [
       [16, 128, [1, 2, 6, 7, 8, 16, 119, 120, 121, 122, 128, 284]],
       [2048 - 64, 64, [1, 2, 6, 7, 8, 16, 50, 51, 52, 53, 66, 284]],
@@ -108,11 +117,13 @@ describe("n64 cartridge DMA", () => {
   it("takes as long as the cartridge's speed settings say", () => {
     const m = new N64(makeRom());
     // From the header: latency 0x40, pulse 0x12, release 3, pages of 512 bytes.
+    // ヘッダの値: レイテンシ 0x40、パルス幅 0x12、リリース 3、ページは 512
+    // バイト。
     const expected = (n: number) => 1.5 * ((n / 512) * (0x40 + 15) + (n / 2) * (0x12 + 3 + 2));
     const time = dma(m, 0x2000, 0x10000, CART);
     expect(time / expected(0x2000)).toBeGreaterThan(1);
     expect(time / expected(0x2000)).toBeLessThan(1.05);
-    expect((0x2000 / time) * 93.75).toBeCloseTo(5.3, 1); // MB per second
+    expect((0x2000 / time) * 93.75).toBeCloseTo(5.3, 1); // MB per second / MB/秒
   });
 
   it("does one at a time, and reports attempts to start another", () => {
@@ -121,9 +132,9 @@ describe("n64 cartridge DMA", () => {
     bus.write32(PI_CART_ADDR, CART);
     bus.write32(PI_WR_LEN, 0xff);
     bus.write32(PI_WR_LEN, 0xff);
-    expect(bus.read32(PI_STATUS)).toBe(5); // busy, error
+    expect(bus.read32(PI_STATUS)).toBe(5); // busy, error / ビジー、エラー
     bus.tick(100000);
-    expect(bus.read32(PI_STATUS)).toBe(12); // error, interrupt
+    expect(bus.read32(PI_STATUS)).toBe(12); // error, interrupt / エラー、割り込み
     bus.write32(PI_STATUS, 3);
     expect(bus.read32(PI_STATUS)).toBe(0);
     expect(bus.read32(0x04300008) & MI_PI).toBe(0);
@@ -144,7 +155,7 @@ describe("n64 cartridge, accessed by the CPU", () => {
 
   it("gives back what was just written, once, and for a short while", () => {
     bus.write32(0x10000000, 0xbadc0ffe);
-    bus.write32(CART, 0xdecaf); // ignored, as the first isn't done
+    bus.write32(CART, 0xdecaf); // ignored, as the first isn't done / 1 つ目が終わっていないので無視される
     expect(bus.read32(PI_STATUS)).toBe(2);
     expect(bus.read32(CART)).toBe(0xbadc0ffe);
     expect(bus.read32(PI_STATUS)).toBe(0);
@@ -156,7 +167,7 @@ describe("n64 cartridge, accessed by the CPU", () => {
     bus.write64(CART, 0x98765432, 0x1af1231a);
     expect(bus.read32(CART)).toBe(0x98765432);
     bus.write32(CART, 0xbadc0ffe);
-    bus.tick(330); // 110 rounds of a loop in the original
+    bus.tick(330); // 110 rounds of a loop in the original / 元のテストではループ 110 回分
     expect(bus.read32(CART)).toBe(0x01234567);
   });
 });
@@ -222,7 +233,7 @@ describe("n64 save memory", () => {
     put(m, 0x2000, text);
     dma(m, 16, 0x2000, SAVE + 0x80000, true);
     expect([...m.batteryRam()!.subarray(0x10000, 0x10010)]).toEqual(text);
-    dma(m, 16, 0x2000, SAVE + 0xc0000, true); // there is no fourth
+    dma(m, 16, 0x2000, SAVE + 0xc0000, true); // there is no fourth / 4 つ目はない
     expect(m.batteryRam()!.length).toBe(0x18000);
   });
 
@@ -240,27 +251,29 @@ describe("n64 save memory", () => {
     expect(saved.length).toBe(0x20000);
     const page = Array.from({ length: 128 }, (_, i) => (i * 5) & 255);
 
-    command(m, 0xe1000000); // who are you?
+    command(m, 0xe1000000); // ask for the chip's ID / チップの ID を尋ねる
     dma(m, 8, 0x3000, SAVE);
     expect([m.bus.read32(0x3000), m.bus.read32(0x3004)]).toEqual([0x11118001, id]);
 
     command(m, 0xb4000000); // fill the page buffer, then write it to page 0x123
+                            // ページバッファに入れ、それをページ 0x123 に書き込む
     put(m, 0x2000, page);
     dma(m, 128, 0x2000, SAVE, true);
     expect(m.hasSaved()).toBe(false);
     m.bus.write32(COMMAND, 0xa5000123);
     expect(m.hasSaved()).toBe(true);
     m.bus.tick(300);
-    expect(m.bus.read32(SAVE) & 0x81).toBe(1); // busy for 3.5 ms
+    expect(m.bus.read32(SAVE) & 0x81).toBe(1); // busy for 3.5 ms / 3.5 ms の間ビジー
     m.bus.tick(3.5 * 93750);
-    expect(m.bus.read32(SAVE) & 0x85).toBe(0x84); // and successful
+    expect(m.bus.read32(SAVE) & 0x85).toBe(0x84); // and successful / 成功している
     expect([...saved.subarray(0x123 * 128, 0x124 * 128)]).toEqual(page);
 
-    command(m, 0xf0000000); // read it back
+    command(m, 0xf0000000); // read it back / 読み戻す
     dma(m, 128, 0x3000, SAVE + (0x123 * 128) / scale);
     expect(get(m, 0x3000, 128)).toEqual(page);
 
     // Writing again only turns ones into zeros...
+    // もう一度書き込んでも、1 が 0 に変わるだけ…
     command(m, 0xb4000000);
     put(m, 0x2000, page.map((b) => b ^ 0xff));
     dma(m, 128, 0x2000, SAVE, true);
@@ -269,6 +282,7 @@ describe("n64 save memory", () => {
     expect(new Set(saved.subarray(0x123 * 128, 0x124 * 128))).toEqual(new Set([0]));
 
     // ...until the sector is erased, which leaves the others alone.
+    // …1 に戻すにはセクタを消去する。ほかのセクタは変わらない。
     saved[0x3fff] = saved[0xc000] = 7;
     command(m, 0x4b000123);
     command(m, 0x78000000);
@@ -279,6 +293,7 @@ describe("n64 save memory", () => {
     expect([saved[0x3fff], saved[0xc000]]).toEqual([7, 7]);
 
     // The state includes a mode in the middle of something.
+    // ステートには、処理の途中にあるモードも含まれる。
     command(m, 0xe1000000);
     const copy = console64(kind);
     copy.loadState(m.saveState());

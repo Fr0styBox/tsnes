@@ -1,6 +1,10 @@
 /**
- * SPC700 verification against the SingleStepTests vectors — 256 files,
- * 1000 cases each, with per-cycle bus activity ("read"/"write"/"wait").
+ * Tests the SPC700 against the SingleStepTests vectors: 256 files with 1000
+ * cases each, which also list what the bus does in every cycle
+ * ("read"/"write"/"wait").
+ *
+ * SPC700 を SingleStepTests のテストベクタで検証する。256 個のファイルに 1000
+ * 件ずつあり、サイクルごとのバスの動き（"read"/"write"/"wait"）も含む。
  */
 
 import { describe, expect, it } from "vitest";
@@ -78,6 +82,7 @@ describe.skipIf(selected.length === 0)("SPC700 SingleStepTests", () => {
       cpu.stopped = false;
       cpu.step();
       // SLEEP/STOP vectors record a few halt-loop iterations.
+      // SLEEP/STOP のテストベクタには、停止中の繰り返しが何回か記録されている。
       while (cpu.stopped && bus.cycles.length < t.cycles.length) {
         cpu.step();
       }
@@ -118,6 +123,7 @@ describe.skipIf(selected.length === 0)("SPC700 SingleStepTests", () => {
               continue;
             }
             // null fields are don't-cares (dummy reads record no value).
+            // null の項目は何でもよい（ダミーリードでは値が記録されない）。
             if (
               mine.kind !== kind ||
               (addr !== null && mine.addr !== addr) ||

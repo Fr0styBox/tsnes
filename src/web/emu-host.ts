@@ -300,11 +300,16 @@ export class EmuHost {
     // ROM loading is always a user gesture → safe moment to unlock audio.
     // First of all, because browsers soon forget that there was a gesture.
     void this.audio.init().then(() => this.connectAudio());
+    // What the game now running saved in the last few seconds isn't stored
+    // yet. Wait for it: this may be the same game again, about to look for it.
+    await this.flushBattery();
     // Saves are keyed by content hash, so renamed files keep their data.
     const hash = await sha256Hex(bytes);
     const machine = await this.build(bytes, name, (await Storage.loadBattery(hash)) ?? null);
     const battery = machine.batteryRam();
 
+    // Once more, for anything it saved while the new one was being built.
+    void this.flushBattery();
     this.install(machine);
     this.savesKept = true;
     this.input.setSystem(machine.system);

@@ -10,7 +10,8 @@ const stored = new Map<string, Uint8Array>();
 const states = new Map<string, Uint8Array>();
 
 vi.mock("../src/web/storage", () => ({
-  sha256Hex: async () => "hash",
+  // Test cartridges carry a number in a byte that is never used.
+  sha256Hex: async (rom: Uint8Array) => (rom[100] ? `hash${rom[100]}` : "hash"),
   Storage: {
     loadSetting: async () => undefined,
     saveSetting: async () => {},
@@ -39,11 +40,12 @@ const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
 
 /** A cartridge with 8KB of battery RAM whose program is an endless loop. */
-function batteryRom(): Uint8Array {
+function batteryRom(number = 0): Uint8Array {
   const rom = new Uint8Array(16 + 16384 + 8192);
   rom.set([0x4e, 0x45, 0x53, 0x1a, 1, 1, 0x02]);
   rom.set([0x4c, 0x00, 0x80], 16); // $8000: JMP $8000
   for (let v = 0x3ffa; v < 0x4000; v += 2) rom.set([0x00, 0x80], 16 + v);
+  rom[100] = number;
   return rom;
 }
 
@@ -106,4 +108,30 @@ it.each(["recording", "playing"])("%s a movie leaves the stored save alone", asy
   await host.loadRom(batteryRom(), "game.nes");
   expect(host.savesKept).toBe(true);
   expect(host.machine!.batteryRam()![0]).toBe(9);
+});
+
+it("opening another game doesn't lose what was just saved", async () => {
+  const host = await playing();
+  host.machine!.batteryRam()![0] = 5;
+  const opening = host.loadRom(batteryRom(2), "other.nes");
+  host.machine!.batteryRam()![1] = 6; // the old game runs until the new one is ready
+  await opening;
+  expect(host.machine!.batteryRam()![0]).toBe(0);
+  await vi.advanceTimersByTimeAsync(100);
+  expect([...stored.get("hash")!.slice(0, 2)]).toEqual([5, 6]);
+});
+
+it("reopening the same game finds what was just saved", async () => {
+  const host = await playing();
+  host.machine!.batteryRam()![0] = 5;
+  await host.loadRom(batteryRom(), "game.nes");
+  expect(host.machine!.batteryRam()![0]).toBe(5);
+});
+
+it("a file that isn't a ROM changes nothing", async () => {
+  const host = await playing();
+  host.machine!.batteryRam()![0] = 5;
+  await expect(host.loadRom(new Uint8Array(100), "x.txt")).rejects.toThrow();
+  expect(host.romName).toBe("game.nes");
+  expect(host.machine!.batteryRam()![0]).toBe(5);
 });

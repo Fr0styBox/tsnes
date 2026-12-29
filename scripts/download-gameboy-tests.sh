@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Downloads what the Game Boy core is tested with. Everything lands in roms/,
+# which is gitignored.
+#
+# Sources:
+#   - https://github.com/c-sp/game-boy-test-roms: eighteen suites by different
+#     authors (blargg, mooneye, the acid tests, Mealybug Tearoom, SameSuite and
+#     more), already assembled, with pictures of what a real console shows.
+#   - https://github.com/SingleStepTests/sm83: for every opcode 1,000 times the
+#     state of the CPU before and after, and what it did on the bus meanwhile.
+#     167 MB, so each file is compressed on arrival; the test reads .json.gz.
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+mkdir -p roms/gameboy-tests roms/sm83/v1
+
+VERSION="v7.0"
+if [ ! -d roms/gameboy-tests/blargg ]; then
+  echo "Fetching the game-boy-test-roms collection $VERSION..."
+  zip="$(mktemp -d)/tests.zip"
+  curl -fL --retry 3 -o "$zip" \
+    "https://github.com/c-sp/game-boy-test-roms/releases/download/$VERSION/game-boy-test-roms-$VERSION.zip"
+  unzip -q "$zip" -d roms/gameboy-tests
+  rm "$zip"
+else
+  echo "roms/gameboy-tests already present, skipping."
+fi
+
+BASE="https://raw.githubusercontent.com/SingleStepTests/sm83/main/v1"
+
+fetch() {
+  local out="roms/sm83/v1/$1.gz"
+  [ -s "$out" ] && return 0
+  curl -fsSL --retry 3 "$BASE/${1// /%20}" | gzip -1 > "$out.tmp" && mv "$out.tmp" "$out"
+}
+export -f fetch
+export BASE
+
+# Eleven opcodes don't exist, and $CB is the prefix of 256 more.
+for i in $(seq 0 255); do
+  hex=$(printf "%02x" "$i")
+  case "$hex" in
+    cb | d3 | db | dd | e3 | e4 | eb | ec | ed | f4 | fc | fd) ;;
+    *) echo "$hex.json" ;;
+  esac
+  echo "cb $hex.json"
+done | xargs -P 8 -I {} bash -c 'fetch "$@"' _ {}
+
+echo "Game Boy tests ready: $(find roms/gameboy-tests -name '*.gb*' | wc -l | tr -d ' ') ROMs, $(ls roms/sm83/v1 | wc -l | tr -d ' ') vector files"

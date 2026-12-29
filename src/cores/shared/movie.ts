@@ -45,15 +45,17 @@ export interface MovieMeta {
   romChecksumMd5: string;
   rerecordCount: number;
   author: string;
-  /** N64: save memory and paks it was recorded with, as describeHardware()
-   *  puts it. A game behaves differently with another one. */
+  /** The console it was recorded on, as Machine.hardwareText puts it, where
+   *  there is more than one: the N64's save memory and paks, or which Game Boy.
+   *  A game behaves differently on another one. */
   hardware?: string;
 }
 
 export class Movie {
-  /** Per-frame pad words, exactly as setButtons takes them: 8 bits on
-   *  the NES, 12 on the SNES, 32 on the N64 (buttons + analog stick). One
-   *  list for each of four players; on most consoles two stay at 0. */
+  /** Per-frame pad words, exactly as setButtons takes them: 8 bits on the
+   *  NES and Game Boy, 12 on the SNES, 32 on the N64 (buttons + analog
+   *  stick). One list for each of four players; on most consoles two or three
+   *  stay at 0. */
   readonly pads: readonly number[][] = [[], [], [], []];
   /** Sparse frame → command map (resets mid-movie). */
   commands = new Map<number, number>();

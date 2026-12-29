@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "A cycle-accurate NES emulator in TypeScript — written as a learning resource about NES hardware",
+  "description": "NES, SNES, N64 and Game Boy emulators in TypeScript, written to be read by people who want to know how these consoles work",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.build.json && vite build",
@@ -14,7 +14,8 @@
     "download-65816": "bash scripts/download-65816-tests.sh",
     "download-spc700": "bash scripts/download-spc700-tests.sh",
     "download-snes-tests": "bash scripts/download-snes-tests.sh",
-    "download-n64-tests": "bash scripts/download-n64-tests.sh"
+    "download-n64-tests": "bash scripts/download-n64-tests.sh",
+    "download-gameboy-tests": "bash scripts/download-gameboy-tests.sh"
   },
   "dependencies": {
     "preact": "^10.24.0"

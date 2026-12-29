@@ -1,12 +1,14 @@
 /**
  * Input: keyboard + Gamepad API → controller words for the active
- * machine. Bit layouts are per system (NES: 8 buttons in a byte; SNES:
- * 12 buttons in the $4218 word) — see each core's button table. This
- * module tracks held keys per system, polls gamepads once per display
- * tick, and ORs those with the phone's on-screen buttons; the host samples the result at frame
- * boundaries, which is also exactly what TAS recording needs.
+ * machine. Bit layouts are per system (NES and Game Boy: 8 buttons in a
+ * byte; SNES: 12 buttons in the $4218 word); see each core's button table.
+ * This module tracks held keys per system, polls gamepads once per display
+ * tick, and ORs those with the phone's on-screen buttons; the host samples
+ * the result at frame boundaries, which is also exactly what TAS recording
+ * needs.
  */
 
+import { GameBoyButton } from "../cores/gameboy/joypad";
 import { Button as NesButton } from "../cores/nes/controller";
 import { N64Button, packPad, padStickX, padStickY } from "../cores/n64/n64";
 import { SnesButton } from "../cores/snes/snes";
@@ -14,6 +16,9 @@ import { type Player, PORTS, type SystemId } from "../cores/machine";
 
 export type KeyBindings = Record<string, { player: Player; button: number }>;
 export type AllBindings = Record<SystemId, KeyBindings>;
+
+/** The buttons of the consoles that have a D-pad and no stick. */
+const BUTTONS = { nes: NesButton, snes: SnesButton, gameboy: GameBoyButton } as const;
 
 /**
  * Keys that stand for the N64's analog stick. The game gets the stick as two
@@ -114,6 +119,17 @@ export const DEFAULT_BINDINGS: AllBindings = {
     Enter: { player: 0, button: N64Button.Start },
     KeyB: { player: 0, button: N64Button.GameShark },
   },
+  // The same eight buttons as on the NES, so the same keys.
+  gameboy: {
+    ArrowUp: { player: 0, button: GameBoyButton.Up },
+    ArrowDown: { player: 0, button: GameBoyButton.Down },
+    ArrowLeft: { player: 0, button: GameBoyButton.Left },
+    ArrowRight: { player: 0, button: GameBoyButton.Right },
+    KeyZ: { player: 0, button: GameBoyButton.B },
+    KeyX: { player: 0, button: GameBoyButton.A },
+    ShiftRight: { player: 0, button: GameBoyButton.Select },
+    Enter: { player: 0, button: GameBoyButton.Start },
+  },
 };
 
 /**
@@ -182,6 +198,16 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "C-Right", button: N64Button.CRight },
     { name: "Start", button: N64Button.Start },
     { name: "GameShark", button: N64Button.GameShark },
+  ],
+  gameboy: [
+    { name: "Up", button: GameBoyButton.Up },
+    { name: "Down", button: GameBoyButton.Down },
+    { name: "Left", button: GameBoyButton.Left },
+    { name: "Right", button: GameBoyButton.Right },
+    { name: "B", button: GameBoyButton.B },
+    { name: "A", button: GameBoyButton.A },
+    { name: "Select", button: GameBoyButton.Select },
+    { name: "Start", button: GameBoyButton.Start },
   ],
 };
 
@@ -268,7 +294,7 @@ export class Input {
    * Poll connected gamepads (snapshot API — once per display tick).
    * Pad 0 → player 1, pad 1 → player 2, and so on. The "standard" layout maps
    * 1:1 onto a SNES pad (bottom/right/left/top = B/A/Y/X, shoulders =
-   * L/R); for NES both right-hand columns act as B/A.
+   * L/R); for NES and Game Boy both right-hand columns act as B/A.
    */
   pollGamepads(): void {
     this.padState.fill(0);
@@ -281,16 +307,7 @@ export class Input {
       this.gamepads[player] = pad;
       const pressed = (i: number) => pad.buttons[i]?.pressed ?? false;
       let b = 0;
-      if (this.system === "nes") {
-        if (pressed(0) || pressed(1)) b |= NesButton.A;
-        if (pressed(2) || pressed(3)) b |= NesButton.B;
-        if (pressed(8)) b |= NesButton.Select;
-        if (pressed(9)) b |= NesButton.Start;
-        if (pressed(12)) b |= NesButton.Up;
-        if (pressed(13)) b |= NesButton.Down;
-        if (pressed(14)) b |= NesButton.Left;
-        if (pressed(15)) b |= NesButton.Right;
-      } else if (this.system === "n64") {
+      if (this.system === "n64") {
         // N64 layout on a "standard" pad: face bottom = A, face left =
         // B (where B sits on the real controller), triggers = Z,
         // shoulders = L/R, right stick = C buttons, left stick =
@@ -316,27 +333,30 @@ export class Input {
         this.padState[player] = n64Stick(b, pad.axes[0] ?? 0, pad.axes[1] ?? 0);
         player++;
         continue;
-      } else {
+      }
+      if (this.system === "snes") {
         if (pressed(0)) b |= SnesButton.B;
         if (pressed(1)) b |= SnesButton.A;
         if (pressed(2)) b |= SnesButton.Y;
         if (pressed(3)) b |= SnesButton.X;
         if (pressed(4)) b |= SnesButton.L;
         if (pressed(5)) b |= SnesButton.R;
-        if (pressed(8)) b |= SnesButton.Select;
-        if (pressed(9)) b |= SnesButton.Start;
-        if (pressed(12)) b |= SnesButton.Up;
-        if (pressed(13)) b |= SnesButton.Down;
-        if (pressed(14)) b |= SnesButton.Left;
-        if (pressed(15)) b |= SnesButton.Right;
+      } else {
+        const { A, B } = BUTTONS[this.system];
+        if (pressed(0) || pressed(1)) b |= A;
+        if (pressed(2) || pressed(3)) b |= B;
       }
+      // The rest is the same everywhere, only the bits differ. The stick
+      // works as a second D-pad.
+      const buttons = BUTTONS[this.system];
       const x = pad.axes[0] ?? 0;
       const y = pad.axes[1] ?? 0;
-      const dir = this.system === "nes" ? NesButton : SnesButton;
-      if (x < -0.5) b |= dir.Left;
-      if (x > 0.5) b |= dir.Right;
-      if (y < -0.5) b |= dir.Up;
-      if (y > 0.5) b |= dir.Down;
+      if (pressed(8)) b |= buttons.Select;
+      if (pressed(9)) b |= buttons.Start;
+      if (pressed(12) || y < -0.5) b |= buttons.Up;
+      if (pressed(13) || y > 0.5) b |= buttons.Down;
+      if (pressed(14) || x < -0.5) b |= buttons.Left;
+      if (pressed(15) || x > 0.5) b |= buttons.Right;
       this.padState[player] = b;
       player++;
     }
@@ -353,7 +373,7 @@ export class Input {
       this.touch = packPad(buttons, Math.round(dx * STICK_EDGE), Math.round(-dy * STICK_EDGE));
       return "";
     }
-    const dir = this.system === "nes" ? NesButton : SnesButton;
+    const dir = BUTTONS[this.system];
     let dirs = "";
     if (Math.hypot(dx, dy) > 0.2) {
       // Eight equal slices of 45 degrees: an axis counts unless the

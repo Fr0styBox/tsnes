@@ -9,21 +9,31 @@
  * than the console's own pixels.
  */
 
-/** Settings choices, in menu order. "off" bypasses WebGL entirely. */
-export const FILTERS = [
+/** What a console's games were made to be seen on. A Game Boy never had
+ *  scanlines, and a TV set has no dots with gaps between them. */
+export type Screen = "tv" | "lcd";
+
+/** Settings choices, in menu order. "off" bypasses WebGL entirely. `only`: makes
+ *  sense for one kind of screen. */
+const FILTERS = [
   { id: "off", label: "Off", hint: "Sharp, square pixels" },
   { id: "smooth", label: "Smooth", hint: "Rounds off the corners of pixel art" },
   { id: "soft", label: "Soft", hint: "Gentle blur" },
-  { id: "scanlines", label: "Scanlines", hint: "Dark lines between rows, flat screen" },
-  { id: "crt", label: "CRT", hint: "Old TV: curved glass, scanlines, colour mask and glow" },
+  { id: "scanlines", label: "Scanlines", hint: "Dark lines between rows, flat screen", only: "tv" },
+  { id: "crt", label: "CRT", hint: "Old TV: curved glass, scanlines, colour mask and glow", only: "tv" },
+  { id: "lcd", label: "LCD", hint: "The console's own screen: a grid of dots, and paler colours", only: "lcd" },
 ] as const;
 
 export type FilterId = (typeof FILTERS)[number]["id"];
 type ShaderId = Exclude<FilterId, "off">;
 
+export function filtersFor(screen: Screen) {
+  return FILTERS.filter((f) => !("only" in f) || f.only === screen);
+}
+
 /** Guards against stale or hand-edited saved settings. */
-export function isFilterId(value: unknown): value is FilterId {
-  return FILTERS.some((f) => f.id === value);
+export function isFilterFor(screen: Screen, value: unknown): value is FilterId {
+  return filtersFor(screen).some((f) => f.id === value);
 }
 
 // One triangle big enough to cover the whole viewport.
@@ -42,6 +52,7 @@ uniform sampler2D uFrame;
 uniform vec2 uSize;   // source picture, in console pixels
 uniform vec4 uRect;   // where it goes on the canvas: x, y, width, height
 uniform float uLines; // scanlines from top to bottom
+uniform vec3 uGap;    // LCD: what is between the dots
 out vec4 outColor;
 
 vec3 px(ivec2 p) {
@@ -222,6 +233,53 @@ vec3 shade(vec2 uv) {
   light *= 1.0 - 0.14 * dot(c, c) * 0.5;
   return toGamma(min(light, 1.0)) * glass;
 }`,
+
+  /**
+   * A handheld's screen. Its dots don't touch: there are thin lines between
+   * them, where the wires run.
+   *
+   * On the first Game Boy, a dot is a shutter in front of a greenish mirror,
+   * and the lines are always open. So they are as light as the lightest shade,
+   * and only show next to darker dots. That changed with the Color. Each of its
+   * dots is made of a red, a green and a blue one, and the space around them is
+   * covered in black.
+   */
+  lcd: `
+const float LINE = 0.16; // width of a line, in dots
+
+// How much of a display pixel is covered by a line. at: where its middle is,
+// size: how big it is, both in dots. The lines are at whole numbers.
+// Working out the exact share, instead of yes or no, makes all lines look
+// equally wide even if a dot isn't a whole number of display pixels.
+float line(float at, float size) {
+  float away = abs(at - floor(at + 0.5));
+  float overlap = min(away + 0.5 * size, 0.5 * LINE) - max(away - 0.5 * size, -0.5 * LINE);
+  float share = max(overlap, 0.0) / size;
+  // With less than about 3 display pixels for a dot there is no room for
+  // lines. Spread them out evenly then.
+  return mix(LINE, share, smoothstep(2.0, 3.0, 1.0 / size));
+}
+
+// The Color's filters weren't pure. Its red lets some green through, and so on
+// with every pair, so that nothing on it is as colourful as the numbers say.
+// Games were painted with that in mind and look garish without it. (One
+// column each for red, green and blue. All rows add up to 1, or white would
+// have a tint.)
+const mat3 IMPURE = mat3(
+  0.80, 0.09, 0.07,
+  0.15, 0.74, 0.15,
+  0.05, 0.17, 0.78);
+
+vec3 shade(vec2 uv) {
+  vec2 at = uv * uSize;
+  vec2 size = uSize / uRect.zw;
+  vec3 light = toLinear(px(ivec2(floor(at))));
+  bool color = uGap == vec3(0.0);
+  if (color) light = IMPURE * light * 1.15; // the black takes light away
+  float between = 1.0 - (1.0 - line(at.x, size.x)) * (1.0 - line(at.y, size.y));
+  light = mix(light, toLinear(uGap), between * (color ? 0.5 : 0.6));
+  return toGamma(min(light, 1.0));
+}`,
 };
 
 interface Program {
@@ -229,6 +287,7 @@ interface Program {
   size: WebGLUniformLocation | null;
   rect: WebGLUniformLocation | null;
   lines: WebGLUniformLocation | null;
+  gap: WebGLUniformLocation | null;
 }
 
 /** Draws console frames through one of the shaders onto its own canvas. */
@@ -293,19 +352,21 @@ export class FilterRenderer {
       size: gl.getUniformLocation(program, "uSize"),
       rect: gl.getUniformLocation(program, "uRect"),
       lines: gl.getUniformLocation(program, "uLines"),
+      gap: gl.getUniformLocation(program, "uGap"),
     };
     this.programs.set(id, made);
     return made;
   }
 
   /** Draws `height` rows of an RGBA frame, starting at `firstRow`, as
-   *  large as fits the canvas. */
+   *  large as fits the canvas. `gap`: see Machine.lcdGap. */
   draw(
     id: ShaderId,
     rgba: Uint8ClampedArray,
     width: number,
     firstRow: number,
     height: number,
+    gap: number,
   ): void {
     const gl = this.gl;
     const p = this.prepare(id);
@@ -342,6 +403,7 @@ export class FilterRenderer {
     // Anything above 300 rows is interlaced; TVs showed those as two
     // fields of half as many lines.
     gl.uniform1f(p.lines, height > 300 ? height / 2 : height);
+    gl.uniform3f(p.gap, (gap & 0xff) / 255, ((gap >> 8) & 0xff) / 255, ((gap >> 16) & 0xff) / 255);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }

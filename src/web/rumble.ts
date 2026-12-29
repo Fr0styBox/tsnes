@@ -1,6 +1,6 @@
 /**
- * The Rumble Pak's motor, on whatever can shake here: a gamepad, or for
- * player 1 without one, the phone.
+ * The Rumble Pak's motor, or the one in some Game Boy cartridges, on whatever
+ * can shake here: a gamepad, or for player 1 without one, the phone.
  *
  * The motor was either on or off, so games made it weaker by switching it on
  * and off quickly, for one frame in three, say. The real one was too heavy to

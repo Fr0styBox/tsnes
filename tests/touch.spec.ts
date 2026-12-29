@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { GameBoyButton } from "../src/cores/gameboy/joypad";
 import { Button as NesButton } from "../src/cores/nes/controller";
 import { N64Button, packPad } from "../src/cores/n64/n64";
 import { SnesButton } from "../src/cores/snes/snes";
@@ -27,6 +28,9 @@ describe("on-screen controls", () => {
     expect(input.poll(0)).toBe(0); // nothing carries over
     input.setTouch(SnesButton.Y | SnesButton.B, 0.7, -0.7);
     expect(input.poll(0)).toBe(SnesButton.Y | SnesButton.B | SnesButton.Up | SnesButton.Right);
+    input.setSystem("gameboy");
+    input.setTouch(GameBoyButton.B, 0, 1);
+    expect(input.poll(0)).toBe(GameBoyButton.B | GameBoyButton.Down);
   });
 
   it("drives the N64's analog stick", () => {

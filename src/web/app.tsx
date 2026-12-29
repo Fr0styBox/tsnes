@@ -5,8 +5,9 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
-import { type Player, PLAYERS, PORTS } from "../cores/machine";
-import { FILTERS } from "./filters";
+import { ROM_FILES } from "../cores/factory";
+import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
+import { filtersFor } from "./filters";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
@@ -14,6 +15,26 @@ import { PluginManager } from "./plugins/manager";
 
 /** Example plugins served from public/plugins/ — one-click loadable. */
 const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
+
+/** What cheat codes look like on each console. */
+const CHEATS: Record<SystemId, { example: string; hint: string }> = {
+  nes: {
+    example: "GOSSIP or 04A7:09",
+    hint: "Game Genie (6/8 letters) or hex addr:value / addr?compare:value",
+  },
+  snes: {
+    example: "DD62-6D07 or 7E0DBE:09",
+    hint: "Game Genie (4-4 digits), Pro Action Replay (8 digits) or hex addr:value / addr?compare:value",
+  },
+  n64: {
+    example: "8011A5D9 00FF",
+    hint: "GameShark: one code, or several that belong together, one after the other",
+  },
+  gameboy: {
+    example: "010963DA or DA63:09",
+    hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
+  },
+};
 
 const PHONE = isPhone();
 
@@ -237,7 +258,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc,.z64,.n64,.v64"
+          accept={ROM_FILES}
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -389,7 +410,7 @@ export function App() {
             </label>
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-ink-dim">filter</span>
-              {FILTERS.map(({ id, label, hint }) => (
+              {filtersFor(host.screen).map(({ id, label, hint }) => (
                 <button
                   class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
                   title={hint}
@@ -473,7 +494,7 @@ export function App() {
           <div class="flex flex-wrap items-center gap-2">
             <input
               class="btn w-44"
-              placeholder={host.machine.system === "n64" ? "8011A5D9 00FF" : "GOSSIP or 04A7:09"}
+              placeholder={CHEATS[host.machine.system].example}
               value={cheatInput}
               onInput={(e) => setCheatInput(e.currentTarget.value)}
             />
@@ -501,11 +522,7 @@ export function App() {
             >
               Add
             </button>
-            <span class="text-ink-dim text-sm">
-              {host.machine.system === "n64"
-                ? "GameShark: one code, or several that belong together, one after the other"
-                : "Game Genie (6/8 letters) or hex addr:value / addr?compare:value"}
-            </span>
+            <span class="text-ink-dim text-sm">{CHEATS[host.machine.system].hint}</span>
           </div>
           {host.machine.cheats.cheats.map((c, i) => (
             <label class="flex items-center gap-2 text-sm">
@@ -554,7 +571,7 @@ export function App() {
           />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4

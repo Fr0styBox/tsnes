@@ -19,18 +19,18 @@
  *
  * == Two kinds of console ==
  *
- * The NES and SNES run right here, inside the display tick. The N64 runs in
- * a worker (n64-server.ts says why and how), so for it the loop only ORDERS
- * frames, and they come back when they are done. The pacing is the same;
+ * The NES, SNES and Game Boy run right here, inside the display tick. The N64
+ * runs in a worker (n64-server.ts says why and how), so for it the loop only
+ * ORDERS frames, and they come back when they are done. The pacing is the same;
  * frames on order count as audio that is already there. Two may be on order
  * at a time, so that the worker can go straight on to the next one after a
  * slow frame. With plugins it is one: they expect the console to stand still
  * while they look at it, and their input to be in the very next frame.
  */
 
-import { createMachine, romSystem } from "../cores/factory";
-import { type Machine, type MachineHandle, PLAYERS, PORTS } from "../cores/machine";
-import { describeHardware, type HardwareChoice, parseHardware } from "../cores/n64/library";
+import { createMachine, gameName, parseHardware, romSystem } from "../cores/factory";
+import type { Shades } from "../cores/gameboy/ppu/palette";
+import { type HardwareChoice, type Machine, type MachineHandle, PLAYERS, PORTS } from "../cores/machine";
 import {
   exportFm2,
   exportTsm,
@@ -50,10 +50,10 @@ import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
-import { type FilterId, isFilterId } from "./filters";
+import { type FilterId, isFilterFor, type Screen } from "./filters";
 
 // Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
-// NES/SNES, 60 or in European games 50 for the N64.
+// NES/SNES, 60 or in European games 50 for the N64, 59.7 for the Game Boy.
 
 /**
  * Audio-buffer hysteresis band (seconds). The loop runs exactly ONE
@@ -110,8 +110,11 @@ export class EmuHost {
   /** The save memory that was stored last. A worker sends a new copy when
    *  something was saved, so the same one again means: nothing new. */
   private stored: Uint8Array | null = null;
-  /** N64: what the player chose for this game (hardware.tsx). */
+  /** What the player chose for this game (hardware.tsx). */
   hardware: HardwareChoice = {};
+  /** The picture filter for each kind of screen. What makes a TV game look
+   *  right is wrong for a handheld. */
+  private readonly filters: Record<Screen, FilterId> = { tv: "off", lcd: "off" };
   private readonly rumble = new Rumble();
 
   /** TAS recording/playback state. */
@@ -203,6 +206,7 @@ export class EmuHost {
       muted?: boolean;
       overscan?: boolean;
       filter?: string;
+      lcdFilter?: string;
       fastMode?: boolean;
     }>("prefs");
     if (!s) return;
@@ -222,7 +226,9 @@ export class EmuHost {
     if (s.volume !== undefined) this.audio.setVolume(s.volume);
     if (s.muted !== undefined) this.audio.setMuted(s.muted);
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
-    if (isFilterId(s.filter)) this.applyFilter(s.filter);
+    if (isFilterFor("tv", s.filter)) this.filters.tv = s.filter;
+    if (isFilterFor("lcd", s.lcdFilter)) this.filters.lcd = s.lcdFilter;
+    this.applyFilter();
     this.fastMode = s.fastMode ?? false;
     this.onChange();
   }
@@ -234,7 +240,8 @@ export class EmuHost {
       volume: this.audio.volume,
       muted: this.audio.muted,
       overscan: this.video.overscan,
-      filter: this.video.filter,
+      filter: this.filters.tv,
+      lcdFilter: this.filters.lcd,
       fastMode: this.fastMode,
     });
   }
@@ -245,16 +252,25 @@ export class EmuHost {
     this.onChange();
   }
 
+  /** What the running game was made to be seen on. */
+  get screen(): Screen {
+    return this.machine?.lcdGap === undefined ? "tv" : "lcd";
+  }
+
   setFilter(filter: FilterId): void {
-    this.applyFilter(filter);
+    this.filters[this.screen] = filter;
+    this.applyFilter();
     this.persistSettings();
     this.onChange();
   }
 
-  private applyFilter(filter: FilterId): void {
+  private applyFilter(): void {
+    const filter = this.filters[this.screen];
+    if (this.video.filter === filter) return;
     try {
       this.video.setFilter(filter);
     } catch (e) {
+      this.filters[this.screen] = "off";
       console.warn(e);
       this.setNotice("this browser can't show picture filters");
     }
@@ -287,6 +303,7 @@ export class EmuHost {
     const machine = createMachine(bytes, name, hardware);
     // Battery-backed games expect their save RAM present from boot.
     if (battery) machine.loadBattery(battery);
+    machine.setWallClock?.(Date.now() / 1000);
     return machine;
   }
 
@@ -337,6 +354,7 @@ export class EmuHost {
     this.savesKept = true;
     this.input.setSystem(machine.system);
     this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
+    this.applyFilter();
     this.romBytes = bytes;
     this.romName = name;
     this.romHash = hash;
@@ -395,7 +413,16 @@ export class EmuHost {
     };
   }
 
+  /** Some Game Boy cartridges have a clock, which stands still while the game
+   *  is paused or the page is hidden, and is wrong after loading an old
+   *  savestate. This sets it right. Not during and after movies: those begin
+   *  with a clock at zero, as with everything else in the cartridge. */
+  private tellTime(): void {
+    if (this.savesKept) this.local?.setWallClock?.(Date.now() / 1000);
+  }
+
   async flushBattery(): Promise<void> {
+    this.tellTime();
     const battery = this.machine?.batteryRam();
     if (!battery || !this.romHash || !this.savesKept) return;
     if (this.remote && battery === this.stored) return;
@@ -403,14 +430,25 @@ export class EmuHost {
     await Storage.saveBattery(batteryKey(this.romHash, this.hardware), battery);
   }
 
-  /** Give this game other save hardware or paks from now on, and start it
-   *  anew: games look only once, when they start, at what there is. */
+  /** Give this game other save hardware or paks from now on, or another Game
+   *  Boy, and start it anew: games look only once, when they start, at what
+   *  there is. */
   async setHardware(hardware: HardwareChoice): Promise<void> {
     if (!this.romBytes || this.movieSession.mode !== "idle") return;
     // Before the setting changes, for the old kind of save memory.
     await this.flushBattery();
     await Storage.saveSetting(`hardware:${this.romHash}`, hardware);
     await this.loadRom(this.romBytes, this.romName);
+  }
+
+  /** How the first Game Boy's screen looks, for this game. The game doesn't
+   *  notice, so it just goes on. */
+  setShades(shades: Shades): void {
+    this.hardware = { ...this.hardware, shades };
+    void Storage.saveSetting(`hardware:${this.romHash}`, this.hardware);
+    this.local?.setShades?.(shades);
+    this.present();
+    this.onChange();
   }
 
   // ---- continue where you left off (phone UI) --------------------------------
@@ -439,6 +477,7 @@ export class EmuHost {
     if (!state) return;
     try {
       await this.machine!.loadState(state);
+      this.tellTime();
     } catch {
       // Saved by an older version of the emulator: start from power-on.
       await this.loadRom(rom.bytes, rom.name);
@@ -497,6 +536,7 @@ export class EmuHost {
 
   private async enterState(data: Uint8Array): Promise<void> {
     await this.machine!.loadState(data);
+    this.tellTime();
     this.restartPacing();
     this.present();
   }
@@ -509,7 +549,7 @@ export class EmuHost {
     });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.tsnes-state`;
+    a.download = `${gameName(this.romName)}.tsnes-state`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
@@ -773,11 +813,10 @@ export class EmuHost {
     if (!this.romBytes) return;
     this.powerCycle(this.hardware);
     this.tasSlots.clear();
-    const { hardware } = this.machine!;
     this.movieSession.startRecording({
       romFilename: this.romName,
       romChecksumMd5: fm2Checksum(this.romBytes),
-      hardware: hardware && describeHardware(hardware),
+      hardware: this.machine!.hardwareText,
     });
     this.state = "running";
     this.setNotice("recording from power-on");
@@ -800,12 +839,13 @@ export class EmuHost {
 
   /**
    * Replay from power-on: a fresh console, given the same input frame by
-   * frame, does the same thing again. On the N64 it needs the same save
-   * memory and paks, too; the movie says which.
+   * frame, does the same thing again. It has to be the same console: on the
+   * N64 with the same save memory and paks, and with Game Boy games the right
+   * one of the two. The movie says which.
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
-    this.powerCycle(parseHardware(movie.meta.hardware ?? "") ?? this.hardware);
+    this.powerCycle({ ...this.hardware, ...parseHardware(movie.meta.hardware ?? "") });
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";
@@ -833,7 +873,7 @@ export class EmuHost {
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${this.romName.replace(/\.(nes|sfc|smc|z64|n64|v64)$/i, "")}.${nes ? "fm2" : "tsm"}`;
+    a.download = `${gameName(this.romName)}.${nes ? "fm2" : "tsm"}`;
     a.click();
     URL.revokeObjectURL(a.href);
   }
@@ -855,6 +895,7 @@ export class EmuHost {
     // Some machines change output size at runtime (N64 VI mode switch);
     // configure() is a no-op when the dimensions already match.
     this.video.configure(this.machine.screenWidth, this.machine.screenHeight, this.machine.displayAspect);
+    this.video.lcdGap = this.machine.lcdGap ?? 0;
     this.video.present(this.machine.framebuffer);
   }
 

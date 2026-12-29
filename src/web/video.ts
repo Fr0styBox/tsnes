@@ -22,6 +22,9 @@ export class Video {
   /** Crop overscan rows (top/bottom 8px) — NES-shaped screens only. */
   overscan = true;
 
+  /** For handhelds: the colour between the dots, see Machine.lcdGap. */
+  lcdGap = 0;
+
   private aspect = 0;
   /** The active filter; "off" is the plain 2D path. */
   filter: FilterId = "off";
@@ -165,7 +168,7 @@ export class Video {
     const crop = this.cropRows();
     if (this.filter !== "off" && this.filtering) {
       const rows = this.height - 2 * crop;
-      this.renderer!.draw(this.filter, this.image.data, this.width, crop, rows);
+      this.renderer!.draw(this.filter, this.image.data, this.width, crop, rows, this.lcdGap);
     } else {
       this.ctx.putImageData(this.image, 0, -crop);
     }

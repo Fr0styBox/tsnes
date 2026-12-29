@@ -15,17 +15,26 @@
  *    (debuggers, tracers and plugins poll it freely).
  */
 
-import type { Hardware } from "./n64/library";
+import type { GameBoyChoice } from "./gameboy/model";
+import type { Shades } from "./gameboy/ppu/palette";
+import type { N64Choice } from "./n64/library";
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
-export type SystemId = "nes" | "snes" | "n64";
+export type SystemId = "nes" | "snes" | "n64" | "gameboy";
 
 /** Which controller, counted from 0. */
 export type Player = 0 | 1 | 2 | 3;
 export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
 /** Controllers that can be connected. The NES and SNES had adapters for
  *  more, which aren't emulated. */
-export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4 };
+export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gameboy: 1 };
+
+/**
+ * What the player can choose for a single game: how an N64 cartridge saves and
+ * what is in the controllers, or which Game Boy a game runs on. Each console
+ * reads only its own part, and leaves what isn't chosen as the game had it.
+ */
+export interface HardwareChoice extends N64Choice, GameBoyChoice {}
 
 /**
  * Read-only views into PPU graphics memory, for plugins that render the
@@ -58,6 +67,9 @@ export interface MachineHandle {
   /** Shape of the picture, width / height, if it isn't that of the pixel
    *  grid: the N64 stretches whatever it rendered over a 4:3 screen. */
   readonly displayAspect?: number;
+  /** For consoles with an LCD of their own instead of a TV set: the colour
+   *  between its dots, as ABGR. Filters draw it (src/web/filters.ts). */
+  readonly lcdGap?: number;
   /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render. */
   readonly framebuffer: Uint32Array;
 
@@ -97,11 +109,15 @@ export interface MachineHandle {
   /** Persistent cartridge RAM (null when the cart has none). On the N64
    *  also what is on the Controller Paks, once a game has used one. */
   batteryRam(): Uint8Array | null;
-  /** N64 only: how this game saves, and what is in the controllers; and what
-   *  the emulator would choose for it. */
-  readonly hardware?: Hardware;
-  readonly soldWith?: Hardware;
-  /** N64 only: which controllers are shaking, a bit for each player. */
+  /** What this console is made of, if that isn't the same for every game; and
+   *  what the emulator would choose for this one. */
+  readonly hardware?: HardwareChoice;
+  readonly soldWith?: HardwareChoice;
+  /** `hardware` as a line of text, for movies: the same input only does the
+   *  same thing on the same console. parseHardware() in factory.ts reads it. */
+  readonly hardwareText?: string;
+  /** Which controllers are shaking, a bit for each player. A motor in a Game
+   *  Boy cartridge counts as player 1's. */
   readonly rumble?: number;
   /** Parse a cheat code in this system's dialects. Throws on garbage. */
   parseCheatInput(input: string, label?: string): Cheat;
@@ -126,6 +142,15 @@ export interface Machine extends MachineHandle {
   /** Restore what batteryRam() was in an earlier session. Ignored if it
    *  isn't from the same kind of cartridge. */
   loadBattery(saved: Uint8Array): void;
+
+  /** For a cartridge with a clock in it: what time it really is, in seconds
+   *  since 1970. The clock then catches up with that. A core never asks for
+   *  the time by itself, and nobody tells it during a movie, so that those play
+   *  back exactly. */
+  setWallClock?(now: number): void;
+
+  /** The first Game Boy only: how its four shades look. The game can't tell. */
+  setShades?(shades: Shades): void;
 
   /** Fast mode, for consoles that have one: how many pictures in a row may
    *  be left out to save time. 0, the default, is exact. */

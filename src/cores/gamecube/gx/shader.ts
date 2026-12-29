@@ -19,7 +19,32 @@ const HEAD = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
+precision highp isampler2D;
 `;
+
+/** Does a stage use the constant that is chosen for it? */
+const usesConstant = (c: number, a: number): boolean =>
+  [12, 8, 4, 0].some((s) => ((c >> s) & 15) === 14) || [13, 10, 7, 4].some((s) => ((a >> s) & 7) === 6);
+
+/** What a program reads of the table of colours (picture.ts, addColours): which
+ *  of the four registers, and whether it needs constants. The vertex program
+ *  looks it up and passes it on: that is once per vertex, not per pixel. */
+function coloursOf({ stages }: ProgramKey): { registers: number[]; constants: boolean } {
+  const read = new Set<number>();
+  let constants = false;
+  for (let i = 0; i < stages.length; i += 4) {
+    const [c, a] = [stages[i], stages[i + 1]];
+    for (const s of [12, 8, 4, 0]) if (((c >> s) & 15) < 8) read.add(((c >> s) & 15) >> 1);
+    for (const s of [13, 10, 7, 4]) if (((a >> s) & 7) < 4) read.add((a >> s) & 7);
+    constants ||= usesConstant(c, a);
+  }
+  return { registers: [...read].sort(), constants };
+}
+/** The variables for that, which are the same for the whole triangle. */
+const passed = (key: ProgramKey, way: "in" | "out"): string => {
+  const { registers, constants } = coloursOf(key);
+  return registers.map((i) => `flat ${way} ivec4 start${i};\n`).join("") + (constants ? `flat ${way} ivec4 constants;\n` : "");
+};
 
 /** Lights 0 to 7 that are on for a channel. */
 const lightsOf = (control: number): number[] => {
@@ -78,6 +103,7 @@ layout(std140) uniform Transform {
 struct Light { vec4 colour, angle, distance, position, direction; };
 layout(std140) uniform Lights { vec4 ambient[2], material[2]; Light lights[8]; } l;
 uniform sampler2D matrices;
+uniform isampler2D colours;
 uniform float zoom; // pixels that we draw for one of the console's
 
 layout(location = 0) in vec3 position;
@@ -88,13 +114,14 @@ layout(location = 4) in uint which;
 layout(location = 5) in vec2 uv0;
 layout(location = 6) in vec2 uv1;
 out vec4 light0, light1;
-${coordinates.map((_, i) => `out vec3 at${i};\n`).join("")}
+${coordinates.map((_, i) => `out vec3 at${i};\n`).join("")}${passed(key, "out")}
 const float NORMAL = 2.0; // 16 bits with 14 behind the point, but WebGL thinks 15
 
 vec4 row(int n, int i) { return texelFetch(matrices, ivec2((n & 127) * 6 + i, n >> 7), 0); }
+ivec4 colour(int n, int i) { return texelFetch(colours, ivec2((n & 127) * 5 + i, n >> 7), 0); }
 
 void main() {
-  int m = int(which);
+  int m = int(which & 0xffffu);
   vec4 here = vec4(position, 1);
   vec3 p = vec3(dot(row(m, 0), here), dot(row(m, 1), here), dot(row(m, 2), here));
   vec3 n = vec3(dot(row(m, 3).xyz, normal.xyz), dot(row(m, 4).xyz, normal.xyz), dot(row(m, 5).xyz, normal.xyz));
@@ -114,6 +141,9 @@ void main() {
 `;
   for (let i = 0; i < channels; i++) text += channel(i, control[i], "rgb") + channel(i, control[2 + i], "a");
   text += "  light0 = result0;\n  light1 = result1;\n";
+  const { registers, constants } = coloursOf(key);
+  for (const i of registers) text += `  start${i} = colour(int(which >> 16), ${i});\n`;
+  if (constants) text += "  constants = colour(int(which >> 16), 4);\n";
   coordinates.forEach((c, i) => {
     const type = (c >> 4) & 7;
     const matrix = (k: number): string => `t.matrix[${6 * i + k}]`;
@@ -155,13 +185,14 @@ const COLOUR_INPUT = [
 const ALPHA_INPUT = ["prev.a", "c0.a", "c1.a", "c2.a", "tex.a", "ras.a", "constant.a", "0"];
 const REGISTER = ["prev", "c0", "c1", "c2"];
 
-/** Constants: eighths, or one of four registers or one part of one. */
+/** Constants: eighths, or one of four registers or one part of one. A register
+ *  is one number with 8 bits for each part. */
 function constant(select: number, alpha: boolean): string {
   const all = (x: string): string => (alpha ? x : `ivec3(${x})`);
   if (select < 8) return all(String(Math.round((255 * (8 - select)) / 8)));
   if (select < 12) return all("0");
-  if (select < 16) return alpha ? "0" : `d.constant[${select - 12}].rgb`;
-  return all(`d.constant[${select & 3}].${"rgba"[(select - 16) >> 2]}`);
+  if (select < 16) return alpha ? "0" : `(ivec3(constants.${"xyzw"[select - 12]}) >> ivec3(0, 8, 16) & 255)`;
+  return all(`(constants.${"xyzw"[select & 3]} >> ${8 * ((select - 16) >> 2)} & 255)`);
 }
 
 /** One stage's calculation, from the number that describes it. (Mind the
@@ -197,14 +228,14 @@ export function combine(e: number, alpha: boolean): string {
 const COMPARE = ["false", "a < REF", "a == REF", "a <= REF", "a > REF", "a != REF", "a >= REF", "true"];
 
 export function pixelShader(key: ProgramKey): string {
-  const { coordinates, stages, swaps, alphaTest, fog } = key;
+  const { coordinates, stages, swaps, alphaTest, fog, depth } = key;
   let text = `${HEAD}
 layout(std140) uniform Pixels {
-  ivec4 start[4], constant[4]; ivec4 test; vec4 scale[4]; vec4 fogColour, fog;
+  ivec4 test; vec4 scale[4]; vec4 fogColour, fog; ivec4 depth;
 } d;
 ${mapsOf(key).map((m) => `uniform sampler2D map${m};\n`).join("")}
 in vec4 light0, light1;
-${coordinates.map((_, i) => `in vec3 at${i};\n`).join("")}
+${coordinates.map((_, i) => `in vec3 at${i};\n`).join("")}${passed(key, "in")}
 out vec4 result;
 
 // a * (1 - c) + b * c, times 256. 255 has to count as 1, so c is raised a bit.
@@ -212,10 +243,10 @@ int mix8(int a, int b, int c) { a &= 255; b &= 255; c &= 255; return (a << 8) + 
 ivec3 mix8(ivec3 a, ivec3 b, ivec3 c) { a &= 255; b &= 255; c &= 255; return (a << 8) + (b - a) * (c + (c >> 7)); }
 
 void main() {
-  ivec4 prev = d.start[0], c0 = d.start[1], c1 = d.start[2], c2 = d.start[3];
+  ivec4 ${REGISTER.map((name, i) => `${name} = ${coloursOf(key).registers.includes(i) ? `start${i}` : "ivec4(0)"}`).join(", ")};
   ivec4 lit0 = ivec4(light0 * 255.0 + 0.5), lit1 = ivec4(light1 * 255.0 + 0.5);
   ivec4 tex, ras, constant; ivec3 colour, ca, cb; int alpha;
-`;
+${depth ? "  ivec4 texDepth = ivec4(0);\n" : ""}`;
   /** Parts of a colour in another order: one of four tables. */
   const swap = (table: number): string => {
     const [rg, ba] = [swaps[2 * table], swaps[2 * table + 1]];
@@ -231,9 +262,10 @@ void main() {
       // How much to add to the level that the graphics chip chooses.
       const bias = `float(d.test.${map < 4 ? "z" : "w"} << ${24 - 8 * (map & 3)} >> 24) / 32.0`;
       text += `  tex = ivec4(texture(map${map}, ${at}.xy / ${at}.z * ${scale}, ${bias}) * 255.0 + 0.5).${swap((a >> 2) & 3)};\n`;
+      if (depth) text += "  texDepth = tex;\n"; // of these, the last one counts
     } else text += "  tex = ivec4(255);\n";
     text += `  ras = ${lit === 0 ? "lit0" : lit === 1 ? "lit1" : "ivec4(0)"}.${swap(a & 3)};\n`;
-    text += `  constant = ivec4(${constant(constants & 31, false)}, ${constant(constants >> 5, true)});\n`;
+    if (usesConstant(c, a)) text += `  constant = ivec4(${constant(constants & 31, false)}, ${constant(constants >> 5, true)});\n`;
     if (((a >> 16) & 3) === 3 || ((c >> 16) & 3) === 3) text += `  ca = ${COLOUR_INPUT[(c >> 12) & 15]}; cb = ${COLOUR_INPUT[(c >> 8) & 15]};\n`;
     text += `  colour = ${combine(c, false)};\n  alpha = ${combine(a, true)};\n`;
     text += `  ${REGISTER[(c >> 22) & 3]}.rgb = colour; ${REGISTER[(a >> 22) & 3]}.a = alpha;\n`;
@@ -244,10 +276,20 @@ void main() {
   const tests = [COMPARE[alphaTest & 7], COMPARE[(alphaTest >> 3) & 7]].map((t, i) => `(${t.replaceAll("a ", "prev.a ").replace("REF", `d.test.${"xy"[i]}`)})`);
   const pass = `${tests[0]} ${["&&", "||", "!=", "=="][alphaTest >> 6]} ${tests[1]}`;
   if (pass !== "(true) && (true)" && pass !== "(true) || (true)") text += `  if (!(${pass})) discard;\n`;
+  if (depth) {
+    // A texture can hold how far away each of its pixels is. Then what is drawn
+    // isn't flat, though it's only a rectangle: each pixel is compared with
+    // the screen by itself. A depth has 24 bits, 8 in each of three colours.
+    // Smaller ones have the lower 8 bits as brightness and the rest as alpha.
+    const parts = ["ivec4(0, 0, 0, 1)", "ivec4(1, 0, 0, 256)", "ivec4(65536, 256, 1, 0)"][depth & 3] ?? "ivec4(0)";
+    text += `  { ivec4 v = texDepth * ${parts};
+    int far = v.r + v.g + v.b + v.a + d.depth.x${depth >> 2 === 1 ? " + int(round(gl_FragCoord.z * 16777215.0))" : ""};
+    gl_FragDepth = float(far & 0xffffff) / 16777215.0; }\n`;
+  }
   if (fog) {
     // The depth that is stored isn't the distance, but goes up less and less.
     // Turn it back, except if there is no perspective.
-    text += `  float z = gl_FragCoord.z;
+    text += `  float z = ${depth ? "gl_FragDepth" : "gl_FragCoord.z"};
   float far = clamp(${fog & 1 ? "d.fog.x * z" : "d.fog.x / (d.fog.y - z * d.fog.w)"} - d.fog.z, 0.0, 1.0);\n`;
     const type = fog >> 1;
     if (type >= 4) text += `  far = ${["1.0 - exp2(-8.0 * far)", "1.0 - exp2(-8.0 * far * far)", "exp2(-8.0 * (1.0 - far))", "exp2(-8.0 * (1.0 - far) * (1.0 - far))"][type - 4]};\n`;

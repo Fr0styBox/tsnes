@@ -196,12 +196,32 @@ What the study had, and since then:
   asks for none in the first 6,000 fields. To test them anyway, they were
   switched on by force in two recordings, for all textures: the difference to
   Dolphin's Metal renderer is 1.3 to 1.9 of 255, and 29 to 33 without them.
+- **Depth from textures.** Before a fight against a team in Classic mode, Melee
+  draws a figure once, copies its colours and its depth into two textures, and
+  then puts that picture on the screen several times. With the depth, the
+  copies cover each other as real figures would, and what is empty is far
+  away. Without it, it was black and covered everything. Difference to Dolphin
+  now: 1.3 of 255.
+- **Fewer draws.** Sparks and smoke are single squares, and each has a colour of
+  its own. Such constants are now in a table, and each vertex says which entry it
+  uses, as with matrices. What was set and taken back doesn't separate draws any
+  more, and the renderer doesn't set what is already set.
+
+| Melee | Draws before | Now | Until drawn, M4 |
+|---|---|---|---|
+| Master Hand explodes | 1,319 | 580 | 3.1 to 2.2 ms |
+| Demo fight, field 1310 | 343 | 319 | 1.7 ms, as before |
+| Demo fight, field 3300 | 492 | 425 | 1.8 to 1.7 ms |
+
+On a Pixel 7a, the whole fade to white after Master Hand was slow. The game's
+part isn't heavier there than in other fights, so it was probably the drawing;
+it hasn't been played again there since. What still separates draws are mostly
+textures: with several at a time in one draw, 94 would remain in that scene.
 
 Known to be missing, and seen in Melee's demo fights:
 
 - More than two texture coordinates per vertex (fields 1090 to 2289 of the test
   page's run). The differences to Dolphin are small there.
-- Depth from textures (two pictures).
 
 `scripts/compare-gx.ts` lists what a moment needs and we don't draw.
 
@@ -268,4 +288,4 @@ disc that the app made. The time per field is still slightly above the goal.
 | `scripts/disassemble-dsp.ts` | a DSP program as readable text |
 | `scripts/record-ax-golden.ts` | AX on Dolphin, for the tests |
 | `scripts/record-gekko-golden.ts` | the processor on Dolphin, for the tests |
-| `scripts/compare-gx.ts` | pictures next to Dolphin's |
+| `scripts/compare-gx.ts` | pictures next to Dolphin's; also of recordings made elsewhere |

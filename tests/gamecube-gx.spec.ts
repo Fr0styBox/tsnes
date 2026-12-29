@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from "vitest";
 import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
-import { type Picture, PictureMaker, C, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
+import { type Picture, PictureMaker, C, COLOUR_WORDS, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
 import { Parser } from "../src/cores/gamecube/gx/parser";
 import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
 import { decodeTexture, levelsBytes, textureBytes } from "../src/cores/gamecube/gx/texture";
@@ -187,6 +187,38 @@ describe("pictures", () => {
     expect(which).toEqual([0, 0, 0, 0, 0, 0, 1, 1, 1]);
     expect(new Float32Array(p.matrices)[24 + 1]).toBe(1);
   });
+  it("nor do colours, and what is set and taken back changes nothing", () => {
+    // e2 and e3: the register c0; with bit 23, the constant of that number.
+    const red = (v: number): [number, number] => [0xe2, v];
+    const c = setup().bp(...red(10)).draw(2, 3).bp(...red(20)).bp(0xe3, 0x80_0007).draw(2, 3);
+    c.xf(0, 0x3f800000).draw(2, 3); // a new matrix with the same colours
+    c.bp(...red(30)).bp(...red(20)).bp(0x41, 8).bp(0x41, 0).bp(0x30, 5).bp(0x30, 0).draw(2, 3).bp(0x52, 0x4000).run();
+    const [p] = c.pictures;
+    expect(recordsOf(p).map((r) => [r[0], r[R.count]])).toEqual([[DRAW, 12], [SHOW, 0]].map(([op, n]) => [op, op === DRAW ? n : expect.anything()]));
+    const which = Array.from({ length: 12 }, (_, i) => new Uint32Array(p.vertices)[12 * i + 7]);
+    expect(which).toEqual([0, 0, 0, 0x10000, 0x10000, 0x10000, 0x10001, 0x10001, 0x10001, 0x10001, 0x10001, 0x10001]);
+    expect(p.colourCount).toBe(2);
+    const second = new Int32Array(p.colours, 4 * COLOUR_WORDS, COLOUR_WORDS);
+    expect([second[4], second[17]]).toEqual([20, 7 << 16]); // red of c0, blue of constant 1
+  });
+  it("depth from a texture, unless it's compared before that", () => {
+    const using = (type: number, screen: number): number | undefined =>
+      setup().bp(0xf5, type).bp(0x43, screen).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0].key.depth;
+    expect([using(2, 0), using(10, 0), using(10, 64), using(6, 1)]).toEqual([undefined, 10, undefined, 6]);
+    const { key } = setup().bp(0x28, 64).bp(0xf5, 10).draw(2, 3).bp(0x52, 0x4000).run().pictures[0].programs[0];
+    expect(pixelShader(key)).toContain("gl_FragDepth = ");
+    expect(pixelShader({ ...key, depth: undefined })).not.toContain("gl_FragDepth");
+  });
+  it("the screen has alpha only in one format; in the others, it counts as 1", () => {
+    const using = (screen: number): number[] => {
+      const c = setup().bp(0x43, screen).bp(0x41, 1 | (6 << 8) | (7 << 5)).draw(2, 3); // screen's alpha, 1 minus it
+      const [draw, copy] = recordsOf(c.bp(0x52, 6 << 4).bp(0x52, 0x4000).run().pictures[0]);
+      return [(draw[R.blend] >> 8) & 7, (draw[R.blend] >> 5) & 7, copy[C.format]];
+    };
+    expect(using(0)).toEqual([1, 0, 6]);
+    expect(using(1)).toEqual([6, 7, 6 | 64]);
+    expect(using(3)).toEqual([1, 0, 6 | 32]); // a copy of the depth
+  });
   it("BP register fe lets the next write change only some bits", () => {
     const c = setup().bp(0x41, 0xff).bp(0xfe, 0x0f).bp(0x41, 0).run();
     expect(c.parser.bp[0x41]).toBe(0xf0);
@@ -217,7 +249,7 @@ describe("pictures", () => {
       c.bp(0xa9, 31 | (15 << 10) | (1 << 20)).bp(0xb5, 0x200000 >> 5).draw(2, 3).bp(0x52, 0x4000).run();
       const [p] = c.pictures;
       const [draw] = recordsOf(p);
-      const bias = new Int32Array(p.blocks, draw[R.pixels], 60)[35];
+      const bias = new Int32Array(p.blocks, draw[R.pixels], 32)[3];
       return [p.textures[0].levels, p.textures[0].bytes.length, draw[R.sampler + 5], (bias << 16) >> 24];
     };
     const smooth = 0x90;
@@ -275,7 +307,7 @@ describe("recordings", () => {
       parser.drawing = maker;
       maker.onPicture = (p) => {
         const words = (b: ArrayBuffer, n: number): string => new Int32Array(b, 0, n).join();
-        all.push([p.vertexCount, words(p.vertices, p.vertexCount * VERTEX_WORDS), words(p.blocks, p.blockBytes >> 2)].join(";"));
+        all.push([p.vertexCount, words(p.vertices, p.vertexCount * VERTEX_WORDS), words(p.blocks, p.blockBytes >> 2), words(p.colours, p.colourCount * COLOUR_WORDS)].join(";"));
       };
       return all;
     };

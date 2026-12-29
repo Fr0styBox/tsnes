@@ -174,7 +174,7 @@ onmessage = (e: MessageEvent<Start>) => {
     }
     if (small) pictures.postMessage("drawn");
     else {
-      const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, blocks: p.blocks, records: p.records };
+      const back: Buffers = { vertices: p.vertices, indices: p.indices, matrices: p.matrices, colours: p.colours, blocks: p.blocks, records: p.records };
       pictures.postMessage(back, buffersOf(back));
     }
     const work = performance.now() - start;

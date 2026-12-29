@@ -3,10 +3,14 @@
  * them drawn by us and by Dolphin, and compares pixel by pixel.
  *
  *   npx esbuild scripts/compare-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<somewhere>.mjs
- *   node <somewhere>.mjs <disc image> <Dolphin.app> <Chromium browser> <new folder> <field,field,...>
+ *   node <somewhere>.mjs <disc image> <Dolphin.app> <Chromium browser> <new folder> <field,field,...> [picture]
  *
  * Start it in the project's folder. For each field, the folder then has
  * <field>.png: ours, Dolphin's, and the difference, four times as bright.
+ *
+ * A recording that is already in the folder, <name>.dff, isn't made again, and
+ * can have any name, and more pictures; [picture] says which one to compare
+ * (counting from 1; not the last). With "-" for Dolphin.app, only ours are drawn.
  *
  * No two renderers agree on everything: how edges are rounded, or which
  * version of a texture is taken for the distance. So Dolphin draws everything
@@ -31,14 +35,15 @@ import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter } from "../src/cores/gamecube/gx/log";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
 
-const [image, dolphin, browser, folder, list] = process.argv.slice(2);
+const [image, dolphin, browser, folder, list, compared = "2"] = process.argv.slice(2);
 const work = resolve(folder);
-const fields = list.split(",").map(Number).sort((a, b) => a - b);
+const names = list.split(",");
+const recording = (name: string): string => join(work, `${name}.dff`);
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 /** Pictures per recording. The first may lack something, see gx/log.ts.
  *  Dolphin saves all but the last one, so the second is compared. */
 const PICTURES = 3;
-const COMPARED = 2;
+const COMPARED = Number(compared);
 
 // ---- pictures as files -----------------------------------------------------------------
 
@@ -136,6 +141,8 @@ function sideBySide(a: Pixels, b: Pixels): Pixels {
 // ---- the three who draw ----------------------------------------------------------------
 
 function record(): void {
+  const fields = names.filter((name) => !existsSync(recording(name))).map(Number).sort((a, b) => a - b);
+  if (!fields.length) return;
   const file = openSync(image, "r");
   const gc = new GameCube(new Disc((at, n) => {
     const bytes = new Uint8Array(n);
@@ -157,11 +164,11 @@ function record(): void {
     }
     log.stop();
     const register = (at: number): number => gc.cp.read(at) | (gc.cp.read(at + 2) << 16);
-    writeFileSync(join(work, `${field}.dff`), log.file(gc.disc.id, { start: register(0x20), end: register(0x24) }));
+    writeFileSync(recording(`${field}`), log.file(gc.disc.id, { start: register(0x20), end: register(0x24) }));
   }
 }
 
-async function playInDolphin(field: number, backend: string): Promise<Pixels> {
+async function playInDolphin(field: string, backend: string): Promise<Pixels> {
   const user = join(work, `${field}-${backend.split(" ")[0]}`);
   mkdirSync(join(user, "Config"), { recursive: true });
   writeFileSync(join(user, "Config", "Dolphin.ini"), `[Analytics]
@@ -194,7 +201,7 @@ DeferEFBCopies = False
 SkipDuplicateXFBs = False
 `);
   // It ends by itself after the last picture.
-  const process = spawn(join(dolphin, "Contents/MacOS/Dolphin"), ["-u", user, "-b", "-e", join(work, `${field}.dff`)], { stdio: "ignore" });
+  const process = spawn(join(dolphin, "Contents/MacOS/Dolphin"), ["-u", user, "-b", "-e", recording(field)], { stdio: "ignore" });
   for (let i = 0; i < 80 && process.exitCode === null; i++) await sleep(250);
   process.kill();
   const picture = join(user, "Dump", "Frames", `framedump_${COMPARED}.png`);
@@ -204,9 +211,9 @@ SkipDuplicateXFBs = False
 
 /** Ours needs WebGL, so a browser: it opens a page that draws the files
  *  (scripts/compare-gx-page.ts), and sends the pictures back. */
-async function drawOurs(): Promise<Map<number, Pixels>> {
+async function drawOurs(): Promise<Map<string, Pixels>> {
   const { outputFiles } = await build({ entryPoints: ["scripts/compare-gx-page.ts"], bundle: true, write: false, format: "iife" });
-  const pictures = new Map<number, Pixels>();
+  const pictures = new Map<string, Pixels>();
   let failed = "";
   const server = createServer((request, answer) => {
     const [, what, field] = (request.url ?? "").split("/");
@@ -217,31 +224,35 @@ async function drawOurs(): Promise<Map<number, Pixels>> {
         const body = Buffer.concat(parts);
         if (what === "failed") failed = body.toString();
         else if (what === "notes") console.log(`${field}: ${body.toString()}`);
-        else pictures.set(Number(field), readPng(body));
+        else pictures.set(field, readPng(body));
         answer.end();
       });
     } else if (what === "script") answer.end(outputFiles[0].text);
-    else if (what === "log") answer.end(readFileSync(join(work, `${Number(field)}.dff`)));
+    else if (what === "log") answer.end(names.includes(field) ? readFileSync(recording(field)) : undefined);
     else {
       answer.setHeader("content-type", "text/html");
-      answer.end(`<body data-fields="${fields.join(",")}" data-picture="${COMPARED}"><script src="/script"></script>`);
+      answer.end(`<body data-fields="${names.join(",")}" data-picture="${COMPARED}"><script src="/script"></script>`);
     }
   });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   const process = spawn(browser, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "browser")}`, address], { stdio: "ignore" });
-  for (let i = 0; i < 480 && pictures.size < fields.length && !failed; i++) await sleep(250);
+  for (let i = 0; i < 480 && pictures.size < names.length && !failed; i++) await sleep(250);
   process.kill();
   server.close();
-  if (failed || pictures.size < fields.length) throw new Error(`drawing failed: ${failed || "it took too long"}`);
+  if (failed || pictures.size < names.length) throw new Error(`drawing failed: ${failed || "it took too long"}`);
   return pictures;
 }
 
 mkdirSync(work, { recursive: true });
 record();
 const ours = await drawOurs();
+if (dolphin === "-") {
+  for (const [name, mine] of ours) writeFileSync(join(work, `${name}.png`), writePng(mine));
+  process.exit();
+}
 console.log("Average difference of 255 (share of pixels above 8, above 40):");
-for (const field of fields) {
+for (const field of names) {
   const software = await playInDolphin(field, "Software Renderer");
   const chip = await playInDolphin(field, "Metal");
   const mine = ours.get(field)!;

@@ -11,14 +11,14 @@
  * (gl-bench.ts explains some of WebGL's peculiarities.)
  */
 
-import { C, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
+import { C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 
 const WIDTH = 640;
 const HEIGHT = 528;
-/** Matrices per row of the texture that holds them. */
+/** Entries per row of the textures that hold matrices and colours. */
 const PER_ROW = 128;
 const TURNS = 3;
 
@@ -32,6 +32,13 @@ interface Program {
   transform: number;
   /** When it was given to the compiler. */
   since: number;
+}
+/** Numbers for the vertex programs to look things up in: a texture, as WebGL 2
+ *  has nothing better for long tables. */
+interface Table {
+  texture: WebGLTexture;
+  /** How many rows it has room for. */
+  rows: number;
 }
 interface Image {
   texture: WebGLTexture;
@@ -48,15 +55,27 @@ void main() {
   at = part.xy + p * part.zw;
   gl_Position = vec4(p * 2.0 - 1.0, 0, 1);
 }`;
-/** Which parts of the screen's colour go where, by format. The screen has no
- *  alpha in the format that Melee uses. 16 and up: brightness. */
+/** Which parts of the screen's colour go where, by format. 16 is added for
+ *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
+ *  gx/picture.ts. Of the formats for depth, only 6 is known from a game. */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
-uniform sampler2D screen; uniform int format; in vec2 at; out vec4 result;
+precision highp int;
+precision highp sampler2D;
+uniform sampler2D screen, far; uniform int format; in vec2 at; out vec4 result;
 void main() {
-  vec4 c = texture(screen, at);
   int f = format & 15;
-  if (format >= 16) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
+  if ((format & 32) != 0) {
+    // 24 bits: high, middle and low ones. (Not "+ 0.5": a float has 24 bits as
+    // well, so the farthest depth would become one more, which here is 0.)
+    int z = int(round(texture(far, at).r * 16777215.0));
+    vec4 c = vec4(ivec4(z >> 16, z >> 8, z, 255) & 255) / 255.0;
+    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 12 ? c.bbbg : c;
+    return;
+  }
+  vec4 c = texture(screen, at);
+  if ((format & 64) == 0) c.a = 1.0;
+  if ((format & 16) != 0) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
   result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 2 || f == 3 ? c.rrra : f == 7 ? c.aaaa :
     f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : f == 4 ? vec4(c.rgb, 1) : c;
 }`;
@@ -74,9 +93,11 @@ export class Renderer {
   private readonly known = new Map<string, Program>();
   private readonly images = new Map<number, Image>();
   private readonly samplers = new Map<number, WebGLSampler>();
-  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: WebGLTexture; rows: number }[];
+  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table }[];
   private turn = 0;
   private readonly screen: Image;
+  /** How far away everything on it is. A texture, so that it can be copied. */
+  private readonly far: WebGLTexture;
   private readonly copyProgram: WebGLProgram;
   private readonly copyPlaces: { part: WebGLUniformLocation | null; format: WebGLUniformLocation | null };
   private readonly nothing: WebGLVertexArrayObject;
@@ -92,11 +113,13 @@ export class Renderer {
     this.gl = gl;
     this.parallel = gl.getExtension("KHR_parallel_shader_compile") as { COMPLETION_STATUS_KHR: number } | null;
     this.screen = this.newTarget(WIDTH * scale, HEIGHT * scale);
-    const depth = gl.createRenderbuffer();
-    gl.bindRenderbuffer(gl.RENDERBUFFER, depth);
-    gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, WIDTH * scale, HEIGHT * scale);
+    this.far = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.far);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, WIDTH * scale, HEIGHT * scale);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); // it can't be smoothed
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
-    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.far, 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     this.nothing = gl.createVertexArray();
     this.white = this.newTexture(1, 1);
@@ -104,6 +127,8 @@ export class Renderer {
 
     this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
     this.copyPlaces = { part: gl.getUniformLocation(this.copyProgram, "part"), format: gl.getUniformLocation(this.copyProgram, "format") };
+    gl.useProgram(this.copyProgram);
+    gl.uniform1i(gl.getUniformLocation(this.copyProgram, "far"), 1);
 
     // Vertices, see gx/vertices.ts. Three of everything: while the graphics chip
     // reads one, the next can be filled.
@@ -121,8 +146,13 @@ export class Renderer {
       gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, size, 28);
       gl.vertexAttribPointer(5, 2, gl.FLOAT, false, size, 32);
       gl.vertexAttribPointer(6, 2, gl.FLOAT, false, size, 40);
-      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: gl.createTexture(), rows: 0 };
+      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: { texture: gl.createTexture(), rows: 0 }, colours: { texture: gl.createTexture(), rows: 0 } };
     });
+    // For what is the same in a whole triangle, one of its corners decides, by
+    // default the last. Metal and Vulkan take the first, so the browser would
+    // have to rearrange all triangles. In ours, the corners agree anyway.
+    const corner = gl.getExtension("WEBGL_provoking_vertex") as { FIRST_VERTEX_CONVENTION_WEBGL: number; provokingVertexWEBGL(which: number): void } | null;
+    corner?.provokingVertexWEBGL(corner.FIRST_VERTEX_CONVENTION_WEBGL);
   }
 
   // ---- programs ----------------------------------------------------------------------
@@ -224,6 +254,7 @@ export class Renderer {
     });
     for (const map of p.maps) gl.uniform1i(gl.getUniformLocation(p.program, `map${map}`), map);
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
+    gl.uniform1i(gl.getUniformLocation(p.program, "colours"), 9);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
     for (const s of p.shaders) gl.deleteShader(s);
     const now = performance.now();
@@ -295,6 +326,28 @@ export class Renderer {
     if (length) gl.bufferSubData(target, at, new Uint8Array(bytes, 0, length));
   }
 
+  /** `count` entries of `words` words each. */
+  private fillTable(unit: number, table: Table, bytes: ArrayBuffer, count: number, words: number, floats: boolean): void {
+    const { gl } = this;
+    const [inside, format, type] = floats ? [gl.RGBA32F, gl.RGBA, gl.FLOAT] : [gl.RGBA32I, gl.RGBA_INTEGER, gl.INT];
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, table.texture);
+    const rows = Math.max(Math.ceil(count / PER_ROW), 1);
+    const width = (PER_ROW * words) / 4;
+    if (rows > table.rows) {
+      table.rows = rows * 2;
+      gl.texImage2D(gl.TEXTURE_2D, 0, inside, width, table.rows, 0, format, type, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    }
+    const whole = rows * PER_ROW * words;
+    const Words = floats ? Float32Array : Int32Array;
+    // The array may end before the last row does.
+    const all = 4 * whole <= bytes.byteLength ? new Words(bytes, 0, whole) : new Words(whole);
+    if (all.buffer !== bytes) all.set(new Words(bytes));
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, format, type, all);
+  }
+
   draw(p: Picture): void {
     const { gl, stats } = this;
     // Before anything new is sent: a question may have to wait until the
@@ -319,21 +372,8 @@ export class Renderer {
     this.fill(0, 0, p.vertices, 4 * VERTEX_WORDS * p.vertexCount);
     this.fill(1, 0, p.indices, 4 * p.indexCount);
     this.fill(2, 0, p.blocks, p.blockBytes);
-    gl.activeTexture(gl.TEXTURE8);
-    gl.bindTexture(gl.TEXTURE_2D, turn.matrices);
-    const rows = Math.max(Math.ceil(p.matrixCount / PER_ROW), 1);
-    const width = (PER_ROW * MATRIX_FLOATS) / 4;
-    if (rows > turn.rows) {
-      turn.rows = rows * 2;
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, width, turn.rows, 0, gl.RGBA, gl.FLOAT, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-    }
-    const whole = rows * PER_ROW * MATRIX_FLOATS;
-    // The array may end before the last row does.
-    const matrices = 4 * whole <= p.matrices.byteLength ? new Float32Array(p.matrices, 0, whole) : new Float32Array(whole);
-    if (matrices.buffer !== p.matrices) matrices.set(new Float32Array(p.matrices));
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, rows, gl.RGBA, gl.FLOAT, matrices);
+    this.fillTable(8, turn.matrices, p.matrices, p.matrixCount, MATRIX_FLOATS, true);
+    this.fillTable(9, turn.colours, p.colours, p.colourCount, COLOUR_WORDS, false);
 
     this.toScreen();
     const r = new Int32Array(p.records, 0, p.recordCount * RECORD);
@@ -369,14 +409,24 @@ export class Renderer {
     return fences.length < most;
   }
 
-  /** What was last set, so as not to set it again. */
-  private last = { program: -1, state: "" };
+  /** What was last set, so as not to set it again: each call to WebGL costs
+   *  something, and games change only little from one draw to the next. */
+  private readonly last = {
+    program: -1, state: "", blocks: new Int32Array(3), size: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
+  };
+  private forget(): void {
+    const { last } = this;
+    [last.program, last.state] = [-1, ""];
+    last.blocks.fill(-1);
+    last.textures.fill(-2); // -1 is "none"
+    last.samplers.fill(-1);
+  }
   private toScreen(): void {
     const { gl, scale } = this;
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
     gl.viewport(0, 0, WIDTH * scale, HEIGHT * scale);
     gl.enable(gl.SCISSOR_TEST);
-    this.last = { program: -1, state: "" };
+    this.forget();
   }
 
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
@@ -391,14 +441,20 @@ export class Renderer {
       gl.useProgram(program.program);
       last.program = r[at + R.program];
     }
-    gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, blocks, r[at + R.transform], program.transform);
-    gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, blocks, r[at + R.lights], 704);
-    gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, r[at + R.pixels], 240);
+    if (last.blocks[0] !== r[at + R.transform] || last.size !== program.transform) {
+      last.size = program.transform; // it depends on the program
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, blocks, (last.blocks[0] = r[at + R.transform]), program.transform);
+    }
+    if (last.blocks[1] !== r[at + R.lights]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, blocks, (last.blocks[1] = r[at + R.lights]), 704);
+    if (last.blocks[2] !== r[at + R.pixels]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, (last.blocks[2] = r[at + R.pixels]), 128);
     for (const map of program.maps) {
-      const image = this.images.get(r[at + R.texture + map]);
-      gl.activeTexture(gl.TEXTURE0 + map);
-      gl.bindTexture(gl.TEXTURE_2D, image ? image.texture : this.white);
-      gl.bindSampler(map, this.sampler(r[at + R.sampler + map]));
+      const [id, sampler] = [r[at + R.texture + map], r[at + R.sampler + map]];
+      if (last.textures[map] !== id) {
+        last.textures[map] = id;
+        gl.activeTexture(gl.TEXTURE0 + map);
+        gl.bindTexture(gl.TEXTURE_2D, this.images.get(id)?.texture ?? this.white);
+      }
+      if (last.samplers[map] !== sampler) gl.bindSampler(map, this.sampler((last.samplers[map] = sampler)));
     }
     if (!this.setState(r, at)) return;
     gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
@@ -464,6 +520,9 @@ export class Renderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
     gl.bindSampler(0, null);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.far);
+    gl.bindSampler(1, null);
     gl.bindVertexArray(this.nothing);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }

@@ -29,7 +29,8 @@ import { COLOUR, NUMBER } from "./parser";
  *   0..2   position, floats, before any matrix
  *   3, 4   normal, three numbers of 16 bits; only its direction counts
  *   5, 6   two colours, red in the lowest byte; white if there is none
- *   7      number of its matrix in the picture's table
+ *   7      numbers of its matrix (16 bits) and of its colours in the
+ *          picture's tables
  *   8..11  two pairs of texture coordinates
  */
 export const VERTEX_WORDS = 12;

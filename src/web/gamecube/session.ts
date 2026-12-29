@@ -170,8 +170,8 @@ export class Drawing {
       // more. They come back when the picture is drawn. They have room for big
       // pictures, though, so when many are waiting, better copy what's in them.
       const small = this.backlog.waiting++ > AHEAD;
-      const { vertices, indices, matrices, blocks, records } = picture;
-      if (small) this.maker.spare.push({ vertices, indices, matrices, blocks, records });
+      const { vertices, indices, matrices, colours, blocks, records } = picture;
+      if (small) this.maker.spare.push({ vertices, indices, matrices, colours, blocks, records });
       const message: Sent = { picture: small ? trimmed(picture) : picture, field: this.field, began: this.began, small };
       port.postMessage(message, [...buffersOf(message.picture), ...picture.textures.map((t) => t.bytes.buffer)]);
     };

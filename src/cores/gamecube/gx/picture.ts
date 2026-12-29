@@ -16,6 +16,11 @@
  * of a picture go into one long table, and each vertex says which one it
  * uses.
  *
+ * The same goes for the constants of the colour stages. Sparks and smoke are
+ * squares of two triangles, and each has its own colour. In Melee, when Master
+ * Hand explodes, this and leaving out what only seemed to change make 570
+ * draws of 1320.
+ *
  * == Blocks ==
  *
  * The numbers that a shader program needs besides vertices and textures:
@@ -24,7 +29,7 @@
  *
  *   transform   projection, viewport, matrices for texture coordinates
  *   lights      8 lights and the colours of the material
- *   pixels      constants of the colour stages, sizes of textures, fog
+ *   pixels      sizes of textures, fog, what alpha is compared with
  */
 
 import { type GameCubeMemory, RAM_MASK } from "../memory";
@@ -37,6 +42,10 @@ import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "
 /** Floats per entry in the table of matrices: 3 rows of 4 for positions, and
  *  the same for normals. */
 export const MATRIX_FLOATS = 24;
+
+/** Words per entry in the table of colours: four registers to start from, with
+ *  4 words each, and then the four constants, with 8 bits for each part. */
+export const COLOUR_WORDS = 20;
 
 /** Blocks start at multiples of this. */
 export const BLOCK = 256;
@@ -54,7 +63,8 @@ export const R = {
   program: 1, first: 2, count: 3, transform: 4, lights: 5, pixels: 6,
   depth: 7, blend: 8, cull: 9, x: 10, y: 11, width: 12, height: 13, points: 14, texture: 16, sampler: 24,
 } as const;
-/** Words of a COPY from the screen to a texture, and of SHOW, the end. */
+/** Words of a COPY from the screen to a texture, and of SHOW, the end. For
+ *  `format`, see copy(). */
 export const C = {
   texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12,
 } as const;
@@ -72,6 +82,11 @@ export interface ProgramKey {
   swaps: number[];
   alphaTest: number;
   fog: number;
+  /** Depth from a texture: bits 0-1 are its size (8, 16 or 24 bits), bits 2-3
+   *  say whether it's added to the triangle's depth (1) or replaces it (2).
+   *  Missing if there is none, so that lists from before this was built still
+   *  fit (remember.ts). */
+  depth?: number;
 }
 
 export interface TextureData {
@@ -93,6 +108,8 @@ export interface Picture {
   indexCount: number;
   matrices: ArrayBuffer;
   matrixCount: number;
+  colours: ArrayBuffer;
+  colourCount: number;
   blocks: ArrayBuffer;
   blockBytes: number;
   records: ArrayBuffer;
@@ -104,8 +121,8 @@ export interface Picture {
 }
 
 /** The big arrays, for using them again. */
-export type Buffers = Pick<Picture, "vertices" | "indices" | "matrices" | "blocks" | "records">;
-export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, p.matrices, p.blocks, p.records];
+export type Buffers = Pick<Picture, "vertices" | "indices" | "matrices" | "colours" | "blocks" | "records">;
+export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, p.matrices, p.colours, p.blocks, p.records];
 
 /** The same picture in arrays that are just big enough: a third of the memory,
  *  but they have to be copied. */
@@ -114,6 +131,7 @@ export const trimmed = (p: Picture): Picture => ({
   vertices: p.vertices.slice(0, 4 * VERTEX_WORDS * p.vertexCount),
   indices: p.indices.slice(0, 4 * p.indexCount),
   matrices: p.matrices.slice(0, 4 * MATRIX_FLOATS * p.matrixCount),
+  colours: p.colours.slice(0, 4 * COLOUR_WORDS * p.colourCount),
   blocks: p.blocks.slice(0, p.blockBytes),
   records: p.records.slice(0, 4 * RECORD * p.recordCount),
 });
@@ -137,14 +155,16 @@ mark(0x20, 0x21, STATE); //                       the part of the screen to draw
 mark(0x22, 0x22, TRANSFORM); //                   size of points
 mark(0x28, 0x2f, PROGRAM | TEXTURES | PIXELS); // inputs of the stages
 mark(0x30, 0x3f, PIXELS); //                      sizes of textures
-mark(0x40, 0x43, STATE); //                       depth, blending
+mark(0x40, 0x42, STATE); //                       depth, blending
+mark(0x43, 0x43, STATE | PROGRAM); //             what the screen consists of
 mark(0x59, 0x59, STATE | TRANSFORM);
 mark(0x65, 0x65, TEXTURES); //                    a palette was loaded
 mark(0x80, 0xbb, TEXTURES | PIXELS);
 mark(0xc0, 0xdf, PROGRAM); //                     what the stages do
-mark(0xe0, 0xe7, PIXELS); //                      their constants
 mark(0xee, 0xf2, PROGRAM | PIXELS); //            fog
 mark(0xf3, 0xf3, PROGRAM | PIXELS); //            transparent or not
+mark(0xf4, 0xf4, PIXELS); //                      depth from a texture: what to add
+mark(0xf5, 0xf5, PROGRAM); //                     and whether to
 mark(0xf6, 0xfd, PROGRAM);
 
 /** Of the register that says how to read a texture: use more than one level. */
@@ -180,6 +200,8 @@ export class PictureMaker implements Drawing {
   private indexCount = 0;
   private matrices!: Float32Array;
   private matrixCount = 0;
+  private colours!: Int32Array;
+  private colourCount = 0;
   private blocks!: Float32Array;
   private blockBits!: Int32Array;
   private blockBytes = 0;
@@ -205,18 +227,21 @@ export class PictureMaker implements Drawing {
   private begin(): void {
     const b = this.spare.pop() ?? {
       vertices: new ArrayBuffer(100_000 * 4 * VERTEX_WORDS), indices: new ArrayBuffer(1 << 20),
-      matrices: new ArrayBuffer(3000 * 4 * MATRIX_FLOATS), blocks: new ArrayBuffer(1 << 20), records: new ArrayBuffer(2000 * 4 * RECORD),
+      matrices: new ArrayBuffer(3000 * 4 * MATRIX_FLOATS), colours: new ArrayBuffer(1000 * 4 * COLOUR_WORDS), blocks: new ArrayBuffer(1 << 20), records: new ArrayBuffer(2000 * 4 * RECORD),
     };
     this.vertices = new Float32Array(b.vertices);
     this.indices = new Uint32Array(b.indices);
     this.matrices = new Float32Array(b.matrices);
+    this.colours = new Int32Array(b.colours);
     this.setBlocks(b.blocks);
     this.records = new Int32Array(b.records);
-    this.vertexCount = this.indexCount = this.matrixCount = this.blockBytes = this.recordCount = 0;
+    this.vertexCount = this.indexCount = this.matrixCount = this.colourCount = this.blockBytes = this.recordCount = 0;
     [this.programs, this.textures, this.gone] = [[], [], []];
     this.slots.fill(-1);
     this.changed = ALL;
+    this.recoloured = true;
     this.current = -1;
+    this.latest.fill(-1);
     this.n++;
   }
   private setBlocks(b: ArrayBuffer): void {
@@ -286,7 +311,34 @@ export class PictureMaker implements Drawing {
     if (to[at + i] === a && to[at + j] === b) return;
     to[at + i] = a;
     to[at + j] = b;
-    this.changed |= PIXELS;
+    this.recoloured = true;
+  }
+  /** They aren't in the table yet. */
+  private recoloured = true;
+
+  /** Put them there, and let all vertices from now on use them: the upper 16
+   *  bits of what `slots` say. */
+  private addColours(): void {
+    this.recoloured = false;
+    let at = this.colourCount * COLOUR_WORDS;
+    if (at + COLOUR_WORDS > this.colours.length) {
+      const bigger = new Int32Array(this.colours.length * 2);
+      bigger.set(this.colours);
+      this.colours = bigger;
+    }
+    const { colours, start, constants: c, slots } = this;
+    colours.set(start, at);
+    for (let i = 0; i < 4; i++) colours[at + 16 + i] = c[4 * i] | (c[4 * i + 1] << 8) | (c[4 * i + 2] << 16) | (c[4 * i + 3] << 24);
+    // Many games set a colour and take it back.
+    let same = at > 0;
+    for (let i = 0; i < COLOUR_WORDS && same; i++) same = colours[at + i] === colours[at - COLOUR_WORDS + i];
+    if (same) return;
+    if (this.colourCount > 0x7fff) {
+      this.missing.add("too many colours");
+      return;
+    }
+    const n = this.colourCount++;
+    for (let i = 0; i < slots.length; i++) if (slots[i] >= 0) slots[i] = (slots[i] & 0xffff) | (n << 16);
   }
 
   // ---- a new DRAW --------------------------------------------------------------------
@@ -313,13 +365,13 @@ export class PictureMaker implements Drawing {
     r[at + R.first] = this.indexCount;
     r[at + R.count] = 0;
     if (changed & PROGRAM) r[at + R.program] = this.program();
-    if (changed & TRANSFORM) r[at + R.transform] = this.transformBlock();
-    if (changed & LIGHTS) r[at + R.lights] = this.lightBlock();
+    if (changed & TRANSFORM) r[at + R.transform] = this.unlessSame(0, this.transformBlock());
+    if (changed & LIGHTS) r[at + R.lights] = this.unlessSame(1, this.lightBlock());
     if (changed & (TEXTURES | PROGRAM)) this.findTextures(r, at);
-    if (changed & (PIXELS | TEXTURES)) r[at + R.pixels] = this.pixelBlock();
+    if (changed & (PIXELS | TEXTURES)) r[at + R.pixels] = this.unlessSame(2, this.pixelBlock());
     if (changed & STATE) {
       r[at + R.depth] = bp[0x40];
-      r[at + R.blend] = bp[0x41];
+      r[at + R.blend] = this.blending();
       r[at + R.cull] = (bp[0] >> 14) & 3;
       r[at + R.points] = this.points ? 1 : 0;
       // Coordinates on the screen have 342 added, so that they are never
@@ -331,9 +383,51 @@ export class PictureMaker implements Drawing {
       r[at + R.width] = ((bp[0x21] >> 12) & 0x7ff) - left - x + 1;
       r[at + R.height] = (bp[0x21] & 0x7ff) - top - y + 1;
     }
-    this.current = at;
     this.changed = 0;
+    this.current = at;
+    if (last < 0) return;
+    // Perhaps in the end, nothing is different.
+    for (let i = 1; i < RECORD; i++) if (i !== R.first && i !== R.count && r[at + i] !== r[last + i]) return;
+    this.recordCount--;
+    this.current = last;
   }
+
+  /** The last block of each kind: where it begins. */
+  private readonly latest = new Int32Array(3);
+  /** Keep a new block only if it isn't the same as the last of its kind. */
+  private unlessSame(kind: number, block: number): number {
+    const { blockBits: b, latest } = this;
+    const before = latest[kind];
+    latest[kind] = block;
+    if (before < 0) return block;
+    const words = (this.blockBytes - block) >> 2;
+    for (let i = 0; i < words; i++) if (b[(block >> 2) + i] !== b[(before >> 2) + i]) return block;
+    this.blockBytes = block;
+    return (latest[kind] = before);
+  }
+  /**
+   * How to blend, from register 41. Bits 8-10 say what the new colour is
+   * multiplied by, and bits 5-7 the same for the old one. 6 is the alpha that
+   * the screen has there, and 7 is 1 minus that. But the screen has alpha only
+   * in one of its formats (register 43, bits 0-2):
+   *
+   *   0   red, green, blue with 8 bits each        1   6 bits each, and alpha
+   *   2   5, 6 and 5 bits, for smooth edges        3   nothing but depth
+   *
+   * All others behave as if it were 1 everywhere. We always have alpha, with
+   * whatever was written there, and so have to avoid it.
+   */
+  private blending(): number {
+    const { bp } = this.parser;
+    let blend = bp[0x41];
+    if ((bp[0x43] & 7) === 1) return blend;
+    for (const shift of [5, 8]) {
+      const factor = (blend >> shift) & 7;
+      if (factor >= 6) blend = (blend & ~(7 << shift)) | ((7 - factor) << shift); // 1 or 0
+    }
+    return blend;
+  }
+
   /** Words of the last DRAW before something else came in between. */
   private readonly kept = new Int32Array(RECORD - 1);
   private interrupt(): void {
@@ -369,6 +463,10 @@ export class PictureMaker implements Drawing {
     s[n++] = bp[0xf3] >> 16;
     const fog = (bp[0xf1] >> 20) & 15;
     s[n++] = fog >> 1 ? fog : 0;
+    // Bit 6 of register 43: compare depths before there is a texture. Then its
+    // depth comes too late, and changes nothing (except fog; not built).
+    const depth = bp[0xf5] & 15;
+    s[n++] = depth >> 2 && !(bp[0x43] & 64) ? depth : 0;
 
     let hash = n;
     for (let i = 0; i < n; i++) hash = Math.imul(hash ^ s[i], 0x01000193) ^ (hash >>> 15);
@@ -389,9 +487,9 @@ export class PictureMaker implements Drawing {
       channels, control: take(4), coordinates: take(coordinates), second: take(coordinates), stages: take(4 * stages),
       swaps: take(8), alphaTest: settings[at], fog: settings[at + 1],
     };
+    if (settings[at + 2]) key.depth = settings[at + 2];
     this.programs.push({ id, key });
     if ((bp[0] >> 16) & 7) this.missing.add("indirect textures");
-    if ((bp[0xf5] >> 2) & 3) this.missing.add("depth from textures");
     if (bp[0x42] & 0x100) this.missing.add("constant alpha");
     if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add(`logic operation ${(bp[0x41] >> 12) & 15}`);
     return id;
@@ -467,14 +565,12 @@ export class PictureMaker implements Drawing {
 
   private pixelBlock(): number {
     const { bp } = this.parser;
-    const byte = this.newBlock(240);
+    const byte = this.newBlock(128);
     const at = byte >> 2;
     const [f, bits] = [this.blocks, this.blockBits];
-    bits.set(this.start, at);
-    bits.set(this.constants, at + 16);
-    bits[at + 32] = bp[0xf3] & 255;
-    bits[at + 33] = (bp[0xf3] >> 8) & 255;
-    bits[at + 34] = bits[at + 35] = 0;
+    bits.fill(0, at, at + BLOCK / 4);
+    bits[at] = bp[0xf3] & 255;
+    bits[at + 1] = (bp[0xf3] >> 8) & 255;
     // Texture coordinates count in texels of a size of their own, which is
     // usually, but not always, that of the texture.
     const stages = ((bp[0] >> 10) & 15) + 1;
@@ -485,21 +581,22 @@ export class PictureMaker implements Drawing {
       const base = (map < 4 ? 0x80 : 0x9c) + map;
       const size = bp[base + 8];
       const coordinate = 0x30 + 2 * ((order >> 3) & 7);
-      f[at + 36 + 2 * map] = ((bp[coordinate] & 0xffff) + 1) / ((size & 0x3ff) + 1);
-      f[at + 37 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
+      f[at + 4 + 2 * map] = ((bp[coordinate] & 0xffff) + 1) / ((size & 0x3ff) + 1);
+      f[at + 5 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
       // Which level to use, plus this many, in 32nds and signed: to have it
       // sharper or softer. 8 bits for each map.
-      if (bp[base] & LEVELS) bits[at + 34 + (map >> 2)] |= ((bp[base] >> 9) & 255) << (8 * (map & 3));
+      if (bp[base] & LEVELS) bits[at + 2 + (map >> 2)] |= ((bp[base] >> 9) & 255) << (8 * (map & 3));
     }
     const fog = bp[0xf2];
-    f[at + 52] = ((fog >> 16) & 255) / 255;
-    f[at + 53] = ((fog >> 8) & 255) / 255;
-    f[at + 54] = (fog & 255) / 255;
+    f[at + 20] = ((fog >> 16) & 255) / 255;
+    f[at + 21] = ((fog >> 8) & 255) / 255;
+    f[at + 22] = (fog & 255) / 255;
     // Floats of 20 bits: sign, 8 for the exponent, 11.
-    f[at + 56] = shortFloat(bp[0xee]);
-    f[at + 57] = bp[0xef] / 0xffffff;
-    f[at + 58] = shortFloat(bp[0xf1]);
-    f[at + 59] = 2 ** -(bp[0xf0] & 31);
+    f[at + 24] = shortFloat(bp[0xee]);
+    f[at + 25] = bp[0xef] / 0xffffff;
+    f[at + 26] = shortFloat(bp[0xf1]);
+    f[at + 27] = 2 ** -(bp[0xf0] & 31);
+    bits[at + 28] = bp[0xf4]; // 24 bits
     return byte;
   }
 
@@ -552,6 +649,7 @@ export class PictureMaker implements Drawing {
   private findTextures(r: Int32Array, at: number): void {
     const { bp } = this.parser;
     r.fill(-1, at + R.texture, at + R.texture + 8);
+    r.fill(0, at + R.sampler, at + R.sampler + 8);
     const stages = ((bp[0] >> 10) & 15) + 1;
     for (let i = 0; i < stages; i++) {
       const order = bp[0x28 + (i >> 1)] >> (i & 1 ? 12 : 0);
@@ -615,6 +713,12 @@ export class PictureMaker implements Drawing {
    * copies to RAM: to the picture that the video hardware shows (XFB), or to
    * a texture, for shadows and reflections. Then it may clear what it copied.
    *
+   * It can also copy the depth. Both together are a picture of a figure that can
+   * be put into a scene later, as often as needed, and stands in it properly:
+   * in front of some things and behind others (see `depth` in shader.ts). In
+   * Melee's Classic mode, that's how five Marios are shown before the fight
+   * against "Team Mario".
+   *
    * We don't write textures to RAM, but remember that the graphics chip has
    * them. A game that looks at them with the processor would be disappointed.
    */
@@ -625,8 +729,10 @@ export class PictureMaker implements Drawing {
     const [width, height] = [(bp[0x4a] & 0x3ff) + 1, ((bp[0x4a] >> 10) & 0x3ff) + 1];
     let id = -1;
     // Formats are like those of textures, but with more ways to choose which
-    // colour goes in. Bit 15: brightness instead of red.
-    const format = ((v >> 4) & 7) | (v & 8) | ((v >> 11) & 16);
+    // colour goes in. Bit 15: brightness instead of red. To that, we add 32
+    // if it's about depth, and 64 if the screen has alpha (see blending()).
+    const screen = bp[0x43] & 7;
+    const format = ((v >> 4) & 7) | (v & 8) | ((v >> 11) & 16) | (screen === 3 ? 32 : 0) | (screen === 1 ? 64 : 0);
     if (!show) {
       const at = (bp[0x4b] << 5) & RAM_MASK;
       const half = (v >> 9) & 1;
@@ -670,6 +776,7 @@ export class PictureMaker implements Drawing {
       vertices: this.takeVertices(), vertexCount: this.vertexCount,
       indices: this.indices.buffer as ArrayBuffer, indexCount: this.indexCount,
       matrices: this.matrices.buffer as ArrayBuffer, matrixCount: this.matrixCount,
+      colours: this.colours.buffer as ArrayBuffer, colourCount: this.colourCount,
       blocks: this.blocks.buffer as ArrayBuffer, blockBytes: this.blockBytes,
       records: this.records.buffer as ArrayBuffer, recordCount: this.recordCount,
       programs: this.programs, textures: this.textures, gone: this.gone,
@@ -680,7 +787,8 @@ export class PictureMaker implements Drawing {
   // ---- vertices ----------------------------------------------------------------------
 
   /** For each row of matrix memory: where the matrix that starts there is in
-   *  the picture's table, or -1. In memory, for the generated code. */
+   *  the picture's table, or -1. In memory, for the generated code, which
+   *  writes it into each vertex. The upper 16 bits are the current colours. */
   private readonly slots: Int32Array;
 
   private addMatrix(row: number): number {
@@ -697,7 +805,8 @@ export class PictureMaker implements Drawing {
     // figure is stretched, its normals have to be turned differently.
     const normal = 0x400 + 3 * (row & 31);
     for (let i = 0; i < 9; i++) matrices[at + 12 + i + Math.floor(i / 3)] = normal + i < 0x460 ? xff[normal + i] : 0;
-    return (this.slots[row] = n);
+    if (n > 0xffff) this.missing.add("too many matrices");
+    return (this.slots[row] = (n & 0xffff) | ((this.colourCount - 1) << 16));
   }
 
   /** The last DRAW is of points, not of triangles. */
@@ -727,6 +836,7 @@ export class PictureMaker implements Drawing {
       this.changed |= STATE;
     }
     if (this.changed) this.update();
+    if (this.recoloured) this.addColours();
 
     const first = this.vertexCount;
     this.vertexCount += count;

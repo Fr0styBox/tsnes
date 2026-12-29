@@ -57,7 +57,7 @@ import { rotateMask } from "../cpu/gekko";
 import { encodeHigh, encodeLow } from "../cpu/cr";
 import { CODE, CR, CTR, FPR, GPR, LEFT, LR, RAM, RAM_BASE, RAM_MASK, RAM_TEST, XER_CA } from "../memory";
 import { F32, F64, I32, I64, type ImportedFunc, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
-import { Floats } from "./floats";
+import { Floats, type Forms, meetForms } from "./floats";
 import { Flow } from "./flow";
 import { Code, Op2, Simd2 } from "./ops";
 
@@ -299,11 +299,11 @@ const encoded = (v: number): bigint => (BigInt(encodeHigh(v) >>> 0) << 32n) | Bi
  *  one instruction, instead of looking at the condition register. */
 interface Compare {
   readonly type: "signed" | "unsigned" | "single" | "double";
-  readonly a: Emit;
-  readonly b: Emit;
-  /** General registers it depends on. */
-  readonly regs: readonly number[];
+  readonly a: Operand;
+  readonly b: Operand;
 }
+/** A general register, a local of the function, or a constant. */
+type Operand = { readonly reg: number } | { readonly local: number } | { readonly constant: number };
 
 /** Less, greater, equal. */
 const COMPARE = {
@@ -312,6 +312,42 @@ const COMPARE = {
   single: [Op.f32_lt, Op2.f32_gt, Op.f32_eq],
   double: [Op.f64_lt, Op2.f64_gt, Op.f64_eq],
 } as const;
+
+/** What is known at some point of the program, besides where it is. */
+interface Knowledge {
+  /** Registers with constants. */
+  readonly known: ReadonlyMap<number, number>;
+  /** What was last compared into each condition field. */
+  readonly compares: ReadonlyMap<number, Compare>;
+  /** Registers known to point into RAM, and at a multiple of what. */
+  readonly bases: ReadonlyMap<number, number>;
+  /** Formats of floating point registers. */
+  readonly floats: Forms;
+}
+
+/** What is still known where several paths meet: that which is true on all. */
+function meet(paths: readonly Knowledge[]): Knowledge {
+  const [first, ...others] = paths;
+  const same = <T>(of: (k: Knowledge) => ReadonlyMap<number, T>, both: (a: T, b: T) => T | undefined): Map<number, T> => {
+    const out = new Map<number, T>();
+    for (const [r, v] of of(first)) {
+      let all: T | undefined = v;
+      for (const k of others) {
+        const other = of(k).get(r);
+        all = all === undefined || other === undefined ? undefined : both(all, other);
+      }
+      if (all !== undefined) out.set(r, all);
+    }
+    return out;
+  };
+  const equal = <T>(a: T, b: T): T | undefined => (a === b ? a : undefined);
+  return {
+    known: same((k) => k.known, equal),
+    compares: same((k) => k.compares, equal),
+    bases: same((k) => k.bases, Math.min),
+    floats: same((k) => k.floats, meetForms),
+  };
+}
 
 class RegionCompiler {
   f = new Code([I32, I32], [I32]);
@@ -349,10 +385,17 @@ class RegionCompiler {
   private noting: { reads: RegSet; writes: RegSet; beforeExit: RegSet | null } | null = null;
   private i = 0;
 
-  /** Known while translating a segment: registers with constants, and what
-   *  was last compared into each condition field. */
-  private readonly known = new Map<number, number>();
-  private readonly compares = new Map<number, Compare>();
+  /** See Knowledge. */
+  private known = new Map<number, number>();
+  private compares = new Map<number, Compare>();
+  private bases = new Map<number, number>();
+  private readonly floats: Floats;
+  /** Where in linear memory `bases` point to is in a local for each. */
+  private readonly places = new Map<number, number>();
+  /** What is known at the end of each segment, and at the start of those
+   *  that can only be reached from earlier ones. */
+  private readonly atEnd: Knowledge[] = [];
+  private readonly atStart: (Knowledge | undefined)[] = [];
 
   /** The instruction being translated: its address, how many came before it
    *  in this segment, and what those have written. */
@@ -363,16 +406,6 @@ class RegionCompiler {
    *  the constant added to it. */
   private baseReg = -1;
   private baseOffset = 0;
-  /** Registers known to point into RAM, and at a multiple of what. Where in
-   *  linear memory that is, is in a local for each, `places`. */
-  private bases = new Map<number, number>();
-  private readonly places = new Map<number, number>();
-  /** Where floating point registers are. */
-  private readonly floats: Floats;
-  /** `bases` and `floats` at the end of each segment, and which segment can
-   *  take over those of which other. */
-  private readonly atEnd: { bases: Map<number, number>; floats: ReturnType<Floats["snapshot"]> }[] = [];
-  private inherits: number[] = [];
 
   constructor(
     private readonly segments: readonly Segment[],
@@ -413,7 +446,13 @@ class RegionCompiler {
   private analyse(jumps: number[][]): void {
     const { segments } = this;
     const n = segments.length;
+    const from = segments.map((): number[] => []);
+    jumps.forEach((to, i) => to.forEach((j) => from[j].push(i)));
     for (let i = 0; i < n; i++) {
+      // If all ways to get here are known by now, so is what they have in
+      // common. Not at the top of a loop, which is reached from below, too.
+      const closed = from[i].length > 0 && from[i].every((j) => j < i) && !this.outside.has(segments[i].pc);
+      this.atStart.push(closed ? meet(from[i].map((j) => this.atEnd[j])) : undefined);
       this.noting = { reads: new RegSet(), writes: new RegSet(), beforeExit: null };
       this.f = new Code([], []);
       this.segment(i);
@@ -458,11 +497,6 @@ class RegionCompiler {
   compile(): Code {
     const { segments } = this;
     const jumps = segments.map((s) => this.jumps(s));
-    // If there is only one way to get to a segment, everything known at the
-    // end of the one before is still true.
-    const from = segments.map((): number[] => []);
-    jumps.forEach((to, i) => to.forEach((j) => from[j].push(i)));
-    this.inherits = segments.map((s, i) => (from[i].length === 1 && from[i][0] < i && !this.outside.has(s.pc) ? from[i][0] : -1));
     this.analyse(jumps);
     const all = segments.map((s, i) => {
       const back = this.returnsTo(s);
@@ -544,7 +578,9 @@ class RegionCompiler {
     this.bases.delete(r);
     this.known.delete(r);
     if (r < CRS) {
-      for (const [field, c] of this.compares) if (c.regs.includes(r)) this.compares.delete(field);
+      for (const [field, { a, b }] of this.compares) {
+        if (("reg" in a && a.reg === r) || ("reg" in b && b.reg === r)) this.compares.delete(field);
+      }
     } else if (r < CA) this.compares.delete(r - CRS);
     this.f.set(this.local(r));
   }
@@ -596,14 +632,14 @@ class RegionCompiler {
       f.end();
     }
     if (this.noting) return;
-    // Where paths meet, registers have to be in their real places. That is
-    // for this jump only: on the other path, if any, nothing has changed.
+    // Registers have to be in the format expected there, or in their real
+    // places. That is for this jump only: on the other path, if any, nothing
+    // has changed.
     const before = this.floats.snapshot();
-    if (this.inherits[j] !== this.i) {
-      const needed: number[] = [];
-      this.live[j].forEach((r) => r >= FPRS && needed.push(r));
-      this.floats.settle(needed);
-    }
+    const expected = this.atStart[j]?.floats;
+    const needed: number[] = [];
+    this.live[j].forEach((r) => r >= FPRS && !expected?.has(r) && needed.push(r));
+    this.floats.settle(needed);
     this.flow.goto(f, this.entry, j, behind && j === this.i + 1);
     this.floats.restore(before);
   }
@@ -656,24 +692,27 @@ class RegionCompiler {
     const { f } = this;
     const s = this.segments[i];
     this.i = i;
-    this.known.clear();
-    this.compares.clear();
     const n = s.ops.length;
     const plain = s.end === End.Fall ? n : n - 1;
     this.written = new RegSet();
-    const before = this.inherits[i] < 0 ? undefined : this.atEnd[this.inherits[i]];
-    this.bases = new Map(before?.bases);
-    this.floats.restore(before?.floats);
+    const start = this.atStart[i];
+    this.known = new Map(start?.known);
+    this.compares = new Map(start?.compares);
+    this.bases = new Map(start?.bases);
+    this.floats.restore(start?.floats);
     for (let k = 0; k < plain; k++) {
       this.at = s.pc + 4 * k;
       this.spent = k;
       this.instruction(s.ops[k]);
     }
-    this.atEnd[i] = { bases: this.bases, floats: this.floats.snapshot() };
     // The interpreter counts the instruction it does.
     const time = s.end === End.Interpret ? n - 1 : n;
     if (time) f.get(this.left).i32(time).op(Op.i32_sub).set(this.left);
     const op = s.ops[n - 1];
+    if (s.conditional) this.condition(op); // may change CTR
+    this.atEnd[i] = {
+      known: new Map(this.known), compares: new Map(this.compares), bases: new Map(this.bases), floats: this.floats.snapshot(),
+    };
     switch (s.end) {
       case End.Interpret: this.leave(() => f.i32((s.after - 4) | INTERPRET)); return;
       case End.Fall: this.jump(s.target, true); return;
@@ -692,7 +731,6 @@ class RegionCompiler {
       }
       case End.Branch:
         if (s.conditional) {
-          this.condition(op);
           f.if_();
           this.jump(s.target, false);
           f.end();
@@ -707,7 +745,6 @@ class RegionCompiler {
           this.orStop();
         });
         if (s.conditional) {
-          this.condition(op);
           f.if_();
           go();
           f.end();
@@ -748,17 +785,17 @@ class RegionCompiler {
         if (c.type === "signed" || c.type === "unsigned") f.i32(0); // see CpuJit.run() about XER.SO
         else {
           const ne = c.type === "single" ? Op.f32_ne : Op.f64_ne;
-          c.a();
-          c.a();
+          this.push(c.a);
+          this.push(c.a);
           f.op(ne);
-          c.b();
-          c.b();
+          this.push(c.b);
+          this.push(c.b);
           f.op(ne, Op.i32_or);
         }
         return;
       }
-      c.a();
-      c.b();
+      this.push(c.a);
+      this.push(c.b);
       f.op(COMPARE[c.type][which]);
       return;
     }
@@ -798,17 +835,23 @@ class RegionCompiler {
     this.set(CRS + field);
   }
 
-  private compare(field: number, type: "signed" | "unsigned", a: Emit, b: Emit, regs: number[]): void {
+  private push(o: Operand): void {
+    if ("reg" in o) this.get(o.reg);
+    else if ("local" in o) this.f.get(o.local);
+    else this.f.i32(o.constant);
+  }
+
+  private compare(field: number, type: "signed" | "unsigned", a: Operand, b: Operand): void {
     const { f } = this;
     // The branch won't need this, as a rule. If nobody else does, the
     // browser's compiler leaves it out.
     const widen = type === "signed" ? Op.i64_extend_i32_s : Op.i64_extend_i32_u;
-    a();
+    this.push(a);
     f.op(widen);
-    b();
+    this.push(b);
     f.op(widen, Op.i64_sub);
     this.set(CRS + field);
-    this.compares.set(field, { type, a, b, regs });
+    this.compares.set(field, { type, a, b });
   }
 
   /** What instructions with a dot do: compare the result with zero. */
@@ -816,7 +859,7 @@ class RegionCompiler {
     this.get(r);
     this.f.op(Op.i64_extend_i32_s);
     this.set(CRS);
-    this.compares.set(0, { type: "signed", a: () => this.get(r), b: () => this.f.i32(0), regs: [r] });
+    this.compares.set(0, { type: "signed", a: { reg: r }, b: { constant: 0 } });
   }
 
   /** Compare one half of A with the same of B. */
@@ -835,7 +878,7 @@ class RegionCompiler {
     f.get(x).get(y).op(gt, Op.select);
     f.get(x).get(y).op(lt, Op.select);
     this.set(CRS + field);
-    this.compares.set(field, { type, a: () => f.get(x), b: () => f.get(y), regs: [] });
+    this.compares.set(field, { type, a: { local: x }, b: { local: y } });
   }
 
   // ---- memory ----------------------------------------------------------------------
@@ -1182,8 +1225,8 @@ class RegionCompiler {
         f.i32(imm).get(this.t).op(Op.i32_sub);
         this.set(d);
         return;
-      case 10: this.compare(d >> 2, "unsigned", () => this.get(a), () => f.i32(immU), [a]); return;
-      case 11: this.compare(d >> 2, "signed", () => this.get(a), () => f.i32(imm), [a]); return;
+      case 10: this.compare(d >> 2, "unsigned", { reg: a }, { constant: immU }); return;
+      case 11: this.compare(d >> 2, "signed", { reg: a }, { constant: imm }); return;
       case 12: case 13: // addic
         this.get(a);
         f.tee(this.t).i32(imm).op(Op.i32_add).tee(this.u).get(this.t).op(Op.i32_lt_u);
@@ -1322,8 +1365,8 @@ class RegionCompiler {
     const inCarry = (): void => this.get(CA);
     const number = (n: number) => (): void => void f.i32(n);
     switch (x) {
-      case 0: this.compare(d >> 2, "signed", A, B, [a, b]); return;
-      case 32: this.compare(d >> 2, "unsigned", A, B, [a, b]); return;
+      case 0: this.compare(d >> 2, "signed", { reg: a }, { reg: b }); return;
+      case 32: this.compare(d >> 2, "unsigned", { reg: a }, { reg: b }); return;
       case 339: this.get(a === 8 ? LINK : COUNT); this.set(d); return; // mflr, mfctr
       case 467: this.get(d); this.set(a === 8 ? LINK : COUNT); return; // mtlr, mtctr
       case 54: case 86: case 246: case 278: case 470: case 598: case 854: return;

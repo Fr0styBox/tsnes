@@ -55,6 +55,19 @@ interface Form {
   readonly settled: boolean;
 }
 
+/** Registers that aren't mentioned are in their real place only. */
+export type Forms = ReadonlyMap<number, Form>;
+
+/** Two paths meet, where a register had these forms. If they are the same
+ *  type, it's in the same local, and nothing needs to be done. */
+export function meetForms(a: Form, b: Form): Form | undefined {
+  if (a.type !== b.type || a.half !== b.half) return undefined;
+  // A double that isn't a calculated one could be data, which must be left
+  // alone, while the other's NaN must be corrected. No form says both.
+  if (a.type === F64 && a.nan !== b.nan) return undefined;
+  return { type: a.type, half: a.half, nan: a.nan || b.nan, settled: a.settled && b.settled };
+}
+
 /** What is needed of the compiler. */
 export interface Registers {
   /** Where to write code, and the function that locals belong to. */
@@ -71,8 +84,7 @@ const NAN_64 = [0, 0, 0, 0x7ff8, 0, 0, 0, 0x7ff8]; // as f64x2
 const NAN_32 = 0x7fc00000;
 
 export class Floats {
-  /** Registers that aren't mentioned are in their real place only. Forms are
-   *  replaced, never modified, so a copy of the map is a snapshot. */
+  /** Forms are replaced, never modified: a copy of the map is a snapshot. */
   private forms = new Map<number, Form>();
   private readonly own = new Map<number, number>(); // register, type -> local
   private readonly sums = new Map<ValType, number>();
@@ -84,10 +96,10 @@ export class Floats {
     private readonly exactNaN: boolean,
   ) {}
 
-  snapshot(): ReadonlyMap<number, Form> {
+  snapshot(): Forms {
     return new Map(this.forms);
   }
-  restore(forms: ReadonlyMap<number, Form> | undefined): void {
+  restore(forms: Forms | undefined): void {
     this.forms = new Map(forms);
   }
 

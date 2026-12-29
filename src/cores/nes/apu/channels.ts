@@ -369,7 +369,7 @@ export class Noise {
   private lengthHalt = false;
   private envelope = new Envelope();
   private mode = false; // "tone" mode: feedback taps bit 6 instead of 1
-  private timer = 0;
+  private timer = NOISE_PERIODS[0]; // in CPU cycles, unlike the pulses' timer
   private timerCount = 0;
   /** 15-bit LFSR, seeded to 1 at power (all-zero would lock up). */
   private lfsr = 1;
@@ -400,7 +400,9 @@ export class Noise {
 
   clockTimer(): void {
     if (this.timerCount === 0) {
-      this.timerCount = this.timer;
+      // We are called every other CPU cycle, and counting n down to zero
+      // takes n + 1 calls.
+      this.timerCount = (this.timer >> 1) - 1;
       // XOR of two bits is fed back in at the top. With taps 0 and 1 the
       // sequence repeats after 32767 steps and sounds like hiss; with taps 0
       // and 6 it repeats after 93 (or 31), short enough to be heard as a
@@ -443,7 +445,7 @@ export class Noise {
     this.lengthHalt = r.bool();
     this.envelope.load(r);
     this.mode = r.bool();
-    this.timer = r.u16();
+    this.timer = r.u16() || NOISE_PERIODS[0]; // older states could hold 0
     this.timerCount = r.u16();
     this.lfsr = r.u16();
   }

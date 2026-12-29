@@ -24,13 +24,17 @@ graphics chip is translated for WebGL 2. The picture therefore depends a little
 on the device. The rest of the machine doesn't, because it never sees the
 picture.
 
-### The sound program is recognized instead of executed
+### Known sound programs are rebuilt, all others are executed
 
-Games hand their sound to a second processor, with a program that is on their
-disc. Nearly all use one of two from Nintendo: AX, or what is known as the
-"Zelda" program, in Nintendo's own games. This core recognizes them and does what
-they do, without executing them (high-level emulation). That takes 0.1 ms per
-picture on an M4.
+Games hand their sound to a second processor, the DSP, with a program that is on
+their disc. Nearly all use one of two from Nintendo: AX, or what is known as the
+"Zelda" program, in Nintendo's own games. Both exist in many versions. This core
+recognizes Melee's and The Wind Waker's, and does what they do without executing
+them (high-level emulation). That takes 0.1 ms per picture on an M4.
+
+Any other program is executed (low-level emulation), and compiled to WebAssembly
+like the main processor's. That takes 0.3 to 0.9 ms, but works for programs that
+nobody here has ever seen.
 
 ## Where things are
 
@@ -43,6 +47,7 @@ picture on an M4.
 | [jit/](jit/) | The compiler. Start with [cpu-code.ts](jit/cpu-code.ts). |
 | [hw/](hw/) | Interrupts, video timing, disc drive, controllers, memory cards, clock |
 | [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
+| [dsp/](dsp/) | The sound processor, for all other sound programs. Start with [state.ts](dsp/state.ts) and [interpreter.ts](dsp/interpreter.ts). Its compiler is [code.ts](dsp/code.ts). |
 | [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [depth.ts](gx/depth.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
@@ -99,6 +104,7 @@ All of this runs with `npm test`. Nothing has to be downloaded.
 | Compiled code against the interpreter, on random programs | identical |
 | AX: every format, loop, pitch and volume ramp, against the original program on Dolphin's exact DSP | identical, except for voices that go through the pitch filters (below): there, the difference is below -30 dB |
 | The Zelda program: the same, and its filters, echoes and chorus | identical |
+| The sound processor: every instruction and 1,500 short programs, against Dolphin's interpreter | identical, interpreted and compiled |
 | Memory cards, disc, controllers, graphics commands | small programs of our own |
 
 These need a disc, and Dolphin for comparison, so they are run by hand:
@@ -110,6 +116,9 @@ These need a disc, and Dolphin for comparison, so they are run by hand:
   below 2. Dolphin's own two renderers differ from each other by 3 to 6.
 - **Saves.** Dolphin's Melee continued a save made here, and the other way
   round.
+- **Original sound programs.** AX and the Zelda program, run by our sound
+  processor on the inputs of the tests above, left exactly the same in memory as
+  on Dolphin (18 MB). Both games also run with them.
 - **The whole game.** Interpreter and compiler gave the same memory and sound
   over the first 1,500 fields of Melee, and the same memory over the first 1,200
   of The Wind Waker.
@@ -169,9 +178,8 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 
 - **Savestates, movies, cheats and picture filters**, and plugins can't read the
   game's memory.
-- **Sound programs** other than Melee's version of AX and The Wind Waker's of the
-  Zelda program. A game with another one stays silent, and the page says so.
-  Music that the disc drive plays by itself isn't there either.
+- **Sound**: music that the disc drive plays by itself, and routines in the sound
+  processor's ROM that are only used for talking to a Game Boy Advance.
 - **Graphics**: more than two texture coordinates per vertex (Melee uses them,
   with little effect), more than one texture matrix per vertex, lines, logic
   operations, and reading colours of the screen with the processor. The report

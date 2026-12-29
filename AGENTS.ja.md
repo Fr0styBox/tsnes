@@ -64,7 +64,7 @@ npx vite-node scripts/compare-gx.ts
 - nestest が失敗したら、最初に食い違った行を見て、そのアドレス付近のコードを読みます。
 - blargg のテストは、失敗すると自分で報告を表示します。失敗コードの意味は、ROM の隣にある `source/*.s` でわかります。
 - `UPDATE_GOLDEN=1` を付けると、RDP の基準画像を記録し直します。画像が変わった理由がわかっている場合にだけ使ってください。
-- ゲームキューブの基準となる結果は、このコアではなく Dolphin で記録したものです（`scripts/record-{gekko,ax}-golden.ts`）。
+- ゲームキューブの基準となる結果は、このコアではなく Dolphin で記録したものです（`scripts/record-{gekko,dsp,ax,zelda}-golden.ts`）。
 - 何を実行し、どういう結果になったかを報告してください。テストしていないものや飛ばされたものがあれば、そう書きます。
 
 ## コメント

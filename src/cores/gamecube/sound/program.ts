@@ -46,6 +46,15 @@ export interface Program {
   /** The time asked for with Voice.later() has come.
    *  Voice.later()で頼んでおいた時刻になった。 */
   due(): void;
+  /** Only of a program that is run as it is (../dsp/running.ts). It wants to see all
+   *  mail, also about other programs; says whether there is one that it hasn't
+   *  read; and is told when its own was taken.
+   *  本物のプログラムを実行している場合（../dsp/running.ts）だけのもの。ほかのプログ
+   *  ラムについてのメールも含め、すべてのメールを受け取る。まだ読んでいないメールがあ
+   *  るかを示し、自分のメールが読まれたことを知らせてもらう。 */
+  readonly takesAllMail?: boolean;
+  readonly unread?: boolean;
+  taken?(): void;
 }
 
 /** What a program can do to be noticed. / プログラムの側から働きかける手段。 */
@@ -58,20 +67,22 @@ export interface Voice {
   /** Call due() in so many cycles of the main processor.
    *  メインプロセッサのサイクル数で、これだけ後に due()を呼ぶ。 */
   later(cycles: number): void;
+  /** Interrupt the main processor, without a mail.
+   *  メールなしで、メインプロセッサに割り込む。 */
+  interrupt(): void;
+  /** Whether it hasn't read the last mail yet.
+   *  メインプロセッサが、前のメールをまだ読んでいないか。 */
+  readonly unread: boolean;
 }
 
 /**
  * AX's conversation. Every 5 ms it gets a mail BABExxxx, and then the address of
  * a list of things to do. When it's finished, it says DCD10002.
- *
- * `ax` does what is in the lists. null: it's a program that nobody here knows.
- * Then this pretends to work, so that the game goes on, without sound.
+ * `ax` does what is in the lists.
  *
  * AX とのやりとり。5 ms ごとに BABExxxx というメールが届き、その次が処理の
  * リストのアドレスになる。終わると DCD10002 と答える。
- *
- * リストの処理は `ax` が行う。null なら、ここでは中身のわからないプログラム。そ
- * の場合は、ゲームが先へ進めるように、動いているふりだけをする。音は出ない。
+ * リストの処理は `ax` が行う。
  */
 export class AxProgram implements Program {
   /** The next mail is the address of a list. / 次のメールは、リストのアドレス。 */
@@ -79,7 +90,7 @@ export class AxProgram implements Program {
   /** Lists so far. / これまでに届いたリストの数。 */
   lists = 0;
 
-  constructor(private readonly voice: Voice, private readonly ax: Ax | null) {}
+  constructor(private readonly voice: Voice, private readonly ax: Ax) {}
 
   start(): void {
     this.voice.say(0xdcd10000, true);
@@ -92,7 +103,7 @@ export class AxProgram implements Program {
       // the DSP would be finished. It doesn't look before that.
       // 処理はすべてここで済ませるが、ゲームに知らせるのは、実際の DSP なら終わ
       // る頃になってから。ゲームはそれまで結果を見ない。
-      this.voice.later(this.ax ? this.ax.run(mail) : 500_000);
+      this.voice.later(this.ax.run(mail));
     } else if (mail >>> 16 === 0xbabe) this.listNext = true;
   }
   nudge(): void {}

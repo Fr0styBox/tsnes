@@ -15,6 +15,8 @@ roms/
 *.ciso
 *.gcm
 *.rvz
+*.gba
+*.agb
 
 # Editor/OS noise
 .DS_Store

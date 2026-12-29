@@ -15,11 +15,11 @@ import type { CartOptions, SaveType } from "../src/cores/gba/cart/cart";
 import { CLOCK, Gba } from "../src/cores/gba/gba";
 import { haveGbaTests, loadGba, verdict } from "./gba_suite";
 
-describe.skipIf(!haveGbaTests("alyosha"))("alyosha's tests for saves", () => {
+describe.skipIf(!haveGbaTests("jsmolka"))("jsmolka's tests for saves", () => {
   it.each<[string, SaveType]>([
     ["none", "none"], ["sram", "sram"], ["flash64", "flash64"], ["flash128", "flash128"],
   ])("%s", (name, saveType) => {
-    const gba = loadGba(`alyosha/save/${name}.gba`);
+    const gba = loadGba(`jsmolka/save/${name}.gba`);
     expect(gba.cart.saveType).toBe(saveType);
     expect(verdict(gba)).toBe("passed");
   });

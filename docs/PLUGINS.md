@@ -215,6 +215,7 @@ a state.
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie or "AAAA:VV" / "AAAA?CC:VV"
 api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark, one code or several
+api.cheats.add("82025BC4 FFFF"); // Game Boy Advance: CodeBreaker, GameShark, Action Replay or "AAAAAAAA:VV"
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

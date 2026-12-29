@@ -149,6 +149,7 @@ api.state.load(h);            // 元に戻す。記録中なら録り直しに�
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie、または "AAAA:VV"、"AAAA?CC:VV"
 api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark。1つでも複数でもよい
+api.cheats.add("82025BC4 FFFF"); // ゲームボーイアドバンス: CodeBreaker、GameShark、Action Replay、または"AAAAAAAA:VV"
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

@@ -139,8 +139,8 @@ the scanline counter on A12).
 - [n64-server.ts](../src/web/n64-server.ts) and
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
-  delivers them. Each order carries its input, so movies stay exact. NES and
-  SNES need so little time that they run on the page.
+  delivers them. Each order carries its input, so movies stay exact. NES, SNES
+  and Game Boy Advance need so little time that they run on the page.
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): the same for
   the GameCube, which needs two threads: one runs the console, the other draws
   its pictures with the graphics chip, on a canvas that belongs to it. The
@@ -183,8 +183,9 @@ comments, break the code they describe, and see which tests fail and how.
 ## The other consoles (src/cores/)
 
 This tour covers the NES core. The [SNES core](../src/cores/snes/README.md), the
-[N64 core](../src/cores/n64/README.md) and the
-[GameCube core](../src/cores/gamecube/README.md) follow the same principles:
+[N64 core](../src/cores/n64/README.md), the
+[GameCube core](../src/cores/gamecube/README.md) and the
+[Game Boy Advance core](../src/cores/gba/README.md) follow the same principles:
 they are deterministic, don't use the DOM, and have the explanations where the
 hardware is implemented. What to know before reading them:
 
@@ -204,3 +205,7 @@ hardware is implemented. What to know before reading them:
   instead of being drawn in software, and the sound program is rebuilt instead
   of executed. So the picture can differ slightly between devices. Memory,
   timing and sound can't. Dolphin is what it is compared with.
+- **Game Boy Advance**: exact to the cycle again. As on the SNES, an access to
+  memory takes as long as its address demands, but the other chips aren't moved on
+  with each of them. They have alarm clocks for what others can notice, and do the
+  rest later, all at once. It has a tour of its own: [GBA.md](GBA.md).

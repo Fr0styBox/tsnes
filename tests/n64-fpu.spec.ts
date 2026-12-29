@@ -4,6 +4,12 @@
  * n64-systemtest.
  *
  *   STRESS=1 npx vitest run tests/n64-fpu.spec.ts     millions of random inputs
+ *
+ * FPU を、実機で測定された結果と比較する。難しい入力を選んだもの
+ * （n64-fpu-cases.txt）と、多数のランダムな入力から求めたハッシュがあり、どちら
+ * も n64-systemtest のもの。
+ *
+ *   STRESS=1 npx vitest run tests/n64-fpu.spec.ts     何百万ものランダムな入力
  */
 
 import { readFileSync } from "node:fs";
@@ -20,16 +26,17 @@ const regs = new BigUint64Array(cop1.regsBytes().buffer, cop1.regsBytes().byteOf
 const STATUS = 12;
 const CAUSE = 13;
 const EPC = 14;
-const NORMAL = 0x34000000; // Status: FPU on, 32 registers
+const NORMAL = 0x34000000; // Status: FPU on, 32 registers / Status: FPU は有効、レジスタは 32 個
 const EXL = 2;
 const PC = 0x80001000;
 const FS = 1 << 24;
 const CONDITION = 1 << 23;
 
-/** Execute one COP1 instruction. True if it raised an exception. */
+/** Execute one COP1 instruction. True if it raised an exception.
+ *  COP1 命令を 1 つ実行する。例外が起きれば true。 */
 function run(op: number, fcr31: number): boolean {
   cop0[STATUS] = NORMAL;
-  cop0[CAUSE] = 0x20000000; // left over from something else
+  cop0[CAUSE] = 0x20000000; // left over from something else / 別の例外で残った値
   cop1.fcr31 = fcr31;
   cop1.execute(op, PC);
   const failed = (cop0[STATUS] & EXL) !== 0;
@@ -46,7 +53,8 @@ const FORMATS: Record<string, number> = { f32: 0x10, f64: 0x11, i32: 0x14, i64: 
 /** f4 = f0 op f2 */
 const encode = (fn: number, from: string) =>
   ((0x11 << 26) | (FORMATS[from] << 21) | (2 << 16) | (4 << 6) | fn) >>> 0;
-/** "Convert" comes in all of these, by rounding mode. */
+/** "Convert" comes in all of these, by rounding mode.
+ *  "Convert"には、丸めモードごとにこれらの命令がある。 */
 const TO_INTEGER: Record<string, [number, number[]]> = {
   ConvertToW: [0x24, [0x0c, 0x0d, 0x0e, 0x0f]],
   ConvertToL: [0x25, [0x08, 0x09, 0x0a, 0x0b]],
@@ -60,7 +68,9 @@ describe("n64 FPU", () => {
   const cases = readFileSync(join(__dirname, "n64-fpu-cases.txt"), "utf8").split("\n").filter((l) => l && l[0] !== "#");
 
   /** One instruction, one mode, with every combination of enabled exceptions
-   *  that makes a difference. */
+   *  that makes a difference.
+   *  1 つの命令を 1 つのモードで調べる。例外の許可は、違いが出る組み合わせを
+   *  すべて試す。 */
   function check(what: string, op: number, fcr31: number, a: bigint, b: bigint, cause: number, result: bigint): void {
     const start = (enables: number, causes = 0) => {
       regs[0] = a;
@@ -72,7 +82,7 @@ describe("n64 FPU", () => {
     const unimplemented = cause === 32;
     if (!unimplemented) {
       for (const enables of [0, ~cause & 31]) {
-        if (enables & 3 && cause & 2) continue; // below
+        if (enables & 3 && cause & 2) continue; // below / 下で調べる
         for (const before of [0, ~enables & 31]) {
           expect(see(start(enables, before)), what).toEqual({
             failed: false,
@@ -84,6 +94,8 @@ describe("n64 FPU", () => {
       if (cause === 0) return;
     }
     // Underflow can be reported but not raised: then it is "unimplemented".
+    // アンダーフローは報告できるが、例外にはできない。その場合は「未実装」
+    // （unimplemented）になる。
     const tiny = cause === 3;
     for (const enables of unimplemented ? [31, 0] : tiny ? [31, 3, 2, 1] : [31, cause]) {
       const raised = unimplemented || tiny ? 32 : cause;
@@ -112,6 +124,8 @@ describe("n64 FPU", () => {
         } else {
           check(line, encode(integer[0], from), fcr31, a, b, cause, result);
           // These have the mode built in, and ignore the other one.
+          // これらは丸めモードが命令に含まれていて、設定されているモードは無視
+          // する。
           for (const other of [2, 3]) check(line, encode(integer[1][rm], from), fcr31 ^ rm ^ other, a, b, cause, result);
         }
         n++;
@@ -132,6 +146,7 @@ describe("n64 FPU", () => {
     };
     const wide = (bits: number, isNaN: boolean) =>
       // Sign, exponent, the bit that makes it quiet, and the rest.
+      // 符号、指数、quiet NaN にするビット、残り。
       isNaN ? (BigInt((bits >>> 31) << 3 | 7) << 60n) | (BigInt((bits & 0x400000 ? 0xff8 : 0xff0)) << 48n) | BigInt(bits & 0x3fffff) : new BigUint64Array(new Float64Array([value(bits)]).buffer)[0];
     for (const a of [...quiet, ...signaling, ...numbers]) {
       for (const b of [...quiet, ...signaling, ...numbers]) {
@@ -158,6 +173,7 @@ describe("n64 FPU", () => {
   it("moves bits without looking at them", () => {
     for (const fmt of ["f32", "f64"]) {
       regs[0] = 0x012345677f800001n; // as a single, a NaN it would refuse
+                                     // 単精度として見ると、受け付けられない NaN
       expect(run(encode(0x06, fmt), 0x1f << 12)).toBe(false);
       expect(regs[4]).toBe(regs[0]);
       expect(cop1.fcr31).toBe(0x1f << 12);
@@ -198,6 +214,8 @@ describe("n64 FPU", () => {
     run(cfc1(0), 0);
     expect(cpu.gpr[6]).toBe(0xa00);
     // Exceptions by hand: enabled ones, and "unimplemented" always.
+    // 例外を手動で起こす。許可されているものだけが起き、「未実装」は必ず
+    // 起きる。
     for (let bit = 0; bit < 5; bit++) {
       expect(write(1 << (12 + bit))).toBe(false);
       expect(write((1 << (12 + bit)) | (1 << (7 + bit)))).toBe(true);
@@ -225,9 +243,10 @@ describe("n64 FPU", () => {
     expect(regs[1]).toBe(bits(6));
     half(op3(0, 2, 28, 31)); // f2 = f28 + f31
     expect(regs[2]).toBe(bits(-26));
-    half(op3(6, 19, 31, 0)); // mov.s copies everything
+    half(op3(6, 19, 31, 0)); // mov.s copies everything / mov.s はすべてをコピーする
     expect(regs[19]).toBe(regs[30]);
     // Moves from and to the CPU: odd ones are the upper halves of even ones.
+    // CPU との間の転送。奇数番目は、偶数番目のレジスタの上位半分になる。
     [regs[0], regs[1]] = [0x0000111122223333n, 0x4444555566667777n];
     cpu.gpr[4] = 0x77776666;
     half(((0x11 << 26) | (4 << 21) | (2 << 16) | (1 << 11)) >>> 0); // mtc1 v0, f1
@@ -240,7 +259,8 @@ describe("n64 FPU", () => {
 describe("n64 FPU, random inputs", () => {
   const MASK64 = (1n << 64n) - 1n;
   const MASK128 = (1n << 128n) - 1n;
-  /** The generator of the original, "oorandom": PCG32 and PCG64. */
+  /** The generator of the original, "oorandom": PCG32 and PCG64.
+   *  元のテストで使われている乱数生成器"oorandom"。PCG32 と PCG64。 */
   function pcg32(): () => bigint {
     const inc = (1442695040888963407n << 1n) | 1n;
     let state = 0n;
@@ -295,6 +315,7 @@ describe("n64 FPU, random inputs", () => {
       regs[2] = random();
       run(op, (i & 1 ? FS : 0) | ((i >> 1) & 3));
       // After an exception, that is the result from before.
+      // 例外の後は、前の結果が残っている。
       hash = (hash * 397n) & MASK64 ^ regs[4];
       hash = (hash * 397n) & MASK64 ^ BigInt(cop1.fcr31);
     }

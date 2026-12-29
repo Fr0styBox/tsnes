@@ -2,6 +2,11 @@
  * N64 settings for one game: how it saves, and what is in the controllers.
  * The emulator has a list (cores/n64/library.ts), so this is only for games
  * that aren't on it, changed ones, and for choosing another pak.
+ *
+ * ゲームごとの N64 の設定。セーブの方式と、コントローラーに差すものを選ぶ。
+ * エミュレーターはゲームの一覧（cores/n64/library.ts）を持っているので、これが
+ * 必要になるのは、一覧にないゲーム、改造されたゲーム、別のパックを使いたい場合
+ * だけ。
  */
 
 import type { PakType, SaveType } from "../cores/n64/library";
@@ -30,7 +35,7 @@ export function HardwareControls({ host, phone }: { host: EmuHost; phone: boolea
   const label = phone ? "phone-label" : "text-ink-dim";
   const busy = host.movieSession.mode !== "idle";
 
-  /** "auto" is whatever the list says. */
+  /** "auto" is whatever the list says. / 「auto」は一覧に載っているとおりの設定。 */
   const choice = <T extends string>(names: Record<T, string>, automatic: T, chosen: T | undefined, choose: (v: T | undefined) => void) => (
     <select
       class={button}
@@ -49,7 +54,7 @@ export function HardwareControls({ host, phone }: { host: EmuHost; phone: boolea
   );
 
   const { save, paks } = host.hardware;
-  /** A phone has one player, usually. */
+  /** A phone has one player, usually. / スマートフォンで遊ぶのは、たいてい 1 人。 */
   const controllers = phone ? [0] : [0, 1, 2, 3];
   return (
     <div

@@ -1,198 +1,204 @@
-# How tsnes works — a tour of the NES through its emulator
+# How tsnes works: a tour of the NES through its emulator
 
-This document reads the machine in the same order the code does. Every
-section names the file that implements it; the files carry the detailed
-commentary. NESDev wiki terminology is used throughout so you can cross-
-reference: https://www.nesdev.org/wiki/
+English | [日本語](ARCHITECTURE.ja.md)
 
-## The one idea everything hangs on
+This document goes through the console in the order the code does. Each
+section names the file that implements it, and the files explain the details
+in their comments. The terms are those of the NESDev wiki, so you can look
+things up there: https://www.nesdev.org/wiki/
 
-A 6502 touches the memory bus on **every single cycle** — there are no
-idle cycles, only reads nobody cares about. tsnes turns that into its
-timing model:
+## Timing: every memory access is one cycle
 
-> Every CPU memory access costs exactly one CPU cycle, and inside each
-> access the rest of the machine advances: 3 PPU dots (two before the
-> data transfer, one during it) and 1 APU cycle.
+A 6502 uses the memory bus on every single cycle. It has no idle cycles, only
+reads whose result it throws away. tsnes builds its timing on that:
 
-That single rule, in [bus.ts](../src/cores/nes/bus.ts), is why there is no
-scheduler, no event queue, and no "catch-up" logic anywhere: if the CPU
-performs the hardware's exact sequence of reads and writes, every
-timing-sensitive behavior — mid-instruction NMIs, sprite-0 hits read
-through $2002, MMC3 IRQs landing on the right pixel, DMC DMA corrupting
-a controller read — falls out by construction. The accuracy test ROMs
-in `npm test` exist to prove that sentence.
+> Every CPU memory access costs exactly one CPU cycle, and within it the rest
+> of the console advances: the PPU by 3 dots (two before the data is
+> transferred, one during it) and the APU by 1 cycle.
+
+This rule is implemented in [bus.ts](../src/cores/nes/bus.ts), and it is why
+there is no scheduler, no event queue and no code for catching up. As long as
+the CPU makes the same reads and writes in the same order as the real one, the
+things that depend on timing come out right without code of their own: NMIs in
+the middle of an instruction, sprite 0 hits read through $2002, MMC3 IRQs at the
+right pixel, DMC DMA that disturbs a controller read. The accuracy test ROMs in
+`npm test` check that this holds.
 
 ## The console (src/cores/nes/nes.ts)
 
-`Nes` wires the parts together and exposes `runFrame()`. Two contracts
-matter:
+`Nes` connects the parts and offers `runFrame()`. It guarantees two things:
 
-- **Determinism**: no wall-clock, no randomness; same ROM + same
-  per-frame inputs ⇒ bit-identical execution forever. TAS replay
-  (movie.ts) is nothing more than this contract plus a list of inputs.
-- **Serializability**: every mutable field of every component is
+- **Determinism**: it uses no clock and no random numbers. The same ROM with
+  the same input for each frame always gives the same result, bit for bit.
+  Replaying a TAS (movie.ts) needs nothing more than this and a list of inputs.
+- **Complete savestates**: every field that can change, in every component, is
   written by `saveState()` ([serialize.ts](../src/cores/shared/serialize.ts)).
-  The determinism specs catch any field someone forgets.
+  The determinism tests notice if one was forgotten.
 
-## CPU — the 2A03's 6502 core (src/cores/nes/cpu/cpu.ts)
+## The CPU: the 6502 in the 2A03 (src/cores/nes/cpu/cpu.ts)
 
-The dispatch is one `switch` over all 256 opcodes; each case spells out
-its bus traffic. The interesting machinery:
+One `switch` covers all 256 opcodes, and each case spells out what happens on
+the bus. The parts that need explaining:
 
-- **Dummy accesses.** Indexed reads that cross a page read the
-  un-carried address first; indexed writes and read-modify-writes
-  always do; RMW instructions write the old value back before the new
-  one. Games and tests observe these through registers with side
-  effects.
-- **The interrupt poll pipeline.** Hardware polls interrupts with
-  one-cycle-stale signals at the end of each instruction. We model it
-  with a two-deep shift register (`pollNow*` → `pollPrev*`) updated
-  every cycle by the bus. CLI/SEI/PLP "delayed I" behavior, RTI's
-  immediate effect, the taken-branch IRQ-ignore quirk, and NMI
-  hijacking of BRK all come out of this one mechanism (plus one
-  explicit erase in `branch()` — see blargg's 5-branch_delays_irq).
-- **Reset** is an interrupt sequence with the stack writes turned into
-  reads — which is why SP lands at $FD and the first instruction
-  executes at cycle 7 (nestest's `CYC:7`).
+- **Dummy accesses.** An indexed read that crosses a page first reads from the
+  address without the carry. Indexed writes and read-modify-write instructions
+  always do that. Read-modify-write instructions also write the old value back
+  before the new one. Games and tests can see all this through registers with
+  side effects.
+- **When interrupts are polled.** At the end of each instruction the CPU looks
+  at the interrupt signals as they were one cycle earlier. We model that with a
+  shift register two entries deep (`pollNow*` → `pollPrev*`), which the bus
+  updates every cycle. The delayed effect of CLI, SEI and PLP on the I flag, the
+  immediate effect of RTI, the IRQ that a taken branch ignores, and the NMI that
+  takes over a BRK all follow from it, plus one explicit erase in `branch()`
+  (see blargg's 5-branch_delays_irq).
+- **Reset** is an interrupt sequence whose stack writes are turned into reads.
+  That is why SP ends up at $FD and the first instruction runs at cycle 7
+  (`CYC:7` in nestest).
 
-The tracer ([trace.ts](../src/cores/nes/cpu/trace.ts)) prints Nintendulator-
-format lines so the whole CPU can be diffed against the canonical
-nestest golden log — our strictest single test.
+The tracer ([trace.ts](../src/cores/nes/cpu/trace.ts)) prints lines in
+Nintendulator's format, so that the whole CPU can be compared with the nestest
+golden log. No other single test is as strict.
 
-## PPU — a television chase (src/cores/nes/ppu/ppu.ts)
+## The PPU: the picture, dot by dot (src/cores/nes/ppu/ppu.ts)
 
-The PPU renders 341 dots × 262 scanlines, three dots per CPU cycle.
-`step()` is one dot of work; the file's sections mirror the hardware:
+The PPU goes through 262 scanlines of 341 dots, three dots per CPU cycle.
+`step()` does the work of one dot. The sections of the file follow the
+hardware:
 
-- **Loopy v/t/x/w**: one 15-bit register (`v`) is simultaneously the
-  $2007 pointer and the live scroll position; `t` is the staged copy,
-  reloaded into `v` at dot 257 (horizontal) and dots 280-304 of the
-  pre-render line (vertical). Split-screen scrolling tricks are just
-  games exploiting this shared plumbing mid-frame.
-- **Background pipeline**: an 8-dot fetch ritual (nametable byte,
-  attribute byte, two pattern planes) feeding 16-bit shift registers;
-  the pixel is bit `15 - fineX` — free sub-tile scrolling.
-- **Sprite evaluation**: dots 65-256 run a small state machine copying
-  in-range OAM entries to secondary OAM — including the silicon bug
-  where, after 8 sprites, the scan walks OAM *diagonally* (the sprite
-  overflow flag's false positives/negatives are faithfully wrong).
-- **Sprite 0 hit, $2002 races, the odd-frame skipped dot**: each is a
-  few lines with a comment explaining which test ROM pins it down.
-- **Two-dot fetches**: the PPU's data pins double as the low address
-  pins, so each fetch is an address dot (`latchAddress()`) and a data dot
-  (`fetch()`). A $2006 write or $2007 read in between makes it read from
-  a mix of two addresses.
-- **Register writes in flight**: $2001, $2006 and $2007 take effect 2-4
-  dots after the CPU cycle ends (`landRegisterEffects()`).
-- **A12 watching**: every PPU bus address flows through `watchA12()`,
-  with the low-pass filter MMC3 needs. It hears an address on the fetch's
-  first dot.
-- **Leftovers**: switching rendering off freezes this machinery instead of
-  resetting it, so switching it on mid-frame can overwrite OAM or draw
-  stale sprites. AccuracyCoin tests most of these cases.
+- **Scrolling (Loopy's v, t, x and w)**: one 15-bit register, `v`, is both the
+  $2007 pointer and the current scroll position. `t` is a prepared copy that is
+  loaded into `v` at dot 257 (horizontal part) and at dots 280-304 of the
+  pre-render line (vertical part). Games split the screen by changing these
+  registers in the middle of a frame.
+- **Background**: every 8 dots the PPU fetches a nametable byte, an attribute
+  byte and two pattern planes, which go into 16-bit shift registers. The pixel
+  is bit `15 - fineX`, so scrolling by less than a tile takes no extra work.
+- **Sprite evaluation**: at dots 65-256 a small state machine copies the
+  sprites of the next line from OAM to secondary OAM. After the eighth sprite,
+  a bug in the chip makes it move through OAM diagonally. The sprite overflow
+  flag is therefore sometimes wrong, and here it is wrong in the same cases.
+- **Sprite 0 hit, races at $2002, the dot skipped in odd frames**: a few lines
+  each, with a comment that names the test ROM behind them.
+- **Fetches of two dots**: the PPU's data pins are also the low address pins, so
+  each fetch has a dot for the address (`latchAddress()`) and one for the data
+  (`fetch()`). A $2006 write or $2007 read in between makes it read from a
+  mix of two addresses.
+- **Delayed register writes**: $2001, $2006 and $2007 take effect 2-4 dots
+  after the CPU cycle ends (`landRegisterEffects()`).
+- **Watching A12**: every address on the PPU bus goes through `watchA12()`,
+  which has the low-pass filter that the MMC3 needs. It gets the address on the
+  first dot of the fetch.
+- **Leftovers**: switching rendering off stops all of this where it is, and
+  resets nothing. Switching it back on in the middle of a frame can
+  therefore overwrite OAM or draw stale sprites. AccuracyCoin tests most of
+  these cases.
 
-Color is a 512-entry lookup (64 colors × 8 emphasis states) built in
-[palette.ts](../src/cores/nes/ppu/palette.ts).
+Colors come from a table of 512 entries (64 colors × 8 emphasis settings), built
+in [palette.ts](../src/cores/nes/ppu/palette.ts).
 
-## APU — clockwork sound (src/cores/nes/apu/)
+## The APU: sound (src/cores/nes/apu/)
 
-[channels.ts](../src/cores/nes/apu/channels.ts) implements the five voices
-as the counters they are (timer → sequencer → envelope/length gates);
-[apu.ts](../src/cores/nes/apu/apu.ts) holds the frame counter — quarter/half
-clocks and the frame IRQ at cycle positions calibrated against blargg's
-jitter tests — and the nonlinear mixer (lookup tables of the measured
-DAC curves). Output is decimated from 1.79 MHz to the audio device rate
-with a box filter plus the console's approximate analog chain (90 Hz,
-440 Hz high-pass; 14 kHz low-pass).
+[channels.ts](../src/cores/nes/apu/channels.ts) implements the five channels as
+the counters they are in the chip: a timer drives a sequencer, and the envelope
+and length counter decide how loud it is and when it stops.
+[apu.ts](../src/cores/nes/apu/apu.ts) has the frame counter and the mixer. The
+frame counter gives the quarter and half frame clocks and the frame IRQ, at
+cycles that were found with blargg's jitter tests. The mixer isn't linear, and
+uses lookup tables of the measured DAC curves. The output is reduced from
+1.79 MHz to the sample rate of the audio device with a box filter, followed by an
+approximation of the console's analog filters (high-pass at 90 Hz and 440 Hz,
+low-pass at 14 kHz).
 
-The DMC channel's DMA fetches stall the CPU via the bus — including the
-halt-cycle re-read that double-clocks $4016, the bug that makes real
-games drop inputs during sample playback.
+When the DMC channel fetches a sample by DMA, it stops the CPU, by way of the
+bus. While it is stopped, the CPU repeats the read it was about to make, and if
+that is one of $4016, the controller is clocked twice. On the real console, this is how games lose button
+presses while a sample plays.
 
 ## Cartridges (src/cores/nes/cart/)
 
-`Mapper` precomputes banking into offset tables (four 8 KiB PRG slots,
-eight 1 KiB CHR slots) so a banked access costs a shift and an add.
-Nametable mirroring is a 4-entry layout table — including AxROM's
-single-screen page flip. Each mapper file's header explains what the
-board was *for*: NROM (nothing), UxROM (fixed-bank + switchable),
-CNROM (CHR switching), MMC1 (serial 5-bit port), AxROM (32K + screen
-flip), MMC3 (fine banking + the A12 scanline counter).
+`Mapper` keeps the banks as tables of offsets (four 8 KiB slots for PRG, eight
+1 KiB slots for CHR), so an access through them costs a shift and an addition.
+Nametable mirroring is a table with 4 entries, which also covers AxROM's
+switching between two single screens. The comment at the top of each mapper says
+what the board was made for: NROM (no switching), UxROM (one fixed bank, one
+switchable), CNROM (switches CHR), MMC1 (registers written one bit at a time, 5
+bits in all), AxROM (32 KiB banks and the screen switch), MMC3 (small banks and
+the scanline counter on A12).
 
 ## The frontend (src/web/)
 
-- [emu-host.ts](../src/web/emu-host.ts): the real-time loop. Audio is
-  the clock — each animation frame, emulate until the audio buffer
-  holds ~60 ms. Video can't drift because it never had its own clock.
-- [audio.ts](../src/web/audio.ts) + `public/audio-worklet.js`: a
-  lock-free SharedArrayBuffer ring into the audio thread (postMessage
-  fallback when the page isn't cross-origin isolated). Always in stereo;
+- [emu-host.ts](../src/web/emu-host.ts): the main loop. Audio sets the pace: at
+  each animation frame, it emulates until the audio buffer holds about 60 ms.
+  The picture can't drift away from the sound, as it has no clock of its own.
+- [audio.ts](../src/web/audio.ts) and `public/audio-worklet.js`: a lock-free
+  ring buffer in a SharedArrayBuffer leads to the audio thread. If the page
+  isn't cross-origin isolated, postMessage is used instead. Always in stereo;
   the NES is mono, and the SNES core mixes its two channels into one for
   now, so both play the same on either side.
 - [n64-server.ts](../src/web/n64-server.ts) and
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
-  delivers them; each order carries its input, so movies stay exact. NES and
+  delivers them. Each order carries its input, so movies stay exact. NES and
   SNES need so little time that they run on the page.
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): the same for
   the GameCube, which needs two threads: one runs the console, the other draws
   its pictures with the graphics chip, on a canvas that belongs to it. The
   page never sees those pixels.
-- [video.ts](../src/web/video.ts): the PPU's ABGR framebuffer is
-  already ImageData's memory layout — presenting is one copy.
+- [video.ts](../src/web/video.ts): the PPU's framebuffer (ABGR) is laid out
+  in memory like ImageData, so showing it takes one copy.
 - [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
   Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
-  default; chosen in Settings or the phone menu.
+  default, and chosen in Settings or the phone menu.
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
-  feed the same per-frame controller word as keyboard and gamepads.
-- [movie.ts](../src/cores/shared/movie.ts): TAS recording = one number per
-  controller per frame; FM2 import/export for FCEUX interop, and `.tsm` for
-  the other consoles.
+  feed the same controller word per frame as keyboard and gamepads.
+- [movie.ts](../src/cores/shared/movie.ts): a TAS recording is one number per
+  controller per frame. NES movies import and export as FM2, for FCEUX. The
+  other consoles use `.tsm`.
 - [input.ts](../src/web/input.ts) and [rumble.ts](../src/web/rumble.ts):
   keyboard, gamepads and touch become one pad word per player, and the N64's
-  Rumble Pak shakes whatever can.
-- [cheats.ts](../src/cores/nes/cheats.ts): the Game Genie's bit-transposed
-  letter cipher and its read-intercept model, plus RAM freezes.
+  Rumble Pak shakes whatever can shake.
+- [cheats.ts](../src/cores/nes/cheats.ts): how Game Genie codes are scrambled
+  into letters, how they replace what the CPU reads, and codes that hold a
+  value in RAM.
 
-## Knowing it's right
+## How we know it is right
 
-Three layers of proof, all in `npm test`:
+`npm test` checks it in three ways:
 
-1. **nestest golden log** — the CPU diffed line-by-line against a
-   known-good emulator, cycle counts included.
-2. **The blargg matrix** — ~100 hardware test ROMs across CPU timing,
-   PPU races, sprites, APU, resets and MMC3 IRQs, run headless via the
-   $6000 protocol or by reading the verdict out of the nametable.
-3. **Determinism specs** — fresh-run equivalence, savestate-roundtrip
-   exact-future, TAS replay with a re-record, byte-identical re-saves.
+1. **The nestest golden log**: the CPU is compared line by line with an
+   emulator known to be right, cycle counts included.
+2. **blargg's test ROMs**: about 100 ROMs for CPU timing, PPU races, sprites,
+   the APU, resets and MMC3 IRQs. They run without a screen. The result is read
+   from $6000, or from the nametable.
+3. **Determinism tests**: two fresh runs are identical, a savestate leads to
+   the same future, a TAS with a re-record replays correctly, and saving again
+   gives the same bytes.
 
-When a behavior is "weird on purpose" (the sprite overflow bug, the
-$2002 race, MMC3 revision differences), the comment at the
-implementation site names the test ROM that demanded it. If you want
-to understand the NES, those comments — and the failing diffs you get
-by breaking them — are the curriculum.
+Where a behavior is odd on purpose (the sprite overflow bug, the $2002 race,
+the differences between MMC3 revisions), the comment beside it names the test
+ROM that requires it. A good way to get to know the NES is to read those
+comments, break the code they describe, and see which tests fail and how.
 
 ## The other consoles (src/cores/)
 
-This tour covers the NES core; the same philosophy — deterministic,
-serializable, DOM-free, comments-at-the-hardware-site — carries the
-[SNES core](../src/cores/snes/README.md), the
+This tour covers the NES core. The [SNES core](../src/cores/snes/README.md), the
 [N64 core](../src/cores/n64/README.md) and the
-[GameCube core](../src/cores/gamecube/README.md). Three shapes worth knowing
-before reading them:
+[GameCube core](../src/cores/gamecube/README.md) follow the same principles:
+they are deterministic, don't use the DOM, and have the explanations where the
+hardware is implemented. What to know before reading them:
 
-- **SNES**: same timing atom (one CPU memory access), but accesses map
-  to 6/8/12 master clocks and the APU is a second computer synced by a
-  nominal crystal ratio. The PPU renders a whole scanline at a time.
-- **N64**: the accuracy bar shifts from cycle-accurate to
-  **game-accurate** (exact architectural state, approximate memory/DMA
-  timing — each approximation documented where it lives). The RSP runs
-  real microcode and the RDP rasterizes in software, so the whole
-  pipeline is testable headlessly; krom's on-console ROM suites are
-  the certification battery. Its processors are compiled to WebAssembly
-  while the game runs: [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and
-  WebAssembly itself.
+- **SNES**: the unit of time is again one memory access by the CPU, but an
+  access takes 6, 8 or 12 master clocks. The APU is a second computer, kept in
+  step by the nominal ratio of the two crystals. The PPU draws a whole scanline
+  at a time.
+- **N64**: the goal is no longer that every cycle is right, but that games run
+  as they should. The state of the processors is exact, and the timing of
+  memory and DMA is approximate. Each approximation is documented where it is
+  made. The RSP runs the real microcode and the RDP draws in software, so
+  everything can be tested without a screen, mostly with krom's test ROMs. The
+  processors are compiled to WebAssembly while the game runs:
+  [WEBASSEMBLY.md](WEBASSEMBLY.md) explains how, and WebAssembly itself.
 - **GameCube**: the processor is compiled in the same way, but the rest is one
   level higher. The graphics chip's commands are translated for WebGL 2
   instead of being drawn in software, and the sound program is rebuilt instead

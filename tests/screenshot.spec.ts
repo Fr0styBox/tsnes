@@ -1,10 +1,20 @@
 /**
- * Debug utility, not a test: dump the framebuffer after running a ROM.
+ * Not a test but a tool for debugging: runs a ROM and writes the framebuffer to
+ * a file.
  *
  *   SHOT_ROM=nes-test-roms/...rom.nes SHOT_FRAMES=120 npx vitest run tests/screenshot.spec.ts
  *
- * Writes /tmp/tsnes-shot.bmp (24-bit uncompressed — trivial to emit with
- * zero dependencies; convert with `sips -s format png` if needed).
+ * The file is /tmp/tsnes-shot.bmp, a 24-bit uncompressed BMP, because that is
+ * easy to write without a library. Convert it with `sips -s format png` if
+ * needed.
+ *
+ * テストではなく、デバッグ用の道具。ROM を実行し、フレームバッファをファイルに
+ * 書き出す。
+ *
+ *   SHOT_ROM=nes-test-roms/...rom.nes SHOT_FRAMES=120 npx vitest run tests/screenshot.spec.ts
+ *
+ * 書き出し先は/tmp/tsnes-shot.bmp。圧縮なしの 24 ビット BMP なのは、ライブラリ
+ * なしで簡単に書けるから。必要なら `sips -s format png` で変換する。
  */
 
 import { it } from "vitest";
@@ -35,7 +45,7 @@ it.skipIf(!rom)("screenshot", () => {
   buf.writeUInt32LE(dataSize, 34);
   for (let y = 0; y < SCREEN_H; y++) {
     for (let x = 0; x < SCREEN_W; x++) {
-      const px = fb[(SCREEN_H - 1 - y) * SCREEN_W + x]; // BMP is bottom-up
+      const px = fb[(SCREEN_H - 1 - y) * SCREEN_W + x]; // BMP is bottom-up / BMP は下の行から並ぶ
       const off = 54 + y * rowSize + x * 3;
       buf[off] = (px >> 16) & 0xff; // B
       buf[off + 1] = (px >> 8) & 0xff; // G

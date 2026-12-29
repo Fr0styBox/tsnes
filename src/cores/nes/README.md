@@ -1,9 +1,12 @@
 # NES core
 
+English | [日本語](README.ja.md)
+
 A cycle-accurate model of the American and Japanese NES (NTSC, RP2A03G and
-RP2C02G). Everything follows from one rule: each memory access by the CPU
-takes one CPU cycle, and within it the PPU advances three dots and the APU one
-cycle. There is no scheduler and nothing to catch up on.
+RP2C02G). Each memory access by the CPU takes one CPU cycle, and within it the
+PPU advances three dots and the APU one cycle. The chips always move together
+like this, so there is no scheduler, and no chip ever has to catch up with
+another.
 
 [docs/ARCHITECTURE.md](../../../docs/ARCHITECTURE.md) is a guided tour of this
 core. This page is the overview.

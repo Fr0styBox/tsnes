@@ -1,5 +1,7 @@
 # GameCube core
 
+English | [日本語](README.ja.md)
+
 **Experimental.** A GameCube that runs Super Smash Bros. Melee at full speed on
 a phone. It is made to run any game, but Melee (USA, 1.02) is the only one that
 has been tried so far.
@@ -21,7 +23,7 @@ graphics chip is translated for WebGL 2. The picture therefore depends a little
 on the device. The rest of the machine doesn't, because it never sees the
 picture.
 
-### Sound is rebuilt, not emulated
+### The sound program is recognized instead of executed
 
 Games hand their sound to a second processor, with a program that is on their
 disc. Nearly all use one of two from Nintendo: AX, or what is known as the
@@ -134,8 +136,8 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 
 - **Processor.** Multiply-add rounds twice, so in rare cases the last bit
   differs. Numbers below 2^-126 aren't made zero. Doing it right would cost
-  much time, and no game is known to notice. Results are always rounded to the nearest number, and arithmetic doesn't
-  report anything in FPSCR.
+  much time, and no game is known to notice. Results are always rounded to the
+  nearest number, and arithmetic doesn't report anything in FPSCR.
 - **Addresses** are translated in the one fixed way that games use. There are no
   page tables.
 - **Timing.** Every instruction counts as one cycle: the real processor
@@ -163,6 +165,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 - **Graphics**: more than two texture coordinates per vertex (Melee uses them,
   with little effect), more than one texture matrix per vertex, lines, logic
   operations, and reading colours of the screen with the processor. The report
-  of `gamecube.html` lists what a game asked for in vain.
+  of `gamecube.html` lists which missing features a
+  game asked for.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

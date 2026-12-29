@@ -6,6 +6,14 @@
  *
  * Shared between the vitest suite (tests/accuracycoin.spec.ts) and the
  * page-level debug runner used while chasing individual failures.
+ *
+ * AccuracyCoin のテストの表。AccuracyCoin.asm にある `table "name", $FF,
+ * result_addr, entry` の記述から作った。結果のバイトの読み方: ビット 0〜1 は 0
+ * = 未実行、1 = PASS、2 = FAIL、3 = 実行中。ビット 2〜7 は、画面の「FAIL x」に
+ * 出るのと同じ失敗コード（それぞれの意味は README にある）。
+ *
+ * vitest のテスト（tests/accuracycoin.spec.ts）と、個々の失敗を調べるときに使う
+ * ページ単位の実行スクリプトが、この表を共有する。
  */
 export const TESTS = [
   { suite: "CPU Behavior", name: "ROM is not writable", addr: 0x405 },
@@ -158,7 +166,9 @@ export const TESTS = [
 ] as const;
 
 /** Menu page index (order of the ROM's TableTable) per suite name. The
- *  "Power On State" page has no scored tests, hence the gap. */
+ *  "Power On State" page has no scored tests, hence the gap.
+ *  スイート名ごとの、メニューのページ番号（ROM の TableTable の順）。"Power On
+ *  State"のページには採点されるテストがないので、番号が 1 つ抜けている。 */
 export const PAGE_OF_SUITE: Record<string, number> = {
   "CPU Behavior": 0,
   "Addressing mode wraparound": 1,

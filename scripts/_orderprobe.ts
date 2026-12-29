@@ -1,4 +1,6 @@
-/* Reproduce the run-all order dependence of "DMC DMA Bus Conflicts". */
+/* Reproduce the run-all order dependence of "DMC DMA Bus Conflicts".
+   全テスト実行のとき、「DMC DMA Bus Conflicts」の結果がテストの順序に左右される
+   現象を再現する。 */
 import { Button } from "../src/cores/nes/controller";
 import { loadNes } from "../tests/helpers";
 
@@ -32,7 +34,7 @@ nes.setButtons(0, Button.Start);
 for (let f = 0; f < 5; f++) nes.runFrame();
 nes.setButtons(0, 0);
 
-const RESULT = 0x46b; // result_DMABusConflict
+const RESULT = 0x46b; // result_DMABusConflict / result_DMABusConflict（結果のバイト）
 for (let f = 0; f < 20 * 60 * 60; f++) {
   nes.runFrame();
   const b = nes.bus.peek(RESULT) & 3;

@@ -14,6 +14,23 @@
  *
  * Read on in disc-file.ts (the disc), render-worker.ts (what happens to the
  * pictures) and jit/cpu.ts in the core (what "compiling ahead" does).
+ *
+ * ゲームキューブと、それにブラウザが加えるものすべて。コンパイラ、ディスクの
+ * ファイル、描画の担当、そして前回ゲームを動かしたときにわかったこと
+ * （remember.ts）が含まれる。ゲームを動かすワーカーが使う。アプリのもの
+ * （gamecube-server.ts）と、テストページのもの（game-worker.ts）がある。
+ *
+ * == ゲームに気づかれずに待つ ==
+ *
+ * コアは待つということを知らない。1 フィールドを実行するために呼ばれ、戻って
+ * きたときには実行が終わっている。しかし、ファイルや描画の準備がまだできてい
+ * ないことはあるし、その知らせがワーカーに届くのは、関数を実行していないとき
+ * だけ。そこで、待つのは必ずフィールドとフィールドの間、ready()の中にする。
+ * その間、エミュレーション内の時間は止まっているので、速い端末でも遅い端末
+ * でも、ゲームの動きは同じになる。
+ *
+ * 続きは、disc-file.ts（ディスク）、render-worker.ts（画像がどうなるか）、コア
+ * の jit/cpu.ts（「先にコンパイルする」とは何をすることか）を参照。
  */
 
 import { boot } from "../../cores/gamecube/boot";
@@ -28,32 +45,49 @@ import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
 
 /** Processor cycles in a field. A "field" is what a TV shows in a 60th of a
- *  second; 59.94 is the exact number per second. */
+ *  second; 59.94 is the exact number per second.
+ *  1 フィールドあたりのプロセッサのサイクル数。「フィールド」（field）は、
+ *  テレビが 60 分の 1 秒で表示するもの。正確には毎秒 59.94 回。 */
 const FIELD_CYCLES = CLOCK / 59.94;
-/** Pictures that may be on their way or being drawn at the same time. With
- *  one, the two threads would take turns instead of working side by side; with
- *  more, one would see later what one does... */
+/** Pictures that may be on their way or being drawn at the same time. With one,
+ *  the two threads would take turns instead of working side by side. With more,
+ *  players would see the effect of what they do later.
+ *  送信中または描画中の画像の最大数。1 枚だけだと、2 つのスレッドは並行して働け
+ *  ず、交代で動くことになる。多すぎると、操作の結果が見えるのが遅れる。 */
 const AHEAD = 2;
-/** ... and for a moment, if drawing is held up: 0.75 seconds. One takes 2.6 MB
- *  in Melee's fights, so this is much for a phone, but it's soon free again. */
+/** The same, but only for a moment, if drawing is held up: 0.75 seconds' worth.
+ *  A picture takes 2.6 MB in Melee's fights, which is a lot for a phone, but
+ *  it's soon free again.
+ *  描画が滞ったときに、少しの間だけ許す最大数。0.75 秒分にあたる。スマブラ DX
+ *  の対戦中は 1 枚が 2.6 MB になるので、スマートフォンには大きいが、すぐにまた
+ *  空く。 */
 const BURST = 45;
-/** By so many fewer pictures, the pile has shrunk. One or two are chance. */
+/** The pile counts as shrunk when it has this many fewer pictures. One or two
+ *  are chance.
+ *  たまった画像がこれだけ減ったら、減ったとみなす。1〜2 枚は偶然のうち。 */
 const SHRUNK = 4;
-/** Milliseconds without that, after which it isn't just a moment, */
+/** If it hasn't shrunk for this many milliseconds, it isn't just a moment.
+ *  減らないままこのミリ秒が過ぎたら、一時的なものではないとみなす。 */
 const PATIENCE = 1200;
-/** and for how long drawing then counts as too slow. */
+/** How long drawing then counts as too slow, in milliseconds.
+ *  そのあと、描画が遅すぎるとみなし続ける時間（ミリ秒）。 */
 const STRICT = 10_000;
-/** Milliseconds between two looks at whether there is something to remember. */
+/** Milliseconds between two looks at whether there is something to remember.
+ *  記録すべきものがあるかどうかを調べる間隔（ミリ秒）。 */
 const REMEMBER = 10_000;
 
 /** Give the browser a turn. While a function runs, however long it takes, a
- *  worker does nothing else, such as receiving messages. */
+ *  worker does nothing else, such as receiving messages.
+ *  ブラウザに処理の機会を渡す。関数の実行中は、どれだけ長くかかっても、ワーカー
+ *  はメッセージの受け取りなど、ほかのことを何もしない。 */
 const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve));
 
 export class Session {
-  /** For the name of lists. Other versions of a game have other code. */
+  /** For the name of lists. Other versions of a game have other code.
+   *  一覧の名前に使う。同じゲームでも、バージョンが違えばコードも違う。 */
   readonly name: string;
-  /** What was written down last: how many places in the code, and when. */
+  /** What was written down last: how many places in the code, and when.
+   *  最後に書き出したものの記録。コードの場所の数と、その時刻。 */
   private lists = { places: 0, at: 0 };
 
   private constructor(readonly gc: GameCube, readonly jit: CpuJit, readonly file: DiscFile, readonly drawing: Drawing | null) {
@@ -63,7 +97,11 @@ export class Session {
   /** Switch a console on. `pictures` leads to who draws (render-worker.ts);
    *  null: nobody does. `slow` is for tests, see DiscFile.open(). `prepare` is
    *  for what has to be done while it's still off, such as putting in a memory
-   *  card. */
+   *  card.
+   *  本体の電源を入れる。`pictures` は描画側（render-worker.ts）につながる。
+   *  null なら描画しない。`slow` はテスト用で、DiscFile.open()を参照。`prepare`
+   *  は、メモリーカードを挿すなど、電源を入れる前に済ませておくことのための
+   *  もの。 */
   static async start(
     source: DiscSource, pictures: MessagePort | null, slow = 0, prepare: (gc: GameCube) => Promise<void> = async () => {},
   ): Promise<Session> {
@@ -72,6 +110,7 @@ export class Session {
     const jit = new CpuJit(gc.cpu, gc.mem);
     gc.runner = jit;
     jit.clock = () => performance.now(); // only for statistics: the core has no clock
+                                         // 統計のためだけに使う。コアに時計はない
     await prepare(gc);
     boot(gc);
     return new Session(gc, jit, file, pictures && new Drawing(gc, pictures));
@@ -85,6 +124,14 @@ export class Session {
    *
    * Without this, all of it would be compiled while the game is running, each
    * piece at the moment when it's needed most.
+   *
+   * 前回よく実行されたコードをコンパイルする。このコードは、ゲームが起動時に
+   * 設定する数値の形式に依存する。そのため、設定が終わるところまでゲームを
+   * 動かす。`run` は 1 フィールドを実行する関数。コードの量（KB）とかかった時間
+   * （秒）を返す。まだ何もわかっていなければ null。
+   *
+   * これをしないと、すべてがゲームの実行中に、それも最も必要になった瞬間に
+   * コンパイルされることになる。
    */
   async compileAhead(run: () => void, progress: (text: string) => void): Promise<{ kb: number; seconds: number } | null> {
     const { jit } = this;
@@ -94,26 +141,36 @@ export class Session {
     // Two seconds are enough for a game to set itself up. If a format changes
     // later (one does in Melee, at field 327), jit/cpu.ts has a version of the
     // code for that one as well.
+    // ゲームが設定を終えるには 2 秒あれば足りる。あとで形式が変わった場合
+    // （スマブラ DX ではフィールド 327 で 1 つ変わる）は、jit/cpu.ts がその形式
+    // 用のコードも別に持つ。
     for (let i = 0; !jit.hasFormats(learned) && i < 120; i++) run();
     for (const done of jit.compileAhead(learned)) {
       progress(`getting ready: the game's code, ${Math.floor(100 * done)}%`);
       await pause();
     }
     // An instruction has 4 bytes, so 256 of them are a KB.
+    // 1 命令は 4 バイトなので、256 個で 1 KB になる。
     return { kb: jit.stats.instructions / 256, seconds: (performance.now() - start) / 1000 };
   }
 
-  /** Call this before each field: waits until there is what it needs. */
+  /** Call this before each field: waits until there is what it needs.
+   *  各フィールドの前に呼ぶ。必要なものがそろうまで待つ。 */
   async ready(): Promise<void> {
     // Pictures can't be left out if drawing doesn't keep up: the next ones may
     // use a texture that was drawn in them. So the game has to wait.
+    // 描画が追いつかなくても、画像を飛ばすことはできない。そこで描いた
+    // テクスチャを、次の画像が使うかもしれないため。だからゲームのほうが待つ。
     if (this.drawing) await this.drawing.keepsUp();
     // Will the drive be done in this field? With a little more, as fields
     // don't end at the exact cycle.
+    // このフィールドの間にドライブの読み込みが終わるか。フィールドはちょうどの
+    // サイクルで終わるとは限らないので、少し長めに見る。
     if (this.gc.di.due < this.gc.now + 1.1 * FIELD_CYCLES) await this.file.ready();
   }
 
-  /** Call this now and then: writes down what was compiled. */
+  /** Call this now and then: writes down what was compiled.
+   *  ときどき呼ぶ。コンパイルしたものを書き出す。 */
   remember(now: number): void {
     if (now - this.lists.at < REMEMBER) return;
     const { learned } = this.jit;
@@ -134,24 +191,42 @@ export class Session {
  * The difference: after being held up, drawing is faster than the game, and the
  * pile shrinks. When it's too slow, the pile only grows. How long there has been
  * a pile says nothing: catching up can take longer than the shader did.
+ *
+ * 描画を待つ画像を何枚まで許すか。
+ *
+ * 描画がいつも遅すぎるなら、少なくする。多くしても、見えるのがどんどん遅れる
+ * だけ。しかしブラウザによっては、シェーダーのコンパイル中、そのスレッドのほか
+ * の処理がすべて止まる。スマートフォンでは 0.5 秒かかることもある。これはゲーム
+ * のせいではなく、ゲームまで待たせると音声が途切れてしまう。そこで、この場合は
+ * ゲームを先に進め、描画はあとで追いつくようにする。
+ *
+ * 2 つの見分け方は次のとおり。一時的に止まっただけなら、そのあとの描画はゲーム
+ * より速く、たまった画像は減っていく。描画が遅すぎるなら、増える一方になる。
+ * 画像がたまっている時間の長さではわからない。追いつくのに、シェーダーの
+ * コンパイルより長くかかることもあるため。
  */
 export class Backlog {
   /** Pictures that were sent and aren't drawn yet. Drawing counts it up and
-   *  down. */
+   *  down.
+   *  送ったがまだ描かれていない画像の数。Drawing が増減させる。 */
   waiting = 0;
-  /** When the pile last shrank, or began. */
+  /** When the pile last shrank, or began.
+   *  たまった画像が最後に減った時刻、またはたまり始めた時刻。 */
   private since = NaN;
-  /** The most pictures waiting since then. */
+  /** The most pictures waiting since then. / それ以降の、待っている画像の最大数。 */
   private most = 0;
-  /** The game waits until half of a full pile is drawn. */
+  /** The game waits until half of a full pile is drawn.
+   *  上限までたまると、半分が描かれるまでゲームを待たせる。 */
   private full = false;
-  /** How often this pile was full. */
+  /** How often this pile was full. / 今回たまり始めてから、上限に達した回数。 */
   private fills = 0;
   private strictUntil = -Infinity;
 
   /** May the game make another picture? Asked before each field, and again
    *  after each picture that was drawn while it waits. `now` is in
-   *  milliseconds, on any clock. */
+   *  milliseconds, on any clock.
+   *  ゲームが次の画像を作ってよいか。各フィールドの前に調べ、待っている間は 1
+   *  枚描かれるたびにもう一度調べる。`now` はミリ秒で、どの時計のものでもよい。 */
   hasRoom(now: number): boolean {
     if (this.waiting <= AHEAD) {
       this.since = NaN;
@@ -161,6 +236,7 @@ export class Backlog {
     }
     if (this.full) {
       // It shrinks now because the game waits. That doesn't count.
+      // いま減っているのは、ゲームが待っているから。減ったことには数えない。
       if (this.waiting > BURST / 2) return false;
       this.full = false;
       this.since = NaN;
@@ -173,6 +249,7 @@ export class Backlog {
     if (this.waiting > BURST) {
       this.full = true;
       // Again, without having caught up in between: too slow.
+      // 一度も追いつかないまま、また上限に達した。描画が遅すぎる。
       if (++this.fills > 1) this.strictUntil = now + STRICT;
     } else if (now - this.since > PATIENCE) this.strictUntil = now + STRICT;
     return !this.full && now >= this.strictUntil;
@@ -186,17 +263,27 @@ export class Backlog {
  *   <-  "ready"            its shaders are compiled
  *   ->  Sent               a picture
  *   <-  Buffers, "drawn"   it's drawn; with its arrays, if they weren't copies
+ *
+ * 描画側（render-worker.ts）とのチャンネルの、ゲーム側の端。
+ *
+ *   ->  Hello              最初に送る。どのゲームか
+ *   <-  "ready"            そのゲームのシェーダーのコンパイルが終わった
+ *   ->  Sent               画像 1 枚
+ *   <-  Buffers、"drawn"   描き終わった。配列がコピーでなければ、それも返す
  */
 export class Drawing {
   readonly maker: PictureMaker;
   /** For the next picture: which field it's from, and when that should have
-   *  started (see Sent). */
+   *  started (see Sent).
+   *  次の画像のための値。どのフィールドのものかと、そのフィールドが始まるはず
+   *  だった時刻（Sent を参照）。 */
   field = 0;
   began = NaN;
-  /** Shaders from the last time are compiled. */
+  /** Shaders from the last time are compiled.
+   *  前回使われたシェーダーのコンパイルが終わると完了する。 */
   readonly prepared: Promise<void>;
   private readonly backlog = new Backlog();
-  /** Lets keepsUp() go on, if it's waiting. */
+  /** Lets keepsUp() go on, if it's waiting. / keepsUp()が待っていれば、先へ進ませる。 */
   private wake = (): void => {};
 
   constructor(gc: GameCube, port: MessagePort) {
@@ -207,11 +294,17 @@ export class Drawing {
       // used again, as making new ones for each picture would keep the browser
       // busy with cleaning up. They have room for big pictures, though, so when
       // many are waiting, better copy what's in them.
+      // 配列はコピーせず、所有権ごと渡す（"transferred"）。渡したあと、こちらに
+      // は残らない。画像を描き終わると戻ってくるので、また使う。画像ごとに新
+      // しく作ると、ブラウザは後片付けに追われてしまう。ただし、配列は大きな
+      // 画像も入る大きさなので、待っている画像が多いときは、中身だけをコピー
+      // するほうがよい。
       const small = this.backlog.waiting++ > AHEAD;
       const { vertices, indices, matrices, colours, blocks, records } = picture;
       if (small) this.maker.spare.push({ vertices, indices, matrices, colours, blocks, records });
       const message: Sent = { picture: small ? trimmed(picture) : picture, field: this.field, began: this.began, small };
       // The second list says what is handed over. All else is copied.
+      // 2 番目の引数は、所有権を渡すものの一覧。ほかはすべてコピーされる。
       port.postMessage(message, [...buffersOf(message.picture), ...picture.textures.map((t) => t.bytes.buffer)]);
     };
     this.prepared = new Promise((prepared) => {
@@ -227,7 +320,8 @@ export class Drawing {
     port.postMessage(hello);
   }
 
-  /** Wait until there is room for another picture. */
+  /** Wait until there is room for another picture.
+   *  次の画像を送れるようになるまで待つ。 */
   async keepsUp(): Promise<void> {
     while (!this.backlog.hasRoom(performance.now())) await new Promise<void>((resolve) => (this.wake = resolve));
   }

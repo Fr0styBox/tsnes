@@ -18,6 +18,28 @@
  *
  * As there, programs and textures come first, and what is done for each picture
  * is in draw().
+ *
+ * gpu-scene.ts の場面を WebGPU で描く。
+ *
+ * == WebGPU の概要 ==
+ *
+ * - パイプライン（pipeline）は、WGSL という言語で書いた 2 つの小さなプログラム
+ *   と、設定からなる。片方は頂点ごとに実行され、画面上の位置を決める。もう片方
+ *   はピクセルごとに実行され、色を決める。作るにはコンパイルが必要なので時間が
+ *   かかり、描画中に別のものに切り替えるのにもコストがかかる。
+ * - バインドグループ（bind group）は、プログラムから見えるもの。テクスチャや
+ *   数値が入る。
+ * - コマンドは、まずエンコーダ（encoder）でリストに書き込む。リストはパス
+ *   （pass）に分かれ、1 つのパスは同じ画像に描く。できあがったら全部まとめて
+ *   渡し、グラフィックスチップがあとで独自に処理する。
+ *
+ * WebGL（gl-bench.ts）と違い、ほとんどのことを描画の前に 1 回だけ指定し、検査も
+ * そのときに済む。そのため、1 回の描画に必要なのは短いコマンド 3〜4 個だけに
+ * なる。それでもエミュレーターが WebGL 2 を使うのは、WebGPU のない
+ * スマートフォンにも WebGL 2 はあるため。
+ *
+ * gl-bench.ts と同じく、先にプログラムとテクスチャを用意し、画像ごとの処理は
+ * draw()にある。
  */
 
 import {
@@ -30,7 +52,12 @@ import {
  *  programs, and the first time is what we want to measure. The text has both
  *  programs: "vertex" runs for each vertex, and "pixel" for each pixel, with a
  *  mixture of what the three corners have returned. "group" and "binding" say in
- *  which bind group something is, and where. */
+ *  which bind group something is, and where.
+ *  プログラムのテキスト。`run` は毎回違う値にする。ブラウザはコンパイル済みの
+ *  プログラムを保存しておくが、ここで測りたいのは初回の時間だから。テキストには
+ *  両方のプログラムが入っている。"vertex"は頂点ごとに、"pixel"はピクセルごとに
+ *  実行され、後者は 3 つの頂点が返した値を混ぜたものを受け取る。"group"と
+ *  "binding"は、どのバインドグループのどこにあるかを表す。 */
 const shader = (n: number, run: number): string => /* wgsl */ `
 struct Uniforms { projection: mat4x4f, light: vec4f, ambient: vec4f, colour: vec4i, texture: vec4f }
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -68,14 +95,23 @@ ${stages(n, "vec4i")}
  * instead of an adapter. It never says why. Reasons are a chip or driver on
  * its list of bad ones, and settings: acceleration off, or a phone in its
  * most secure mode. Asking in another way sometimes helps, and says a little.
+ *
+ * WebGPU があるブラウザでも、使えるグラフィックスチップがないことがある。その
+ * ときはアダプタの代わりに null が返り、理由は示されない。考えられる理由は、
+ * チップやドライバがブラウザのブロックリストに載っていることと、設定の問題。
+ * 設定では、アクセラレーションが無効になっている場合や、スマートフォンが最も
+ * 安全なモードになっている場合がある。別の方法で要求すると成功することもあり、
+ * 手がかりにもなる。
  */
 async function findAdapter(gpu: GPU, out: Output): Promise<GPUAdapter> {
   const ways: [string, GPURequestAdapterOptions][] = [
     ["fast", { powerPreference: "high-performance" }],
     ["any", {}],
     // A smaller WebGPU for older chips. The scene needs more than it has.
+    // 古いチップ向けの、機能を減らした WebGPU。この場面には足りない。
     ["compatibility", { featureLevel: "compatibility" }],
     // Drawn by the processor: far too slow.
+    // プロセッサで描画する方法。遅すぎて使えない。
     ["software", { forceFallbackAdapter: true }],
   ];
   const found: string[] = [];
@@ -88,15 +124,18 @@ async function findAdapter(gpu: GPU, out: Output): Promise<GPUAdapter> {
   throw new Error("WebGPU is there, but no graphics chip for it");
 }
 
-/** Everything from finding a graphics chip to the last test. */
+/** Everything from finding a graphics chip to the last test.
+ *  グラフィックスチップを探すところから、最後のテストまでのすべて。 */
 export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out: Output): Promise<void> {
   const { gpu } = navigator;
   if (!gpu) throw new Error("there is no WebGPU here");
   const adapter = await findAdapter(gpu, out);
   // The time that the graphics chip needed; not every one can tell.
+  // グラフィックスチップが使った時間。わからないチップもある。
   const timed = adapter.features.has("timestamp-query");
   const device = await adapter.requestDevice({ requiredFeatures: timed ? ["timestamp-query"] : [] });
   // Errors aren't thrown where they happen, but reported later.
+  // エラーは起きた場所で例外になるのではなく、あとで報告される。
   const problems = new Set<string>();
   device.addEventListener("uncapturederror", (e) => problems.add(e.error.message));
   void device.lost.then((l) => l.reason === "destroyed" || problems.add(`device lost: ${l.message}`));
@@ -112,6 +151,10 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   // Pipelines. All have the same kinds of inputs: group 0 has numbers, and group 1
   // textures. With a "dynamic offset", all batches can share one group, and only
   // say where in the buffer their own numbers begin.
+  // パイプライン。入力の種類はどれも同じで、グループ 0 が数値、グループ 1 が
+  // テクスチャ。「動的オフセット」（dynamic offset）を使えば、すべてのバッチが
+  // 1 つのグループを共有し、自分の数値がバッファのどこから始まるかだけを指定す
+  // ればよい。
   const both = GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT;
   const numbers = device.createBindGroupLayout({
     entries: [
@@ -129,7 +172,10 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   const layout = device.createPipelineLayout({ bindGroupLayouts: [numbers, images] });
   const run = Math.floor(Math.random() * 65536);
   /** Text and settings to a pipeline. What are single calls in WebGL is all here:
-   *  what is where in a vertex, blending, depth. */
+   *  what is where in a vertex, blending, depth.
+   *  テキストと設定からパイプラインを作る。頂点のどこに何があるか、ブレンド、
+   *  深度など、WebGL では別々の関数で指定するものが、すべてここにまとまって
+   *  いる。 */
   const compile = (n: number): Promise<GPURenderPipeline> => {
     const module = device.createShaderModule({ code: shader(n, run) });
     return device.createRenderPipelineAsync({
@@ -164,6 +210,8 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   out.now("Compiling...");
   // One alone, for how long a picture would be late when something new
   // appears; then the others together.
+  // まず 1 つだけをコンパイルし、新しいものが出てきたときに画像がどれだけ遅れる
+  // かを測る。残りはまとめてコンパイルする。
   let start = performance.now();
   const pipelines = [await compile(0)];
   const one = performance.now() - start;
@@ -186,6 +234,8 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
 
   // `usage` has to say in advance what something will be used for. One buffer of
   // each is enough: writeBuffer() makes a copy, and the order is kept.
+  // `usage` には、何に使うかを前もって指定する。どのバッファも 1 つで足りる。
+  // writeBuffer()がデータをコピーし、順番も保たれるため。
   const buffer = (size: number, usage: number): GPUBuffer => device.createBuffer({ size, usage: usage | GPUBufferUsage.COPY_DST });
   const [vertices, indices, motion] = [makeVertices(), makeIndices(), new Motion()];
   const vertexBuffer = buffer(vertices.byteLength, GPUBufferUsage.VERTEX);
@@ -202,6 +252,7 @@ export async function gpuBench(canvas: OffscreenCanvas | HTMLCanvasElement, out:
   });
 
   // To the canvas: one triangle that covers everything.
+  // キャンバスに表示する。全体を覆う 1 つの三角形を描く。
   const show = device.createShaderModule({
     code: /* wgsl */ `
 @group(0) @binding(0) var picture: texture_2d<f32>;
@@ -218,11 +269,14 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
   });
 
   // The graphics chip notes the time at the start and at the end.
+  // グラフィックスチップが、開始と終了の時刻を記録する。
   const stamps = timed ? device.createQuerySet({ type: "timestamp", count: 2 }) : null;
   const stampBuffer = timed ? device.createBuffer({ size: 16, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC }) : null;
 
   /** For one test. It draws to a texture and not to the canvas, as an emulator
-   *  has to: games copy from the screen. */
+   *  has to: games copy from the screen.
+   *  1 つのテスト用。ゲームは画面をコピーするので、エミュレーターと同じく、
+   *  キャンバスではなくテクスチャに描く。 */
   const painter = (test: Test): Painter => {
     const size = [WIDTH * test.scale, HEIGHT * test.scale];
     const target = (format: GPUTextureFormat, usage: number): GPUTexture => device.createTexture({ size, format, usage });
@@ -233,7 +287,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
     const showGroup = device.createBindGroup({
       layout: showPipeline.getBindGroupLayout(0), entries: [{ binding: 0, resource: colourView }, { binding: 1, resource: sampler }],
     });
-    /** Free buffers for reading the times back. */
+    /** Free buffers for reading the times back.
+     *  時刻を読み戻すための、空いているバッファ。 */
     const spare: GPUBuffer[] = [];
 
     return {
@@ -246,6 +301,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
         for (let p = 0; p < PASSES; p++) {
           // The first pass begins with an empty picture. The others need what was
           // there, and all keep what they have drawn.
+          // 最初のパスは空の画像から始める。ほかのパスは前の内容を必要とし、
+          // どのパスも描いたものを残す。
           const load = p === 0 ? "clear" : "load";
           const pass = encoder.beginRenderPass({
             colorAttachments: [{ view: colourView, loadOp: load, storeOp: "store", clearValue: [0.1, 0.1, 0.2, 1] }],
@@ -281,6 +338,8 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
         }
         // The times are in the chip's memory. To read them, they are copied to a
         // buffer that can be "mapped": then it's ordinary memory for a while.
+        // 時刻はチップのメモリにある。読むには、「マップ」できるバッファに
+        // コピーする。マップしている間は、普通のメモリとして読める。
         let reader: GPUBuffer | undefined;
         if (stamps) {
           reader = spare.pop() ?? device.createBuffer({ size: 16, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
@@ -294,11 +353,12 @@ struct Pixel { @builtin(position) at: vec4f, @location(0) uv: vec2f }
           const [from, to] = new BigUint64Array(reader.getMappedRange());
           reader.unmap();
           spare.push(reader);
-          return to > from ? Number(to - from) / 1e6 : null; // from nanoseconds
+          return to > from ? Number(to - from) / 1e6 : null; // from nanoseconds / ナノ秒から変換する
         });
       },
       async colours() {
         const row = Math.ceil((size[0] * 4) / 256) * 256; // rows have to start at multiples of 256
+                                                          // 行の先頭は 256 の倍数でなければならない
         const pixels = device.createBuffer({ size: row * size[1], usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
         const encoder = device.createCommandEncoder();
         encoder.copyTextureToBuffer({ texture: colour }, { buffer: pixels, bytesPerRow: row }, size);

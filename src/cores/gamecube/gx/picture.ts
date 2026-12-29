@@ -39,6 +39,47 @@
  *   transform   projection, viewport, matrices for texture coordinates
  *   lights      8 lights and the colours of the material
  *   pixels      sizes of textures, fog, what alpha is compared with
+ *
+ * コマンドから「ピクチャ」（Picture）を作る。画像 1 枚を描くのに必要なもの
+ * すべてを、いくつかの大きな配列に入れたもので、マシンの状態とは切り離されて
+ * いる。そのまま別のワーカーに送ることができ、受け取った側は順番にたどるだけで
+ * 描ける（web/gamecube/renderer.ts）。
+ *
+ * parser.ts は、レジスタが変わるとここの cp()、xf()、bp()を、頂点が届くと
+ * primitive()を呼び出す。レジスタが変わっただけでは、ほとんど何もしない。どの
+ * 設定が必要かは、頂点が届いて初めてわかるからだ。そのとき update()が、設定を
+ * DRAW という 1 つのレコードにまとめ、リストに加える。レコードにはほかに、画面
+ * をテクスチャにコピーする COPY と、画像の終わりを表す SHOW がある。
+ *
+ * == まとめて描く ==
+ *
+ * ゲームは、数個の三角形からなるストリップのような、小さな単位でたくさん描画
+ * する。今のグラフィックスチップでは、1 つ 1 つを指示する方が、描くことそのもの
+ * より時間がかかる。そこで、描画に関わる設定が変わらない限り、新しい三角形は前
+ * のものに足していく。関わる設定は PROGRAM、TRANSFORM などのグループに分かれ、
+ * それぞれのフラグが `changed` にある。調べ直すのは、フラグの立ったグループ
+ * だけ。
+ *
+ * いちばんよく変わるのは行列。キャラクターには骨組みがあり、骨ごとに行列が
+ * ある。そのせいで、まとめられるはずのものが分かれてしまっては困る。そこで、1
+ * 画像分の行列をすべて 1 つの長い表に入れ、どれを使うかを頂点ごとに持たせる。
+ *
+ * 色を作るステージの定数も同じようにする。火花や煙は三角形 2 つの四角形で、1 つ
+ * ずつ色が違う。大乱闘スマッシュブラザーズ DX でマスターハンドが爆発する場面
+ * では、この方法と、変わったように見えて実際は同じ設定を除くことで、1319 個の
+ * DRAW が 580 個に減る。
+ *
+ * == ブロック ==
+ *
+ * シェーダーが、頂点とテクスチャのほかに必要とする数値の集まり（WebGL では
+ * 「ユニフォームブロック」と呼ぶ）。変わるタイミングが違うので、3 種類に分けて
+ * ある。新しいブロックを加えるのは、中身のどれかが変わったときだけ。シェーダー
+ * から見た形は shader.ts にある。配置の規則（"std140"）により、ほとんどのものは
+ * 4 ワードの倍数の位置から始まる。
+ *
+ *   transform  投影、ビューポート、テクスチャ座標用の行列
+ *   lights     8 つの光源と、マテリアルの色
+ *   pixels     テクスチャのサイズ、フォグ（霧）、アルファと比べる値
  */
 
 import { type GameCubeMemory, RAM_MASK } from "../memory";
@@ -52,7 +93,9 @@ import { levelsBytes, paletteSize, textureBytes } from "./texture";
 import { ARRAYS, Decoders, MOST_VERTICES, SLOTS, VERTEX_WORDS, VERTICES } from "./vertices";
 
 /** Groups of settings that have changed. STATE is what the graphics chip still
- *  has as switches today: depth, blending, the part of the screen. */
+ *  has as switches today: depth, blending, the part of the screen.
+ *  変わった設定のグループ。STATE は、今のグラフィックスチップにもスイッチとして
+ *  残っているもの: 深度、ブレンド、画面のどの部分に描くか。 */
 const PROGRAM = 1;
 const TRANSFORM = 2;
 const LIGHTS = 4;
@@ -94,40 +137,75 @@ const ALL = 63;
  *                         and 19-21 how, 22-23 and, or, different, the same
  *   f4, f5   TEV_Z_ENV    depth from a texture
  *   f6-fd    TEV_KSEL     which constants stages use, and orders of colours
+ *
+ * 各 BP レジスタへの書き込みが何を変えるか。ゲームキューブの資料で使われている
+ * 名前と一緒に示す。
+ *
+ *   00      GEN_MODE       ビット 0-3 テクスチャ座標の数、4-6 色の数、
+ *                          10-13 ステージ数 - 1、14-15 カリング、
+ *                          16-18 間接ステージの数
+ *   20, 21  SU_SCIS        画面のうち、描く部分の角
+ *   22      SU_LPSIZE      線の幅と点の大きさ。6 分の 1 ピクセル単位
+ *   28-2f   RAS1_TREF      2 ステージずつ。どのテクスチャか（ビット 0-2）、
+ *                          どの座標か（3-5）、そもそも読むか（6）、
+ *                          どの光か（7-9）
+ *   30-3f   SU_SSIZE,      テクスチャ座標の基準になる幅 - 1 と高さ - 1
+ *           SU_TSIZE
+ *   40      PE_ZMODE       ビット 0 深度を比べる、1-3 比べ方、4 深度を書く
+ *   41      PE_CMODE0      ビット 0 ブレンド、1 論理演算、3 色を書く、
+ *                          4 アルファを書く、5-7 と 8-10 係数、11 引き算、
+ *                          12-15 どの論理演算か
+ *   42      PE_CMODE1      固定のアルファ
+ *   43      PE_CONTROL     ビット 0-2 画面の形式、6 深度を先に比べる
+ *   49-52                  画面のコピー。copy() を参照
+ *   59                     画面の角の位置
+ *   64, 65                 パレットの読み込み。loadPalette() を参照
+ *   80-bb   TX_...         テクスチャ。findTextures() を参照
+ *   c0-df   TEV_..._ENV    ステージごとに、色用とアルファ用が 1 つずつ
+ *   e0-e7   TEV_REGISTER   ステージの定数。constant() を参照
+ *   ee-f2   TEV_FOG_...    フォグ
+ *   f3      TEV_ALPHAFUNC  ビット 0-7 と 8-15 アルファと比べる値、
+ *                          16-18 と 19-21 比べ方、22-23 AND、OR、
+ *                          結果が違う、結果が同じ
+ *   f4, f5  TEV_Z_ENV      テクスチャから取る深度
+ *   f6-fd   TEV_KSEL       ステージが使う定数と、色の成分の並べ方
  */
 const BP_CHANGES = new Uint8Array(256);
 const mark = (from: number, to: number, groups: number): void => void BP_CHANGES.fill(groups, from, to + 1);
-mark(0x00, 0x00, PROGRAM | STATE | TRANSFORM); // how many of everything, culling
-mark(0x06, 0x0e, PIXELS); //                      matrices for indirect textures
-mark(0x10, 0x1f, PROGRAM); //                     what stages do with those
-mark(0x20, 0x21, STATE); //                       the part of the screen to draw to
-mark(0x22, 0x22, TRANSFORM); //                   size of points
-mark(0x25, 0x27, PROGRAM); //                     which indirect textures
-mark(0x28, 0x2f, PROGRAM | TEXTURES | PIXELS); // inputs of the stages
-mark(0x30, 0x3f, PIXELS); //                      sizes of textures
-mark(0x40, 0x41, STATE); //                       depth, blending
-mark(0x42, 0x43, STATE | PROGRAM); //             constant alpha, what the screen consists of
-mark(0x59, 0x59, STATE | TRANSFORM); //           where its corner is
-mark(0x65, 0x65, TEXTURES); //                    a palette was loaded
-mark(0x80, 0xbb, TEXTURES | PIXELS); //           which textures, and how to read them
-mark(0xc0, 0xdf, PROGRAM); //                     what the stages do
-mark(0xee, 0xf2, PROGRAM | PIXELS); //            fog
-mark(0xf3, 0xf3, PROGRAM | PIXELS); //            transparent or not
-mark(0xf4, 0xf4, PIXELS); //                      depth from a texture: what to add
-mark(0xf5, 0xf5, PROGRAM); //                     and whether to
-mark(0xf6, 0xfd, PROGRAM); //                     constants of the stages
+mark(0x00, 0x00, PROGRAM | STATE | TRANSFORM); // how many of everything, culling / 各要素の数、カリング
+mark(0x06, 0x0e, PIXELS); //                      matrices for indirect textures / インダイレクトテクスチャの行列
+mark(0x10, 0x1f, PROGRAM); //                     what stages do with those / ステージでのその使い方
+mark(0x20, 0x21, STATE); //                       the part of the screen to draw to / 画面のうち、描く部分
+mark(0x22, 0x22, TRANSFORM); //                   size of points / 点の大きさ
+mark(0x25, 0x27, PROGRAM); //                     which indirect textures / どのインダイレクトテクスチャか
+mark(0x28, 0x2f, PROGRAM | TEXTURES | PIXELS); // inputs of the stages / ステージの入力
+mark(0x30, 0x3f, PIXELS); //                      sizes of textures / テクスチャのサイズ
+mark(0x40, 0x41, STATE); //                       depth, blending / 深度、ブレンド
+mark(0x42, 0x43, STATE | PROGRAM); //             constant alpha, what the screen consists of / 固定のアルファ、画面の形式
+mark(0x59, 0x59, STATE | TRANSFORM); //           where its corner is / 画面の角の位置
+mark(0x65, 0x65, TEXTURES); //                    a palette was loaded / パレットが読み込まれた
+mark(0x80, 0xbb, TEXTURES | PIXELS); //           which textures, and how to read them / テクスチャと読み方
+mark(0xc0, 0xdf, PROGRAM); //                     what the stages do / ステージの計算
+mark(0xee, 0xf2, PROGRAM | PIXELS); //            fog / フォグ
+mark(0xf3, 0xf3, PROGRAM | PIXELS); //            transparent or not / 透明かどうか
+mark(0xf4, 0xf4, PIXELS); //                      depth from a texture: what to add / テクスチャの深度に足す値
+mark(0xf5, 0xf5, PROGRAM); //                     and whether to / その深度を使うかどうか
+mark(0xf6, 0xfd, PROGRAM); //                     constants of the stages / ステージの定数
 
-/** Of the register that says how to read a texture: use more than one level. */
+/** Of the register that says how to read a texture: use more than one level.
+ *  テクスチャの読み方を決めるレジスタのビット: 2 つ以上のレベルを使う。 */
 const LEVELS = 0x60;
 
-/** A texture that was already handed on, and how to notice that it changed. */
+/** A texture that was already handed on, and how to notice that it changed.
+ *  すでに渡したテクスチャと、変わったことに気づくための情報。 */
 interface Known {
   id: number;
   hash: number;
-  /** The picture in which it was last looked at. */
+  /** The picture in which it was last looked at. / 最後に調べたのがどの画像のときか。 */
   picture: number;
 }
-/** One that the graphics chip made from its screen. */
+/** One that the graphics chip made from its screen.
+ *  グラフィックスチップが自分の画面から作ったテクスチャ。 */
 interface Copied extends Known {
   width: number;
   height: number;
@@ -135,7 +213,9 @@ interface Copied extends Known {
 }
 
 /** Does the alpha test let everything pass? It has two comparisons (0: never, 7:
- *  always) and how to combine them: and, or, one of both, both or none. */
+ *  always) and how to combine them: and, or, one of both, both or none.
+ *  アルファテストは、すべてのピクセルを通すか。比較が 2 つ（0: 常に不成立、7: 常
+ *  に成立）と、その組み合わせ方（両方、どちらか、片方だけ、両方とも同じ）がある。 */
 function passesAlways(test: number): boolean {
   const [a, b] = [test & 7, (test >> 3) & 7];
   switch (test >> 6) {
@@ -147,16 +227,18 @@ function passesAlways(test: number): boolean {
 }
 
 export class PictureMaker implements Drawing, Drawn {
-  /** Takes a picture when it is complete. */
+  /** Takes a picture when it is complete. / 完成したピクチャを受け取る。 */
   onPicture: (p: Picture) => void = () => {};
-  /** Things that a game asked for and that aren't drawn, or not right. */
+  /** Things that a game asked for and that aren't drawn, or not right.
+   *  ゲームが要求したが、描かれないもの、または正しく描かれないもの。 */
   readonly missing = new Set<string>();
 
-  /** The registers and matrices of XF as floats. */
+  /** The registers and matrices of XF as floats.
+   *  XF のレジスタと行列を float として見たもの。 */
   private readonly xff: Float32Array;
   private readonly decoders: Decoders;
   private changed = ALL;
-  /** Number of this picture. */
+  /** Number of this picture. / この画像の番号。 */
   private n = 0;
 
   // What the picture consists of so far. Some of it is also for depth.ts.
@@ -168,7 +250,8 @@ export class PictureMaker implements Drawing, Drawn {
   private matrixCount = 0;
   private colours!: Int32Array;
   private colourCount = 0;
-  /** The same memory twice, as blocks have floats and whole numbers. */
+  /** The same memory twice, as blocks have floats and whole numbers.
+   *  ブロックには float と整数の両方が入るので、同じメモリを 2 通りに見る。 */
   blocks!: Float32Array;
   private blockBits!: Int32Array;
   private blockBytes = 0;
@@ -177,11 +260,14 @@ export class PictureMaker implements Drawing, Drawn {
   private programs: Picture["programs"] = [];
   private textures: TextureData[] = [];
   private gone: number[] = [];
-  /** Where the current DRAW is in `records`, or -1. */
+  /** Where the current DRAW is in `records`, or -1.
+   *  今の DRAW が `records` のどこにあるか。なければ -1。 */
   private current = -1;
 
   /** Arrays of earlier pictures that came back after drawing. They are used
-   *  again: making new ones of several MB for each picture would be slow. */
+   *  again: making new ones of several MB for each picture would be slow.
+   *  前の画像の配列で、描画が終わって戻ってきたもの。これを使い回す。数 MB の
+   *  配列を画像ごとに新しく作ると遅くなるため。 */
   readonly spare: Buffers[] = [];
 
   constructor(readonly mem: GameCubeMemory, private readonly parser: Parser) {
@@ -192,7 +278,9 @@ export class PictureMaker implements Drawing, Drawn {
     this.begin();
   }
 
-  /** Start a new picture. Sizes are for a busy one, and grow if needed. */
+  /** Start a new picture. Sizes are for a busy one, and grow if needed.
+   *  新しい画像を始める。サイズは描くものが多い画像に合わせてあり、足りなければ
+   *  大きくする。 */
   private begin(): void {
     const b = this.spare.pop() ?? {
       vertices: new ArrayBuffer(100_000 * 4 * VERTEX_WORDS), indices: new ArrayBuffer(1 << 20),
@@ -230,15 +318,19 @@ export class PictureMaker implements Drawing, Drawn {
     this.blockBits = new Int32Array(b);
   }
 
-  // ---- what changes ------------------------------------------------------------------
+  // ---- what changes / 何が変わるか ---------------------------------------------------
 
   /** Registers a0 to a5: address of an array for a part of the vertices (position,
    *  normal, two colours, two texture coordinates), b0 to b5: bytes from one
-   *  entry to the next. All others are read when they are needed. */
+   *  entry to the next. All others are read when they are needed.
+   *  レジスタ a0〜a5: 頂点の各部分（位置、法線、2 つの色、2 つのテクスチャ
+   *  座標）の配列のアドレス。b0〜b5: 要素の間隔（バイト数）。ほかのレジスタは、
+   *  必要になったときに読む。 */
   cp(reg: number): void {
     if (reg >= 0xa0 && reg < 0xc0 && (reg & 15) < 6) this.array(reg & 15);
   }
-  /** Tell the generated code where an array of vertex parts is. */
+  /** Tell the generated code where an array of vertex parts is.
+   *  頂点の各部分の配列がどこにあるかを、生成されたコードに伝える。 */
   private array(i: number): void {
     const { cp } = this.parser;
     this.mem.u32[(ARRAYS >> 2) + 2 * i] = cp[0xa0 + i] & RAM_MASK;
@@ -266,6 +358,27 @@ export class PictureMaker implements Drawing, Drawn {
    * Games write here all the time, mostly matrices. A new one doesn't have to
    * begin a new draw. It's enough to forget where the old one is in the
    * picture's table, in `slots`, and the next vertex that wants it adds it.
+   *
+   * XF: 頂点を変換するユニットの、メモリとレジスタ。
+   *
+   *   000-0ff     位置とテクスチャ座標用の行列。1 行 4 個で 64 行
+   *   400-45f     法線用。1 行 3 個で 32 行
+   *   500-5ff     テクスチャ座標の 2 段階目用。1 行 4 個で 64 行
+   *   600-67f     8 つの光源、16 ワードずつ。lightBlock() を参照
+   *   1009        計算する色の数
+   *   100a-100d   環境光の色（2 つ）とマテリアルの色（2 つ）
+   *   100e-1011   その計算方法。色用が 2 つ、アルファ用が 2 つ
+   *   1012        テクスチャ座標に 2 段階目があるか
+   *   1018, 1019  行列の番号、6 ビットずつ。最初が位置用、続いて
+   *               8 つのテクスチャ座標用
+   *   101a-101f   ビューポート。投影の結果をピクセルにする
+   *   1020-1026   投影
+   *   103f        テクスチャ座標の数
+   *   1040-1047   それぞれの作り方。1050-1057 は 2 段階目の作り方
+   *
+   * ゲームは絶えずここに書き込む。ほとんどは行列だが、行列が新しくなっても、
+   * DRAW を新しく始める必要はない。画像の表で前の行列がどこにあったかを `slots`
+   * から消すだけでよく、次にその行列を使う頂点が来たときに表へ追加される。
    */
   xf(from: number, count: number): void {
     const end = from + count;
@@ -273,10 +386,14 @@ export class PictureMaker implements Drawing, Drawn {
       // Matrices for positions and textures. One is 3 rows of 4, and may
       // start at any row, so one that begins 2 rows before is changed as well.
       // Those for textures are in a block instead of the table (`rows`).
+      // 位置用とテクスチャ用の行列。1 つの行列は 1 行 4 個で 3 行あり、どの行
+      // からでも始められる。そのため、2 行前から始まる行列も変わったことに
+      // なる。テクスチャ用の行列は、表ではなくブロックに入る（`rows`）。
       for (let row = Math.max((from >> 2) - 2, 0); row < Math.min((end + 3) >> 2, 64); row++) this.slots[row] = -1;
       for (let row = from >> 2; row < Math.min((end + 3) >> 2, 64); row++) if (this.rows[row]) this.changed |= TRANSFORM;
     } else if (from < 0x500) {
       // Normals. Their 32 rows belong to rows 0 to 31, and to 32 to 63 again.
+      // 法線用。この 32 行は、行 0〜31 と行 32〜63 の両方に対応する。
       const row = Math.floor((from - 0x400) / 3);
       for (let i = Math.max(row - 2, 0); i < Math.min((end - 0x400 + 2) / 3, 32); i++) this.slots[i] = this.slots[i + 32] = -1;
     } else if (from < 0x600) this.changed |= TRANSFORM;
@@ -292,15 +409,20 @@ export class PictureMaker implements Drawing, Drawn {
       }
     }
   }
-  /** Registers that say which matrices textures use, when last looked at. */
+  /** Registers that say which matrices textures use, when last looked at.
+   *  テクスチャがどの行列を使うかを示すレジスタの、前回調べたときの値。 */
   private readonly rowsSeen = new Uint32Array(2);
   /** Would textures use other matrices now? Games also write these registers to
-   *  choose the matrix for positions, which changes nothing here. */
+   *  choose the matrix for positions, which changes nothing here.
+   *  テクスチャが使う行列は変わったか。ゲームは位置用の行列を選ぶためにもこの
+   *  レジスタに書き込むが、それならここでは何も変わらない。 */
   private rowsMoved(i: number): boolean { // the lowest 6 bits of the first are for positions
+                                          // 1 つ目の下位 6 ビットは位置用
     return ((this.rowsSeen[i] ^ this.parser.xf[0x1018 + i]) & (i ? 0xffffff : 0x3fffffc0)) !== 0;
   }
 
-  /** BP: everything after XF. Some registers do something at once. */
+  /** BP: everything after XF. Some registers do something at once.
+   *  BP: XF より後のすべて。書き込むとすぐに何かをするレジスタもある。 */
   bp(reg: number, before: number): void {
     const v = this.parser.bp[reg];
     if (reg === 0x52) this.copy(v);
@@ -315,13 +437,19 @@ export class PictureMaker implements Drawing, Drawn {
    * four colours, and a colour has two registers: e0 has red in bits 0-10 and
    * alpha in bits 12-22, e1 blue and green in the same places. Bit 23 says which
    * kind is meant. Here, there are four words per colour.
+   *
+   * 色を作るステージの定数。同じレジスタで 2 種類を設定する。計算を始めるときの
+   * 値になる符号付き 11 ビットのものと、計算中に変わらない 8 ビットのもの。
+   * どちらの種類にも色が 4 つあり、1 つの色にレジスタが 2 つある。e0 は、ビット
+   * 0-10 が赤、ビット 12-22 がアルファ。e1 は、同じ位置に青と緑が入る。どちらの
+   * 種類かはビット 23 で示す。ここでは、1 つの色を 4 ワードで持つ。
    */
   private readonly start = new Int32Array(16);
   private readonly constants = new Int32Array(16);
   private constant(reg: number, v: number): void {
     const at = (reg >> 1) * 4;
     const [low, high] = [v & 0x7ff, (v >> 12) & 0x7ff];
-    const [i, j] = reg & 1 ? [2, 1] : [0, 3]; // blue and green, or red and alpha
+    const [i, j] = reg & 1 ? [2, 1] : [0, 3]; // blue and green, or red and alpha / 青と緑、または赤とアルファ
     const to = v & 0x800000 ? this.constants : this.start;
     const [a, b] = v & 0x800000 ? [low & 255, high & 255] : [(low << 21) >> 21, (high << 21) >> 21];
     if (to[at + i] === a && to[at + j] === b) return;
@@ -329,11 +457,13 @@ export class PictureMaker implements Drawing, Drawn {
     to[at + j] = b;
     this.recoloured = true;
   }
-  /** They aren't in the table yet. */
+  /** They aren't in the table yet. / まだ表に入れていない。 */
   private recoloured = true;
 
   /** Put them there, and let all vertices from now on use them: the upper 16
-   *  bits of what `slots` say. */
+   *  bits of what `slots` say.
+   *  定数を表に入れ、これから先の頂点がすべてそれを使うようにする。使う色の番号
+   *  は、`slots` の値の上位 16 ビット。 */
   private addColours(): void {
     this.recoloured = false;
     let at = this.colourCount * COLOUR_WORDS;
@@ -345,8 +475,10 @@ export class PictureMaker implements Drawing, Drawn {
     const { colours, start, constants: c, slots } = this;
     colours.set(start, at);
     // Those with 8 bits: a whole colour in one word.
+    // 8 ビットの種類は、1 つの色を 1 ワードにまとめる。
     for (let i = 0; i < 4; i++) colours[at + 16 + i] = c[4 * i] | (c[4 * i + 1] << 8) | (c[4 * i + 2] << 16) | (c[4 * i + 3] << 24);
     // Many games set a colour and take it back.
+    // 色を設定した後、元に戻すゲームが多い。
     let same = at > 0;
     for (let i = 0; i < COLOUR_WORDS && same; i++) same = colours[at + i] === colours[at - COLOUR_WORDS + i];
     if (same) return;
@@ -358,9 +490,10 @@ export class PictureMaker implements Drawing, Drawn {
     for (let i = 0; i < slots.length; i++) if (slots[i] >= 0) slots[i] = (slots[i] & 0xffff) | (n << 16);
   }
 
-  // ---- a new DRAW --------------------------------------------------------------------
+  // ---- a new DRAW / 新しい DRAW ------------------------------------------------------
 
-  /** Room for a record. Returns its first word. */
+  /** Room for a record. Returns its first word.
+   *  レコード 1 つ分の場所を取り、最初のワードの位置を返す。 */
   private newRecord(op: number): number {
     if ((this.recordCount + 1) * RECORD > this.records.length) {
       const bigger = new Int32Array(2 * this.records.length);
@@ -376,13 +509,17 @@ export class PictureMaker implements Drawing, Drawn {
    * Something has changed, and vertices are coming: begin a new DRAW. It starts
    * as a copy of the last one, and then gets what is flagged in `changed`. If it
    * turns out to be the same as the last one after all, that one goes on.
+   *
+   * 設定が変わり、これから頂点が来るので、新しい DRAW を始める。最初は直前の
+   * DRAW のコピーで、そこに `changed` でフラグの立ったものを反映する。結局直前
+   * の DRAW と同じだったときは、直前のものを続けて使う。
    */
   private update(): void {
     const { changed } = this;
     const { bp } = this.parser;
     const last = this.current;
     const at = this.newRecord(DRAW);
-    const r = this.records; // may be a new array
+    const r = this.records; // may be a new array / 新しい配列になっているかもしれない
     if (last >= 0) r.copyWithin(at + 1, last + 1, last + RECORD);
     else r.set(this.kept, at + 1);
     r[at + R.first] = this.indexCount;
@@ -398,6 +535,7 @@ export class PictureMaker implements Drawing, Drawn {
       // Only if alpha is written at all, and the screen has it: see blending().
       r[at + R.alpha] = this.constantAlpha && bp[0x41] & 16 ? (bp[0x42] & 255) + 1 : 0;
       // 3 is the operation that only copies, as if there were none.
+      // 3 はコピーするだけの演算で、論理演算をしないのと同じ。
       if (bp[0x41] & 2 && ((bp[0x41] >> 12) & 15) !== 3) this.missing.add("logic operations");
       r[at + R.cull] = (bp[0] >> 14) & 3;
       r[at + R.points] = this.points ? 1 : 0;
@@ -405,6 +543,9 @@ export class PictureMaker implements Drawing, Drawn {
       // negative. Register 59 says how much, in halves: 10 bits for each
       // direction. Registers 20 and 21 have the first and the last pixel, each
       // with the vertical one in the lower bits.
+      // 画面上の座標は、負にならないように 342 が足してある。いくつ足すかは、
+      // レジスタ 59 に半分の値で入っている。各方向 10 ビット。レジスタ 20 と 21
+      // には最初と最後のピクセルがあり、どちらも下位のビットが縦の座標になる。
       const [left, top] = [2 * (bp[0x59] & 0x3ff), 2 * ((bp[0x59] >> 10) & 0x3ff)];
       const [x, y] = [((bp[0x20] >> 12) & 0x7ff) - left, (bp[0x20] & 0x7ff) - top];
       r[at + R.x] = x;
@@ -416,16 +557,21 @@ export class PictureMaker implements Drawing, Drawn {
     this.current = at;
     if (last < 0) return;
     // Perhaps in the end, nothing is different.
+    // 調べ終わってみると、何も違わないこともある。
     for (let i = 1; i < RECORD; i++) if (i !== R.first && i !== R.count && r[at + i] !== r[last + i]) return;
     this.recordCount--;
     this.current = last;
   }
 
-  /** The last block of each kind: where it begins, and its length in words. */
-  private readonly latest = new Int32Array(3); // -1: none in this picture
+  /** The last block of each kind: where it begins, and its length in words.
+   *  種類ごとの、最後のブロックの先頭と、その長さ（ワード数）。 */
+  private readonly latest = new Int32Array(3); // -1: none in this picture / -1: この画像にはまだない
   private readonly latestWords = new Int32Array(3);
   /** Keep a new block only if it isn't the same as the last of its kind, or as the
-   *  beginning of it: programs with fewer textures need shorter ones. */
+   *  beginning of it: programs with fewer textures need shorter ones.
+   *  新しいブロックを残すのは、同じ種類の最後のブロックと違うときだけ。最後の
+   *  ブロックの先頭部分と同じ場合も残さない。テクスチャが少ないプログラムでは、
+   *  ブロックも短いため。 */
   private unlessSame(kind: number, block: number): number {
     const { blockBits: b, latest, latestWords } = this;
     const before = latest[kind];
@@ -457,6 +603,25 @@ export class PictureMaker implements Drawing, Drawn {
    *
    * All others behave as if it were 1 everywhere. We always have alpha, with
    * whatever was written there, and so have to avoid it.
+   *
+   * ブレンドの方法。レジスタ 41 から決まる。ビット 8-10 は新しい色に何を掛ける
+   * か、ビット 5-7 はすでにある色に何を掛けるかを示し、その 2 つを足す:
+   *
+   *   0  0  2  もう一方の色        4  新しいアルファ      6  すでにあるアルファ
+   *   1  1  3  1 から上の値を引く  5  1 から上の値を引く  7  1 から上の値を引く
+   *
+   * 普通の半透明は、新しい色が 4、すでにある色が 5。6 と 7 は、画面のその場所に
+   * あるアルファを使う。ただし、画面がアルファを持つのは、次の形式（レジスタ 43
+   * のビット 0-2）のうち 1 つだけ:
+   *
+   *   0  赤、緑、青が 8 ビットずつ
+   *   1  赤、緑、青、アルファが 6 ビットずつ
+   *   2  5、6、5 ビット。輪郭をなめらかにする用
+   *   3  深度だけ
+   *
+   * ほかの形式では、アルファがどこでも 1 であるかのように動作する。この
+   * エミュレーターの画面には常にアルファがあり、書き込まれた値がそのまま残る
+   * ので、それを使わないようにする必要がある。
    */
   private blending(): number {
     const { bp } = this.parser;
@@ -464,27 +629,33 @@ export class PictureMaker implements Drawing, Drawn {
     if ((bp[0x43] & 7) === 1) return blend;
     for (const shift of [5, 8]) {
       const factor = (blend >> shift) & 7;
-      if (factor >= 6) blend = (blend & ~(7 << shift)) | ((7 - factor) << shift); // 1 or 0
+      if (factor >= 6) blend = (blend & ~(7 << shift)) | ((7 - factor) << shift); // 1 or 0 / 1 か 0
     }
     return blend;
   }
 
   /** Does the screen get another alpha than the one that was calculated? Register
    *  42: bit 8 yes, bits 0-7 which. Games prepare the screen's alpha with it for
-   *  what they draw later. */
+   *  what they draw later.
+   *  計算したものとは別のアルファを画面に書くか。レジスタ 42 のビット 8 がその
+   *  指定で、ビット 0-7 が値。ゲームはこれで画面のアルファを用意し、後の描画に
+   *  使う。 */
   private get constantAlpha(): boolean {
     const { bp } = this.parser;
     return (bp[0x42] & 0x100) !== 0 && (bp[0x43] & 7) === 1;
   }
 
-  /** Words of the last DRAW before something else came in between. */
+  /** Words of the last DRAW before something else came in between.
+   *  間に別のものが入る前の、最後の DRAW の内容。 */
   private readonly kept = new Int32Array(RECORD - 1);
   /** A record of another kind follows. Triangles after it can't be added to the
-   *  ones before it. */
+   *  ones before it.
+   *  次に別の種類のレコードが来る。その後の三角形を、前の三角形に足すことはでき
+   *  ない。 */
   private interrupt(): void {
     if (this.current >= 0) this.kept.set(this.records.subarray(this.current + 1, this.current + RECORD));
     this.current = -1;
-    this.changed |= STATE; // so that there is a new one
+    this.changed |= STATE; // so that there is a new one / 新しい DRAW が作られるように
   }
 
   /** Some stage of the current program uses indirect textures. */
@@ -507,7 +678,8 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /** Programs by a check number of their settings, and the settings, to be
-   *  sure. */
+   *  sure.
+   *  設定のチェック用の数から引けるプログラム。確認のため、設定そのものも持つ。 */
   private readonly known = new Map<number, { id: number; settings: Int32Array }[]>();
   private programCount = 0;
   private readonly settings = new Int32Array(128);
@@ -518,6 +690,12 @@ export class PictureMaker implements Drawing, Drawn {
    * mean nothing at the moment are left out or made 0, or the same program would
    * be made twice. This happens hundreds of times per picture, so looking it up
    * must be quick: with a check number (a "hash") of all the settings.
+   *
+   * 今の設定に合うプログラムの ID を返す。プログラムを決めるものをすべて、
+   * ProgramKey の順番で、数値として `settings` に集める。その時点で意味のない
+   * ビットは、省くか 0 にする。そうしないと、同じプログラムを 2 回作ることに
+   * なる。1 画像に何百回も呼ばれるので、すばやく探せなければならない。そのため
+   * に、設定全体から計算したチェック用の数（ハッシュ）を使う。
    */
   private program(): number {
     const { bp, xf } = this.parser;
@@ -531,6 +709,8 @@ export class PictureMaker implements Drawing, Drawn {
     for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1040 + i] & 0x3ffff;
     for (let i = 0; i < coordinates; i++) s[n++] = xf[0x1012] & 1 ? (xf[0x1050 + i] >> 8) & 1 : -1;
     // Registers 28 and f6 have two stages each, the second one higher up.
+    // レジスタ 28 や f6 には 2 ステージ分が入っていて、2 つ目は上位のビットに
+    // ある。
     for (let i = 0; i < stages; i++) {
       s[n++] = bp[0xc0 + 2 * i];
       s[n++] = bp[0xc1 + 2 * i];
@@ -542,7 +722,11 @@ export class PictureMaker implements Drawing, Drawn {
     const fog = (bp[0xf1] >> 20) & 15;
     s[n++] = fog >> 1 ? fog : 0;
     // Bit 6 of register 43: compare depths before there is a texture. Then its
-    // depth comes too late, and changes nothing (except fog; not built).
+    // depth comes too late, and changes nothing (except the fog, which isn't
+    // implemented).
+    // レジスタ 43 のビット 6: テクスチャを読む前に深度を比べる。その場合、
+    // テクスチャの深度は間に合わず、何も変えない（フォグには影響するが、実装し
+    // ていない）。
     const depth = bp[0xf5] & 15;
     s[n++] = depth >> 2 && !(bp[0x43] & 64) ? depth : 0;
     s[n++] = this.constantAlpha ? 1 : 0;
@@ -559,8 +743,10 @@ export class PictureMaker implements Drawing, Drawn {
       for (let i = 0; i < stages; i++) s[n++] = bp[0x10 + i] & 0x1fffff;
     }
 
-    // 0x01000193 is a prime number from a well-known hash, FNV. It spreads each
-    // bit over many others.
+    // 0x01000193 is a prime number from FNV, a common hash. It spreads each bit
+    // over many others.
+    // 0x01000193 は、よく使われるハッシュ FNV の素数。1 つのビットの影響を、
+    // ほかの多くのビットに広げる。
     let hash = n;
     for (let i = 0; i < n; i++) hash = Math.imul(hash ^ s[i], 0x01000193) ^ (hash >>> 15);
     let same = this.known.get(hash);
@@ -571,6 +757,7 @@ export class PictureMaker implements Drawing, Drawn {
     }
 
     // A new one. In a form that is easier to read:
+    // 新しいプログラム。読みやすい形にして渡す。
     const settings = s.slice(0, n);
     const id = this.programCount++;
     same.push({ id, settings });
@@ -588,9 +775,10 @@ export class PictureMaker implements Drawing, Drawn {
     return id;
   }
 
-  // ---- blocks ------------------------------------------------------------------------
+  // ---- blocks / ブロック -------------------------------------------------------------
 
-  /** Room for a block. Returns its first byte. */
+  /** Room for a block. Returns its first byte.
+   *  ブロック 1 つ分の場所を取り、先頭のバイト位置を返す。 */
   private newBlock(bytes: number): number {
     const at = this.blockBytes;
     this.blockBytes = at + Math.ceil(bytes / BLOCK) * BLOCK;
@@ -606,9 +794,12 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /** Rows of matrix memory that hold matrices for texture coordinates: if they
-   *  change, a new block is needed. */
+   *  change, a new block is needed.
+   *  行列メモリのうち、テクスチャ座標用の行列がある行。ここが変わると、新しい
+   *  ブロックが必要になる。 */
   private readonly rows = new Uint8Array(64);
-  /** If a vertex brings the number of its first texture matrix, this is it. */
+  /** If a vertex brings the number of its first texture matrix, this is it.
+   *  頂点が 1 つ目のテクスチャ行列の番号を持ってくる場合の、その番号。 */
   private ownRow = -1;
 
   /**
@@ -620,6 +811,14 @@ export class PictureMaker implements Drawing, Drawn {
    * and where the middle is: a projected point is multiplied by one, and the
    * other is added. For the depth, both are in units of the farthest depth that
    * 24 bits can express.
+   *
+   * shader.ts のブロック"Transform"。16 ワードの後、テクスチャ座標ごとに、1
+   * 段階目用の 3 行の行列と、2 段階目用の 3 行の行列が続く。
+   *
+   * ここでは投影を行列の形にせず、0 や 1 以外になりうる 6 つの数だけを持つ。
+   * ビューポートには、方向ごとに大きさと中心の位置がある。投影した点に前者を
+   * 掛け、後者を足す。深度では、どちらも、24 ビットで表せる最も遠い深度を単位に
+   * する。
    */
   private transformBlock(): number {
     const { xf, bp } = this.parser;
@@ -629,8 +828,8 @@ export class PictureMaker implements Drawing, Drawn {
     const f = this.blocks;
     let at = byte >> 2;
     f.set(xff.subarray(0x1020, 0x1026), at);
-    f[at + 6] = xf[0x1026] & 1; //                 1: without perspective
-    f[at + 7] = ((bp[0x22] >> 8) & 255) / 6; // size of points
+    f[at + 6] = xf[0x1026] & 1; //                 1: without perspective / 1: 遠近感なし
+    f[at + 7] = ((bp[0x22] >> 8) & 255) / 6; // size of points / 点の大きさ
     f[at + 8] = xff[0x101a];
     f[at + 9] = xff[0x101b];
     f[at + 10] = xff[0x101d] - 2 * (bp[0x59] & 0x3ff);
@@ -644,6 +843,8 @@ export class PictureMaker implements Drawing, Drawn {
     for (let i = 0; i < (bp[0] & 15); i++, at += 24) {
       // Four numbers of matrices in the first register, after that for positions,
       // and four in the second. A "number" is the row where the matrix begins.
+      // 行列の番号は、1 つ目のレジスタの、位置用の番号の後に 4 つ、2 つ目の
+      // レジスタに 4 つある。「番号」は、行列が始まる行のこと。
       let row = i < 4 ? (xf[0x1018] >> (6 * i + 6)) & 63 : (xf[0x1019] >> (6 * (i - 4))) & 63;
       if (i === 0 && this.ownRow >= 0) row = this.ownRow;
       for (let k = row; k < Math.min(row + 3, 64); k++) this.rows[k] = 1;
@@ -656,7 +857,10 @@ export class PictureMaker implements Drawing, Drawn {
 
   /** Block "Lights". In XF, a light has 16 words: 3 unused, its colour, and four
    *  groups of 3. The numbers for the angle and the distance are those of a
-   *  curve: a + b * x + c * x * x (see channel() in shader.ts). */
+   *  curve: a + b * x + c * x * x (see channel() in shader.ts).
+   *  ブロック"Lights"。XF の光源は 16 ワードで、使われない 3 ワード、色、3 つ組
+   *  の数値が 4 つ、の順に並ぶ。角度と距離の数値は、曲線 a + b * x + c * x * x
+   *  の係数（shader.ts の channel()を参照）。 */
   private lightBlock(): number {
     const { xf } = this.parser;
     const byte = this.newBlock(704);
@@ -665,11 +869,12 @@ export class PictureMaker implements Drawing, Drawn {
       for (let i = 0; i < 4; i++) this.blocks[at++] = ((v >>> (24 - 8 * i)) & 255) / 255;
     };
     for (let i = 0; i < 4; i++) colour(xf[0x100a + i]); // two of the surroundings, two of the material
+                                                        // 環境光が 2 つ、マテリアルが 2 つ
     for (let light = 0x600; light < 0x680; light += 16) {
       colour(xf[light + 3]);
-      for (let i = 4; i < 16; i += 3) { // by angle, by distance, position, direction
+      for (let i = 4; i < 16; i += 3) { // by angle, by distance, position, direction / 角度、距離、位置、方向
         this.blocks.set(this.xff.subarray(light + i, light + i + 3), at);
-        at += 4; // the fourth isn't used
+        at += 4; // the fourth isn't used / 4 つ目は使わない
       }
     }
     return byte;
@@ -688,6 +893,18 @@ export class PictureMaker implements Drawing, Drawn {
    *           numbers. Behind the first row is by how much to shift the results to
    *           the right.
    *   56-71   for each texture coordinate: the size that it counts in
+   *
+   * ブロック"Pixels": 32 ワード。インダイレクトテクスチャがあれば 72 ワード。
+   *
+   *   0, 1   アルファと比べる値
+   *   2, 3   各テクスチャのレベルに足す値。8 ビットずつ
+   *   4-19   テクスチャごとに、座標に掛ける値
+   *   20-22  フォグの色
+   *   24-27  フォグの数値。pixelShader() の最後を参照
+   *   28     テクスチャから取る深度に足す値
+   *   32-55  インダイレクトテクスチャ用の、2 行の行列が 3 つ。1 行に整数が 3 つ
+   *          入る。最初の行の後ろに、結果を右にシフトするビット数が付く
+   *   56-71  テクスチャ座標ごとに、その単位になっているサイズ
    */
   private pixelBlock(): number {
     const { bp } = this.parser;
@@ -699,6 +916,9 @@ export class PictureMaker implements Drawing, Drawn {
     // Texture coordinates count in texels of a size of their own, which is
     // usually, but not always, that of the texture. For WebGL, 1 is the whole
     // texture, so what remains is one size divided by the other.
+    // テクスチャ座標は、それ専用のサイズのテクセルを単位にしている。普通は
+    // テクスチャのサイズと同じだが、そうでないこともある。WebGL では 1 が
+    // テクスチャ全体なので、一方のサイズをもう一方で割った値を掛ければよい。
     const count = this.findOrders();
     for (let i = 0; i < count; i++) {
       const map = this.orders[i] & 7;
@@ -709,6 +929,8 @@ export class PictureMaker implements Drawing, Drawn {
       f[at + 5 + 2 * map] = ((bp[coordinate + 1] & 0xffff) + 1) / (((size >> 10) & 0x3ff) + 1);
       // Which level to use, plus this many, in 32nds and signed: to have it
       // sharper or softer. 8 bits for each map.
+      // 使うレベルに足す値。32 分の 1 単位の符号付き。絵をくっきりさせたり、
+      // ぼかしたりする。マップごとに 8 ビット。
       if (bp[base] & LEVELS) bits[at + 2 + (map >> 2)] |= ((bp[base] >> 9) & 255) << (8 * (map & 3));
     }
     const fog = bp[0xf2];
@@ -716,11 +938,12 @@ export class PictureMaker implements Drawing, Drawn {
     f[at + 21] = ((fog >> 8) & 255) / 255;
     f[at + 22] = (fog & 255) / 255;
     // Floats of 20 bits: sign, 8 for the exponent, 11.
+    // 20 ビットの float: 符号、指数 8 ビット、仮数 11 ビット。
     f[at + 24] = shortFloat(bp[0xee]);
     f[at + 25] = bp[0xef] / 0xffffff;
     f[at + 26] = shortFloat(bp[0xf1]);
     f[at + 27] = 2 ** -(bp[0xf0] & 31);
-    bits[at + 28] = bp[0xf4]; // 24 bits
+    bits[at + 28] = bp[0xf4]; // 24 bits / 24 ビット
     if (this.indirect) this.indirectBlock(at + 32);
     return byte;
   }
@@ -730,6 +953,11 @@ export class PictureMaker implements Drawing, Drawn {
    * two numbers of 11 bits, of which 10 are behind the point, and 2 bits of a common
    * exponent. Coordinates are calculated in 128ths of a texel (7 bits), so 3 bits
    * are too many in the end. And an exponent of 17 stands for 1.
+   *
+   * ブロック"Pixels"の後半。1 つの行列は 3 つのレジスタに 1 列ずつ入っている。
+   * 11 ビットの数が 2 つ（うち 10 ビットが小数部）と、共通の指数のうちの 2 ビッ
+   * ト。座標は 1 テクセルの 128 分の 1（7 ビット）を単位に計算するので、最後に 3
+   * ビット余る。指数は 17 のときに 1 倍になる。
    */
   private indirectBlock(at: number): void {
     const { bp } = this.parser;
@@ -747,22 +975,30 @@ export class PictureMaker implements Drawing, Drawn {
     for (let i = 0; i < 16; i++) f[at + 24 + i] = (bp[0x30 + i] & 0xffff) + 1;
   }
 
-  // ---- textures ----------------------------------------------------------------------
+  // ---- textures / テクスチャ ---------------------------------------------------------
 
   /** Palettes are loaded into the graphics chip's own memory first. It has 1 MB
    *  for textures (TMEM), and palettes are in the upper half. The rest is a cache
-   *  for textures, which we don't need. */
+   *  for textures, which we don't need.
+   *  パレットは、まずグラフィックスチップ自身のメモリに読み込まれる。テクスチャ
+   *  用に 1 MB（TMEM）あり、パレットはその上位半分に入る。残りはテクスチャの
+   *  キャッシュで、ここでは必要ない。 */
   private readonly paletteMemory = new Uint16Array(0x40000);
-  /** Check numbers of what was loaded, by place. */
+  /** Check numbers of what was loaded, by place.
+   *  読み込んだ内容のチェック用の数。場所ごとに持つ。 */
   private readonly paletteHashes = new Int32Array(0x400);
-  /** Textures from RAM, by address, format, size and palette. */
+  /** Textures from RAM, by address, format, size and palette.
+   *  RAM にあるテクスチャ。アドレス、形式、サイズ、パレットで引く。 */
   private readonly found = new Map<string, Known>();
-  /** By address: pictures that the graphics chip put there itself. */
+  /** By address: pictures that the graphics chip put there itself.
+   *  アドレスで引く。グラフィックスチップが自分でそこに置いた画像。 */
   private readonly copies = new Map<number, Copied>();
   private nextId = 0;
 
   /** Register 65: load one. Bits 0-9 say where to, in units of 256 colours, bits
-   *  10-20 how much, in units of 16. Where from is in register 64. */
+   *  10-20 how much, in units of 16. Where from is in register 64.
+   *  レジスタ 65: パレットを読み込む。ビット 0-9 は読み込み先で、256 色単位。
+   *  ビット 10-20 は量で、16 色単位。読み込み元はレジスタ 64 にある。 */
   private loadPalette(v: number): void {
     const to = v & 0x3ff;
     const from = this.parser.bp[0x64] << 5;
@@ -780,7 +1016,9 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /** Has it changed? Looks at 64 words, evenly spread: reading every texture
-   *  in full for every picture would take too long. */
+   *  in full for every picture would take too long.
+   *  変わったかどうか。均等に散らした 64 ワードを調べる。画像のたびに、すべての
+   *  テクスチャを全部読んでいては時間がかかりすぎる。 */
   private hash(at: number, bytes: number): number {
     const step = Math.max(bytes >> 8, 1) * 4;
     let hash = bytes;
@@ -808,6 +1046,26 @@ export class PictureMaker implements Drawing, Drawn {
    *   98         b8    TX_SETTLUT     palette: where it is (10 bits), its format
    *
    * The others (8c, 90) say where in the chip's memory it's cached.
+   *
+   * 各マップの最初のレジスタは、テクスチャの読み方を決める:
+   *
+   *   ビット 0-1, 2-3  端の外側: 端の色を続ける、繰り返す、反転して繰り返す
+   *   ビット 4         拡大するときに滑らかにする
+   *   ビット 5-6       レベル: 最初の 1 つだけ、最も近いもの、2 つを混ぜる
+   *   ビット 7         縮小するときに滑らかにする
+   *   ビット 9-16      レベルに足す値（pixelBlock を参照）
+   *
+   * 2 つ目のレジスタには、レベルの最小と最大が 8 ビットずつ入っている。レジスタ
+   * は各マップに 7 つあり、マップ 0〜3 のものは隣り合って並ぶ:
+   *
+   *   マップ 0-3  4-7
+   *   80          a0  TX_SETMODE0   読み方。上の表のとおり
+   *   84          a4  TX_SETMODE1   レベル
+   *   88          a8  TX_SETIMAGE0  幅 - 1 と高さ - 1（10 ビットずつ）、形式
+   *   94          b4  TX_SETIMAGE3  RAM のアドレスを 32 で割ったもの
+   *   98          b8  TX_SETTLUT    パレット: 場所（10 ビット）とその形式
+   *
+   * 残りの 2 つ（8c、90）は、チップのメモリのどこにキャッシュするかを決める。
    */
   private findTextures(r: Int32Array, at: number): void {
     const { bp } = this.parser;
@@ -828,6 +1086,10 @@ export class PictureMaker implements Drawing, Drawn {
    * The id of a texture, from its registers. Three cases: it's a copy of the
    * screen; it's known and hasn't changed; or it has to be sent. The first two
    * need a check of what is in RAM, but only once per picture.
+   *
+   * レジスタから、テクスチャの ID を求める。画面のコピーであるか、すでに知って
+   * いて変わっていないか、送る必要があるかの 3 通り。初めの 2 つでは RAM の内容
+   * を確かめる必要があるが、1 画像に 1 回だけで済む。
    */
   private texture(size: number, where: number, palette: number, highest: number): number {
     const at = (where << 5) & RAM_MASK;
@@ -838,11 +1100,13 @@ export class PictureMaker implements Drawing, Drawn {
       copy.picture = this.n;
       if (this.hash(at, copy.bytes) === copy.hash) return copy.id;
       this.copies.delete(at); // the processor has written something else there
+                              // プロセッサが、そこに別のものを書いた
       this.gone.push(copy.id);
     }
     const colours = paletteSize(format);
     const start = palette & 0x3ff;
     // `highest` is in 16ths. Below 1 x 1, there is nothing.
+    // `highest` は 16 分の 1 単位。1 x 1 より小さいものはない。
     const levels = 1 + Math.min(Math.ceil(highest / 16), 31 - Math.clz32(Math.max(width, height)));
     const name = colours ? `${size},${where},${levels},${palette},${this.paletteHashes[start]}` : `${size},${where},${levels}`;
     const known = this.found.get(name);
@@ -863,7 +1127,8 @@ export class PictureMaker implements Drawing, Drawn {
     return id;
   }
 
-  /** Forget what hasn't been used for ten seconds. */
+  /** Forget what hasn't been used for ten seconds.
+   *  10 秒間使われなかったものを忘れる。 */
   private sweep(): void {
     for (const [name, t] of this.found) {
       if (this.n - t.picture < 600) continue;
@@ -872,25 +1137,25 @@ export class PictureMaker implements Drawing, Drawn {
     }
   }
 
-  // ---- copies ------------------------------------------------------------------------
+  // ---- copies / コピー ---------------------------------------------------------------
 
   /**
-   * The graphics chip draws into memory of its own (EFB). From there, it
-   * copies to RAM: to the picture that the video hardware shows (XFB), or to
-   * a texture, for shadows and reflections. Then it may clear what it copied.
+   * The graphics chip draws into memory of its own (EFB). From there, it copies
+   * to RAM: to the picture that the video hardware shows (XFB), or to a
+   * texture, for shadows and reflections. Then it may clear what it copied.
    *
-   * It can also copy the depth. Both together are a picture of a figure that can
-   * be put into a scene later, as often as needed, and stands in it properly:
-   * in front of some things and behind others (see `depth` in shader.ts). In
-   * Melee's Classic mode, that's how five Marios are shown before the fight
-   * against "Team Mario".
+   * It can also copy the depth. Both together are a picture of a figure that
+   * can be put into a scene later, as often as needed, and stands in it
+   * properly: in front of some things and behind others (see `depth` in
+   * shader.ts). In Melee's Classic mode, that's how five Marios are shown
+   * before the fight against "Team Mario".
    *
    * We don't write textures to RAM, but remember that the graphics chip has
-   * them. A game that looks at them with the processor would be disappointed.
+   * them. A game that reads them with the processor doesn't find them there.
    *
-   * The registers: 49 the upper left corner, 4a width and height - 1, both with 10
-   * bits for each; 4b where to, divided by 32; 4f and 50 the colour to clear with,
-   * 51 the depth. Writing to 52 starts it, and has, in `v`:
+   * The registers: 49 the upper left corner, 4a width and height - 1, both with
+   * 10 bits for each; 4b where to, divided by 32; 4f and 50 the colour to clear
+   * with, 51 the depth. Writing to 52 starts it, and has, in `v`:
    *
    *   bits 3-6   format of the texture, with its highest bit in bit 3
    *   bit 9      half as wide and high
@@ -902,6 +1167,36 @@ export class PictureMaker implements Drawing, Drawn {
    * brightness if bit 15 isn't set. 7 is alpha alone, 8, 9 and 10 red, green or
    * blue alone, 11 red and green, 12 green and blue. The game then uses such a
    * texture with a normal format of the same size, I8 or IA8.
+   *
+   * グラフィックスチップは、自分の内蔵フレームバッファ（EFB）に描く。そこから
+   * RAM にコピーする。コピー先は、映像回路が表示する画像（外部
+   * フレームバッファ、XFB）か、影や反射に使うテクスチャ。その後、コピーした部分
+   * を消去することもある。
+   *
+   * 深度もコピーできる。色と深度がそろえば、それはキャラクターを写した 1 枚の絵
+   * になり、後から何度でも場面に置ける。前にある物には隠れ、後ろにある物は隠す
+   * ので、その場に立っているように正しく見える（shader.ts の `depth` を参照）。
+   * スマブラ DX のシンプルモードでは、マリオのチームとの対戦前に、この方法で 5
+   * 人のマリオを表示する。
+   *
+   * このエミュレーターは、テクスチャを RAM に書き込まず、グラフィックスチップが
+   * 持っていることだけを覚えておく。そのため、ゲームがプロセッサで読もうとして
+   * も、そこにはない。
+   *
+   * レジスタ: 49 は左上の角、4a は幅 - 1 と高さ - 1 で、どちらも 10 ビット
+   * ずつ。4b はコピー先を 32 で割ったもの。4f と 50 は消去に使う色、51 は深度。
+   * 52 に書き込むとコピーが始まる。その値 `v` の内容:
+   *
+   *   ビット 3-6  テクスチャの形式。最上位のビットがビット 3 にある
+   *   ビット 9    縦横を半分にする
+   *   ビット 11   終わったら消去する
+   *   ビット 14   テクスチャではなく、表示用の画像にする
+   *   ビット 15   色の代わりに明るさを使う
+   *
+   * 形式 0〜6 は texture.ts のもの。最初の 4 つは、ビット 15 が 0 なら、赤を明
+   * るさとして使う。7 はアルファだけ、8、9、10 は赤、緑、青のどれか 1 つだけ、
+   * 11 は赤と緑、12 は緑と青。ゲームはこうしたテクスチャを、同じサイズの普通の
+   * 形式である I8 や IA8 として使う。
    */
   private copy(v: number): void {
     const { bp } = this.parser;
@@ -912,6 +1207,9 @@ export class PictureMaker implements Drawing, Drawn {
     // Formats are like those of textures, but with more ways to choose which
     // colour goes in. Bit 15: brightness instead of red. To that, we add 32
     // if it's about depth, and 64 if the screen has alpha (see blending()).
+    // 形式はテクスチャのものと似ているが、どの色を入れるかの選び方が多い。
+    // ビット 15: 赤の代わりに明るさ。ここではさらに、深度なら 32 を、画面に
+    // アルファがあれば 64 を足す（blending()を参照）。
     const screen = bp[0x43] & 7;
     const format = ((v >> 4) & 7) | (v & 8) | ((v >> 11) & 16) | (screen === 3 ? 32 : 0) | (screen === 1 ? 64 : 0);
     if (!show) {
@@ -920,6 +1218,7 @@ export class PictureMaker implements Drawing, Drawn {
       const [w, h] = [width >> half, height >> half];
       const plain = format & 15;
       // What it takes in RAM, to notice if something else is written there.
+      // RAM で占めるはずの大きさ。そこに別のものが書かれたときに気づくため。
       const bytes = textureBytes(plain < 7 ? plain : plain === 11 || plain === 12 ? 3 : 1, w, h);
       const old = this.copies.get(at);
       id = old && old.width === w && old.height === h ? old.id : this.nextId++;
@@ -937,6 +1236,7 @@ export class PictureMaker implements Drawing, Drawn {
     r[at + C.half] = (v >> 9) & 1;
     r[at + C.clear] = (v >> 11) & 1;
     r[at + C.colour] = ((bp[0x4f] & 0xffff) << 16) | (bp[0x50] & 0xffff); // alpha, red, green, blue
+                                                                          // アルファ、赤、緑、青
     r[at + C.depthValue] = bp[0x51];
     r[at + C.depth] = bp[0x40];
     r[at + C.blend] = bp[0x41];
@@ -948,7 +1248,9 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /** A copy: vertices are in the machine's memory, where generated code has put
-   *  them, and that can't be given away. */
+   *  them, and that can't be given away.
+   *  コピーを返す。頂点は、生成されたコードがマシンのメモリに置いたもので、その
+   *  メモリは手放せない。 */
   private takeVertices(): ArrayBuffer {
     const words = this.vertexCount * VERTEX_WORDS;
     if (words > this.vertices.length) this.vertices = new Float32Array(Math.ceil(words * 1.2));
@@ -956,7 +1258,7 @@ export class PictureMaker implements Drawing, Drawn {
     return this.vertices.buffer as ArrayBuffer;
   }
 
-  /** The picture is complete: hand it on. */
+  /** The picture is complete: hand it on. / 画像が完成したので渡す。 */
   private finish(): void {
     if (this.n % 64 === 0) this.sweep();
     this.onPicture({
@@ -971,15 +1273,20 @@ export class PictureMaker implements Drawing, Drawn {
     this.begin();
   }
 
-  // ---- vertices ----------------------------------------------------------------------
+  // ---- vertices / 頂点 ---------------------------------------------------------------
 
   /** For each row of matrix memory: where the matrix that starts there is in
    *  the picture's table, or -1. In memory, for the generated code, which
-   *  writes it into each vertex. The upper 16 bits are the current colours. */
+   *  writes it into each vertex. The upper 16 bits are the current colours.
+   *  行列メモリの行ごとに、そこから始まる行列が画像の表のどこにあるか。なければ
+   *  -1。生成されたコードが各頂点に書き込むので、マシンのメモリに置いてある。
+   *  上位 16 ビットは今の色の番号。 */
   private readonly slots: Int32Array;
 
   /** Put the matrix that starts at `row` into the table. Returns what vertices
-   *  have to say to use it: its number, and that of the current colours. */
+   *  have to say to use it: its number, and that of the current colours.
+   *  `row` から始まる行列を表に入れる。頂点がその行列を使うために持つべき値を
+   *  返す。行列の番号と、今の色の番号を合わせたもの。 */
   private addMatrix(row: number): number {
     const n = this.matrixCount++;
     if (this.matrixCount * MATRIX_FLOATS > this.matrices.length) {
@@ -992,19 +1299,26 @@ export class PictureMaker implements Drawing, Drawn {
     for (let i = 0; i < 12; i++) matrices[at + i] = xff[(4 * row + i) & 0xff];
     // Normals have their own matrices, 3 x 3, with the same numbers. If a
     // figure is stretched, its normals have to be turned differently.
+    // 法線には専用の 3 x 3 の行列があり、番号は共通。キャラクターが引き伸ばされ
+    // ているときは、法線の向きを位置とは違う方法で変える必要がある。
     const normal = 0x400 + 3 * (row & 31);
     for (let i = 0; i < 9; i++) matrices[at + 12 + i + Math.floor(i / 3)] = normal + i < 0x460 ? xff[normal + i] : 0;
     if (n > 0xffff) this.missing.add("too many matrices");
     return (this.slots[row] = (n & 0xffff) | ((this.colourCount - 1) << 16));
   }
 
-  /** The last DRAW is of points, not of triangles. */
+  /** The last DRAW is of points, not of triangles.
+   *  最後の DRAW は、三角形ではなく点。 */
   private points = false;
 
   /** Vertices: see Drawing in parser.ts. They are added to the current DRAW, or
    *  begin a new one. WebGL has strips and fans as well, but one can't be added
    *  to another. So everything becomes single triangles, by indices: numbers of
-   *  vertices, three for each. */
+   *  vertices, three for each.
+   *  頂点。parser.ts の Drawing を参照。今の DRAW に足すか、新しい DRAW を
+   *  始める。WebGL にもストリップやファンはあるが、2 つをつなげることはでき
+   *  ない。そこで、すべてをばらばらの三角形に直し、インデックスで表す。
+   *  インデックスは頂点の番号で、三角形 1 つにつき 3 つ。 */
   primitive(kind: number, format: number, count: number, at: number, size: number): void {
     if (kind === 5 || kind === 6) {
       this.missing.add("lines");
@@ -1017,6 +1331,7 @@ export class PictureMaker implements Drawing, Drawn {
     const { cp, xf } = this.parser;
     const parts = cp[0x50];
     // A texture matrix per vertex. Only the first vertex is asked.
+    // 頂点ごとのテクスチャ行列。調べるのは最初の頂点だけ。
     if (parts & 0x1fe || this.ownRow >= 0) {
       const row = parts & 2 ? this.mem.u8[at + (parts & 1)] & 63 : -1;
       if (row !== this.ownRow) this.changed |= TRANSFORM;
@@ -1034,11 +1349,13 @@ export class PictureMaker implements Drawing, Drawn {
     const first = this.vertexCount;
     this.vertexCount += count;
     // All vertices use the same matrix, unless each brings the number of its own.
+    // 頂点がそれぞれ行列の番号を持っていなければ、すべて同じ行列を使う。
     const row = xf[0x1018] & 63;
     const matrix = parts & 1 ? 0 : this.slots[row] >= 0 ? this.slots[row] : this.addMatrix(row);
     this.decoder(format, size)(at, VERTICES + 4 * VERTEX_WORDS * first, count, matrix);
 
     // Triangles.
+    // 三角形を作る。
     if (this.indexCount + 3 * count > this.indices.length) {
       const bigger = new Uint32Array(this.indices.length * 2 + 3 * count);
       bigger.set(this.indices);
@@ -1048,7 +1365,7 @@ export class PictureMaker implements Drawing, Drawn {
     let n = this.indexCount;
     const end = first + count;
     switch (kind) {
-      case 0: case 1: // quadrangles
+      case 0: case 1: // quadrangles / 四角形
         for (let i = first; i + 3 < end; i += 4, n += 6) {
           indices[n] = indices[n + 3] = i;
           indices[n + 1] = i + 1;
@@ -1059,8 +1376,11 @@ export class PictureMaker implements Drawing, Drawn {
       case 2:
         for (let i = first, whole = end - (count % 3); i < whole; i++) indices[n++] = i;
         break;
-      case 3: // a strip: each vertex makes one with the two before. Every
-        // second one would show its back, so two are exchanged.
+      case 3: // a strip: each vertex makes one with the two before
+              // ストリップ: 各頂点が、前の 2 つと三角形を作る
+        // Every second one would show its back, so two of its vertices are
+        // exchanged.
+        // そのままでは 1 つおきに裏を向くので、2 つの頂点を入れ替える。
         for (let i = first; i + 2 < end; i++, n += 3) {
           const odd = (i - first) & 1;
           indices[n] = i + odd;
@@ -1068,7 +1388,7 @@ export class PictureMaker implements Drawing, Drawn {
           indices[n + 2] = i + 2;
         }
         break;
-      case 4: // a fan: all with the first
+      case 4: // a fan: all with the first / ファン: すべてが最初の頂点を共有する
         for (let i = first + 1; i + 1 < end; i++, n += 3) {
           indices[n] = first;
           indices[n + 1] = i;
@@ -1083,7 +1403,9 @@ export class PictureMaker implements Drawing, Drawn {
   }
 
   /** The last decoder used for each of the 8 formats, and for which registers.
-   *  Most of the time it still fits, and nothing has to be looked up. */
+   *  Most of the time it still fits, and nothing has to be looked up.
+   *  8 つのフォーマットごとの、最後に使ったデコーダと、そのときのレジスタの値。
+   *  たいていはそのまま使えるので、何も探さずに済む。 */
   private readonly recent = Array.from({ length: 8 }, () => ({ parts: -1, textures: 0, a: 0, b: 0, decode: null as ReturnType<Decoders["get"]> | null }));
   private decoder(format: number, size: number): ReturnType<Decoders["get"]> {
     const { cp } = this.parser;
@@ -1098,7 +1420,8 @@ export class PictureMaker implements Drawing, Drawn {
 
 const floatBits = new Uint32Array(1);
 const floatValue = new Float32Array(floatBits.buffer);
-/** A float of which there are only the upper 20 bits. The others are 0. */
+/** A float of which there are only the upper 20 bits. The others are 0.
+ *  上位 20 ビットだけの float。残りのビットは 0。 */
 function shortFloat(v: number): number {
   floatBits[0] = (v & 0xfffff) << 12;
   return floatValue[0];

@@ -2,6 +2,9 @@
  * The GameCube's sound (src/cores/gamecube/sound/), compared with what the
  * original programs do. See ax_golden.ts and zelda_golden.ts for how that's
  * known.
+ *
+ * ゲームキューブの音（src/cores/gamecube/sound/）を、本来のプログラムの動作と
+ * 比較する。その動作をどうやって知ったかは ax_golden.ts と zelda_golden.ts を参照。
  */
 
 import { readFileSync } from "node:fs";
@@ -26,6 +29,8 @@ test("AX mixes voices exactly as the original", () => {
 test("voices that go through the filters sound nearly the same", () => {
   // The voices are noise, which is hard for a filter. Real sounds have less
   // at the top, where the tables differ, and come out much closer.
+  // ここで使うボイスはノイズで、フィルタには難しい入力になる。実際の音は、表の
+  // 違いが現れる高い音域の成分が少ないので、結果はずっと近くなる。
   let at = 4 * cases.length;
   cases.forEach((c, i) => {
     if (!c.filtered) return;
@@ -50,17 +55,19 @@ test("changing the rate keeps tones, and doesn't invent others", () => {
     const out: number[] = [];
     const seconds = 0.5;
     // In pieces of all sizes, as if it were a game's.
+    // 実際のゲームのように、いろいろな大きさに分けて渡す。
     for (let done = 0, size = 1; done < from * seconds; done += size, size = (size * 7) % 331) {
       const piece = new Int16Array(2 * size);
       for (let i = 0; i < size; i++) {
         piece[2 * i] = Math.round(20000 * tone(from, done + i));
-        piece[2 * i + 1] = 12345; // the right side: just a level
+        piece[2 * i + 1] = 12345; // the right side: just a level / 右側: 一定の値だけ
       }
       const n = converter.convert(piece, size, from, to);
       out.push(...converter.out.subarray(0, 2 * n));
     }
     expect(out.length / 2 / to).toBeCloseTo(seconds, 1);
     // The best sine wave for what came out, and what else is in there.
+    // 出力に最もよく合う正弦波と、それ以外に含まれている成分を求める。
     const [start, n] = [200, 20 * (to / 100)];
     let [sine, cosine] = [0, 0];
     const phase = (i: number): number => (2 * Math.PI * 3000 * i) / to;

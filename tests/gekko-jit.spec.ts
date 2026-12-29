@@ -3,6 +3,11 @@
  * interpreter: the same random programs on both, stopped at random times.
  * Registers, memory, the place where they stopped and the time it took have
  * to be the same, to the bit.
+ *
+ * ゲームキューブの CPU コンパイラ（src/cores/gamecube/jit/）をインタプリタと
+ * 比較する。同じランダムなプログラムを両方で動かし、ランダムな時点で止める。
+ * レジスタ、メモリ、止まった場所、かかった時間が、1 ビットも違わず同じ
+ * でなければならない。
  */
 
 import { describe, expect, it } from "vitest";
@@ -13,7 +18,8 @@ import { CTR, FPR, GameCubeMemory, GPR, LEFT, LOCKED_CACHE, LR, PIPE, PIPE_COUNT
 import { ENTRY, float, integer, type Options, randomProgram, randomRegisters } from "./gekko_gen";
 import { Rng } from "./n64_cpu_gen";
 
-/** Hardware that remembers what was done to it. */
+/** Hardware that remembers what was done to it.
+ *  受けた操作を記録しておくハードウェア。 */
 class Recorder implements Hardware {
   log: string[] = [];
   read(addr: number, size: number): number {
@@ -22,7 +28,7 @@ class Recorder implements Hardware {
   }
   mem: GameCubeMemory | null = null;
   write(addr: number, size: number, value: number): void {
-    if (addr >>> 12 === 0xcc008) { // the graphics pipe is in memory
+    if (addr >>> 12 === 0xcc008) { // the graphics pipe is in memory / グラフィックスパイプはメモリの中にある
       if (this.mem?.pushPipe(size, value)) this.drain();
     } else this.log.push(`write ${addr.toString(16)} ${size} ${value}`);
   }
@@ -37,10 +43,10 @@ const cpus = hardware.map((h) => new Gekko(new GameCubeMemory(), h));
 hardware.forEach((h, i) => (h.mem = cpus[i].mem));
 const [plain, compiled] = cpus;
 const jit = new CpuJit(compiled, compiled.mem);
-jit.hot = 1; // everything, right away
+jit.hot = 1; // everything, right away / 最初からすべてコンパイルする
 jit.batch = 1;
 
-/** What differs, or an empty string. */
+/** What differs, or an empty string. / 違っている点。なければ空文字列。 */
 function differences(): string {
   const out: string[] = [];
   const compare = (name: string, from: number, to: number): void => {
@@ -70,7 +76,8 @@ function differences(): string {
   return out.join("\n");
 }
 
-/** Start the next test from the same state, after a difference. */
+/** Start the next test from the same state, after a difference.
+ *  違いが見つかった後、次のテストを同じ状態から始められるようにする。 */
 function copyMemory(): void {
   compiled.mem.u8.set(plain.mem.u8.subarray(0, RAM + 0x200000));
   compiled.mem.u8.set(plain.mem.u8.subarray(LOCKED_CACHE, LOCKED_CACHE + 0x4000), LOCKED_CACHE);
@@ -78,11 +85,16 @@ function copyMemory(): void {
 
 /** Programs given up because they overwrote themselves without saying so.
  *  Compiled code then does what the old instructions said, as a real
- *  instruction cache might; there is no right result to compare with. */
+ *  instruction cache might; there is no right result to compare with.
+ *  途中で打ち切ったプログラムの数。変更を知らせずに自分自身を上書きしたもの。
+ *  その場合、コンパイル済みコードは古い命令のとおりに動く。実機の命令キャッシュ
+ *  でも起こりうることで、比較の基準になる正しい結果がない。 */
 let givenUp = 0;
 
 /** The same program on both, in turns of random length, compared after each.
- *  Every third turn begins somewhere else, with new registers. */
+ *  Every third turn begins somewhere else, with new registers.
+ *  同じプログラムを両方で、ランダムな長さに区切って動かし、区切りごとに比較
+ *  する。3 回に 1 回は、レジスタの値を新しくして別の場所から始める。 */
 function race(seed: number, options: Options): void {
   let starts: number[] = [];
   for (const c of cpus) {
@@ -91,6 +103,7 @@ function race(seed: number, options: Options): void {
     c.onCodeChange(0x80000000, 0x10000);
   }
   // All but the last line, which is overwritten properly.
+  // 最後のキャッシュラインを除くすべて。そこは正しい手順で上書きされる。
   const code = plain.mem.u8.subarray(RAM + (ENTRY & 0x1ffffff), RAM + (starts[starts.length - 1] & 0x1ffffff));
   const original = code.slice();
   const r = new Rng(seed ^ 0x5bd1e995);
@@ -106,7 +119,7 @@ function race(seed: number, options: Options): void {
       plain.run(cycles);
       jit.run(cycles);
     } catch (e) {
-      error = e; // what it wrote may not even be instructions
+      error = e; // what it wrote may not even be instructions / 書き込んだものが命令ですらないこともある
     }
     if (Buffer.compare(code, original) !== 0) {
       givenUp++;
@@ -121,6 +134,7 @@ function race(seed: number, options: Options): void {
 
 describe("Gekko recompiler", () => {
   // When something is wrong, this says with which instruction.
+  // 何か間違いがあれば、どの命令の問題かがこれで分かる。
   it.each([["integer", integer], ["floating point", float]] as const)("every %s instruction by itself", (_, make) => {
     const wrong = new Map<string, string>();
     const r = new Rng(1);
@@ -153,6 +167,8 @@ describe("Gekko recompiler", () => {
 
   // One path to the last line reads a byte through r3 and one a word, so on
   // only one of them it's certain that r3 is aligned.
+  // 最後の行に至る経路は 2 つある。片方は r3 でバイトを、もう片方はワードを
+  // 読む。r3 の境界が揃っていると確実に言えるのは、そのうちの一方だけ。
   it("only trusts what is known on all paths", () => {
     const code = [bt(EQ, 3), lwz(5, 0, 3), b(2), lbz(5, 0, 3), lwz(6, 4, 3), sth(6, 8, 3), BLR];
     for (const c of cpus) {
@@ -188,7 +204,7 @@ describe("Gekko recompiler", () => {
       for (let seed = 1; seed <= 60; seed++) race(seed, options);
       expect(jit.stats.regions - regions).toBeGreaterThan(100);
       expect(jit.stats.inlined - inlined).toBeGreaterThan(100);
-      expect(givenUp).toBeLessThan(10); // of 60
+      expect(givenUp).toBeLessThan(10); // of 60 / 60 個のうち
     });
   }
 });

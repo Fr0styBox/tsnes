@@ -1,13 +1,14 @@
 # tsnes plugins
 
+English | [日本語](PLUGINS.ja.md)
+
 Plugins are user-supplied JavaScript that runs alongside the emulator:
 memory watchers, randomizer auto-trackers, TAS bots, practice tools.
-Each plugin gets a panel in a column beside the screen and a small,
-stable API into the running console.
+Each plugin gets a panel in a column beside the screen, and a small, stable
+API to work with the running console.
 
-**Trust model:** plugins execute as ordinary page JavaScript with full
-page privileges — the same deal as Lua scripts in desktop emulators.
-Load only code you trust.
+**Only load code you trust.** Plugins run as normal JavaScript of the page and
+may do anything the page may, much like Lua scripts in desktop emulators.
 
 ## Anatomy
 
@@ -26,9 +27,9 @@ export default {
 ```
 
 Load it via **Plugins → Load .js…** (or click an example). Plugins
-persist in IndexedDB and reload with the page (the bundled examples are
-re-read from `public/plugins/`, so they stay current); a thrown exception
-disables the plugin and shows the error on its card — the emulator
+are kept in IndexedDB and load again with the page. The bundled examples are
+read from `public/plugins/` each time, so they stay current. If a plugin throws
+an exception, it is disabled and its card shows the error, and the emulator
 keeps running.
 
 **On the GameCube**, plugins can't read the game's memory yet: `mem.read`
@@ -43,7 +44,7 @@ api.frame()      // frames since power-on
 api.romName(); api.romHash(); api.isPaused()
 ```
 
-### Memory — reads never disturb emulation
+### Memory (reading never disturbs the emulation)
 ```js
 api.mem.read(0x075A)          // side-effect-free CPU bus peek
 api.mem.read16(addr)          // little-endian word
@@ -51,14 +52,14 @@ api.mem.readRange(addr, len)  // Uint8Array
 api.mem.write(addr, value)    // RAM / battery SRAM only
 ```
 Addresses are whatever the system's CPU sees: 16-bit on NES, 24-bit on
-SNES (`0x7E0010` is WRAM, `0x7EF340` is ALTTP's save mirror), 32-bit on
-N64 — KSEG0/KSEG1 virtual addresses straight off a GameShark list
-(`0x8033B21E`) are accepted and mapped to RDRAM. Reads use
-the same peek path as the debugger: polling $2002 from a plugin will
-never clear a vblank flag, reading $4016 won't clock the controller.
-Writes are confined to work RAM and cartridge save RAM (NES: $0000-
-$1FFF and $6000-$7FFF; SNES: WRAM and SRAM; N64: RDRAM) — registers and
-ROM are deliberately untouchable from here; use cheats for patches.
+SNES (`0x7E0010` is WRAM, `0x7EF340` is where ALTTP keeps its copy of the save),
+32-bit on N64. There, the virtual addresses in KSEG0 and KSEG1 that GameShark
+lists use (`0x8033B21E`) also work, and are mapped to RDRAM. Reads take the same
+way as those of a debugger: reading $2002 from a plugin never clears the vblank
+flag, and reading $4016 doesn't clock the controller. You can only write to work
+RAM and the cartridge's save RAM (NES: $0000-$1FFF and $6000-$7FFF; SNES: WRAM
+and SRAM; N64: RDRAM). Registers and ROM can't be written from here, on purpose.
+Use cheats for patches.
 
 **On the N64**, which runs on a thread of its own, the console stands still
 while your `onFrame` runs, and reads are as immediate as anywhere. Changes
@@ -66,29 +67,29 @@ while your `onFrame` runs, and reads are as immediate as anywhere. Changes
 next frame. So after `state.load(h)`, look at RAM in the next `onFrame`, not
 right away. Hardware registers read as 0.
 
-### Input — drive the game
+### Input (pressing buttons)
 ```js
 api.input.get(0)                          // current pad byte
 api.input.setNext(0, B.Right | B.A)       // one-shot: applies to the NEXT frame
 const B = api.input.BUTTON                // A,B,Select,Start,Up,Down,Left,Right bits
 ```
-`setNext` is consumed once; re-assert it every `onFrame` to hold. The first
+`setNext` counts for one frame. To hold a button, call it in every `onFrame`. The first
 argument is the player, counted from 0: two of them, or four on the N64. Its
 pad words have the analog stick in the upper half, as signed bytes (x in bits
 16-23, y in 24-31, up is positive, about 84 is full tilt).
-Overrides are applied **before movie recording**, so a bot driving the
-game while you record produces a legitimate .fm2.
+These inputs are applied **before the movie is recorded**, so if a bot plays
+while you record, the result is a valid .fm2.
 
-### Graphics — the game's own tiles (SNES)
+### Graphics: the game's own tiles (SNES)
 ```js
 api.gfx.available           // true on SNES with a ROM, false otherwise
 api.gfx.vram(0x7000)        // a VRAM word (two bitplane bytes)
 api.gfx.cgram(index)        // a CGRAM palette entry (BGR555)
 ```
-Read-only views into the PPU's live VRAM and CGRAM. Because the game
-decompresses its own tiles into VRAM, a tracker can render the game's
-real art — see the icon recipe below. `available` is false on the NES
-(no equivalent), so guard on it and fall back to text.
+This is what is in the PPU's VRAM and CGRAM right now, read-only. The game
+decompresses its tiles into VRAM, so a tracker can show the game's real art (see
+"Reading the game's graphics" below). `available` is false on the other
+consoles, so check it, and show text instead.
 
 ### TAS
 ```js
@@ -99,13 +100,13 @@ api.tas.stop()
 api.tas.playFm2(text); api.tas.exportFm2()
 ```
 
-### Savestates — instant, in-memory, movie-aware
+### Savestates (in memory, and they know the movie position)
 ```js
 const h = api.state.save();   // snapshot + movie position
 api.state.load(h);            // restore; during recording this is a re-record
 ```
-This is the TAS-search primitive: save, try inputs for N frames,
-measure RAM, load, repeat — the movie stays consistent throughout.
+This is what a search for the best inputs is made of: save, try inputs for N
+frames, look at RAM, load, and repeat. The movie stays consistent the whole time.
 
 ### Cheats
 ```js
@@ -122,15 +123,15 @@ api.emu.setSpeed(8); api.emu.reset()
 
 ### Panel UI
 ```js
-api.ui.panel                          // your own DOM element — do anything
-api.ui.el("div", {className: "plugin-kv"}, "text")   // tiny builder
+api.ui.panel                          // your own DOM element, for anything you like
+api.ui.el("div", {className: "plugin-kv"}, "text")   // makes an element
 api.ui.log("msg")                     // appendable log area (capped)
 ```
 `api.ui.compact` is true in the phone UI, where the panel is a small
 fixed box (about 300×370 px) used by touch: fit inside it, and don't rely
 on hover or right-click.
 
-The stylesheet ships helper classes for plugin UIs: `plugin-kv`
+The stylesheet has classes for plugins to use: `plugin-kv`
 (label/value grid), `plugin-big`, `plugin-log`. If your panel has text
 inputs, call `e.stopPropagation()` on their keydown so typing doesn't
 hit the emulator's hotkeys.
@@ -144,24 +145,24 @@ api.onCleanup(() => clearInterval(timer))              // runs on disable/remove
 ## Recipes
 
 **Tracker** (see [smb-tracker.js](../public/plugins/smb-tracker.js)):
-read your game's RAM map in `onFrame`, render to the panel, throttle
-DOM updates with `api.frame() % 10`. The full-size version of the
-pattern is [alttp-tracker.js](../public/plugins/alttp-tracker.js); see
+read what you need from the game's RAM in `onFrame` and show it in the panel.
+Update the DOM only every tenth frame (`api.frame() % 10`). A large example of
+the same is [alttp-tracker.js](../public/plugins/alttp-tracker.js); see
 [below](#the-alttp-tracker).
 
-**Reading the game's graphics** (`api.gfx`, SNES): a plugin can also
-render the game's own art instead of linking any — the game
-decompresses its tile sheets into VRAM (ALTTP's HUD sheet lands at word
-$7000, char C → word `$7000 + C*8`, 2bpp), and CGRAM holds the live
-palette. Reading them via `api.gfx.vram`/`cgram` gets pixels that match
-whatever ROM is loaded.
+**Reading the game's graphics** (`api.gfx`, SNES): a plugin can show the game's
+own art without including any. The game decompresses its tile sheets into VRAM
+(ALTTP's HUD sheet is at word $7000, so char C is at word `$7000 + C*8`, 2bpp),
+and CGRAM has the current palette. Pixels read through `api.gfx.vram` and `cgram`
+always match the ROM that is loaded.
 
 **Memory watch** (see [memory-watch.js](../public/plugins/memory-watch.js)):
-a watch list persisted with `api.storage`, values flashed on change.
+a list of addresses kept in `api.storage`. Values flash when they change.
 
 **Bot / TAS automation** (see [input-bot.js](../public/plugins/input-bot.js)):
-decide a pad byte per frame and `setNext` it. For search bots, wrap
-attempts in `state.save()`/`state.load()` and read the outcome from RAM.
+decide on a pad byte for each frame and pass it to `setNext`. A bot that searches
+puts each attempt between `state.save()` and `state.load()`, and reads the result
+from RAM.
 
 ## The ALTTP tracker
 
@@ -213,14 +214,14 @@ stood at that dungeon's entrance, and prizes follow the seed's own map
 rules. Dungeon counts leave out maps, compasses and keys, and fall back
 to counting every location if those are shuffled out of their dungeons.
 
-The save → model layers are pure exports with their own spec
-(tests/plugins-alttp.spec.ts). tests/alttp-rom.spec.ts checks every
+The parts that turn the save data into the tracker's model are exported as pure
+functions, and tests/plugins-alttp.spec.ts tests them. tests/alttp-rom.spec.ts checks every
 address against a real seed when one sits in the repo root.
 
-## Frame-rate notes
+## Speed
 
-`onFrame` runs on the main thread once per **emulated** frame — that's
-~60/s normally and several hundred/s during fast-forward. Keep it lean:
-read the handful of bytes you need, and batch DOM writes (the examples
-throttle to every 10th frame). A plugin that throws is auto-disabled;
-re-enable it from its card after fixing the script.
+`onFrame` runs on the main thread once per **emulated** frame, which is about 60
+times per second normally, and several hundred while fast-forwarding. Do little
+in it: read only the bytes you need, and change the DOM less often (the examples
+do it every 10th frame). A plugin that throws an exception is disabled. Enable it
+again on its card once the script is fixed.

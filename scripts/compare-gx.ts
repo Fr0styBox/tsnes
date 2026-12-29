@@ -24,6 +24,34 @@
  *
  * Dolphin gets settings of its own in that folder. It opens a window for a
  * moment; the browser doesn't.
+ *
+ * ゲームキューブの絵は正しいか。ゲームの場面を記録し（gx/log.ts）、この
+ * エミュレーターと Dolphin の両方に描かせて、ピクセル単位で比べる。
+ *
+ *   npx esbuild scripts/compare-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<出力先>.mjs
+ *   node <出力先>.mjs <ディスクイメージ> <Dolphin.app> <Chromium 系ブラウザ> <新しいフォルダ> <フィールド,フィールド,...> [picture]
+ *
+ * プロジェクトのフォルダで起動する。終わると、フィールドごとに<field>.png が
+ * できる。中身は、このエミュレーターの絵、Dolphin の絵、4 倍明るくした差の 3
+ * つ。
+ *
+ * フォルダにすでに記録<name>.dff があれば、作り直さない。その場合、名前は何でも
+ * よく、絵の数が多くてもよい。何枚目を比べるかは[picture]で指定する（1 から
+ * 数える。最後の 1 枚は不可）。Dolphin.app の代わりに"-"を渡すと、この
+ * エミュレーターの絵だけを描く。
+ *
+ * どの 2 つのレンダラーも、すべてが一致することはない。輪郭の丸め方や、距離に応
+ * じて選ぶテクスチャの版が違うからだ。そこで Dolphin には、
+ * ソフトウェアレンダラーとグラフィックスチップで 2 回描かせる。その 2 つがどれ
+ * だけ違うかを、このエミュレーターを評価する物差しにする。
+ *
+ * 3 つのプログラムが関わる。このプログラムは、絵を描かずにゲームを目的の
+ * フィールドまで進め、記録を書き出す。ブラウザは、それをこのエミュレーターの
+ * レンダラーで描く（compare-gx-page.ts）。Dolphin も同じ記録を再生する。記録の
+ * 形式は、Dolphin が自分の描画の誤りを探すために作ったもの。
+ *
+ * Dolphin には、そのフォルダの中に専用の設定を用意する。Dolphin は少しの間
+ * ウィンドウを開くが、ブラウザは開かない。
  */
 
 import { spawn } from "node:child_process";
@@ -40,18 +68,21 @@ import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter } from "../src/cores/gamecube/gx/log";
 import { CpuJit } from "../src/cores/gamecube/jit/cpu";
 
-/** `list`: fields, or names of recordings. */
+/** `list`: fields, or names of recordings.
+ *  `list`: フィールドの番号、または記録の名前。 */
 const [image, dolphin, browser, folder, list, compared = "2"] = process.argv.slice(2);
 const work = resolve(folder);
 const names = list.split(",");
 const recording = (name: string): string => join(work, `${name}.dff`);
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 /** Pictures per recording. The first may lack something, see gx/log.ts.
- *  Dolphin saves all but the last one, so the second is compared. */
+ *  Dolphin saves all but the last one, so the second is compared.
+ *  記録 1 つあたりの絵の数。最初の 1 枚には欠けがあるかもしれない（gx/log.ts を
+ *  参照）。Dolphin は最後の 1 枚を保存しないので、2 枚目を比べる。 */
 const PICTURES = 3;
 const COMPARED = Number(compared);
 
-// ---- pictures as files -----------------------------------------------------------------
+// ---- pictures as files / 絵のファイル --------------------------------------------------
 
 interface Pixels {
   width: number;
@@ -69,6 +100,15 @@ interface Pixels {
  * nothing, 1 the pixel to the left, 2 the one above, 3 the average of both, 4
  * whichever of left, above and above left is closest to left + above - above
  * left ("Paeth").
+ *
+ * PNG ファイル。先頭に PNG だと示す 8 バイトがあり、そのあとに部品（チャンク）
+ * が続く。各部品は長さ、名前、中身、チェックサムからなる。IHDR には絵の大きさと
+ * 種類、IDAT には圧縮されたピクセルが入る。
+ *
+ * 圧縮の前に、各行は予測値との差に置き換えられている。小さい数のほうがよく縮む
+ * からだ。行の最初のバイトが予測の方法を示す。0 は予測なし、1 は左のピクセル、2
+ * は上のピクセル、3 は両者の平均、4 は左、上、左上のうち、左 + 上 - 左上 に
+ * いちばん近いもの（"Paeth"）。
  */
 function readPng(file: Buffer): Pixels {
   let [width, height, channels] = [0, 0, 3];
@@ -103,7 +143,8 @@ function readPng(file: Buffer): Pixels {
   for (let i = 0; i < width * height; i++) for (let k = 0; k < 3; k++) rgb[3 * i + k] = all[channels * i + k];
   return { width, height, rgb };
 }
-/** The simplest kind: 8 bits for each of red, green, blue, and no guessing. */
+/** The simplest kind: 8 bits for each of red, green, blue, and no guessing.
+ *  いちばん単純な種類。赤、緑、青が 8 ビットずつで、予測は使わない。 */
 function writePng({ width, height, rgb }: Pixels): Buffer {
   const raw = Buffer.alloc(height * (width * 3 + 1));
   for (let y = 0; y < height; y++) raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), y * (width * 3 + 1) + 1);
@@ -124,10 +165,13 @@ function writePng({ width, height, rgb }: Pixels): Buffer {
   ]);
 }
 
-// ---- comparing -------------------------------------------------------------------------
+// ---- comparing / 比較 ------------------------------------------------------------------
 
 /** Per pixel, the colour that differs most: average, and share of pixels
- *  where it's easy to measure (8 of 255) and easy to see (40). */
+ *  where it's easy to measure (8 of 255) and easy to see (40).
+ *  ピクセルごとに、差がいちばん大きい色を見る。その平均と、測ればわかる差（255
+ *  のうち 8）を超えたピクセルの割合、目で見てわかる差（40）を超えたピクセルの
+ *  割合を出す。 */
 function compare(a: Pixels, b: Pixels): string {
   if (a.width !== b.width || a.height !== b.height) return `sizes differ: ${a.width}x${a.height}, ${b.width}x${b.height}`;
   const n = a.width * a.height;
@@ -140,7 +184,8 @@ function compare(a: Pixels, b: Pixels): string {
   }
   return `${(sum / n).toFixed(1)} (${((100 * some) / n).toFixed(1)}%, ${((100 * much) / n).toFixed(1)}%)`;
 }
-/** Three pictures next to each other: both, and four times their difference. */
+/** Three pictures next to each other: both, and four times their difference.
+ *  3 つの絵を横に並べる。両方の絵と、その差を 4 倍にしたもの。 */
 function sideBySide(a: Pixels, b: Pixels): Pixels {
   const { width, height } = a;
   const rgb = new Uint8Array(3 * width * height * 3);
@@ -155,9 +200,10 @@ function sideBySide(a: Pixels, b: Pixels): Pixels {
   return { width: 3 * width, height, rgb };
 }
 
-// ---- the three who draw ----------------------------------------------------------------
+// ---- the three who draw / 絵を描く 3 つのプログラム ------------------------------------
 
-/** Run the game, and write a recording at each field that has none yet. */
+/** Run the game, and write a recording at each field that has none yet.
+ *  ゲームを動かし、まだ記録のないフィールドごとに記録を書き出す。 */
 function record(): void {
   const fields = names.filter((name) => !existsSync(recording(name))).map(Number).sort((a, b) => a - b);
   if (!fields.length) return;
@@ -173,6 +219,8 @@ function record(): void {
   const bench = new GameBench(gc, jit, () => performance.now());
   for (const field of fields) {
     // A few fields earlier, so that it knows all constants by then.
+    // 数フィールド前から始める。必要な時点で、すべての定数がわかっているように
+    // するため。
     while (bench.field < field - 5) bench.run();
     const log = new LogWriter(gc.mem, gc.parser, PICTURES);
     while (!log.done) {
@@ -182,6 +230,7 @@ function record(): void {
     }
     log.stop();
     // The ring buffer's first and last address, from CP's registers.
+    // リングバッファの先頭と末尾のアドレス。CP のレジスタから読む。
     const register = (at: number): number => gc.cp.read(at) | (gc.cp.read(at + 2) << 16);
     writeFileSync(recording(`${field}`), log.file(gc.disc.id, { start: register(0x20), end: register(0x24) }));
   }
@@ -195,6 +244,15 @@ function record(): void {
  * each picture as a file, in the console's own size. Copies of the screen go
  * through RAM, as on the console; keeping them on the graphics card is one of
  * its shortcuts for speed. -b ends Dolphin after playing, and -e is what to play.
+ *
+ * Dolphin のレンダラーの 1 つに記録を描かせる。
+ *
+ * 操作は設定だけで行う。設定は新しいフォルダに書く（-u）。内容は、何も質問
+ * しない、記録を音なしで 1 回だけ再生する、絵を 1 枚ずつ本体の本来の解像度で
+ * ファイルに保存する、というもの。画面のコピーは実機と同じく RAM を通す。
+ * グラフィックスカードの上に置いたままにするのは、Dolphin が速度のために使う
+ * 近道の 1 つなので、ここでは切る。-b は再生後に Dolphin を終了させ、-e は再生
+ * するものを指定する。
  */
 async function playInDolphin(field: string, backend: string): Promise<Pixels> {
   const user = join(work, `${field}-${backend.split(" ")[0]}`);
@@ -229,6 +287,7 @@ DeferEFBCopies = False
 SkipDuplicateXFBs = False
 `);
   // It ends by itself after the last picture.
+  // 最後の絵のあと、自動で終了する。
   const process = spawn(join(dolphin, "Contents/MacOS/Dolphin"), ["-u", user, "-b", "-e", recording(field)], { stdio: "ignore" });
   for (let i = 0; i < 80 && process.exitCode === null; i++) await sleep(250);
   process.kill();
@@ -245,6 +304,16 @@ SkipDuplicateXFBs = False
  *    GET /script       its program
  *    GET /log/<name>   a recording
  *    POST /picture/<name>, /notes/<name>, /failed   what comes back
+ *
+ *  このエミュレーターのレンダラーには WebGL が必要なので、ブラウザを使う。
+ *  ブラウザはファイルを描くページ（scripts/compare-gx-page.ts）を開き、絵を
+ *  送り返す。そのためにこのプログラムは、描き終わるまでの間、小さな Web
+ *  サーバーになる。応答するのは次のもの。
+ *
+ *    GET /             ページ。何を描くかは属性に書いてある
+ *    GET /script       ページのプログラム
+ *    GET /log/<name>   記録
+ *    POST /picture/<name>, /notes/<name>, /failed   送り返されるもの
  */
 async function drawOurs(): Promise<Map<string, Pixels>> {
   const { outputFiles } = await build({ entryPoints: ["scripts/compare-gx-page.ts"], bundle: true, write: false, format: "iife" });
@@ -270,6 +339,8 @@ async function drawOurs(): Promise<Map<string, Pixels>> {
     }
   });
   // Port 0: any that is free. Only this computer can reach it.
+  // ポート 0 は、空いているポートならどれでもよいという意味。このコンピューター
+  // からしか接続できない。
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   const address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
   const process = spawn(browser, ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "browser")}`, address], { stdio: "ignore" });

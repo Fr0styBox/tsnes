@@ -13,6 +13,21 @@
  *   CONTROL       3: start (1), with DMA (2)
  *
  * and does something else until the interrupt.
+ *
+ * DI（ディスクインターフェース）。コマンドは 3 ワード。ドライブは 1 ワードで
+ * 答えるか、読んだデータを自分で RAM に書き込み（DMA）、終わったときに割り込み
+ * を起こす。
+ *
+ * 読み込むとき、プログラムは次のように書き込む。
+ *
+ *   COMMAND       A8000000
+ *   + 4           ディスク上の位置（4 バイトのワード単位）
+ *   + 8           バイト数
+ *   ADDRESS       RAM のどこに置くか
+ *   LENGTH        もう一度バイト数
+ *   CONTROL       3: 開始（1）、DMA を使う（2）
+ *
+ * その後は、割り込みが来るまで別の処理をする。
  */
 
 import type { Disc } from "../disc";
@@ -20,14 +35,17 @@ import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 const STATUS = 0x00;
 const COVER = 0x04; //   the lid: 0 is closed; 4: it has been opened or closed
-const COMMAND = 0x08; // three words
+                    //   ふた: 0 なら閉、4 なら開閉があった
+const COMMAND = 0x08; // three words / 3 ワード
 const ADDRESS = 0x14;
 const LENGTH = 0x18;
 const CONTROL = 0x1c;
 const ANSWER = 0x20;
 
 /** Status: pairs of "allowed" and "has happened", for three interrupts: an
- *  error, "done", and "interrupted as you wanted". Only the second comes here. */
+ *  error, "done", and "interrupted as you wanted". Only the second comes here.
+ *  ステータス。「許可」と「発生した」のビットの組が、エラー、完了、要求どおりの
+ *  中断という 3 種類の割り込みについてある。ここで起きるのは 2 番目だけ。 */
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
@@ -59,29 +77,60 @@ const HAPPENED = 0x54;
  * moves its head, nobody has to wait for the real file. It has to be longer than
  * a field, as whoever runs the machine can only wait for the file between two
  * fields.
+ *
+ * == 読み込みにかかる時間 ==
+ *
+ * 実物のドライブは、毎秒 2〜3 MB を読む。その前にヘッドを正しい位置へ動かすのに
+ * 0.1 秒ほどかかるが、動かすのは必要なときだけ。ディスクは回り続けているので、
+ * 一度読み始めると、頼まれていなくても続きを読み、バッファにためておく。また、
+ * 32 KB のブロックより小さい単位では読めない。傷を補うための訂正用のデータが、
+ * ブロック全体に対して付いているため。
+ *
+ *            頼まれた部分
+ *              |        |
+ *   ---+-------+--------+-----------------------------+------------ ディスク
+ *      |   バッファにあるか、もうすぐ入る   -->       |
+ *      ブロックの先頭                                 最大で AHEAD
+ *
+ * ゲームはこれをあてにしている。スマブラ DX は対戦を始めるとき、データを 16 KB
+ * ずつ 300 回に分けて読むが、そのほとんどは隣り合っている。これなら 2 秒で済む
+ * が、毎回ヘッドを動かすと 11 秒かかる。「風のタクト」は起動時に 40 個の
+ * アーカイブを開き、それぞれの先頭 32 バイトを 4 回ずつ読む。
+ *
+ * もっと速くもできるが、ヘッドの移動時間は役に立つ。ディスクの中身を持つファイル
+ * も遅いことがあり、その読み込みはコマンドの開始時に頼んでおく（Disc.prepare）。
+ * スマートフォンでは、ファイルの一部を読むのに 90 ms かかる。ゲームは、ドライブ
+ * が遅いことを前提に、その間は別の処理をする。エミュレートしたドライブがヘッドを
+ * 動かしている間に実際のファイルを読めば、誰も待たされない。ただし、移動時間は 1
+ * フィールドより長くする必要がある。本体を動かす側がファイルを待てるのは、
+ * フィールドとフィールドの間に限られるため。
  */
 const BYTES_PER_SECOND = 3_000_000;
 const MOVE = CLOCK * 0.1;
 const BLOCK = 0x8000;
-/** The buffer, and how far the drive reads ahead of what was asked for. */
+/** The buffer, and how far the drive reads ahead of what was asked for.
+ *  バッファの大きさと、頼まれた部分よりどれだけ先まで読むか。 */
 const BUFFER = 0x100000;
 const AHEAD = 0x80000;
-/** From the buffer to RAM. An estimate. */
+/** From the buffer to RAM. An estimate. / バッファから RAM へ。推定値。 */
 const BUFFER_BYTES_PER_SECOND = 15_000_000;
-/** Commands that don't read. */
+/** Commands that don't read. / 読み込み以外のコマンド。 */
 const SHORT = CLOCK * 0.0002;
 
 export class DiscInterface implements Device {
   readonly width = 4;
   private readonly regs = new Uint32Array(16);
-  /** Bytes read so far. */
+  /** Bytes read so far. / これまでに読んだバイト数。 */
   total = 0;
   /** The buffer has the disc from `from` on. It was empty at the time `since`,
-   *  and has been filling up since then, but not beyond `limit`. */
+   *  and has been filling up since then, but not beyond `limit`.
+   *  バッファには、ディスクの `from` から先が入っている。時刻 `since` には空で、
+   *  そこから `limit` まで順にたまっていく。 */
   private from = 0;
   private limit = 0;
   private since = 0;
-  /** When the current read ends, and needs its data. */
+  /** When the current read ends, and needs its data.
+   *  今の読み込みが終わり、そのデータが必要になる時刻。 */
   due = Infinity;
 
   constructor(private readonly m: Machine, private readonly disc: Disc) {
@@ -97,6 +146,7 @@ export class DiscInterface implements Device {
     const i = (reg & 0x3f) >> 2;
     if (reg === STATUS) {
       // Writing a one to "has happened" clears it.
+      // 「発生した」のビットは、1 を書くと消える。
       regs[i] = (v & 0x2b) | (regs[i] & HAPPENED & ~v);
       this.update();
     } else if (reg === COVER) regs[i] = (v & 2) | (regs[i] & 4 & ~v);
@@ -107,7 +157,9 @@ export class DiscInterface implements Device {
   }
 
   /** A command begins. What it does is all done at its end, in finish(): a
-   *  program can't look at the data before that. */
+   *  program can't look at the data before that.
+   *  コマンドの開始。処理の中身は、すべて最後に finish() で実行する。プログラム
+   *  は、それより前にはデータを見られない。 */
   private start(): void {
     const { regs } = this;
     const reads = regs[COMMAND >> 2] >>> 24 === 0xa8;
@@ -146,24 +198,27 @@ export class DiscInterface implements Device {
   }
 
   /** Where to read. The register counts in words, for discs of up to 16 GB.
-   *  With bit 6 in the command, it's the disc's header. */
+   *  With bit 6 in the command, it's the disc's header.
+   *  どこを読むか。レジスタはワード単位なので、16 GB までのディスクを扱える。
+   *  コマンドのビット 6 が 1 なら、ディスクのヘッダ。 */
   private offset(): number {
     return this.regs[COMMAND >> 2] & 0x40 ? 0 : 4 * this.regs[(COMMAND >> 2) + 1];
   }
 
-  /** The time is up: carry out the command, and say so. */
+  /** The time is up: carry out the command, and say so.
+   *  時間が来たので、コマンドを実行し、終わったことを知らせる。 */
   private finish(): void {
     const { regs } = this;
     const { mem } = this.m;
     const command = regs[COMMAND >> 2];
     switch (command >>> 24) {
-      case 0x12: { // who are you? The drive's type and date
+      case 0x12: { // identify: the drive's type and date / 識別: ドライブの種類と日付
         mem.store(regs[ADDRESS >> 2], new Uint8Array(32));
         mem.writePhysical(regs[ADDRESS >> 2] + 4, 0x20020402);
         mem.writePhysical(regs[ADDRESS >> 2] + 8, 0x61000000);
         break;
       }
-      case 0xa8: { // read
+      case 0xa8: { // read / 読み込み
         const length = regs[LENGTH >> 2];
         mem.store(regs[ADDRESS >> 2], this.disc.read(this.offset(), length));
         this.total += length;
@@ -172,10 +227,12 @@ export class DiscInterface implements Device {
       }
       // Seek, error (none), and playing music straight from the disc, which
       // is always at its end here.
+      // シーク、エラー（なし）、ディスクから直接流す音楽。音楽は、ここでは
+      // いつも終わりまで来ていることにする。
       default: regs[ANSWER >> 2] = 0;
     }
-    regs[LENGTH >> 2] = 0; // it counts down to nothing
-    regs[CONTROL >> 2] &= ~1; // not busy any more
+    regs[LENGTH >> 2] = 0; // it counts down to nothing / 0 まで減っていく
+    regs[CONTROL >> 2] &= ~1; // not busy any more / もう処理中ではない
     regs[STATUS >> 2] |= DONE;
     this.update();
   }

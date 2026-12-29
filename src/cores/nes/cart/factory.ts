@@ -8,14 +8,18 @@ import { Nrom } from "./mappers/nrom";
 import { Uxrom } from "./mappers/uxrom";
 
 export interface MapperOptions {
-  /** Use the old-revision MMC3 IRQ semantics (1→0 transitions only). */
+  /** Use the old-revision MMC3 IRQ semantics (1→0 transitions only).
+   *  MMC3 の IRQ を古い版の動作にする（1→0 の変化のときだけ）。 */
   mmc3AltIrq?: boolean;
 }
 
 /**
- * Instantiates the right mapper for a parsed ROM. The mapper number is
- * just a community-assigned index (iNES convention) for the cart board's
- * banking hardware.
+ * Instantiates the right mapper for a parsed ROM. The mapper number is an index
+ * assigned by the community (the iNES convention) for the banking hardware on
+ * the cart's board.
+ *
+ * 解析済みの ROM に合うマッパーを作る。マッパー番号は、カートリッジの基板にある
+ * バンク切り替え回路に、コミュニティが割り当てた番号（iNES の慣習）。
  */
 export function createMapper(
   rom: RomImage,
@@ -33,6 +37,17 @@ export function createMapper(
   //   3  CNROM  switches graphics banks (Gradius)
   //   4  MMC3   fine-grained banks and a scanline counter (SMB3)
   //   7  AxROM  32 KiB program banks, one-screen mirroring (Battletoads)
+  //
+  // NES（ファミコン）が一度にアドレスを指定できるのは、プログラム 32 KiB と
+  // グラフィック 8 KiB だけ。それより多くのメモリを積んだ基板は、それぞれの
+  // やり方でバンクを切り替える。
+  //
+  //   0  NROM   切り替えなし（スーパーマリオブラザーズ、ドンキーコング）
+  //   1  MMC1   任天堂の最初のマッパーチップ（ゼルダの伝説、メトロイド）
+  //   2  UxROM  プログラムのバンクを切り替える（ロックマン、悪魔城ドラキュラ）
+  //   3  CNROM  グラフィックのバンクを切り替える（グラディウス）
+  //   4  MMC3   細かいバンクと走査線カウンタ（スーパーマリオブラザーズ 3）
+  //   7  AxROM  プログラムは 32 KiB 単位、1 画面ミラーリング（バトルトード）
   switch (rom.mapperId) {
     case 0:
       mapper = new Nrom(rom, clock);
@@ -59,5 +74,7 @@ export function createMapper(
   return mapper;
 }
 
-/** Mapper ids the emulator can run — used by the UI for friendly errors. */
+/** Mapper ids the emulator can run, used by the UI for friendly errors.
+ *  このエミュレーターで動くマッパーの番号。UI がわかりやすいエラーを出すのに
+ *  使う。 */
 export const SUPPORTED_MAPPERS: ReadonlyArray<number> = [0, 1, 2, 3, 4, 7];

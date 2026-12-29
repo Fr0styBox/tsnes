@@ -1,9 +1,12 @@
 # tsnes
 
+English | [日本語](README.ja.md)
+
 An emulator for the NES, SNES, N64 and GameCube that runs in the browser. It
 is written in TypeScript, and written to be **read**: the source explains how
 these consoles work, at the place where each piece of hardware is
-implemented, and test ROMs check that it tells the truth.
+implemented, and test ROMs check that it is right. Comments and documents are
+in English and Japanese.
 
 **[Try it here](https://jake-middleton.github.io/tsnes/)** with a ROM of your
 own, on a computer or a phone. Nothing is uploaded; the emulator runs
@@ -86,7 +89,8 @@ These are the defaults. Change them in Settings.
 |---|---|---|---|---|
 | Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) | Stick (hold left Shift to walk) |
 | X / Z | A / B | A / B | A / B | A / B |
-| S / A | | X / Y | | Y / – |
+| S | | X | | Y |
+| A | | Y | | |
 | Q / W | | L / R | L / R | L / R |
 | C | | | Z | X |
 | D | | | | Z |

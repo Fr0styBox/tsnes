@@ -10,6 +10,20 @@
  * Here a piece is taken out of RDRAM as soon as it is queued. What comes out,
  * `samples`, is a continuous stream: where a game sends nothing, silence.
  * The page depends on that, because it lets the sound set the pace.
+ *
+ * オーディオインターフェース（AI: Audio Interface）。RDRAM にある 16
+ * ビットステレオのサンプルを再生する。
+ *
+ * ボイスやエンベロープを持つ音源チップはない。ゲームが RSP を使って自分ですべて
+ * をミックスし、できあがった音を、1 フレームに満たない長さのブロックに分けて
+ * 渡す。AI が受け取れるのは、再生中のものと次に再生するものの 2 つまで。ゲーム
+ * が遅れずに渡していれば、音は途切れない。ブロックの再生が始まるたびに割り込み
+ * が起き、次の 1 つを受け取れるようになったことを知らせる。
+ *
+ * ここでは、渡された音をキューに入れた時点で RDRAM から取り出す。出力の
+ * `samples` は途切れのない流れで、ゲームが何も送っていない間は無音になる。
+ * ウェブページ側は音に合わせて全体の速さを決めているので、途切れないことが前提
+ * になっている。
  */
 
 import type { StateReader, StateWriter } from "../shared/serialize";
@@ -22,16 +36,20 @@ export class AudioInterface {
   private address = 0;
   private enabled = 0;
   private rate = 0;
-  /** Bytes of the piece that is playing and of the next one. */
+  /** Bytes of the piece that is playing and of the next one.
+   *  再生中のブロックと、次のブロックのバイト数。 */
   private readonly lengths: number[] = [];
-  /** When the current one began and will end, in CPU cycles. */
+  /** When the current one began and will end, in CPU cycles.
+   *  再生中のブロックが始まった時刻と終わる時刻。単位は CPU サイクル。 */
   private begun = 0;
   private ends = 0;
 
-  /** Left, right, left, right... and how many of them there are. */
+  /** Left, right, left, right... and how many of them there are.
+   *  左、右、左、右…の順に並んだサンプルと、その個数。 */
   readonly samples = new Float32Array(0x20000);
   count = 0;
-  /** The cycle up to which `samples` is complete. */
+  /** The cycle up to which `samples` is complete.
+   *  `samples` がどのサイクルの分までそろっているか。 */
   private filled = 0;
 
   constructor(
@@ -43,13 +61,19 @@ export class AudioInterface {
   /**
    * The sample rate the game has chosen. It can't be exact, as it is a
    * whole-number division of the video clock.
+   *
+   * ゲームが選んだサンプリング周波数。映像用のクロックを整数で割って作るので、
+   * ぴったりの値にはならない。
    */
   get hz(): number {
     // Before the game has set anything, or if it is absurd: about 48 kHz.
+    // ゲームがまだ何も設定していないときや、ありえない値のときは、約 48 kHz に
+    // する。
     return this.tv.clock / (this.rate < 100 ? 1014 : this.rate + 1);
   }
 
-  /** The cycle at which something happens here next. */
+  /** The cycle at which something happens here next.
+   *  ここで次に何かが起きるサイクル。 */
   get nextEvent(): number {
     return this.lengths.length ? this.ends : Infinity;
   }
@@ -62,6 +86,8 @@ export class AudioInterface {
     }
     // All others read as the length register: bytes still to be played of the
     // current piece. Games use it to keep just enough queued.
+    // ほかはどれを読んでも長さレジスタの値になる。再生中のブロックの残りバイト
+    // 数で、ゲームはこれを見て、必要な分だけがキューにたまっているようにする。
     if (this.lengths.length === 0) return 0;
     const played = 4 * Math.floor(((now - this.begun) * this.hz) / CPU_HZ);
     return Math.max(0, this.lengths[0] - played) & ~7;
@@ -82,7 +108,7 @@ export class AudioInterface {
     const start = lengths.length ? this.ends : now;
     this.silence(start);
     for (let at = this.address; at < this.address + length && this.count < samples.length; at += 4) {
-      const pair = mem.i32[(at & RDRAM_MASK) >> 2]; // left in the high half
+      const pair = mem.i32[(at & RDRAM_MASK) >> 2]; // left in the high half / 左は上位半分にある
       samples[this.count++] = (pair >> 16) / 32768;
       samples[this.count++] = ((pair << 16) >> 16) / 32768;
     }
@@ -91,27 +117,30 @@ export class AudioInterface {
     if (lengths.length === 1) this.begin(now);
   }
 
-  /** The first in the queue starts playing. */
+  /** The first in the queue starts playing. / キューの先頭の再生が始まる。 */
   private begin(now: number): void {
     this.begun = now;
     this.ends = now + this.duration(this.lengths[0]);
     this.interrupt();
   }
 
-  /** Call this at nextEvent. */
+  /** Call this at nextEvent. / nextEvent の時刻に呼ぶ。 */
   finish(): void {
     this.lengths.shift();
     // The next one starts where this one ended, not where we noticed, or the
     // sample rate would drift.
+    // 次のブロックは、前のブロックが終わった時刻から始める。終わったことに気づ
+    // いた時刻から始めると、サンプリング周波数がずれていく。
     if (this.lengths.length) this.begin(this.ends);
   }
 
-  /** How long a piece plays, in CPU cycles. */
+  /** How long a piece plays, in CPU cycles.
+   *  ブロック 1 つの再生にかかる時間。単位は CPU サイクル。 */
   private duration(length: number): number {
     return Math.max(1, Math.round(((length >>> 2) * CPU_HZ) / this.hz));
   }
 
-  /** Nothing was playing up to now. */
+  /** Nothing was playing up to now. / 今まで何も再生されていなかった分を無音で埋める。 */
   silence(now: number): void {
     const { samples } = this;
     const n = Math.floor(((now - this.filled) * this.hz) / CPU_HZ);
@@ -122,7 +151,8 @@ export class AudioInterface {
     this.filled += (n * CPU_HZ) / this.hz;
   }
 
-  /** The reset button, or IPL when the console is switched on. */
+  /** The reset button, or IPL when the console is switched on.
+   *  リセットボタンが押されたとき。または、本体の電源を入れたときの IPL。 */
   reset(): void {
     this.lengths.length = 0;
     this.address = this.enabled = 0;
@@ -150,7 +180,9 @@ export class AudioInterface {
   }
 
   /** Begin the stream here. After loading a state: what is in the queue has
-   *  been heard before. */
+   *  been heard before.
+   *  サンプルの流れをここから始める。ステートを読み込んだ後に使う。キューに
+   *  残っている分は、すでに一度再生されているため。 */
   restart(now: number): void {
     this.count = 0;
     this.filled = now;

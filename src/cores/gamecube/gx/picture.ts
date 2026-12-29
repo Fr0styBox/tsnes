@@ -395,6 +395,7 @@ export class PictureMaker implements Drawing, Drawn {
    *   400-45f     for normals, 32 rows of 3
    *   500-5ff     for the second step of texture coordinates, 64 rows of 4
    *   600-67f     8 lights with 16 words each, see lightBlock()
+   *   1005        bit 0: draw even what is too near or too far
    *   1009        how many colours to calculate
    *   100a-100d   colours of the surroundings (2) and of the material (2)
    *   100e-1011   how to calculate them: 2 for colour, 2 for alpha
@@ -416,6 +417,7 @@ export class PictureMaker implements Drawing, Drawn {
    *   400-45f     法線用。1 行 3 個で 32 行
    *   500-5ff     テクスチャ座標の 2 段階目用。1 行 4 個で 64 行
    *   600-67f     8 つの光源、16 ワードずつ。lightBlock() を参照
+   *   1005        ビット 0: 近すぎるものや遠すぎるものも描く
    *   1009        計算する色の数
    *   100a-100d   環境光の色（2 つ）とマテリアルの色（2 つ）
    *   100e-1011   その計算方法。色用が 2 つ、アルファ用が 2 つ
@@ -456,7 +458,7 @@ export class PictureMaker implements Drawing, Drawn {
         else if (r === 0x1018) this.changed |= this.rowsMoved(0) ? TRANSFORM : 0;
         else if (r === 0x1019) this.changed |= this.rowsMoved(1) ? TRANSFORM : 0;
         else if (r === 0x1012 || (r >= 0x103f && r < 0x1058)) this.changed |= PROGRAM | TRANSFORM;
-        else if (r >= 0x101a && r <= 0x1026) this.changed |= TRANSFORM;
+        else if (r === 0x1005 || (r >= 0x101a && r <= 0x1026)) this.changed |= TRANSFORM;
       }
     }
   }
@@ -918,6 +920,8 @@ export class PictureMaker implements Drawing, Drawn {
     let at = byte >> 2;
     f.set(xff.subarray(0x1020, 0x1026), at);
     f[at + 6] = xf[0x1026] & 1; //                 1: without perspective / 1: 遠近感なし
+    if (xf[0x1005] & 1) f[at + 6] += 2; //         2 more: don't cut off what is too near or far
+                                        //         さらに 2: 近すぎるものや遠すぎるものも切り取らない
     f[at + 7] = ((bp[0x22] >> (this.shape === 2 ? 0 : 8)) & 255) / 6; // width of lines, or size of points
                                                                          // 線の幅、または点の大きさ
     f[at + 8] = xff[0x101a];
@@ -1265,7 +1269,7 @@ export class PictureMaker implements Drawing, Drawn {
    *   bit 9      half as wide and high
    *   bit 11     clear afterwards
    *   bit 14     it goes to the screen, and isn't a texture
-   *   bits 15-16 both: brightness instead of colours
+   *   bits 15-16 both: brightness and colour differences instead of colours
    *
    * Registers 53 and 54 have seven numbers of 6 bits, to mix each row with its
    * neighbours: two for the row above, three for the row itself, two for the one
@@ -1303,7 +1307,7 @@ export class PictureMaker implements Drawing, Drawn {
    *   ビット 9    縦横を半分にする
    *   ビット 11   終わったら消去する
    *   ビット 14   テクスチャではなく、表示用の画像にする
-   *   ビット 15-16  両方 1 なら、色の代わりに明るさを使う
+   *   ビット 15-16  両方 1 なら、色の代わりに明るさと色差を使う
    *
    * レジスタ 53 と 54 には、各行を上下の行と混ぜるための 6 ビットの数が 7 つ
    * ある。2 つが上の行、3 つがその行自身、2 つが下の行に掛かる。1 行おきに表示

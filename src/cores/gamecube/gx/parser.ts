@@ -232,6 +232,18 @@ export class Parser {
     this.length -= used;
   }
 
+  /** Commands that don't come from the game but from us (pokes.ts). They use the place
+   *  for display lists, as none is running now.
+   *  ゲームではなく、このエミュレーター自身が作ったコマンド（pokes.ts）。ディスプレイ
+   *  リストは実行中でないので、そのための場所を使う。 */
+  run(commands: Uint8Array): void {
+    const { mask } = this;
+    this.mask = 0xffffff;
+    this.bytes.set(commands, LIST);
+    this.parse(LIST, LIST + commands.length);
+    this.mask = mask;
+  }
+
   /** Execute what is complete between two places in memory. Returns where the
    *  rest begins. `left` is how many bytes there are, and each command first asks
    *  if that is enough for all of it.

@@ -119,6 +119,10 @@ const lightsOf = (control: number): number[] => {
  * In the text, p is the vertex's place, n its normal. The product dot(n, to) is
  * 1 if the surface faces the light, and 0 if light only grazes it.
  *
+ * The last step is done with whole numbers from 0 to 255, as on the chip. It multiplies
+ * by up to 256 and divides by that, rounding down: full light leaves the material as it
+ * is, but half of 1 is 0. (GLSL's colours go from 0 to 1, hence all the 255s.)
+ *
  * 1 つのチャンネル、つまり色またはアルファを計算する。光を使わなければ、
  * マテリアル（素材の色）がそのまま結果になる。使う場合は、環境光から始めて光を
  * 足していき、その合計をマテリアルに掛ける。環境光とマテリアルは、それぞれ定数
@@ -134,6 +138,10 @@ const lightsOf = (control: number): number[] => {
  *
  * 生成するコードの中では、p が頂点の位置、n がその法線。内積 dot(n, to)は、面が
  * 光の方を向いていれば 1、光が面をかすめるだけなら 0 になる。
+ *
+ * 最後の計算は、チップと同じく 0〜255 の整数で行う。最大 256 を掛けて 256 で割り、端
+ * 数は切り捨てる。光が最大ならマテリアルの色はそのままだが、1 の半分は 0 になる。
+ * （GLSL の色は 0〜1 なので、255 が何度も出てくる。）
  */
 function channel(i: number, control: number, part: "rgb" | "a"): string {
   const type = part === "a" ? "float" : "vec3";
@@ -161,7 +169,8 @@ function channel(i: number, control: number, part: "rgb" | "a"): string {
     if (diffuse) text += `      weight *= ${diffuse === 2 ? "max(dot(n, to), 0.0)" : "dot(n, to)"};\n`;
     text += `      sum += weight * ${light}.colour.${part}; }\n`;
   }
-  return `${text}    result${i}.${part} = ${material} * clamp(sum, 0.0, 1.0); }\n`;
+  return `${text}    sum = floor(clamp(sum, 0.0, 1.0) * 255.0 + 0.5);
+    result${i}.${part} = floor(floor(${material} * 255.0 + 0.5) * (sum + floor(sum / 128.0)) / 256.0) / 255.0; }\n`;
 }
 
 /** The two tangents of a vertex, in its second table (EXTRA_WORDS in vertices.ts).
@@ -203,6 +212,17 @@ ${point ? `  vec2 across = vec2(side & 1, side >> 1);
   vec2 across = vec2(side, 0);
   place.xy += (along.x > along.y ? vec2(0, 1) : vec2(1, 0)) * (float(side) - 0.5) * t.pointSize * place.w;`}
 `;
+
+/** How far outside of the depths from 0 to 1 something may be. / 0〜1 の深度から、どれだけ外れてもよいか。 */
+export const HAIR = 0.000001;
+
+/** The place in a pixel, from its left and upper edge, that decides whether a triangle covers
+ *  it, and that its colours and texture coordinates are calculated for. Measured by Dolphin's
+ *  hardware test gxtest/rasterization, by drawing very narrow rectangles.
+ *  三角形がピクセルを覆うかどうかを判定する、ピクセル内の位置（左端と上端から測る）。色
+ *  とテクスチャ座標も、この位置について計算する。Dolphin のハードウェアテスト
+ *  gxtest/rasterization が、とても細い長方形を描いて測った値。 */
+export const SAMPLE = 7 / 12;
 
 /**
  * The vertex program.
@@ -283,8 +303,9 @@ vec3 moved(int m, vec4 v) { return vec3(dot(row(m, 0), v), dot(row(m, 1), v), do
 // Projection, and then to pixels. (Everything still has to be divided by w.)
 // 投影し、その後ピクセルに直す。（この時点では、どの値もまだ w で割る前。）
 vec4 project(vec3 p) {
-  float w = t.ortho != 0.0 ? 1.0 : -p.z;
-  float k = t.ortho != 0.0 ? 1.0 : p.z;
+  bool level = mod(t.ortho, 2.0) != 0.0;
+  float w = level ? 1.0 : -p.z;
+  float k = level ? 1.0 : p.z;
   vec2 xy = vec2(t.projection.x * p.x + t.projection.y * k, t.projection.z * p.y + t.projection.w * k);
   float z = t.projection2.x * p.z + t.projection2.y;
   return vec4(xy * t.size + w * t.origin, z * t.depthRange + w * t.depthFar, w);
@@ -297,7 +318,33 @@ void main() {
   n = dot(n, n) > 0.0 ? normalize(n) : n;
 
   vec4 place = project(p);
+  // What is nearer than allowed by a hair, or farther, counts as on the limit. The chip's
+  // numbers are less exact than ours, so it doesn't notice. But here, a picture that is
+  // drawn exactly on the limit would be cut off because of rounding.
+  // 描ける範囲より、ほんのわずかに手前か奥にあるものは、境界の上にあるとみなす。チップ
+  // の数値はここでの計算ほど正確ではないので、その差に気づかない。そのままでは、境界
+  // ちょうどに描かれた絵が、丸めのせいで切り取られてしまう。
+  float hair = place.w * ${HAIR};
+  if (place.z > place.w && place.z < place.w + hair) place.z = place.w;
+  if (place.z < 0.0 && place.z > -hair) place.z = 0.0;
+  // Games can switch this limit off. Then a triangle is drawn as a whole, unless all of it
+  // is beyond the limit. WebGL can't do that, so move corners from there to just behind the
+  // limit: nothing is left of a triangle that has all three there, and next to nothing is
+  // missing from others. (Depths in between are then not quite the same.) Dolphin's hardware
+  // test gxtest/clipping has both cases.
+  // ゲームは、この制限をなくすこともできる。すると三角形は、全体が範囲の外にない限り、
+  // 切り取られずに描かれる。WebGL にはその機能がないので、外にある角を、境界のすぐ外側に
+  // 移す。3 つとも外にある三角形は何も残らず、それ以外の三角形はほとんど欠けない。（そ
+  // のため、途中の深度は少し変わる。）どちらの場合も、Dolphin のハードウェアテスト
+  // gxtest/clipping にある。
+  if (t.ortho >= 2.0 && place.w > 0.0) place.z = clamp(place.z, -2.0 * hair, place.w + 2.0 * hair);
 ${extra & 6 ? corner((extra & 4) !== 0) : ""}
+  // To decide whether a pixel is inside of a triangle, WebGL looks at its middle, and the
+  // chip at a place a little to the right and below: see SAMPLE. Move everything by the
+  // difference to the other side, and it comes out the same.
+  // ピクセルが三角形の内側にあるかどうかを、WebGL はピクセルの中央で判定するが、チップは
+  // それより少し右下で判定する（SAMPLE を参照）。その差の分だけ全体を逆向きに動かせば、同じ結果になる。
+  place.xy -= place.w * ${(SAMPLE - 0.5).toFixed(6)} / zoom;
   // From pixels to what WebGL wants: -1 to 1 for the whole screen.
   // ピクセルから、WebGL の座標（画面全体が -1〜1）に直す。
   gl_Position = vec4(place.xy / vec2(320, 264) - place.w, 2.0 * place.z - place.w, place.w);

@@ -32,6 +32,7 @@
 
 import { CORNER, type Drawn, Shading } from "./pixel";
 import { C, COPY, DRAW, MATRIX_FLOATS, R, RECORD } from "./records";
+import { HAIR, SAMPLE } from "./shader";
 import { VERTEX_WORDS, VERTICES } from "./vertices";
 
 /** 24 bits. What is cleared usually gets this.
@@ -143,7 +144,8 @@ export class Peek {
   private placeAll({ mem, matrices: m, blocks: b }: Drawn, t: number, from: number, end: number): void {
     const { f32, u32 } = mem;
     const { places } = this;
-    const flat = b[t + 6] !== 0;
+    const flat = (b[t + 6] & 1) !== 0;
+    const all = (b[t + 6] & 2) !== 0; // see vertexShader() / vertexShader()を参照
     for (let v = from; v < end; v++) {
       const i = (VERTICES >> 2) + v * VERTEX_WORDS;
       const x = f32[i];
@@ -159,6 +161,7 @@ export class Peek {
       places[4 * v + 1] = (b[t + 2] * py + b[t + 3] * q) * b[t + 9] + w * b[t + 11];
       places[4 * v + 2] = (b[t + 4] * pz + b[t + 5]) * b[t + 12] + w * b[t + 13];
       places[4 * v + 3] = w;
+      if (all && w > 0) places[4 * v + 2] = Math.min(Math.max(places[4 * v + 2], -2 * HAIR * w), (1 + 2 * HAIR) * w);
     }
   }
 
@@ -170,8 +173,8 @@ export class Peek {
     this.transform(p);
     const { places, bounds, now } = this;
     const { indices, records: r } = p;
-    const mx = x + 0.5; // the middle of the pixel / ピクセルの中央
-    const my = y + 0.5;
+    const mx = x + SAMPLE; // the place in the pixel that counts / ピクセル内の、判定に使う位置
+    const my = y + SAMPLE;
     let depth = this.start;
     const set = (colour: number, bits: number): void => {
       if (bits & 8) [now[0], now[1], now[2]] = [(colour >> 16) & 255, (colour >> 8) & 255, colour & 255];
@@ -246,10 +249,10 @@ export class Peek {
     p: Drawn, at: number, a: number, b: number, c: number, ofA: number, ofB: number, ofC: number,
     mx: number, my: number, near: number, depth: number,
   ): number {
-    if (!(near >= 0 && near <= 1)) return depth; // too near, or too far / 近すぎるか、遠すぎる
+    if (!(near >= -HAIR && near <= 1 + HAIR)) return depth; // too near, or too far / 近すぎるか、遠すぎる
     const { records: r, indices } = p;
     const { shading, corners, places, now } = this;
-    const [z, program] = [Math.floor(near * FARTHEST), r[at + R.program]];
+    const [z, program] = [Math.floor(Math.min(Math.max(near, 0), 1) * FARTHEST), r[at + R.program]];
     // Bit 0 of the comparison: less, bit 1: the same, bit 2: more.
     // 比較のビット 0: 小さい、ビット 1: 等しい、ビット 2: 大きい。
     const [compares, how] = [r[at + R.depth] & 1, (r[at + R.depth] >> 1) & 7];

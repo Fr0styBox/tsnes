@@ -149,12 +149,20 @@ void main() {
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
  *  gx/picture.ts. For depth, not all of them exist.
- *  Brightness goes from 16 to 235, as on television, not from 0 to 255.
- *  `light` is what to multiply colours with, and then to raise them to the power of.
+ *  Brightness goes from 16 to 235, as on television, not from 0 to 255. It takes the
+ *  place of red. In those of green and blue are the "colour differences" (Cb and Cr), as on
+ *  television as well: how blue and how red it is, where 128 means not at all.
+ *  `light` is what to multiply colours with, in 64ths, and then to raise them to the power
+ *  of. The chip calculates with whole numbers; how it rounds is known from Dolphin's hardware
+ *  tests gxtest/copyfilter and gxtest/intensity.
  *  スクリーンの色のどの成分をどこに入れるかを、フォーマットごとに決める。輝度
  *  なら 16、深度なら 32、スクリーンにアルファがあれば 64 が加わる。
  *  gx/picture.ts の copy()を参照。深度には、一部のフォーマットしかない。輝度の
- *  範囲は 0〜255 ではなく、テレビと同じ 16〜235。`light` は、色に掛ける値と、その後のべき乗の指数。 */
+ *  範囲は 0〜255 ではなく、テレビと同じ 16〜235 で、赤の場所に入る。緑と青の場所には、
+ *  これもテレビと同じ「色差」（Cb と Cr）が入る。青みと赤みの強さを表し、128 なら
+ *  どちらでもない。`light` は、色に掛ける値（64 分の 1 単位）と、その後のべき乗の指数。
+ *  チップは整数で計算する。丸め方は、Dolphin のハードウェアテスト gxtest/copyfilter と
+ *  gxtest/intensity でわかっている。 */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
 precision highp int;
@@ -177,8 +185,13 @@ void main() {
   }
   vec4 c = texture(screen, at);
   if ((format & 64) == 0) c.a = 1.0;
-  if (light != vec2(1)) c.rgb = pow(min(c.rgb * light.x, 1.0), vec3(light.y));
-  if ((format & 16) != 0) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
+  ivec3 rgb = min(((ivec3(c.rgb * 255.0 + 0.5) * int(light.x)) >> 6) & 511, 255);
+  if (light.y != 1.0) rgb = ivec3(pow(vec3(rgb) / 255.0, vec3(light.y)) * 255.0 + 0.5);
+  if ((format & 16) != 0) {
+    ivec3 sums = rgb.r * ivec3(66, -38, 112) + rgb.g * ivec3(129, -74, -94) + rgb.b * ivec3(25, 112, -18);
+    rgb = ((sums + 128) >> 8) + ivec3(16, 128, 128);
+  }
+  c.rgb = vec3(rgb) / 255.0;
   result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 2 || f == 3 ? c.rrra : f == 7 ? c.aaaa :
     f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : f == 4 ? vec4(c.rgb, 1) : c;
   if (f == 0 || f == 2) result = only(result, vec4(4));
@@ -831,7 +844,7 @@ export class Renderer {
     const [top, height] = [r[at + C.y] / HEIGHT, r[at + C.height] / HEIGHT];
     gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, turned ? top + height : top, r[at + C.width] / WIDTH, turned ? -height : height);
     gl.uniform1i(this.copyPlaces.format, format);
-    gl.uniform2f(this.copyPlaces.light, r[at + C.sum] / 64, 1 / GAMMA[r[at + C.gamma]]);
+    gl.uniform2f(this.copyPlaces.light, r[at + C.sum], 1 / GAMMA[r[at + C.gamma]]);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
     gl.bindSampler(0, null);

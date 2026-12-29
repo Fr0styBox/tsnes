@@ -49,6 +49,7 @@
  */
 
 import type { Parser } from "../gx/parser";
+import type { Pokes } from "../gx/pokes";
 import { type Device, Event, Irq, type Machine } from "./machine";
 
 const STATUS = 0x00;
@@ -175,10 +176,14 @@ const DELAY = 500;
  *  なら実際の値。 */
 const PE_ALPHA_READ = 0x08;
 
-/** Most of its other registers say how pixels are written, for a processor that
- *  draws some by itself. They only keep what they are given.
- *  ほかのレジスタの大半は、プロセッサが自分でピクセルを描くときのためのもので、
- *  ピクセルの書き込み方を決める。ここでは、書かれた値を保持するだけ。 */
+/** And how those are written that the processor draws by itself (../gx/pokes.ts): how to
+ *  mix them with the screen, the alpha to write, and which are left out because of theirs.
+ *  プロセッサが自分で描くピクセル（../gx/pokes.ts）の書き方。画面の色との混ぜ方、書き
+ *  込むアルファ、そしてアルファによってどのピクセルを描かないか。 */
+const PE_BLEND = 0x02;
+const PE_ALPHA = 0x04;
+const PE_ALPHA_TEST = 0x06;
+
 export class PixelEngine implements Device {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x80);
@@ -214,6 +219,12 @@ export class PixelEngine implements Device {
   seenAlpha(colour: number): number {
     const how = this.regs[PE_ALPHA_READ >> 1] & 3;
     return (how & 2 ? colour : (colour & 0xffffff) | (how ? 0xff000000 : 0)) >>> 0;
+  }
+
+  /** The processor writes a pixel. / プロセッサがピクセルを書き込む。 */
+  poke(pokes: Pokes, x: number, y: number, colour: number): void {
+    const { regs } = this;
+    pokes.add(x, y, colour, regs[PE_BLEND >> 1], regs[PE_ALPHA >> 1], regs[PE_ALPHA_TEST >> 1]);
   }
 
   /** From the parser: a pixel register was written. These aren't those above:

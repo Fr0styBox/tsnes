@@ -68,6 +68,7 @@ import { Gekko, type Hardware, MSR_EE, Vector } from "./cpu/gekko";
 import type { Disc } from "./disc";
 import { FARTHEST } from "./gx/peek";
 import { Parser } from "./gx/parser";
+import { Pokes } from "./gx/pokes";
 import { AudioInterface } from "./hw/ai";
 import { CommandProcessor, PixelEngine } from "./hw/cp";
 import { DiscInterface } from "./hw/di";
@@ -149,6 +150,7 @@ export class GameCube implements Machine, Hardware {
   readonly cp: CommandProcessor;
   readonly pe: PixelEngine;
   readonly parser: Parser;
+  private readonly pokes: Pokes;
   private readonly plain = new Plain();
 
   /** Told about addresses where there is nothing.
@@ -164,6 +166,7 @@ export class GameCube implements Machine, Hardware {
     this.pi = new ProcessorInterface(this.mem);
     this.pe = new PixelEngine(this);
     this.parser = new Parser(this.mem, this.pe);
+    this.pokes = new Pokes(this.parser);
     this.cp = new CommandProcessor(this, this.parser);
     this.vi = new VideoInterface(this);
     this.si = new SerialInterface(this);
@@ -301,6 +304,7 @@ export class GameCube implements Machine, Hardware {
     this.pi.drain();
     if (!this.cp.waiting) return;
     const start = this.clock?.() ?? 0;
+    this.pokes.flush();
     this.cp.run();
     this.graphicsTime += (this.clock?.() ?? 0) - start;
   }
@@ -471,6 +475,7 @@ export class GameCube implements Machine, Hardware {
       // ば、何も描かれていない。
       if ((addr >>> 23) === (0xc8000000 >>> 23)) {
         if (this.mem.u32[PIPE_COUNT >> 2]) this.drain();
+        this.pokes.flush();
         const { drawing } = this.parser;
         const [x, y] = [(addr >> 2) & 0x3ff, (addr >> 12) & 0x3ff];
         return addr & 0x400000 ? drawing?.depthAt(x, y) ?? FARTHEST : this.pe.seenAlpha(drawing?.colourAt(x, y) ?? 0);
@@ -511,6 +516,12 @@ export class GameCube implements Machine, Hardware {
     if (!device) {
       if (addr >>> 27 === 1) {
         this.write((addr | 0xc0000000) >>> 0, size, v);
+        return;
+      }
+      if (addr >>> 23 === 0xc8000000 >>> 23) { // the chip's screen: see gx/pokes.ts
+                                               // チップの画面。gx/pokes.ts を参照
+        if (this.mem.u32[PIPE_COUNT >> 2]) this.drain();
+        if (!(addr & 0x400000) && size === 4 && this.parser.drawing) this.pe.poke(this.pokes, (addr >> 2) & 0x3ff, (addr >> 12) & 0x3ff, v >>> 0);
         return;
       }
       this.onUnknown("write", addr);

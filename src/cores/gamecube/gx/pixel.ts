@@ -162,7 +162,7 @@ export class Shading {
     const { p } = this;
     const k = matrix * MATRIX_FLOATS;
     for (let i = 0; i < 3; i++) p[i] = m[k + 4 * i] * x + m[k + 4 * i + 1] * y + m[k + 4 * i + 2] * z + m[k + 4 * i + 3];
-    const flat = b[t + 6] !== 0; // without perspective / 遠近感なし
+    const flat = (b[t + 6] & 1) !== 0; // without perspective / 遠近感なし
     const w = flat ? 1 : -p[2];
     const q = flat ? 1 : p[2];
     out[to] = (b[t] * p[0] + b[t + 1] * q) * b[t + 8] + w * b[t + 10];
@@ -295,7 +295,8 @@ export class Shading {
       if (diffuse) weight *= diffuse === 2 ? Math.max(facing, 0) : facing;
       sum += weight * b[l + part];
     }
-    return material * clamp(sum, 0, 1);
+    const light = Math.floor(clamp(sum, 0, 1) * 255 + 0.5);
+    return Math.floor((Math.floor(material * 255 + 0.5) * (light + (light >> 7))) / 256) / 255;
   }
 
   // ---- textures / テクスチャ -------------------------------------------------------

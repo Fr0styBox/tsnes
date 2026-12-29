@@ -566,7 +566,7 @@ describe("a pixel, for the processor: its depth", () => {
     // 傾いた三角形。別の設定の変更も間に入れる。深度は 80 ピクセルごとに 20 増
     // える。
     c.bp(0x41, 8).triangle(20, 20, 40, 100, 20, 60, 20, 100, 40).run();
-    near(c.maker.depthAt(40, 20), (40 + 20.5 / 4) * 65536);
+    near(c.maker.depthAt(40, 20), (40 + (20 + 7 / 12) / 4) * 65536);
     near(c.maker.depthAt(12, 12), 80 << 16);
     // To the screen, and clear: 51 has the new depth.
     // 画面に出して消去する。51 に新しい深度が入っている。
@@ -597,7 +597,7 @@ describe("a pixel, for the processor: its depth", () => {
     c.triangle(0, 0, 0, 255, 0, 0, 128, 0, 250).run();
     // What is d away appears 240 / d below the middle, and has the depth 1 - 1 / d.
     // 距離 d のものは、中央から 240 / d だけ下に見え、深度は 1 - 1 / d になる。
-    for (const y of [250, 300, 400, 470]) near(c.maker.depthAt(320, y), (1 - (y + 0.5 - 240) / 240) * FAR);
+    for (const y of [250, 300, 400, 470]) near(c.maker.depthAt(320, y), (1 - (y + 7 / 12 - 240) / 240) * FAR);
     expect(c.maker.depthAt(320, 230)).toBe(FAR); // the sky / 空
   });
   it("counts the holes that a texture or a colour makes", () => {

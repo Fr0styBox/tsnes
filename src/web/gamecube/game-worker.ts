@@ -14,12 +14,15 @@ import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
 import { optimizerWarning } from "./optimized";
 import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
+import { SoundOut } from "./sound-out";
 
 export interface StartGame {
   source: File | string;
   minutes: number;
   /** Where to send pictures; null: don't draw. */
   pictures: MessagePort | null;
+  /** Where to put the sound (audio-ring.ts), and samples per second there. */
+  sound: { ring: SharedArrayBuffer; rate: number } | null;
   /** Fields to run as fast as possible, without drawing, before anything
    *  else. For looking at something late in the game. */
   skip: number;
@@ -164,7 +167,7 @@ async function compileAhead(gc: GameCube, jit: CpuJit, bench: GameBench): Promis
   const start = performance.now();
   // Two seconds are enough for a game to set itself up. If a format changes
   // later (one does in Melee, at field 327), code that relies on it is compiled
-  // again, but that isn't much.
+  // again. That's a pause, and still has to be avoided (docs/GAMECUBE.md).
   while (!jit.hasFormats(learned) && bench.field < 120) bench.run();
   for (const done of jit.compileAhead(learned)) {
     send({ type: "now", text: `getting ready: the game's code, ${Math.floor(100 * done)}%` });
@@ -180,8 +183,8 @@ async function compileAhead(gc: GameCube, jit: CpuJit, bench: GameBench): Promis
 /** Pictures that may be on their way or being drawn at the same time. */
 const AHEAD = 2;
 
-/** `field`: the current one's number. */
-function startDrawing(gc: GameCube, port: MessagePort, field: () => number): {
+/** `field`: the current one's number; `began`: when it should have started. */
+function startDrawing(gc: GameCube, port: MessagePort, field: () => number, began: () => number): {
   maker: PictureMaker; ready: () => Promise<void>; prepared: Promise<void>;
 } {
   const maker = new PictureMaker(gc.mem, gc.parser);
@@ -191,7 +194,7 @@ function startDrawing(gc: GameCube, port: MessagePort, field: () => number): {
     ahead++;
     // Not copied, but handed over: afterwards, we don't have the arrays any
     // more. They come back when the picture is drawn.
-    const message: Sent = { picture: p, field: field() };
+    const message: Sent = { picture: p, field: field(), began: performance.timeOrigin + began() };
     port.postMessage(message, [...buffersOf(p), ...p.textures.map((t) => t.bytes.buffer)]);
   };
   let isPrepared = (): void => {};
@@ -237,7 +240,7 @@ class Pauses {
   }
 }
 
-async function test({ source, minutes, pictures, skip, slow }: StartGame): Promise<void> {
+async function test({ source, minutes, pictures, sound, skip, slow }: StartGame): Promise<void> {
   const file = reader(source, slow);
   const gc = new GameCube(new Disc(file.read, file.ahead));
   const jit = new CpuJit(gc.cpu, gc.mem);
@@ -256,13 +259,16 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
     }
   }
   if (skip) bench.lap();
-  const drawing = pictures && startDrawing(gc, pictures, () => bench.field);
+  /** By the sound's clock, when the current field should have started. */
+  let began = NaN;
+  const drawing = pictures && startDrawing(gc, pictures, () => bench.field, () => began);
   if (drawing) {
     send({ type: "now", text: "getting ready: shaders" });
     const start = performance.now();
     await drawing.prepared;
     send({ type: "line", text: `waited ${((performance.now() - start) / 1000).toFixed(1)} s for shaders before the start` });
   }
+  const out = sound && new SoundOut(gc, sound.ring, sound.rate);
   const start = performance.now();
   let due = start; //    when the next field should start
   let shown = start;
@@ -272,17 +278,21 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
   const pauses = new Pauses();
   let recent = new Pauses();
   while (!stopped) {
-    const [began, compiling, disc] = [performance.now(), jit.stats.time, waited];
+    const [before, compiling, disc] = [performance.now(), jit.stats.time, waited];
     if (drawing) await drawing.ready();
     const free = performance.now();
     // Will the drive be done in this field? With a little more, as fields
     // don't end at the exact cycle.
     if (gc.di.due < gc.now + 1.1 * FIELD_CYCLES) await file.ready();
+    began = out ? out.next(performance.now()) : NaN;
     bench.run();
     due += FIELD;
     const now = performance.now();
-    for (const p of [pauses, recent]) p.add(now - began, jit.stats.time - compiling, waited - disc, free - began);
-    if (now > due + 100) { // can't catch up: don't try
+    for (const p of [pauses, recent]) p.add(now - before, jit.stats.time - compiling, waited - disc, free - before);
+    // The sound's clock counts, if there is one.
+    const next = out ? out.next(now) : NaN;
+    if (next === next) due = next;
+    else if (now > due + 100) { // can't catch up: don't try
       late += now - due;
       due = now;
     }
@@ -302,7 +312,7 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
     }
     if (now - start > minute * 60_000) {
       const s = bench.lap();
-      send({ type: "line", text: `minute ${minute}: ${s ? describe(s) : "no busy scene"}; ${recent.text}` });
+      send({ type: "line", text: `minute ${minute}: ${s ? describe(s) : "no busy scene"}; ${recent.text}${out ? `; the sound broke off ${out.gaps()} times` : ""}` });
       recent = new Pauses();
       if (minute++ >= minutes) break;
     }
@@ -314,7 +324,7 @@ async function test({ source, minutes, pictures, skip, slow }: StartGame): Promi
   const { stats } = jit;
   times.sort((a, b) => a - b);
   const part = (x: number): string => times[Math.floor(x * times.length)]?.toFixed(0) ?? "-";
-  send({ type: "line", text: `in total: ${pauses.text}` });
+  send({ type: "line", text: `in total: ${pauses.text}${out ? `; the sound broke off ${out.allGaps} times` : ""}` });
   if (s) send({ type: "line", text: `all ${s.fields} fields: ${describe(s)}` });
   send({
     type: "line",

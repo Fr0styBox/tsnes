@@ -2,8 +2,8 @@
 
 Can a recent flagship phone run GameCube games in tsnes, well enough to play?
 This was worked out in three stages, each with a limit that was set before
-measuring. The answer is **yes** (see Conclusion). Nothing of it is in the app
-yet.
+measuring. The answer is **yes** (see Conclusion). What came after it, from
+sound on, is in [GAMECUBE.md](GAMECUBE.md).
 
 | Stage | Question | Limit | State |
 |---|---|---|---|

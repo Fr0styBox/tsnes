@@ -20,6 +20,10 @@
  * are moved, with a field held back again. The report also says how often the
  * picture stood still, which is closer to what somebody sees.
  *
+ * If there is sound, the game goes by the speaker's clock (sound-out.ts),
+ * and says when each field should have started. That moves a little with
+ * every field, as sound is played in chunks, so we follow it slowly.
+ *
  * The screen has a rhythm of its own, and calls us before each refresh
  * (requestAnimationFrame): 60, 90 or 120 times per second. So a picture can
  * only be shown up to one refresh after it's due.
@@ -49,6 +53,9 @@ export interface Sent {
   picture: Picture;
   /** Counts the emulated 60ths of a second. */
   field: number;
+  /** When it should have started, in milliseconds since 1970: workers don't
+   *  start counting at the same time. NaN if there is no sound to go by. */
+  began: number;
 }
 /** "drawing": how it goes now. "minute": a line for the report. */
 export type RenderMessage = { type: "drawing" | "minute" | "failed"; text: string };
@@ -70,6 +77,12 @@ const BUSY = 200;
 const STILL = 3.2 * FIELD;
 /** So many late ones in a row are a delay for good. */
 const LATES = 10;
+/** With sound: a picture is due so long after its field should have started.
+ *  Making it takes less than one field, if all is well. */
+const LATER = 1.8 * FIELD;
+/** How fast to follow the sound's clock, and from where on to jump. */
+const FOLLOW = 0.05;
+const JUMP = 50;
 
 class Pace {
   still = 0; //   times it stood still,
@@ -189,7 +202,7 @@ onmessage = (e: MessageEvent<Start>) => {
     // Sometimes two are due, after a delay. Both have to be drawn, as the
     // second may use textures from the first, but the first isn't seen.
     for (let i = 0; i < 2 && waiting.length && renderer.keepsUp(); i++) {
-      const { picture, field } = waiting[0];
+      const { picture, field, began } = waiting[0];
       const delay = now - (zero + field * FIELD);
       if (delay < -0.5) break;
       waiting.shift();
@@ -200,7 +213,7 @@ onmessage = (e: MessageEvent<Start>) => {
         lates++;
         least = Math.min(least, delay);
       } else [lates, least] = [0, Infinity];
-      if (lates === LATES) {
+      if (lates === LATES && Number.isNaN(began)) {
         zero += least + FIELD;
         [lates, least] = [0, Infinity];
       }
@@ -212,7 +225,12 @@ onmessage = (e: MessageEvent<Start>) => {
       void compileAhead(m.data);
       return;
     }
-    if (Number.isNaN(zero)) zero = performance.now() + (1 - m.data.field) * FIELD; // the first one
+    const { field, began } = m.data;
+    if (!Number.isNaN(began)) {
+      const target = began - performance.timeOrigin + LATER - field * FIELD;
+      if (Math.abs(target - zero) < JUMP) zero += FOLLOW * (target - zero);
+      else zero = target; // the first one, or after a delay
+    } else if (Number.isNaN(zero)) zero = performance.now() + (1 - field) * FIELD; // the first one
     waiting.push(m.data);
   };
 };

@@ -8,6 +8,8 @@
  * #slow=90 makes reading the disc's file take 90 ms longer.
  */
 
+import { AudioPlayer } from "../audio";
+import { ensureIsolation } from "../isolation";
 import type { Message, StartGame } from "./game-worker";
 import { KeepAwake } from "./keep-awake";
 import type { RenderMessage, Start } from "./render-worker";
@@ -21,6 +23,7 @@ const file = find<HTMLInputElement>("file");
 const served = find<HTMLButtonElement>("served");
 const stop = find<HTMLButtonElement>("stop");
 const draw = find<HTMLInputElement>("draw");
+const loud = find<HTMLInputElement>("loud");
 const minutes = find<HTMLSelectElement>("minutes");
 const options = find("options");
 const screenPlace = find("screen");
@@ -36,6 +39,24 @@ function verdict(slow: number, minutes: number): string {
   if (Number.isNaN(slow)) return "No result.";
   const meaning = slow <= LIMIT ? "fast enough" : slow <= 2 * LIMIT ? "fast enough for games with 30 pictures per second" : "too slow";
   return `19 of 20 fields took less than ${slow.toFixed(1)} ms: ${meaning}.` + (minutes >= 10 ? "" : " (A short run: it doesn't show if the device slows down when it gets hot.)");
+}
+
+const audio = new AudioPlayer();
+/** Browsers only let a page make sound after a tap or a click, so call this
+ *  right then. Null if there is to be none, or if it can't be. */
+async function startSound(): Promise<StartGame["sound"]> {
+  if (!loud.checked) return null;
+  try {
+    await audio.init();
+  } catch (error) {
+    report.textContent += `no sound: ${error instanceof Error ? error.message : String(error)}\n`;
+  }
+  audio.resume();
+  // Without shared memory (see isolation.ts), sound would have to go through
+  // the page. The app can do that; this test doesn't.
+  if (!audio.ring) report.textContent += "No sound: this page has no shared memory.\n";
+  audio.ring?.flush();
+  return audio.ring && { ring: audio.ring.buffer, rate: audio.sampleRate };
 }
 
 let hasServed = false;
@@ -59,10 +80,11 @@ function startDrawing(): { worker: Worker; pictures: MessagePort } {
   return { worker, pictures: port2 };
 }
 
-function start(source: File | string): void {
+async function start(source: File | string): Promise<void> {
   choose.hidden = served.hidden = copy.hidden = options.hidden = true;
   stop.hidden = report.hidden = false;
   report.textContent = `${navigator.userAgent}\n${new Date().toISOString()}, ${navigator.hardwareConcurrency} cores\n\n`;
+  const sound = startSound();
   const awake = new KeepAwake();
   void awake.start().then((method) => {
     if (!method) report.textContent += "This browser can't keep the screen on. Please touch it now and then.\n";
@@ -95,15 +117,16 @@ function start(source: File | string): void {
   stop.onclick = () => worker.postMessage("stop");
   const pictures = drawing?.pictures ?? null;
   const option = (name: string): number => Number(new RegExp(`${name}=(\\d+)`).exec(location.hash)?.[1] ?? 0);
-  const message: StartGame = { source, minutes: Number(minutes.value), pictures, skip: option("skip"), slow: option("slow") };
+  const message: StartGame = { source, minutes: Number(minutes.value), pictures, sound: await sound, skip: option("skip"), slow: option("slow") };
   worker.postMessage(message, pictures ? [pictures] : []);
 }
 
-file.onchange = () => file.files?.[0] && start(file.files[0]);
-served.onclick = () => start(new URL(DISC, location.href).href);
+file.onchange = () => file.files?.[0] && void start(file.files[0]);
+served.onclick = () => void start(new URL(DISC, location.href).href);
 void fetch(DISC, { headers: { Range: "bytes=0-3" } }).then((r) => {
   served.hidden = !(hasServed = r.status === 206);
 }, () => {});
+void ensureIsolation();
 copy.onclick = () => {
   // The clipboard API needs a secure page; selecting the text always works.
   const select = (): void => getSelection()?.selectAllChildren(report);

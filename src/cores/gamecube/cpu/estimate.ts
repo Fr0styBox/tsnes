@@ -8,8 +8,7 @@
  * result is rounded, and with that whether a recorded game replays.
  *
  * The tables are properties of the chip, found by trying operands on real
- * consoles. TODO before relying on them: compare with a golden file from
- * Dolphin; so far tests only check that they are as accurate as documented.
+ * consoles. tests/gekko-golden.spec.ts compares results with Dolphin's.
  */
 
 const RSQRT = new Int32Array([
@@ -63,7 +62,8 @@ export function fres(x: number): number {
   if (Number.isNaN(x)) return NaN;
   if (x === 0) return 1 / x;
   const magnitude = Math.abs(x);
-  if (magnitude >= 2 ** 128) return x < 0 ? -0 : 0;
+  // The result would be too small for an ordinary single: make it zero.
+  if (magnitude >= 2 ** 126) return x < 0 ? -0 : 0;
   if (magnitude < 2 ** -128) return x < 0 ? -3.4028234663852886e38 : 3.4028234663852886e38;
   f64[0] = x;
   const exponent = (u32[1] >>> 20) & 0x7ff;

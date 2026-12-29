@@ -39,7 +39,7 @@
  */
 
 import { FPR } from "../memory";
-import { F32, F64, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
+import { F32, F64, I32, Mem, Op, Simd, V128, type ValType } from "../../n64/jit/wasm";
 import { type Code, Simd2 } from "./ops";
 
 interface Form {
@@ -90,10 +90,10 @@ export class Floats {
   private readonly sums = new Map<ValType, number>();
 
   /** `first` is the number of register 0; `tidy` that of a function that
-   *  corrects registers in memory. */
+   *  corrects registers in memory, `singleBits` that of ../cpu/single.ts. */
   constructor(
     private readonly c: Registers, private readonly first: number, private readonly tidy: number,
-    private readonly exactNaN: boolean,
+    private readonly singleBits: number, private readonly exactNaN: boolean,
   ) {}
 
   snapshot(): Forms {
@@ -105,6 +105,14 @@ export class Floats {
 
   private ownLocal(F: number, type: ValType): number {
     const key = F * 256 + type;
+    let l = this.own.get(key);
+    if (l === undefined) this.own.set(key, (l = this.c.main.local(type)));
+    return l;
+  }
+
+  /** A local for a moment. */
+  private temp(type: ValType, n = 0): number {
+    const key = -1 - (n * 256 + type); // the others are positive
     let l = this.own.get(key);
     if (l === undefined) this.own.set(key, (l = this.c.main.local(type)));
     return l;
@@ -331,28 +339,107 @@ export class Floats {
     if (!rare) f.end();
   }
 
-  /** Pop an f32 and store it in RAM. `place` has the address and `value`
-   *  is a local to use. */
-  storeSingle(place: number, offset: number, value: number, nan: boolean): void {
+  // ---- storing singles -------------------------------------------------------------------
+  //
+  // Two things can be special about a value that is to be stored as a single,
+  // and both are rare: it's a NaN, which has to be the GameCube's; or it's a
+  // double that doesn't fit, of which the bits that are too many have to be
+  // cut off (../cpu/single.ts), while WebAssembly can only round. If the
+  // value is known to be a single, a comparison with itself finds the NaN.
+  // If not, make it a single and that a double again, and compare it with
+  // the original: it differs in both cases.
+
+  /** Store ps0 in RAM. `place` is a local with the address. */
+  storeFirst(place: number, offset: number, F: number): void {
     const { f } = this.c;
-    f.set(value).get(place).get(value).mem(Mem.f32_store, offset);
-    if (!nan || !this.exactNaN) return;
-    f.get(value).get(value).op(Op.f32_ne).unlikely().if_();
-    f.get(place).i32(NAN_32).mem(Mem.i32_store, offset).end();
+    const value = this.temp(F32);
+    if (this.isSingle(F, 0)) {
+      this.single(F, 0);
+      f.set(value).get(place).get(value).mem(Mem.f32_store, offset);
+      if (!this.exactNaN) return;
+      f.get(value).get(value).op(Op.f32_ne).unlikely().if_();
+      f.get(place).i32(NAN_32).mem(Mem.i32_store, offset).end();
+      return;
+    }
+    const exact = this.temp(F64);
+    this.double(F, 0);
+    f.tee(exact).op(Op.f32_demote_f64).set(value).get(place).get(value).mem(Mem.f32_store, offset);
+    f.get(value).op(Op.f64_promote_f32).get(exact).op(Op.f64_ne).unlikely().if_();
+    f.get(place).get(exact).call(this.singleBits).mem(Mem.i32_store, offset).end();
   }
-  /** The same for a pair of them. */
-  storeSingles(place: number, offset: number, value: number, nan: boolean): void {
+
+  /** Store both halves in RAM. */
+  storeBoth(place: number, offset: number, F: number): void {
     const { f } = this.c;
-    const store = (): void => void f.vmem(Simd.v128_store64_lane, 2, offset).byte(0);
-    f.set(value).get(place).get(value);
+    const value = this.temp(V128);
+    const store = (): void => void f.get(place).get(value).vmem(Simd.v128_store64_lane, 2, offset).byte(0);
+    if (this.areSingles(F)) {
+      this.singles(F);
+      f.set(value);
+      store();
+      if (!this.exactNaN) return;
+      f.get(value).get(value).simd(Simd2.f32x4_eq).lane(Simd2.i64x2_extract_lane, 0).i64(-1).op(Op.i64_ne);
+      f.unlikely().if_();
+      f.get(value);
+      this.correctSingles(value);
+      f.set(value);
+      store();
+      f.end();
+      return;
+    }
+    const exact = this.temp(V128, 1);
+    this.doubles(F);
+    f.tee(exact).simd(Simd2.f32x4_demote_f64x2_zero).set(value);
     store();
-    if (!nan || !this.exactNaN) return;
-    f.get(value).get(value).simd(Simd2.f32x4_eq).lane(Simd2.i64x2_extract_lane, 0).i64(-1).op(Op.i64_ne);
+    this.differ(value, exact);
     f.unlikely().if_();
-    f.get(place).get(value);
-    this.correctSingles(value);
-    store();
+    for (const lane of [0, 1]) {
+      f.get(place).get(exact).lane(Simd2.f64x2_extract_lane, lane).call(this.singleBits).mem(Mem.i32_store, offset + 4 * lane);
+    }
     f.end();
+  }
+
+  /** Push ps0 as a single's bits: for addresses that aren't in RAM. */
+  firstBits(F: number): void {
+    const { f } = this.c;
+    const value = this.temp(F32);
+    if (this.isSingle(F, 0)) {
+      this.single(F, 0);
+      this.correctSingle(value);
+      return;
+    }
+    const exact = this.temp(F64);
+    this.double(F, 0);
+    f.tee(exact).op(Op.f32_demote_f64).tee(value).op(Op.f64_promote_f32).get(exact).op(Op.f64_ne).unlikely().if_(I32);
+    f.get(exact).call(this.singleBits).else_().get(value).op(Op.i32_reinterpret_f32).end();
+  }
+
+  /** The same for both, as the first two of an i32x4. */
+  bothBits(F: number): void {
+    const { f } = this.c;
+    const value = this.temp(V128);
+    if (this.areSingles(F)) {
+      this.singles(F);
+      this.correctSingles(value);
+      return;
+    }
+    const exact = this.temp(V128, 1);
+    this.doubles(F);
+    f.tee(exact).simd(Simd2.f32x4_demote_f64x2_zero).set(value);
+    this.differ(value, exact);
+    f.unlikely().if_(V128);
+    for (const lane of [0, 1]) {
+      f.get(exact).lane(Simd2.f64x2_extract_lane, lane).call(this.singleBits);
+      if (lane === 0) f.simd(Simd.i32x4_splat);
+      else f.lane(Simd.i32x4_replace_lane, 1);
+    }
+    f.else_().get(value).end();
+  }
+
+  /** Is one of two singles not the same as the double it was made from? */
+  private differ(singles: number, doubles: number): void {
+    const { f } = this.c;
+    f.get(singles).simd(Simd2.f64x2_promote_low_f32x4).get(doubles).simd(Simd2.f64x2_eq).simd(Simd.i32x4_all_true).op(Op.i32_eqz);
   }
 
   /** Replace the f32 on the stack, as i32, if it's NaN. Without a jump. */

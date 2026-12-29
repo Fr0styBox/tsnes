@@ -32,6 +32,7 @@
 import { CODE, FPR, GQR0, LEFT, PC, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RAM_TEST, SPR, XER_SO, type GameCubeMemory } from "../memory";
 import type { Gekko } from "../cpu/gekko";
 import { fres, frsqrte } from "../cpu/estimate";
+import { singleBits } from "../cpu/single";
 import { I32, Mem, Op } from "../../n64/jit/wasm";
 import { compileRegion, ENTRY_BITS, IMPORTS, INTERPRET, isNative, NOWHERE, type Options, type Region, STOP } from "./cpu-code";
 import { buildModule, REGION_PARAMS, REGION_RESULTS, REGION_TYPE, SLOTS } from "./module";
@@ -98,6 +99,7 @@ export class CpuJit {
       },
       fres,
       frsqrte,
+      singleBits,
       tidy: (first: number, second: number) => this.tidy(first, second),
     };
     const { dispatch, callUntil, nowhere, table } = this.makeRuntime();

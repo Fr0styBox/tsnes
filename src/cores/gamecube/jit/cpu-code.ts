@@ -83,6 +83,7 @@ export const IMPORTS: readonly ImportedFunc[] = [
   { name: "frsqrte", params: [F64], results: [F64] },
   { name: "callUntil", params: [I32, I32, I32, I32], results: [I32, I32] }, // cpu.ts
   { name: "tidy", params: [I32, I32], results: [] }, // same place
+  { name: "singleBits", params: [F64], results: [I32] }, // cpu/single.ts
 ];
 const READ = 0;
 const WRITE = 1;
@@ -90,6 +91,7 @@ const FRES = 2;
 const FRSQRTE = 3;
 const CALL_UNTIL = 4;
 const TIDY = 5;
+const SINGLE_BITS = 6;
 
 /**
  * A region is a function (entry, depth, left) → (pc, left), see module.ts.
@@ -451,7 +453,6 @@ class RegionCompiler {
   private readonly u = this.f.local(I32);
   private readonly w = this.f.local(I64);
   private readonly d = this.f.local(F64);
-  private readonly s = this.f.local(F32);
   private readonly x = this.f.local(F64); // operands of the last fcmp
   private readonly y = this.f.local(F64);
   private readonly xs = this.f.local(F32); // the same, if they are singles
@@ -508,7 +509,7 @@ class RegionCompiler {
     private readonly slotOf: (pc: number) => number,
   ) {
     segments.forEach((s, i) => this.index.set(s.place, i));
-    this.floats = new Floats(this, FPRS, TIDY, options.exactNaN);
+    this.floats = new Floats(this, FPRS, TIDY, SINGLE_BITS, options.exactNaN);
   }
 
   entries(): { pc: number; entry: number }[] {
@@ -1126,12 +1127,10 @@ class RegionCompiler {
         if (this.sideExits()) {
           const at = this.inRam(4, 0, 0);
           f.set(this.place);
-          floats.rounded(F, 0);
-          floats.storeSingle(this.place, at, this.s, true);
+          floats.storeFirst(this.place, at, F);
           return;
         }
-        floats.rounded(F, 0);
-        floats.correctSingle(this.s);
+        floats.firstBits(F);
         f.set(this.t);
         this.access(4, undefined, (at) => f.get(this.t).mem(Mem.i32_store, at), () => this.slowWrite(4, () => f.get(this.t)));
         return;
@@ -1207,17 +1206,11 @@ class RegionCompiler {
         if (this.sideExits()) {
           const at = this.inRam(4, 0, 0);
           f.set(this.place);
-          if (one) {
-            floats.rounded(F, 0);
-            floats.storeSingle(this.place, at, this.s, true);
-          } else {
-            floats.bothRounded(F);
-            floats.storeSingles(this.place, at, this.v, true);
-          }
+          if (one) floats.storeFirst(this.place, at, F);
+          else floats.storeBoth(this.place, at, F);
           return;
         }
-        floats.bothRounded(F);
-        floats.correctSingles(this.v);
+        floats.bothBits(F);
         f.set(this.v);
         const word = (lane: number): void => {
           f.get(this.v).lane(Simd.i32x4_extract_lane, lane);

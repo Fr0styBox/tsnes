@@ -29,7 +29,11 @@
  *  - Multiply-add rounds the product and then the sum. The hardware rounds
  *    once. Of singles the product is exact here, so what remains is a rare
  *    difference in the last bit; with doubles it is less rare.
- *  - All NaNs that calculations produce are the same one.
+ *  - All NaNs are the same one, except in lfd and stfd, which copy bits.
+ *    Hardware keeps the bits of a NaN that lfs or psq_l load.
+ *  - Numbers too small for an ordinary single (below 2^-126) are kept. In
+ *    "non-IEEE mode" (FPSCR bit NI), which games switch on, results like
+ *    that are zero on hardware; psq_st stores zero for them in any mode.
  *  - Addresses are translated the fixed way games set up; no page tables.
  *
  * == Time ==
@@ -48,6 +52,7 @@ import {
 } from "../memory";
 import { decode, encodeHigh, encodeLow, EQ, GT, LT, SO } from "./cr";
 import { fres, frsqrte } from "./estimate";
+import { singleBits } from "./single";
 
 /** Everything outside RAM. Sizes are 1, 2 and 4 bytes. */
 export interface Hardware {
@@ -153,7 +158,7 @@ export class Gekko {
         i32[XER_SO >> 2] = v >>> 31;
         i32[XER_OV >> 2] = (v >>> 30) & 1;
         i32[XER_CA >> 2] = (v >>> 29) & 1;
-        i32[XER_COUNT >> 2] = v & 0x7f;
+        i32[XER_COUNT >> 2] = v & 0xff7f; // with a byte that nothing here uses
         return;
       case 8: i32[LR >> 2] = v; return;
       case 9: i32[CTR >> 2] = v; return;
@@ -218,8 +223,7 @@ export class Gekko {
     return this.convert.getFloat32(0);
   }
   private writeSingle(addr: number, v: number): void {
-    this.convert.setFloat32(0, v);
-    this.write32(addr, v === v ? this.convert.getInt32(0) : 0x7fc00000);
+    this.write32(addr, singleBits(v));
   }
   private readDouble(addr: number, into: number): void {
     // By its halves: a double that is really something else, being copied,

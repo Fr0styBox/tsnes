@@ -100,7 +100,28 @@ measured separately.
   and more, and takes about 5 seconds to get below 3. A game would stutter
   whenever it does something for the first time. Ideas: compile on another
   thread, and remember from the last time what gets hot.
-- The interpreter and the compiler agree with each other, bit for bit
-  (`tests/gekko-jit.spec.ts`). Neither has been compared with a GameCube or
-  with Dolphin, so both could share a mistake.
 - Known differences from the hardware are listed in `cpu/gekko.ts`.
+
+### Are the results right?
+
+The interpreter and the compiler agree with each other, bit for bit
+(`tests/gekko-jit.spec.ts`), but could share a mistake. So a test program
+tries 173 instructions with 120 random sets of operands each, and has been run
+on Dolphin 2612 with its CPU interpreter (`tests/gekko_golden.ts`).
+
+Of 20,760 results, 221 were different at first. Fixed since: `fres` of very
+large numbers, `stfs` and `psq_st` of doubles that don't fit into a single
+(the extra bits are cut off, not rounded), and unused bits of XER. What is
+left, 68 results, is known and was left on purpose:
+
+| Difference | Why it stays |
+|---|---|
+| Multiply-add rounds twice: the last bit was different in 16 of 480 results with doubles, and 3 of 1,200 with singles | Exact rounding takes some 20 operations instead of 2 |
+| NaNs lose the bits they were loaded with | Matters only if a game copies data that isn't numbers with `lfs` or `psq_l`. To be counted in a real game |
+| Tiny numbers (below 2^-126) aren't made zero | A test after each calculation. Games do switch this mode on |
+| `fctiw` doesn't mark a negative zero in the unused half | Dolphin's own recompiler doesn't either |
+
+In non-IEEE mode, Dolphin's interpreter doesn't clear the sign in `ps_abs`. Its
+recompiler does, and so does the manual: taken for a mistake of Dolphin's.
+
+Not covered: jumps, privileged instructions, `lmw`/`stmw`, FPSCR's results.

@@ -35,6 +35,16 @@ import { C, COPY, DRAW, MATRIX_FLOATS, R, RECORD } from "./records";
 import { HAIR, SAMPLE } from "./shader";
 import { VERTEX_WORDS, VERTICES } from "./vertices";
 
+/** Do the pixels on this edge belong to the triangle? Yes if it's at its left or its top.
+ *  `turn` is positive if the corners go around clockwise. Then a left edge leads upwards,
+ *  and a top one to the right.
+ *  この辺の上にあるピクセルは、三角形に含まれるか。左側か上側の辺なら含まれる。`turn` は、
+ *  頂点が時計回りに並んでいれば正。そのとき、左の辺は上へ、上の辺は右へ向かう。 */
+function owns(fromX: number, fromY: number, toX: number, toY: number, turn: number): boolean {
+  const [right, down] = turn > 0 ? [toX - fromX, toY - fromY] : [fromX - toX, fromY - toY];
+  return down < 0 || (down === 0 && right > 0);
+}
+
 /** 24 bits. What is cleared usually gets this.
  *  24 ビット。普通、消去した部分はこの値になる。 */
 export const FARTHEST = 0xffffff;
@@ -234,6 +244,13 @@ export class Peek {
         const ofC = ax * by - bx * ay;
         const all = ofA * aw + ofB * bw + ofC * cw;
         if (all > 0 ? ofA < 0 || ofB < 0 || ofC < 0 : ofA > 0 || ofB > 0 || ofC > 0 || all === 0) continue;
+        // Exactly on an edge, a pixel belongs to only one of the two triangles that share it.
+        // Otherwise it would be mixed with the screen twice.
+        // ちょうど辺の上にあるピクセルは、その辺を共有する 2 つの三角形のうち、一方だけの
+        // ものになる。そうしないと、画面の色と 2 回混ざってしまう。
+        if (ofA === 0 && !owns(bx / bw, by / bw, cx / cw, cy / cw, all)) continue;
+        if (ofB === 0 && !owns(cx / cw, cy / cw, ax / aw, ay / aw, all)) continue;
+        if (ofC === 0 && !owns(ax / aw, ay / aw, bx / bw, by / bw, all)) continue;
         if (cull & (all > 0 ? 2 : 1)) continue; // we see its front (2), or its back (1) / 表が見えている（2）か、裏が見えている（1）
         depth = this.draw(p, at, k, k + 1, k + 2, ofA, ofB, ofC, mx, my, (ofA * places[a + 2] + ofB * places[b + 2] + ofC * places[c + 2]) / all, depth);
       }

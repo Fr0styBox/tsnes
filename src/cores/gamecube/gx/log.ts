@@ -222,6 +222,7 @@ export class LogWriter {
    *  画像はこのラインのどこかで終わる。それより後は次の画像の分になる。どちらの
    *  側でも、相手の分は 0 で埋める。0 は何もしないコマンド。 */
   private finish(line: Uint8Array): void {
+    if (!this.state && !this.begin) return;
     // The command for the end is 61 52 and three more bytes, the middle one with
     // bit 14 of the value. It may begin in the line before. Look for it from the
     // back; its last byte is at end - 1.
@@ -239,10 +240,10 @@ export class LogWriter {
       const { commands } = this.frame;
       commands[commands.length - 1] = line.slice().fill(0, end);
       this.frames.push(this.frame);
-    } else if (this.begin) {
+    } else {
       const { bp, cp, xf } = this.parser;
       this.state = { bp: bp.slice(), cp: cp.slice(), xf: xf.slice() };
-    } else return;
+    }
     this.frame = { commands: [], updates: [] };
     this.position = 0;
     if (this.done) return;

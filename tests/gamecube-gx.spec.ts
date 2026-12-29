@@ -636,6 +636,42 @@ describe("a pixel, for the processor: its depth", () => {
     const c = paint(painting(), 200, 80, 40, 255).bp(0x4f, 0xff12).bp(0x50, 0x3456).bp(0x52, 0x4800).run();
     expect(c.maker.colourAt(20, 20)).toBe(0xff123456);
   });
+  it("of a pixel on the edge between two triangles, mixed only once", () => {
+    // Both sum up what is there: 100 + 50. The place in the pixel that counts is on the
+    // line from 0, 0 to 64, 64.
+    // どちらも、今ある色に足す: 100 + 50。判定に使うピクセル内の位置は、0, 0 から 64, 64 への線
+    // の上にある。
+    const c = paint(painting(), 100, 0, 0, 255).bp(0x41, 25 | (1 << 8) | (1 << 5)).bp(0xe2, 50);
+    c.triangle(0, 0, 80, 64, 0, 80, 64, 64, 80).triangle(0, 0, 80, 64, 64, 80, 0, 64, 80).run();
+    expect([[20, 20], [20, 30], [30, 20]].map(([x, y]) => (c.maker.colourAt(x, y) >> 16) & 255)).toEqual([150, 150, 150]);
+  });
+  it("lit, in whole numbers", () => {
+    // No lamp, only surroundings (100a) and a material (100c). One stage passes it on. The
+    // chip multiplies with 256ths, where 128 and more count one more.
+    // 光源はなく、環境光（100a）とマテリアル（100c）だけ。それを 1 つのステージがそのまま
+    // 渡す。チップは 256 分の 1 単位で掛け、128 以上には 1 を足す。
+    const lit = (around: number, material: number): number => {
+      const c = painting().bp(0, 1 << 4).bp(0xc0, 0x08fffa).bp(0xc1, 0x08ffd0).bp(0xf6, 4).bp(0xf7, 14);
+      c.xf(0x1009, 1).xf(0x100a, (around << 24) | 255).xf(0x100c, (material << 24) | 255).xf(0x100e, 2).xf(0x1010, 2);
+      return (c.triangle(10, 10, 80, 100, 10, 80, 10, 100, 80).run().maker.colourAt(20, 20) >> 16) & 255;
+    };
+    expect([[255, 200], [100, 200], [127, 255], [128, 255]].map(([a, m]) => lit(a, m))).toEqual([200, 78, 126, 128]);
+  });
+  it("a hair too near still counts, and all of it if the limit is off", () => {
+    // 101f moves everything nearer; 1005 switches the limit off. The first two corners are at
+    // depth 0, the third at `z`.
+    // 101f で全体を手前にずらし、1005 で制限をなくす。最初の 2 つの頂点は深度 0、3 つ目
+    // は `z` にある。
+    const seen = (nearer: number, z: number, off: number): boolean => {
+      const c = paint(painting().xf(0x101f, ...float(-nearer)).xf(0x1005, off), 0, 0, 0, 0); // behind it: black / 後ろは黒
+      return ((c.bp(0xe2, 200).triangle(10, 10, 0, 100, 10, 0, 10, 100, z).run().maker.colourAt(12, 12) >> 16) & 255) === 200;
+    };
+    expect(seen(2, 0, 0)).toBe(true); //          2 of 16 million / 1600 万分の 2
+    expect(seen(100, 0, 0)).toBe(false);
+    expect(seen(20 << 16, 255, 0)).toBe(false); // this pixel is too near / このピクセルは手前すぎる
+    expect(seen(20 << 16, 255, 1)).toBe(true); //  but not all of the triangle / 三角形全体ではない
+    expect(seen(20 << 16, 0, 1)).toBe(false); //   all of it is too near / 全体が手前すぎる
+  });
   it("lines count, too, with their width", () => {
     // 12 sixths of a pixel, from 10, 50 to 100, 50: rows 49 and 50.
     // 幅は 6 分の 12 ピクセル。10, 50 から 100, 50 まで引くと、49 行目と 50 行目になる。

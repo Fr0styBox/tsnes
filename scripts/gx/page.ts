@@ -16,7 +16,7 @@
 import { playLog } from "../../src/cores/gamecube/gx/log";
 import { Parser } from "../../src/cores/gamecube/gx/parser";
 import { PictureMaker } from "../../src/cores/gamecube/gx/picture";
-import { type Picture, trimmed } from "../../src/cores/gamecube/gx/records";
+import { C, type Picture, RECORD, trimmed } from "../../src/cores/gamecube/gx/records";
 import { GameCubeMemory } from "../../src/cores/gamecube/memory";
 import { Renderer } from "../../src/web/gamecube/renderer";
 
@@ -50,6 +50,11 @@ async function draw(name: string): Promise<void> {
   // The earlier ones as well: later ones may use textures that they made.
   // 前の絵も描く。前の絵が作ったテクスチャを、あとの絵が使うことがある。
   for (const [i, p] of pictures.slice(0, Math.max(...wanted)).entries()) {
+    // Dolphin saves a picture of 240 lines as it is, without stretching it to 480. The
+    // last record, SHOW, knows how many it has.
+    // 240 行の絵を、Dolphin は 480 行に引き伸ばさずに保存する。行の数は、最後のレコード
+    // SHOW でわかる。
+    canvas.height = new Int32Array(p.records)[(p.recordCount - 1) * RECORD + C.height] <= 264 ? 240 : 480;
     renderer.draw(p);
     if (wanted.includes(i + 1)) await post(`picture/${name}/${i + 1}`, await canvas.convertToBlob());
   }

@@ -94,6 +94,11 @@ export class Movie {
    *  SNES（スーパーファミコン）は 12 ビット、N64 は 32 ビット（ボタンと 3D
    *  スティック）。4 人分のリストがあり、ほとんどの機種では 2 つが 0 のまま。 */
   readonly pads: readonly number[][] = [[], [], [], []];
+  /** The same for what doesn't fit into one word: on the GameCube, the C stick and how far
+   *  the shoulder buttons are pressed. 0 on all other consoles.
+   *  1 ワードに入りきらない分。ゲームキューブの C スティックと、L・R ボタンの押し込み量。ほか
+   *  のゲーム機では 0。 */
+  readonly more: readonly number[][] = [[], [], [], []];
   /** Sparse frame → command map (resets mid-movie).
    *  フレーム → 操作。操作のあるフレームだけが入る（途中のリセットなど）。 */
   commands = new Map<number, number>();
@@ -110,11 +115,12 @@ export class Movie {
 
   /** `words`: one per player. Missing ones count as 0.
    *  `words`: プレイヤーごとに 1 つ。足りない分は 0 とみなす。 */
-  setFrame(frame: number, words: readonly number[], cmd = MovieCommand.None): void {
+  setFrame(frame: number, words: readonly number[], cmd = MovieCommand.None, more: readonly number[] = []): void {
     // Unsigned, full width: the N64's stick Y sign sits in bit 31.
     // 符号なしで、全ビットを残す。N64 のスティックの Y 方向の符号は、ビット 31
     // にある。
     this.pads.forEach((pad, player) => (pad[frame] = (words[player] ?? 0) >>> 0));
+    this.more.forEach((pad, player) => (pad[frame] = (more[player] ?? 0) >>> 0));
     if (cmd !== MovieCommand.None) this.commands.set(frame, cmd);
     else this.commands.delete(frame);
   }
@@ -122,7 +128,7 @@ export class Movie {
   /** Drop everything from `frame` on. This is what a re-record does.
    *  `frame` 以降をすべて捨てる。録り直しのときに使う。 */
   truncateFrom(frame: number): void {
-    for (const pad of this.pads) pad.length = Math.min(pad.length, frame);
+    for (const pad of [...this.pads, ...this.more]) pad.length = Math.min(pad.length, frame);
     for (const f of [...this.commands.keys()]) {
       if (f >= frame) this.commands.delete(f);
     }
@@ -287,8 +293,8 @@ export class MovieSession {
 
   /** Recording: persist this frame's live inputs and advance.
    *  記録中: このフレームの入力を保存して、次へ進む。 */
-  record(pads: readonly number[], cmd = MovieCommand.None): void {
-    this.movie.setFrame(this.frameIndex, pads, cmd);
+  record(pads: readonly number[], cmd = MovieCommand.None, more: readonly number[] = []): void {
+    this.movie.setFrame(this.frameIndex, pads, cmd, more);
     this.frameIndex++;
   }
 
@@ -296,10 +302,11 @@ export class MovieSession {
    *  when the movie ends (host then hands control back to the player).
    *  再生中: 次のフレームの、記録された入力を返す。ムービーが終わっていれば
    *  null（ホストはプレイヤーに操作を返す）。 */
-  play(): { pads: number[]; cmd: number } | null {
+  play(): { pads: number[]; more: number[]; cmd: number } | null {
     if (this.frameIndex >= this.movie.length) return null;
     const f = this.frameIndex++;
-    return { pads: this.movie.pads.map((pad) => pad[f]), cmd: this.movie.commands.get(f) ?? 0 };
+    const { pads, more, commands } = this.movie;
+    return { pads: pads.map((pad) => pad[f]), more: more.map((pad) => pad[f]), cmd: commands.get(f) ?? 0 };
   }
 
   /**
@@ -331,8 +338,10 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // One line per frame: |commands|p1hex|p2hex|, and |p3hex|p4hex| behind that if
-// anybody used the third or fourth controller. N64 movies also have a line
-// about the hardware, unless they are from before there was a choice:
+// anybody used the third or fourth controller. A GameCube controller has two
+// numbers of 8 digits (cores/gamecube/pad.ts). They stand together, without
+// anything in between. N64 movies also have a line about the hardware, unless
+// they are from before there was a choice:
 //
 //   hardware save=sram paks=rumble,none,none,none
 //
@@ -347,8 +356,9 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // 1 フレームが 1 行: |commands|p1hex|p2hex|。3 つ目か 4 つ目のコントローラーが
-// 使われていれば、その後に|p3hex|p4hex|が続く。N64 のムービーには、ハードウェア
-// の構成を表す行もある（構成を選べなかった頃のものにはない）。
+// 使われていれば、その後に|p3hex|p4hex|が続く。ゲームキューブのコントローラーの値は
+// 8 桁の数 2 つからなり（cores/gamecube/pad.ts）、間に何も入れずに続けて書く。N64 の
+// ムービーには、ハードウェアの構成を表す行もある（構成を選べなかった頃のものにはない）。
 //
 //   hardware save=sram paks=rumble,none,none,none
 
@@ -361,9 +371,12 @@ export function exportTsm(movie: Movie, system: string): string {
     `romFilename ${m.romFilename}`,
   ];
   if (m.hardware) lines.push(`hardware ${m.hardware}`);
-  const used = movie.pads.slice(2).some((pad) => pad.some((word) => word !== 0)) ? 4 : 2;
+  const any = (lists: readonly number[][]): boolean => lists.some((pad) => pad.some((word) => word !== 0));
+  const used = any([...movie.pads.slice(2), ...movie.more.slice(2)]) ? 4 : 2;
+  const wide = any(movie.more);
+  const hex = (word: number, digits: number): string => word.toString(16).padStart(digits, "0");
   for (let f = 0; f < movie.length; f++) {
-    const words = movie.pads.slice(0, used).map((pad) => pad[f].toString(16).padStart(4, "0"));
+    const words = movie.pads.slice(0, used).map((pad, i) => (wide ? hex(pad[f], 8) + hex(movie.more[i][f], 8) : hex(pad[f], 4)));
     lines.push(`|${movie.commands.get(f) ?? 0}|${words.join("|")}|`);
   }
   return lines.join("\n") + "\n";
@@ -376,8 +389,10 @@ export function importTsm(text: string): { movie: Movie; system: string } {
   for (const raw of text.split(/\r?\n/)) {
     if (raw.startsWith("|")) {
       const parts = raw.split("|");
-      const words = parts.slice(2, 6).map((word) => parseInt(word || "0", 16));
-      movie.setFrame(frame++, words, Number(parts[1] ?? "0"));
+      const fields = parts.slice(2, 6);
+      const words = fields.map((word) => parseInt(word.slice(0, 8) || "0", 16));
+      const more = fields.map((word) => parseInt(word.slice(8) || "0", 16));
+      movie.setFrame(frame++, words, Number(parts[1] ?? "0"), more);
     } else if (raw.startsWith("hardware ")) movie.meta.hardware = raw.slice(9).trim();
     else if (raw.startsWith("system ")) system = raw.slice(7).trim();
     else if (raw.startsWith("rerecordCount ")) {

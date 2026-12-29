@@ -39,7 +39,7 @@ const MAGIC = 0x54534e53; // "TSNS"
 /** Appends numbers to a growing buffer, little-endian.
  *  数値をリトルエンディアンで、伸びていくバッファの末尾に追加する。 */
 export class StateWriter {
-  private buf: Uint8Array;
+  private buf: Uint8Array<ArrayBuffer>;
   private view: DataView;
   private pos = 0;
 
@@ -127,7 +127,7 @@ export class StateWriter {
     this.bytes(bytes);
   }
 
-  finish(): Uint8Array {
+  finish(): Uint8Array<ArrayBuffer> {
     return this.buf.slice(0, this.pos);
   }
 }

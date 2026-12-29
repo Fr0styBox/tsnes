@@ -37,8 +37,10 @@
  * 動かすワーカー（disc-file.ts）。
  */
 
+import { looksLikeProgram } from "../../cores/gamecube/boot";
 import { Disc, HEAD_BYTES, looksLikeDisc } from "../../cores/gamecube/disc";
 import { Storage } from "../storage";
+import type { GameSource } from "./session";
 
 export interface DiscInfo {
   /** Game and version, "GALE01-2". What belongs to a game is stored by this.
@@ -66,6 +68,18 @@ export interface AccessHandle {
  *  する。 */
 interface Accessible {
   createSyncAccessHandle(options?: { mode: "read-only" }): Promise<AccessHandle>;
+}
+
+/** A program in a file of its own, without a disc (.dol)? Those are small, and there is
+ *  nothing to decide, so it can be started right away. Null if it isn't one.
+ *  ディスクのない、単独のファイルのプログラム（.dol）かどうか。小さく、決めることもないの
+ *  で、そのまま始められる。違えば null。 */
+export async function openProgram(file: File): Promise<{ source: GameSource; info: DiscInfo } | null> {
+  if (!/\.dol$/i.test(file.name)) return null;
+  const program = new Uint8Array(await file.arrayBuffer());
+  if (!looksLikeProgram(program)) throw new Error("this .dol file isn't a program for the GameCube, or it's damaged");
+  const title = file.name.replace(/\.dol$/i, "");
+  return { source: { program }, info: { key: title, title, bytes: program.length } };
 }
 
 /** What disc is it? Null if it isn't one; throws if we can't play it. A File

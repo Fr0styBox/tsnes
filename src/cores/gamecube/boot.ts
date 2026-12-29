@@ -38,10 +38,12 @@
  * ファイルを読む。
  */
 
+import { newCard } from "./card-files";
 import { IDLE_JUMPS } from "./cpu/idle";
 import type { GameCube } from "./gamecube";
 import { checksum } from "./hw/dsp";
 import { CLOCK } from "./hw/machine";
+import { CARD_ID_BYTES } from "./hw/settings";
 import { CTR, GPR, LR, MSR, RAM_MASK } from "./memory";
 
 /** Where it is on the disc: a header of 32 bytes, then the program.
@@ -125,6 +127,25 @@ function prepare(gc: GameCube): void {
   for (let vector = 0x100; vector < 0x1800; vector += 0x100) word(vector, 0x4c000064); // rfi
 }
 
+/** The clock of a console that a movie starts with, in seconds since 2000: noon on
+ *  14 September 2001, the day when the console was first sold.
+ *  ムービーを始めるときの本体の時計。2000 年からの秒数で、発売日である 2001 年 9 月 14 日
+ *  の正午。 */
+const MOVIE_TIME = 622.5 * 24 * 60 * 60;
+/** Bytes of its memory card: "251 blocks". / そのメモリーカードのバイト数。「251 ブロック」。 */
+const MOVIE_CARD = 0x200000;
+
+/** Before boot(): what a movie needs. It has only the buttons, so everything else that a
+ *  game can see must be the same whenever it's played: the time, the console's settings, as
+ *  they are on a new one, and an empty memory card.
+ *  boot()の前に、ムービーに必要な準備をする。ムービーにはボタンの記録しかないので、ほかに
+ *  ゲームから見えるものは、いつ再生しても同じでなければならない。時刻、新品と同じ本体の設
+ *  定、空のメモリーカードがそれにあたる。 */
+export function prepareForMovie({ exi }: GameCube): void {
+  exi.settings.time = MOVIE_TIME;
+  exi.insert(0, newCard(MOVIE_CARD, new Uint8Array(CARD_ID_BYTES), MOVIE_TIME));
+}
+
 /** Load the game from the disc, and set the processor to its first instruction.
  *  ディスクからゲームを読み込み、プロセッサをその最初の命令に合わせる。 */
 export function boot(gc: GameCube): void {
@@ -173,6 +194,24 @@ const LENGTHS = 0x90;
  *  0 にしておくメモリ（アドレスと長さ）と、最初の命令。 */
 const ZEROS = 0xd8;
 const ENTRY = 0xe0;
+
+/** Is this such a file? Its parts have to be in the file and fit into memory, and the first
+ *  instruction in one of them. (It has no mark at the beginning, as other files do.)
+ *  そのようなファイルかどうか。どの部分もファイルの中にあり、メモリに収まること、最初の命令
+ *  がそのどれかに入っていることを確かめる。（ほかのファイルと違い、先頭に目印はない。） */
+export function looksLikeProgram(file: Uint8Array): boolean {
+  if (file.length < 0x100) return false;
+  const head = new DataView(file.buffer, file.byteOffset);
+  const entry = head.getUint32(ENTRY);
+  let found = false;
+  for (let at = 0; at < 4 * PARTS; at += 4) {
+    const [from, address, length] = [head.getUint32(at), head.getUint32(ADDRESSES + at), head.getUint32(LENGTHS + at)];
+    if (length === 0) continue;
+    if (from + length > file.length || address >>> 28 !== 8 || (address & RAM_MASK) + length > 24 * 1024 * 1024) return false;
+    if (entry >= address && entry < address + length) found = true;
+  }
+  return found;
+}
 
 /** Start a program from a file (.dol). Every disc has one of these too, and the
  *  apploader loads it. Programs that people make for the console at home usually

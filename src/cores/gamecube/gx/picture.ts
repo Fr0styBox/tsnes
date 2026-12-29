@@ -1287,6 +1287,7 @@ export class PictureMaker implements Drawing, Drawn {
    * 10 bits for each; 4b where to, divided by 32; 4f and 50 the colour to clear
    * with, 51 the depth. Writing to 52 starts it, and has, in `v`:
    *
+   *   bits 0, 1  mixing with the row above (below) ends at the first (last) row
    *   bits 3-6   format of the texture, with its highest bit in bit 3
    *   bits 7-8   gamma: brighten it, darker colours more. 1: 1.7, 2: 2.2
    *   bit 9      half as wide and high
@@ -1297,9 +1298,10 @@ export class PictureMaker implements Drawing, Drawn {
    * Registers 53 and 54 have seven numbers of 6 bits, to mix each row with its
    * neighbours: two for the row above, three for the row itself, two for the one
    * below. That's against the flickering of thin lines on a television that shows
-   * only every other row at a time. We don't need it, and it would blur the picture.
-   * What we keep is their sum: 64 is as bright as before, and games may use other
-   * sums to make the picture darker or brighter.
+   * only every other row at a time. No screen of today needs it, and it blurs the picture,
+   * so whoever draws only does it if the player wants to see it. Their sum always counts:
+   * 64 is as bright as before, and games may use other sums to make the picture darker or
+   * brighter.
    *
    * Formats 0 to 6 are those of texture.ts, with the first four taking red as
    * brightness if bits 15 and 16 aren't set. 7 is alpha alone, 8, 9 and 10 red, green or
@@ -1325,6 +1327,7 @@ export class PictureMaker implements Drawing, Drawn {
    * ずつ。4b はコピー先を 32 で割ったもの。4f と 50 は消去に使う色、51 は深度。
    * 52 に書き込むとコピーが始まる。その値 `v` の内容:
    *
+   *   ビット 0、1  上（下）の行と混ぜるとき、最初（最後）の行より外は使わない
    *   ビット 3-6  テクスチャの形式。最上位のビットがビット 3 にある
    *   ビット 7-8  ガンマ。暗い色ほど強く明るくする。1 は 1.7、2 は 2.2
    *   ビット 9    縦横を半分にする
@@ -1334,9 +1337,10 @@ export class PictureMaker implements Drawing, Drawn {
    *
    * レジスタ 53 と 54 には、各行を上下の行と混ぜるための 6 ビットの数が 7 つ
    * ある。2 つが上の行、3 つがその行自身、2 つが下の行に掛かる。1 行おきに表示
-   * するテレビで、細い線がちらつくのを抑えるためのもの。ここでは必要がなく、絵が
-   * ぼやけるだけなので使わない。ただし合計だけは使う。64 なら元の明るさのまま
-   * で、別の値にして絵を暗くしたり明るくしたりするゲームもありうる。
+   * するテレビで、細い線がちらつくのを抑えるためのもの。今の画面には必要がなく、絵
+   * がぼやけるので、描く側がこれを行うのは、プレイヤーが望んだときだけ。ただし、合計は
+   * 必ず使う。64 なら元の明るさのままで、別の値にして絵を暗くしたり明るくしたりする
+   * ゲームもありうる。
    *
    * 形式 0〜6 は texture.ts のもの。最初の 4 つは、ビット 15 と 16 が 0 なら、
    * 赤を明るさとして使う。7 はアルファだけ、8、9、10 は赤、緑、青のどれか 1 つだけ、
@@ -1387,9 +1391,12 @@ export class PictureMaker implements Drawing, Drawn {
     r[at + C.depth] = bp[0x40];
     r[at + C.blend] = bp[0x41];
     r[at + C.gamma] = (v >> 7) & 3;
-    let sum = 0;
-    for (let i = 0; i < 24; i += 6) sum += ((bp[0x53] >> i) & 63) + (i < 18 ? (bp[0x54] >> i) & 63 : 0);
-    r[at + C.sum] = sum || 64; // 0: never set / 0 なら、まだ設定されていない
+    const part = (reg: number, i: number): number => (bp[reg] >> (6 * i)) & 63;
+    r[at + C.above] = part(0x53, 0) + part(0x53, 1);
+    r[at + C.below] = part(0x54, 1) + part(0x54, 2);
+    r[at + C.sum] = r[at + C.above] + part(0x53, 2) + part(0x53, 3) + part(0x54, 0) + r[at + C.below] || 64; // 0: never set
+                                                                                                          // 0 なら、まだ設定されていない
+    r[at + C.limits] = v & 3;
     this.changed |= TEXTURES;
     if (show) {
       this.remember((bp[0x4b] << 5) & RAM_MASK, (bp[0x4d] & 0x3ff) * 32 * height);

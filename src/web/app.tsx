@@ -12,7 +12,7 @@ import { type Player, PLAYERS, PORTS } from "../cores/machine";
 import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { FILTERS } from "./filters";
-import { recognize } from "./gamecube/discs";
+import { openProgram, recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
@@ -162,6 +162,12 @@ export function App() {
   /** Returns whether that went well. / うまくいったかどうかを返す。 */
   const loadFile = async (file: File): Promise<boolean> => {
     try {
+      const program = await openProgram(file);
+      if (program) {
+        setError("");
+        await hostRef.current!.loadDisc(program.source, program.info);
+        return true;
+      }
       const disc = await recognize(file);
       if (disc) {
         setPicked({ file, info: disc }); // the rest is up to DiscSheet / 続きは DiscSheet が受け持つ
@@ -312,7 +318,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc,.z64,.n64,.v64,.iso,.gcm,.ciso"
+          accept=".nes,.sfc,.smc,.z64,.n64,.v64,.iso,.gcm,.ciso,.dol"
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -359,7 +365,7 @@ export function App() {
               class="btn"
               disabled={!host?.can("movies")}
               onClick={() => movieFileRef.current?.click()}
-              title="Play an .fm2 movie"
+              title="Play an .fm2 or .tsm movie"
             >
               ▶ Movie…
             </button>

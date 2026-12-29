@@ -119,7 +119,7 @@ export function CardSheet({ host, onDone }: { host: EmuHost; onDone: (error?: st
             }}
           />
         </label>
-        <button class="phone-btn" onClick={() => download(card, `${gameId}.raw`)}>
+        <button class="phone-btn" onClick={() => download(card, `${gameId || "card"}.raw`)}>
           Export card
         </button>
       </div>

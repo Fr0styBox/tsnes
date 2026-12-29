@@ -45,7 +45,7 @@ export class WorkerFailure extends Error {}
 
 /** The list of cheats, kept here for the page and sent on when it changes.
  *  チートの一覧。ページのためにここに持ち、変わるたびにワーカーに送る。 */
-class RemoteCheats extends CheatEngine {
+export class RemoteCheats extends CheatEngine {
   constructor(private readonly changed: (cheats: Cheat[]) => void) {
     super();
   }

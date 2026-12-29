@@ -581,7 +581,7 @@ export class GameCube implements Machine, Hardware {
    * It's about 42 MB, nearly all of it memory. What isn't there: compiled code, as the
    * instructions that it was made from are in RAM, and pictures that the graphics chip
    * has made from others. The machine itself never sees those, but whoever shows the
-   * game needs them. `images` is for them: bytes that loadState() returns as they are.
+   * game needs them, and has to save them as well (src/web/gamecube/renderer.ts).
    *
    * 変化しうるものをすべて保存し、後でそこから続けられるようにする。run()の呼び出しの
    * 合間に使うこと。
@@ -589,12 +589,12 @@ export class GameCube implements Machine, Hardware {
    * 大きさは約 42 MB で、そのほとんどがメモリの内容。含まれないものが 2 つある。1 つは
    * コンパイル済みのコードで、元になった命令が RAM にあるので要らない。もう 1 つは、
    * グラフィックスチップが画面から作った画像。本体自身がそれを見ることはないが、ゲーム
-   * を表示する側には必要になる。`images` はそのためのもので、loadState()がそのまま返す
-   * バイト列。
+   * を表示する側には必要なので、そちらでも保存しなければならない
+   * （src/web/gamecube/renderer.ts）。
    */
-  saveState(images: Uint8Array | null = null): Uint8Array {
+  saveState(): Uint8Array {
     this.pokes.flush();
-    const w = new StateWriter(USUAL_BYTES + (images?.length ?? 0));
+    const w = new StateWriter(USUAL_BYTES);
     writeEnvelope(w);
     w.u32(GAMECUBE_STATE_FORMAT);
     w.text(this.program);
@@ -613,12 +613,10 @@ export class GameCube implements Machine, Hardware {
     const { drawing } = this.parser;
     w.bool(drawing !== null);
     drawing?.saveState(w);
-    w.u32(images?.length ?? 0);
-    if (images) w.bytes(images);
     return w.finish();
   }
 
-  loadState(data: Uint8Array): Uint8Array {
+  loadState(data: Uint8Array): void {
     const r = new StateReader(data);
     readEnvelope(r);
     if (r.u32() !== GAMECUBE_STATE_FORMAT) throw new Error("this GameCube savestate was made by a different version of the emulator");
@@ -638,10 +636,7 @@ export class GameCube implements Machine, Hardware {
     const { drawing } = this.parser;
     if (r.bool() !== (drawing !== null)) throw new Error("this savestate was made without pictures, or needs somebody who draws");
     drawing?.loadState(r);
-    const images = new Uint8Array(r.u32());
-    r.bytes(images);
     r.expectEnd();
     this.runner.loaded?.();
-    return images;
   }
 }

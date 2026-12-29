@@ -40,9 +40,10 @@ import { GcButton, UNPLUGGED } from "../../cores/gamecube/pad";
 import { type Cheat, CheatEngine } from "../../cores/shared/cheats";
 import type { AudioRing } from "../audio-ring";
 import { WorkerFailure } from "../remote-n64";
-import type { DiscSource } from "./disc-file";
-import type { Condition, FieldReply, Reply, Request } from "./gamecube-server";
+import type { Condition, FieldReply, Now, Reply, Request } from "./gamecube-server";
+import { Packer } from "./pack";
 import type { RenderMessage, Start } from "./render-worker";
+import type { GameSource, SavedState } from "./session";
 
 /** Pixels of the canvas: what a TV showed. The page stretches it.
  *  キャンバスのピクセル数。テレビに映っていた範囲にあたる。ページがこれを
@@ -52,7 +53,7 @@ const HEIGHT = 480;
 
 export class RemoteGameCube implements MachineHandle {
   readonly system = "gamecube" as const;
-  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["states", "movies", "cheats", "filters", "measuring"]);
+  readonly lacks: ReadonlySet<Feature> = new Set<Feature>(["cheats", "filters", "measuring"]);
   readonly displayAspect = 4 / 3;
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
@@ -114,6 +115,10 @@ export class RemoteGameCube implements MachineHandle {
   /** Requests that wait for an answer, by id. / 返事を待っている依頼。id で引く。 */
   private readonly waiting = new Map<number, { resolve: (v: never) => void; reject: (e: Error) => void }>();
   private nextId = 1;
+  /** Messages to be sent, in order. Nearly always empty: see post().
+   *  これから送るメッセージ。順番どおりに並ぶ。ほとんどの場合は空。post()を参照。 */
+  private readonly outbox: Array<{ request: Request; transfer: Transferable[]; state?: Promise<SavedState> }> = [];
+  private readonly packer = new Packer();
 
   private constructor(private readonly game: Worker, private readonly render: Worker, private readonly progress: (text: string) => void) {
     game.onmessage = (e: MessageEvent<Reply>) => this.receive(e.data);
@@ -138,7 +143,7 @@ export class RemoteGameCube implements MachineHandle {
    * `started` には、それを中止する関数を渡す。
    */
   static async start(
-    source: DiscSource, canvas: HTMLCanvasElement, progress: (text: string) => void, started: (stop: () => void) => void = () => {},
+    source: GameSource, canvas: HTMLCanvasElement, progress: (text: string) => void, started: (stop: () => void) => void = () => {},
   ): Promise<RemoteGameCube> {
     // Vite recognizes this exact form and bundles the workers' code.
     // Vite はこの形をそのまま認識し、ワーカーのコードをまとめる。
@@ -161,11 +166,7 @@ export class RemoteGameCube implements MachineHandle {
       const offscreen = canvas.transferControlToOffscreen();
       const start: Start = { canvas: offscreen, pictures: port1, scale: 1 };
       render.postMessage(start, [offscreen, port1]);
-      gc.condition = await new Promise<Condition>((resolve, reject) => {
-        const id = gc.nextId++;
-        gc.waiting.set(id, { resolve, reject });
-        gc.post({ type: "start", id, source, pictures: port2 }, [port2]);
-      });
+      gc.condition = await gc.ask<Condition>({ type: "start", id: 0, source, pictures: port2 }, [port2]);
       gc.count = gc.condition.count;
       gc.fps = gc.condition.fps;
       return gc;
@@ -183,6 +184,15 @@ export class RemoteGameCube implements MachineHandle {
     this.onFrame = this.onCrash = this.onSaved = () => {};
     this.game.terminate();
     this.render.terminate();
+    this.packer.stop();
+  }
+
+  /** Off and on again, for a movie: with an empty memory card, and a clock that always starts
+   *  at the same time.
+   *  電源を入れ直す。ムービーのためのもので、メモリーカードは空になり、時計はいつも同じ時刻
+   *  から始まる。 */
+  async powerOn(): Promise<void> {
+    this.adopt(await this.ask<Now>({ type: "powerOn", id: 0 }));
   }
 
   get hash(): string {
@@ -227,8 +237,52 @@ export class RemoteGameCube implements MachineHandle {
     this.post({ type: "run", pads: [...this.pads], sound: what.sound, began, meters: what.meters });
   }
 
-  private post(request: Request, transfer: Transferable[] = []): void {
-    this.game.postMessage(request, transfer);
+  /**
+   * Send a message. It normally leaves at once. But a save state has to be unpacked before it
+   * can be loaded, and may itself still be on its way here. Such a message comes with a
+   * promise, and everything behind it has to wait, or it would overtake.
+   *
+   * メッセージを送る。普段はすぐに送られる。ただし、ステートは展開しないと読み込めず、それ
+   * 自体がまだこちらに向かっている途中のこともある。そのようなメッセージには promise が付
+   * き、後ろにあるものはすべて待つ。待たないと、追い越してしまう。
+   */
+  private post(request: Request, transfer: Transferable[] = [], state?: Promise<SavedState>): void {
+    this.outbox.push({ request, transfer, state });
+    if (this.outbox.length === 1) void this.emptyOutbox();
+  }
+  /** An async function runs like any other until its first `await`.
+   *  async 関数は、最初の `await` までは普通の関数と同じように実行される。 */
+  private async emptyOutbox(): Promise<void> {
+    const { outbox } = this;
+    while (outbox.length > 0) {
+      const { request, transfer, state } = outbox[0];
+      try {
+        if (state && request.type === "load") {
+          request.state = await state;
+          transfer.push(request.state.core.buffer as ArrayBuffer);
+        }
+        this.game.postMessage(request, transfer);
+      } catch (e) {
+        if ("id" in request) this.settle(request.id)?.reject(e instanceof Error ? e : new Error(String(e)));
+      }
+      outbox.shift();
+    }
+  }
+  /** Send one that is answered. / 返事のある依頼を送る。 */
+  private ask<T>(request: Extract<Request, { id: number }>, transfer: Transferable[] = [], state?: Promise<SavedState>): Promise<T> {
+    const id = this.nextId++;
+    return new Promise<T>((resolve, reject) => {
+      this.waiting.set(id, { resolve, reject });
+      this.post({ ...request, id }, transfer, state);
+    });
+  }
+
+  /** The console has jumped to another time. / 本体が別の時点に移った。 */
+  private adopt({ count, fps, card }: Now): void {
+    this.count = count;
+    this.fps = fps;
+    this.condition.card = card;
+    this.rumble = 0;
   }
 
   private receive(reply: Reply): void {
@@ -326,16 +380,17 @@ export class RemoteGameCube implements MachineHandle {
     return this.saved ? this.condition.card : null;
   }
 
-  // Those that are missing (see `lacks`). The page doesn't offer them, but
-  // plugins may try.
-  // まだない機能（`lacks` を参照）。ページには出てこないが、プラグインが呼ぶ
-  // ことはある。
-  saveState(): Promise<Uint8Array> {
-    return Promise.reject(new Error("the GameCube has no save states yet"));
+  /** As of the last field that was ordered. / 最後に依頼したフィールドの時点のステート。 */
+  async saveState(): Promise<Uint8Array> {
+    return this.packer.pack(await this.ask<SavedState>({ type: "save", id: 0 }));
   }
-  loadState(): Promise<void> {
-    return Promise.reject(new Error("the GameCube has no save states yet"));
+  /** Takes effect before the next field that is ordered. / 次に依頼するフィールドの前に反映される。 */
+  async loadState(data: Uint8Array | Promise<Uint8Array>): Promise<void> {
+    const state = Promise.resolve(data).then((file) => this.packer.unpack(file));
+    const nothing = new Uint8Array(0);
+    this.adopt(await this.ask<Now>({ type: "load", id: 0, state: { core: nothing, images: nothing } }, [], state));
   }
+
   parseCheatInput(): Cheat {
     throw new Error("there are no cheats for the GameCube yet");
   }
@@ -346,6 +401,7 @@ export class RemoteGameCube implements MachineHandle {
 
   statusText(): string {
     const { id, version } = this.condition;
+    if (!id) return "program";
     return `${id} v1.${String(version).padStart(2, "0")}`;
   }
 }

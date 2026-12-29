@@ -10,7 +10,7 @@
  */
 
 import type { GameCubeMemory } from "../memory";
-import { type Device, Event, Irq, type Machine } from "./machine";
+import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 /** The beam moves with 13.5 MHz: 36 processor cycles per position. */
 const POSITION = 36;
@@ -46,6 +46,11 @@ export class VideoInterface implements Device {
     const control = this.regs[DISPLAY_CONTROL >> 1];
     const n = ((control >> 8) & 3) === 1 ? 625 : 525;
     return control & 4 ? n + 1 : n; // not interlaced: whole lines
+  }
+
+  /** 59.94, or 50 in most European games. */
+  get fieldsPerSecond(): number {
+    return CLOCK / (this.perField * this.halfLine);
   }
 
   /** When, since the start of the frame, comparator `i` strikes. -1: never. */

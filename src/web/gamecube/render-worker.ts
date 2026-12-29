@@ -54,7 +54,8 @@ export interface Sent {
   /** Counts the emulated 60ths of a second. */
   field: number;
   /** When it should have started, in milliseconds since 1970: workers don't
-   *  start counting at the same time. NaN if there is no sound to go by. */
+   *  start counting at the same time. NaN if there is no sound to go by. 0:
+   *  nobody cares about a rhythm, as in fast-forward; show it at once. */
   began: number;
 }
 /** "drawing": how it goes now. "minute": a line for the report. */
@@ -226,7 +227,8 @@ onmessage = (e: MessageEvent<Start>) => {
       return;
     }
     const { field, began } = m.data;
-    if (!Number.isNaN(began)) {
+    if (began === 0) zero = performance.now() - field * FIELD;
+    else if (!Number.isNaN(began)) {
       const target = began - performance.timeOrigin + LATER - field * FIELD;
       if (Math.abs(target - zero) < JUMP) zero += FOLLOW * (target - zero);
       else zero = target; // the first one, or after a delay

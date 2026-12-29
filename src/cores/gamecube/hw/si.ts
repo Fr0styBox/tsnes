@@ -3,29 +3,25 @@
  *
  * Programs can send any command and wait for the answer. But for reading the
  * buttons there is a faster way: the hardware asks all controllers by itself
- * a few times per picture, and the last answer is in two registers.
+ * a few times per picture, and the last answer is in two registers. In a third
+ * one, the program puts what the controllers should do, which the hardware
+ * tells them at the same time: rumble.
  */
 
+import { UNPLUGGED } from "../pad";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
-
-export interface Pad {
-  /** Buttons, as below. */
-  buttons: number;
-  /** Sticks, from 0 to 255 with 128 in the middle: x and y, and the C stick's. */
-  stick: [number, number];
-  c: [number, number];
-  /** How far the shoulder buttons are pressed. */
-  shoulders: [number, number];
-}
-export const enum Button {
-  Left = 1, Right = 2, Down = 4, Up = 8, Z = 0x10, R = 0x20, L = 0x40, A = 0x100, B = 0x200, X = 0x400, Y = 0x800, Start = 0x1000,
-}
-export const neutral = (): Pad => ({ buttons: 0, stick: [128, 128], c: [128, 128], shoulders: [0, 0] });
 
 const POLL = 0x30;
 const CONTROL = 0x34;
 const STATUS = 0x38;
 const BUFFER = 0x80;
+/** What the hardware sends when it asks: 0x40, and in its last two bits the
+ *  motor: 0 off, 1 on, 2 off at once, with the brake. */
+const MOTOR = 3;
+const ON = 1;
+/** In the answer: this bit is always on, and where sticks have their middle. */
+const FIRST = 0x0080_8080;
+const SECOND = 0x8080_0000;
 
 /** Control: done, allowed to interrupt; new data, allowed to interrupt. */
 const DONE = 0x80000000;
@@ -37,11 +33,18 @@ const DATA_IRQ = 0x08000000;
 export class SerialInterface implements Device {
   readonly width = 4;
   private readonly regs = new Uint32Array(64);
-  /** `null`: nothing is plugged in. */
-  readonly pads: (Pad | null)[] = [neutral(), null, null, null];
+  /** What the controllers say (../pad.ts): two numbers for each. */
+  private readonly pads = Uint32Array.of(0, 0, UNPLUGGED, 0, UNPLUGGED, 0, UNPLUGGED, 0);
+  /** Which controllers are shaking, a bit for each. */
+  rumble = 0;
 
   constructor(private readonly m: Machine) {
     m.events.handle(Event.Serial, () => this.finish());
+  }
+
+  setPad(player: number, pad: number, more: number): void {
+    this.pads[2 * player] = pad;
+    this.pads[2 * player + 1] = more;
   }
 
   read(reg: number): number {
@@ -68,19 +71,19 @@ export class SerialInterface implements Device {
 
   /** The hardware asks the controllers. */
   poll(): void {
-    const { regs } = this;
+    const { regs, pads } = this;
+    this.rumble = 0;
     for (let i = 0; i < 4; i++) {
       if (!(regs[POLL >> 2] & (0x80 >> i))) continue;
-      const pad = this.pads[i];
-      const at = 3 * i + 1;
-      if (pad) {
-        const { stick, c, shoulders } = pad;
-        regs[at] = ((pad.buttons | 0x80) << 16) | (stick[0] << 8) | stick[1]; // 0x80 is always on
-        regs[at + 1] = (c[0] << 24) | (c[1] << 16) | (shoulders[0] << 8) | shoulders[1];
+      const at = 3 * i;
+      if (pads[2 * i] !== UNPLUGGED) {
+        if ((regs[at] & MOTOR) === ON) this.rumble |= 1 << i;
+        regs[at + 1] = pads[2 * i] ^ FIRST;
+        regs[at + 2] = pads[2 * i + 1] ^ SECOND;
         regs[STATUS >> 2] |= 0x20000000 >>> (8 * i);
       } else {
-        regs[at] = 0x80000000; // error: no answer
-        regs[at + 1] = 0;
+        regs[at + 1] = 0x80000000; // error: no answer
+        regs[at + 2] = 0;
         regs[STATUS >> 2] |= 0x08000000 >>> (8 * i);
       }
     }
@@ -91,9 +94,8 @@ export class SerialInterface implements Device {
   private finish(): void {
     const { regs } = this;
     const channel = (regs[CONTROL >> 2] >>> 1) & 3;
-    const pad = this.pads[channel];
     regs[CONTROL >> 2] = (regs[CONTROL >> 2] & ~(1 | ERROR)) | DONE;
-    if (!pad) {
+    if (this.pads[2 * channel] === UNPLUGGED) {
       regs[CONTROL >> 2] |= ERROR;
       regs[STATUS >> 2] |= 0x08000000 >>> (8 * channel);
     } else {

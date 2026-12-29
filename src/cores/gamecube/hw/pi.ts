@@ -13,7 +13,7 @@
  */
 
 import { PENDING, PIPE, PIPE_COUNT, type GameCubeMemory } from "../memory";
-import type { Device, Irq } from "./machine";
+import { type Device, Irq } from "./machine";
 
 const CAUSE = 0x00;
 const MASK = 0x04;
@@ -21,10 +21,12 @@ const RING_START = 0x0c;
 const RING_END = 0x10;
 const RING_WRITE = 0x14;
 const REVISION = 0x2c;
+/** In CAUSE: the reset button isn't held down. */
+const NOT_PRESSED = 0x10000;
 
 export class ProcessorInterface implements Device {
   readonly width = 4;
-  private cause = 0x10000; // the reset button isn't pressed
+  private cause = NOT_PRESSED;
   private mask = 0;
   private start = 0;
   private end = 0;
@@ -42,6 +44,13 @@ export class ProcessorInterface implements Device {
   irq(line: Irq, on: boolean): void {
     this.cause = on ? this.cause | (1 << line) : this.cause & ~(1 << line);
     this.update();
+  }
+
+  /** The button on the console. It doesn't reset anything: it only asks for an
+   *  interrupt, and the game is expected to start itself again. */
+  resetButton(down: boolean): void {
+    this.cause = down ? this.cause & ~NOT_PRESSED : this.cause | NOT_PRESSED;
+    if (down) this.irq(Irq.Reset, true); // until the program has seen it
   }
 
   private update(): void {

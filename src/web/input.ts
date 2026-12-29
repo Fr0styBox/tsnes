@@ -8,6 +8,7 @@
  */
 
 import { Button as NesButton } from "../cores/nes/controller";
+import * as Gc from "../cores/gamecube/pad";
 import { N64Button, packPad, padStickX, padStickY } from "../cores/n64/n64";
 import { SnesButton } from "../cores/snes/snes";
 import { type Player, PORTS, type SystemId } from "../cores/machine";
@@ -38,23 +39,31 @@ const WALK = 0.45;
 /** Sticks don't come back to the exact centre. */
 const DEAD_ZONE = 0.1;
 
-/** What a keyboard's keys add up to, as an N64 pad word. */
-function n64Keys(held: number): number {
-  const key = (bit: number): number => (held & bit ? 1 : 0);
-  const x = key(StickKey.Right) - key(StickKey.Left);
-  const y = key(StickKey.Up) - key(StickKey.Down);
-  const tilt = (x && y ? STICK_CORNER : STICK_EDGE) * (held & StickKey.Walk ? WALK : 1);
-  return packPad(held, Math.round(x * tilt), Math.round(y * tilt));
+/** Where four keys push a stick, as x and y (up is positive). */
+function keysTilt(up: number, down: number, left: number, right: number, edge: number, corner: number): [number, number] {
+  const x = Math.sign(right) - Math.sign(left);
+  const y = Math.sign(up) - Math.sign(down);
+  const tilt = x && y ? corner : edge;
+  return [Math.round(x * tilt), Math.round(y * tilt)];
 }
 
-/** A stick's position (-1..1, y down, as browsers have it), as part of an N64
- *  pad word. */
-function n64Stick(buttons: number, x: number, y: number): number {
+/** What a keyboard's keys add up to, as an N64 pad word. */
+function n64Keys(held: number): number {
+  const part = held & StickKey.Walk ? WALK : 1;
+  const [x, y] = keysTilt(
+    held & StickKey.Up, held & StickKey.Down, held & StickKey.Left, held & StickKey.Right, STICK_EDGE * part, STICK_CORNER * part,
+  );
+  return packPad(held, x, y);
+}
+
+/** From a stick's position as browsers have it (-1..1, y down) to a console's
+ *  (y up), where it goes as far as `edge`. */
+function stickTilt(x: number, y: number, edge: number): [number, number] {
   const tilt = Math.hypot(x, y);
-  if (tilt < DEAD_ZONE) return packPad(buttons, 0, 0);
+  if (tilt < DEAD_ZONE) return [0, 0];
   // Start from 0 at the edge of the dead zone, not with a jump.
-  const scale = (STICK_EDGE * (Math.min(tilt, 1) - DEAD_ZONE)) / (1 - DEAD_ZONE) / tilt;
-  return packPad(buttons, Math.round(x * scale), Math.round(-y * scale));
+  const scale = (edge * (Math.min(tilt, 1) - DEAD_ZONE)) / (1 - DEAD_ZONE) / tilt;
+  return [Math.round(x * scale), Math.round(-y * scale)];
 }
 
 /** Two devices for the same player: buttons from both, and the stick from
@@ -63,6 +72,56 @@ function mergeN64(a: number, b: number): number {
   const tilt = (word: number): number => Math.hypot(padStickX(word), padStickY(word));
   const stick = tilt(a) >= tilt(b) ? a : b;
   return (((a | b) & 0xffff) | (stick & ~0xffff)) >>> 0;
+}
+
+/**
+ * The same for the GameCube's two sticks. Its buttons are in the upper half
+ * of a pad's first number (cores/gamecube/pad.ts), so here the lower half is
+ * free.
+ */
+export const GcKey = {
+  Up: 0x01, Down: 0x02, Left: 0x04, Right: 0x08,
+  CUp: 0x10, CDown: 0x20, CLeft: 0x40, CRight: 0x80,
+  Walk: 0x100,
+} as const;
+
+/** Its sticks go about this far, also in an eight-sided hole. */
+const GC_EDGE = 100;
+const GC_CORNER = 72;
+/** Shoulder buttons that are pressed further than this click. */
+const CLICK = 0.9;
+
+/** What a GameCube controller says, in two numbers. */
+type GcPad = readonly [pad: number, more: number];
+const GC_NOTHING: GcPad = [0, 0];
+
+function gcPad(buttons: number, [x, y]: [number, number], [cx, cy]: [number, number], left = 0, right = 0): GcPad {
+  // Whoever clicks with a key or a finger has pressed all the way.
+  const l = buttons & Gc.GcButton.L ? 255 : Math.round(255 * left);
+  const r = buttons & Gc.GcButton.R ? 255 : Math.round(255 * right);
+  return [Gc.packPad(buttons, x, y), Gc.packMore(cx, cy, l, r)];
+}
+
+function gcKeys(held: number): GcPad {
+  if (!held) return GC_NOTHING;
+  const part = held & GcKey.Walk ? WALK : 1;
+  return gcPad(
+    held,
+    keysTilt(held & GcKey.Up, held & GcKey.Down, held & GcKey.Left, held & GcKey.Right, GC_EDGE * part, GC_CORNER * part),
+    keysTilt(held & GcKey.CUp, held & GcKey.CDown, held & GcKey.CLeft, held & GcKey.CRight, GC_EDGE, GC_CORNER),
+  );
+}
+
+/** As mergeN64, and for each stick by itself. */
+function mergeGc(a: GcPad, b: GcPad): GcPad {
+  if (!b[0] && !b[1]) return a;
+  const main = Math.hypot(Gc.stickX(a[0]), Gc.stickY(a[0])) >= Math.hypot(Gc.stickX(b[0]), Gc.stickY(b[0])) ? a : b;
+  const c = Math.hypot(Gc.cStickX(a[1]), Gc.cStickY(a[1])) >= Math.hypot(Gc.cStickX(b[1]), Gc.cStickY(b[1])) ? a : b;
+  const shoulder = (shift: number): number => Math.max((a[1] >> shift) & 0xff, (b[1] >> shift) & 0xff);
+  return [
+    Gc.packPad(a[0] | b[0], Gc.stickX(main[0]), Gc.stickY(main[0])),
+    Gc.packMore(Gc.cStickX(c[1]), Gc.cStickY(c[1]), shoulder(8), shoulder(0)),
+  ];
 }
 
 /** Default bindings (KeyboardEvent.code values — layout-independent). */
@@ -113,6 +172,31 @@ export const DEFAULT_BINDINGS: AllBindings = {
     KeyL: { player: 0, button: N64Button.CRight },
     Enter: { player: 0, button: N64Button.Start },
     KeyB: { player: 0, button: N64Button.GameShark },
+  },
+  // Like the N64, as far as it goes. The four buttons are where they are on
+  // the controller, around A: B to the left, X to the right, Y above.
+  gamecube: {
+    ArrowUp: { player: 0, button: GcKey.Up },
+    ArrowDown: { player: 0, button: GcKey.Down },
+    ArrowLeft: { player: 0, button: GcKey.Left },
+    ArrowRight: { player: 0, button: GcKey.Right },
+    ShiftLeft: { player: 0, button: GcKey.Walk },
+    KeyT: { player: 0, button: Gc.GcButton.Up },
+    KeyG: { player: 0, button: Gc.GcButton.Down },
+    KeyF: { player: 0, button: Gc.GcButton.Left },
+    KeyH: { player: 0, button: Gc.GcButton.Right },
+    KeyX: { player: 0, button: Gc.GcButton.A },
+    KeyZ: { player: 0, button: Gc.GcButton.B },
+    KeyC: { player: 0, button: Gc.GcButton.X },
+    KeyS: { player: 0, button: Gc.GcButton.Y },
+    KeyD: { player: 0, button: Gc.GcButton.Z },
+    KeyQ: { player: 0, button: Gc.GcButton.L },
+    KeyW: { player: 0, button: Gc.GcButton.R },
+    KeyI: { player: 0, button: GcKey.CUp },
+    KeyK: { player: 0, button: GcKey.CDown },
+    KeyJ: { player: 0, button: GcKey.CLeft },
+    KeyL: { player: 0, button: GcKey.CRight },
+    Enter: { player: 0, button: Gc.GcButton.Start },
   },
 };
 
@@ -183,6 +267,29 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "Start", button: N64Button.Start },
     { name: "GameShark", button: N64Button.GameShark },
   ],
+  gamecube: [
+    { name: "Stick up", button: GcKey.Up },
+    { name: "Stick down", button: GcKey.Down },
+    { name: "Stick left", button: GcKey.Left },
+    { name: "Stick right", button: GcKey.Right },
+    { name: "Walk", button: GcKey.Walk },
+    { name: "D-Up", button: Gc.GcButton.Up },
+    { name: "D-Down", button: Gc.GcButton.Down },
+    { name: "D-Left", button: Gc.GcButton.Left },
+    { name: "D-Right", button: Gc.GcButton.Right },
+    { name: "A", button: Gc.GcButton.A },
+    { name: "B", button: Gc.GcButton.B },
+    { name: "X", button: Gc.GcButton.X },
+    { name: "Y", button: Gc.GcButton.Y },
+    { name: "Z", button: Gc.GcButton.Z },
+    { name: "L", button: Gc.GcButton.L },
+    { name: "R", button: Gc.GcButton.R },
+    { name: "C-Up", button: GcKey.CUp },
+    { name: "C-Down", button: GcKey.CDown },
+    { name: "C-Left", button: GcKey.CLeft },
+    { name: "C-Right", button: GcKey.CRight },
+    { name: "Start", button: Gc.GcButton.Start },
+  ],
 };
 
 export class Input {
@@ -194,6 +301,9 @@ export class Input {
   /** Each player's gamepad, as of the last poll. */
   readonly gamepads: (Gamepad | null)[] = [null, null, null, null];
   private touch = 0;
+  /** GameCube: gamepads and touch, with everything they have to say. */
+  private readonly gcPads: GcPad[] = [GC_NOTHING, GC_NOTHING, GC_NOTHING, GC_NOTHING];
+  private gcTouch = GC_NOTHING;
 
   /** Hotkey hooks the app can attach (pause, savestate, etc.). */
   onHotkey: (code: string, down: boolean) => boolean = () => false;
@@ -272,6 +382,7 @@ export class Input {
    */
   pollGamepads(): void {
     this.padState.fill(0);
+    this.gcPads.fill(GC_NOTHING);
     this.gamepads.fill(null);
     if (typeof navigator === "undefined" || !navigator.getGamepads) return;
     const pads = navigator.getGamepads();
@@ -313,7 +424,29 @@ export class Input {
         if (cy > 0.5 || pressed(1)) b |= N64Button.CDown;
         if (cx < -0.5) b |= N64Button.CLeft;
         if (cx > 0.5) b |= N64Button.CRight;
-        this.padState[player] = n64Stick(b, pad.axes[0] ?? 0, pad.axes[1] ?? 0);
+        this.padState[player] = packPad(b, ...stickTilt(pad.axes[0] ?? 0, pad.axes[1] ?? 0, STICK_EDGE));
+        player++;
+        continue;
+      } else if (this.system === "gamecube") {
+        // Buttons by where they are, not by what is written on them: A at
+        // the bottom, B left of it, X right, Y on top. The triggers are L and
+        // R, which feel how far they are pressed. Z is a shoulder button.
+        const { GcButton } = Gc;
+        const far = (i: number): number => pad.buttons[i]?.value ?? (pressed(i) ? 1 : 0);
+        if (pressed(0)) b |= GcButton.A;
+        if (pressed(1)) b |= GcButton.X;
+        if (pressed(2)) b |= GcButton.B;
+        if (pressed(3)) b |= GcButton.Y;
+        if (pressed(4) || pressed(5)) b |= GcButton.Z;
+        if (far(6) > CLICK) b |= GcButton.L;
+        if (far(7) > CLICK) b |= GcButton.R;
+        if (pressed(9)) b |= GcButton.Start;
+        if (pressed(12)) b |= GcButton.Up;
+        if (pressed(13)) b |= GcButton.Down;
+        if (pressed(14)) b |= GcButton.Left;
+        if (pressed(15)) b |= GcButton.Right;
+        const [x = 0, y = 0, cx = 0, cy = 0] = pad.axes;
+        this.gcPads[player] = gcPad(b, stickTilt(x, y, GC_EDGE), stickTilt(cx, cy, GC_EDGE), far(6), far(7));
         player++;
         continue;
       } else {
@@ -345,10 +478,16 @@ export class Input {
   /**
    * On-screen controls (touch.tsx), for player 1: the buttons held, plus
    * how far the thumb is from the stick's centre (-1..1, y down). The
-   * N64 gets that as its analog stick, the others as 8-way directions.
+   * N64 and the GameCube get that as their analog stick, the others as 8-way
+   * directions. `cx` and `cy`: the GameCube's second stick.
    * Returns the directions held ("U", "DR", ...) for display.
    */
-  setTouch(buttons: number, dx: number, dy: number): string {
+  setTouch(buttons: number, dx: number, dy: number, cx = 0, cy = 0): string {
+    if (this.system === "gamecube") {
+      const at = (x: number, y: number): [number, number] => [Math.round(x * GC_EDGE), Math.round(-y * GC_EDGE)];
+      this.gcTouch = gcPad(buttons, at(dx, dy), at(cx, cy));
+      return "";
+    }
     if (this.system === "n64") {
       this.touch = packPad(buttons, Math.round(dx * STICK_EDGE), Math.round(-dy * STICK_EDGE));
       return "";
@@ -374,6 +513,7 @@ export class Input {
   /** Controller word for the coming frame (keyboard OR gamepad OR touch).
    *  Unsigned: N64 words use bit 31 (stick Y sign — see packPad). */
   poll(player: Player): number {
+    if (this.system === "gamecube") return this.pollGc(player)[0];
     const touch = player === 0 ? this.touch : 0;
     if (this.system === "n64") {
       return mergeN64(mergeN64(n64Keys(this.held[player]), this.padState[player]), touch);
@@ -381,9 +521,25 @@ export class Input {
     return (this.held[player] | this.padState[player] | touch) >>> 0;
   }
 
+  /** What doesn't fit into that number: 0, except on the GameCube. */
+  pollMore(player: Player): number {
+    return this.system === "gamecube" ? this.pollGc(player)[1] : 0;
+  }
+
+  private pollGc(player: Player): GcPad {
+    // Games look at which controllers are plugged in. Without a gamepad, that
+    // is player 1's, and those of whom has chosen some keys.
+    if (player && !this.gamepads[player] && !Object.values(this.bindings.gamecube).some((b) => b.player === player)) {
+      return [Gc.UNPLUGGED, 0];
+    }
+    const pad = mergeGc(gcKeys(this.held[player]), this.gcPads[player]);
+    return player === 0 ? mergeGc(pad, this.gcTouch) : pad;
+  }
+
   /** Forget held keys, whose "up" event may never arrive. */
   releaseAll(): void {
     this.held.fill(0);
     this.touch = 0;
+    this.gcTouch = GC_NOTHING;
   }
 }

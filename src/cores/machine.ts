@@ -18,14 +18,17 @@
 import type { Hardware } from "./n64/library";
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
-export type SystemId = "nes" | "snes" | "n64";
+export type SystemId = "nes" | "snes" | "n64" | "gamecube";
 
 /** Which controller, counted from 0. */
 export type Player = 0 | 1 | 2 | 3;
 export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
 /** Controllers that can be connected. The NES and SNES had adapters for
  *  more, which aren't emulated. */
-export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4 };
+export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4 };
+
+/** What the page offers, but not every console has (yet). */
+export type Feature = "states" | "movies" | "cheats" | "filters" | "measuring";
 
 /**
  * Read-only views into PPU graphics memory, for plugins that render the
@@ -42,11 +45,14 @@ export interface GfxView {
 
 /**
  * What the page and plugins can do with a console, whichever thread it runs
- * on. Consoles on the page are Machines (below); the N64 usually runs in a
- * worker, and src/web/remote-n64.ts stands in for it with just this much.
+ * on. Consoles on the page are Machines (below); the N64 and the GameCube run
+ * in a worker, and something on the page stands in for them with just this
+ * much (src/web/remote-n64.ts, src/web/gamecube/remote-gamecube.ts).
  */
 export interface MachineHandle {
   readonly system: SystemId;
+  /** Features that are missing. */
+  readonly lacks?: ReadonlySet<Feature>;
 
   /** Output dimensions. Constant for NES/SNES, but systems whose video
    *  scanout can change modes at runtime (the N64 VI switches between
@@ -58,8 +64,10 @@ export interface MachineHandle {
   /** Shape of the picture, width / height, if it isn't that of the pixel
    *  grid: the N64 stretches whatever it rendered over a 4:3 screen. */
   readonly displayAspect?: number;
-  /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render. */
-  readonly framebuffer: Uint32Array;
+  /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render.
+   *  Null: the console's pictures never come to the page as pixels, but are
+   *  drawn by the graphics chip, on a canvas of their own. */
+  readonly framebuffer: Uint32Array | null;
 
   /** Nominal video frame rate in Hz (NES/SNES ≈60.0988, N64 ≈60 or 50).
    *  Drives the host's time-paced fallback loop; the audio-paced main
@@ -74,8 +82,9 @@ export interface MachineHandle {
   reset(): void;
 
   /** Latch a pad's buttons for upcoming frames (bit layout per system —
-   *  see buttonTable). Values wider than 8 bits are fine. */
-  setButtons(player: number, buttons: number): void;
+   *  see buttonTable). Values wider than 8 bits are fine. `more`: what
+   *  doesn't fit into the first number, on the GameCube. */
+  setButtons(player: number, buttons: number, more?: number): void;
   getButtons(player: number): number;
   /** Human name → bit value for this system's pad (plugin/UI use). */
   buttonTable(): Readonly<Record<string, number>>;
@@ -101,7 +110,7 @@ export interface MachineHandle {
    *  the emulator would choose for it. */
   readonly hardware?: Hardware;
   readonly soldWith?: Hardware;
-  /** N64 only: which controllers are shaking, a bit for each player. */
+  /** N64 and GameCube: which controllers are shaking, a bit for each player. */
   readonly rumble?: number;
   /** Parse a cheat code in this system's dialects. Throws on garbage. */
   parseCheatInput(input: string, label?: string): Cheat;
@@ -111,6 +120,7 @@ export interface MachineHandle {
 
 /** The console itself. */
 export interface Machine extends MachineHandle {
+  readonly framebuffer: Uint32Array;
   /** Run exactly one video frame (the TAS/determinism atom). */
   runFrame(): void;
 

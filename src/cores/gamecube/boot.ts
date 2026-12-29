@@ -78,6 +78,6 @@ export function boot(gc: GameCube): void {
     mem.store(address, disc.read(offset, length));
   }
   gc.cpu.pc = call(gc, close) >>> 0;
-  gc.cpu.idleJumps = new Set(IDLE_JUMPS[`${disc.id}-${disc.read(7, 1)[0]}`]);
+  gc.cpu.idleJumps = new Set(IDLE_JUMPS[`${disc.id}-${disc.version}`]);
   gc.cpu.onCodeChange(0x80000000, 24 * 1024 * 1024);
 }

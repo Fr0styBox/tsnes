@@ -1,6 +1,7 @@
 /**
- * The game's sound on its way out, in the game's worker; and the clock that
- * the game runs by.
+ * The game's sound on its way out, in the game's worker; and, for the test
+ * page, the clock that the game runs by. (In the app, the page decides when
+ * each field starts, in the same way: emu-host.ts.)
  *
  * The audio thread takes samples at a rate that nothing can change, and if
  * there are none, everybody hears it. So the game follows the sound: before
@@ -24,17 +25,27 @@ const TARGET = 50;
 const SILENT = 300;
 
 export class SoundOut {
-  private readonly ring: AudioRing;
+  /** Null if this page may not share memory with the audio thread. Then the
+   *  sound has to be sent there, and waits in `kept` until somebody does. */
+  private readonly ring: AudioRing | null;
+  private kept: Float32Array<ArrayBuffer>[] = [];
+  /** Is it going to be heard? In fast-forward, only a part of it is. */
+  on = true;
   private readonly converter = new RateConverter();
   private pushed = 0;
   private played = 0;
   private playedAt = -Infinity;
   private gapsBefore = 0;
 
-  constructor(gc: GameCube, buffer: SharedArrayBuffer, private readonly rate: number) {
-    this.ring = new AudioRing(buffer);
+  constructor(gc: GameCube, buffer: SharedArrayBuffer | null, private readonly rate: number) {
+    this.ring = buffer && new AudioRing(buffer);
     gc.dsp.onSound = (samples, count, from) => {
+      if (!this.on) return;
       const n = this.converter.convert(samples, count, from, this.rate);
+      if (!this.ring) {
+        this.kept.push(this.converter.out.slice(0, 2 * n));
+        return;
+      }
       // Nothing left: the game was too late. If it still is, each piece would
       // be played as soon as it comes, with gaps in between, which crackles.
       // One longer gap is better, until there's enough again; flush() does
@@ -45,15 +56,26 @@ export class SoundOut {
     };
   }
 
-  /** Milliseconds of sound that wait to be played. */
-  get waiting(): number {
-    return (1000 * this.ring.waiting) / this.rate;
+  /** What was kept since the last call: left and right in turn. */
+  take(): Float32Array<ArrayBuffer> | null {
+    const { kept } = this;
+    if (!kept.length) return null;
+    const all = new Float32Array(kept.reduce((n, part) => n + part.length, 0));
+    let at = 0;
+    for (const part of kept) {
+      all.set(part, at);
+      at += part.length;
+    }
+    this.kept = [];
+    return all;
   }
 
   /** When the next field should start, or NaN if the sound is off. Can be in
    *  the past, if the game is late. */
   next(now: number): number {
-    const waiting = this.ring.waiting;
+    const { ring } = this;
+    if (!ring) return NaN;
+    const waiting = ring.waiting;
     const played = this.pushed - waiting;
     if (played !== this.played) {
       this.played = played;
@@ -61,7 +83,7 @@ export class SoundOut {
     }
     // (At the very start, nothing is played until some has collected.)
     if (this.pushed > this.rate && now - this.playedAt > SILENT) {
-      this.ring.flush();
+      ring.flush();
       this.played = this.pushed;
       return NaN;
     }
@@ -70,11 +92,11 @@ export class SoundOut {
 
   /** Times the sound broke off, from the start. */
   get allGaps(): number {
-    return this.ring.gaps;
+    return this.ring?.gaps ?? 0;
   }
   /** The same since the last call. */
   gaps(): number {
-    const all = this.ring.gaps;
+    const all = this.allGaps;
     const n = all - this.gapsBefore;
     this.gapsBefore = all;
     return n;

@@ -9,7 +9,7 @@
 
 import type { GameCube } from "../gamecube";
 import type { CpuJit } from "../jit/cpu";
-import { Button } from "../hw/si";
+import { GcButton } from "../pad";
 import { RAM, SKIPPED } from "../memory";
 
 /** Draw calls per field that make it count as a busy scene. In Melee, menus
@@ -25,7 +25,7 @@ type Player = (field: number, memory: (at: number) => number) => number;
 
 /** Pressed for a few fields, from `at` on. How long it takes to get anywhere
  *  depends on the disc drive, so count from something that the game shows. */
-const press = (field: number, at: number): number => (field >= at && field < at + 4 ? Button.A : 0);
+const press = (field: number, at: number): number => (field >= at && field < at + 4 ? GcButton.A : 0);
 
 /** By game and version. */
 const PLAYERS: Readonly<Record<string, () => Player>> = {
@@ -118,12 +118,12 @@ export class GameBench {
   ) {
     jit.clock = clock;
     gc.clock = clock;
-    this.player = PLAYERS[`${gc.disc.id}-${gc.disc.read(7, 1)[0]}`]?.();
+    this.player = PLAYERS[`${gc.disc.id}-${gc.disc.version}`]?.();
   }
 
   run(): void {
     const { gc, jit } = this;
-    gc.si.pads[0]!.buttons = this.player?.(this.field, (at) => gc.mem.u8[(RAM + at) ^ 3]) ?? 0;
+    gc.si.setPad(0, this.player?.(this.field, (at) => gc.mem.u8[(RAM + at) ^ 3]) ?? 0, 0);
     const skipped = gc.mem.i32[SKIPPED >> 2];
     const [cycles, draws, graphics] = [gc.now, gc.parser.draws, gc.graphicsTime];
     const [compiling, interpreted, waited] = [jit.stats.time, jit.stats.interpreted, this.waited()];

@@ -99,7 +99,10 @@ export class GameCube implements Machine, Hardware {
     this.events.handle(Event.Decrementer, () => {
       this.mem.i32[PENDING >> 2] |= 2;
     });
-    this.vi.onField = () => this.si.poll();
+    this.vi.onField = () => {
+      this.si.poll();
+      if (this.resetFields && --this.resetFields === 0) this.pi.resetButton(false);
+    };
   }
 
   // ---- time ----------------------------------------------------------------------
@@ -150,6 +153,14 @@ export class GameCube implements Machine, Hardware {
   runField(): void {
     const before = this.vi.fields;
     while (this.vi.fields === before) this.run(100_000);
+  }
+
+  /** Fields until somebody's finger leaves the reset button. */
+  private resetFields = 0;
+  /** Press it. Games look at it once per picture, so not too briefly. */
+  pressReset(): void {
+    this.resetFields = 6;
+    this.pi.resetButton(true);
   }
 
   irq(line: Irq, on: boolean): void {

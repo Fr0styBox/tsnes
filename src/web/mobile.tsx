@@ -7,8 +7,9 @@
  * are the same objects, handed over by App.
  */
 
-import type { RefObject } from "preact";
+import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useState } from "preact/hooks";
+import { KeptDiscs } from "./discs";
 import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
 import { HardwareControls } from "./hardware";
@@ -122,15 +123,17 @@ export function MobileUI(props: {
   plugins: PluginManager | null;
   examples: string[];
   error: string;
-  onRom: (file: File) => Promise<void>;
+  onError: (error: string) => void;
+  /** What there is to say about a GameCube disc; covers everything else. */
+  discSheet: ComponentChildren;
+  /** Returns whether that went well. */
+  onRom: (file: File) => Promise<boolean>;
   onPlugin: (name: string) => Promise<void>;
 }) {
   const { host, plugins } = props;
-  // Is the menu open, should closing it resume the game, has Reset been
-  // tapped once, which save slot, is the side panel on, and the last game
-  // played.
+  // Is the menu open, has Reset been tapped once, which save slot, is the
+  // side panel on, and the last game played.
   const [menu, setMenu] = useState(false);
-  const [resumeOnClose, setResumeOnClose] = useState(false);
   const [confirmReset, setConfirmReset] = useState(false);
   const [slot, setSlot] = useState(1);
   const [panel, setPanel] = useState(localStorage.getItem(PANEL_KEY) !== "off");
@@ -187,17 +190,14 @@ export function MobileUI(props: {
     setPanelOn(name !== null);
   };
 
-  // The menu pauses the game, and closing it resumes, unless it was already
-  // paused before.
+  // The menu pauses the game, and closing it resumes.
   const openMenu = () => {
-    const running = host?.state === "running";
-    if (running) host!.togglePause();
-    setResumeOnClose(running);
+    if (host?.state === "running") host.togglePause();
     setConfirmReset(false);
     setMenu(true);
   };
   const closeMenu = () => {
-    if (resumeOnClose && host?.state === "paused") host.togglePause();
+    if (host?.state === "paused") host.togglePause();
     setMenu(false);
   };
 
@@ -211,9 +211,9 @@ export function MobileUI(props: {
         const input = e.currentTarget;
         const f = input.files?.[0];
         if (!f) return;
-        await props.onRom(f);
+        const good = await props.onRom(f);
         input.value = "";
-        setMenu(false);
+        if (good) setMenu(false); // otherwise it says what is wrong
       }}
     />
   );
@@ -247,7 +247,7 @@ export function MobileUI(props: {
                 <button
                   class="phone-btn phone-primary"
                   onClick={() => {
-                    void host?.continueSession();
+                    host?.continueSession().catch((e) => props.onError(e instanceof Error ? e.message : String(e)));
                     autoFullscreen();
                   }}
                 >
@@ -263,6 +263,7 @@ export function MobileUI(props: {
                 ? "Controller connected"
                 : "Play with the on-screen buttons, or pair a controller in the phone's Bluetooth settings and press any button on it"}
             </div>
+            {host && <KeptDiscs host={host} onError={props.onError} />}
             {"standalone" in navigator && !navigator.standalone && (
               <div class="text-ink-dim">
                 For full screen: Share → Add to Home Screen
@@ -301,7 +302,7 @@ export function MobileUI(props: {
               )}
             </div>
 
-            <div class="phone-row">
+            {host.can("states") && <div class="phone-row">
               <button
                 class="phone-btn"
                 aria-label="Change save slot"
@@ -319,7 +320,7 @@ export function MobileUI(props: {
                 Load
               </button>
               {host.notice && <span class="text-ok self-center">{host.notice}</span>}
-            </div>
+            </div>}
 
             <div class="phone-row">
               <span class="phone-label">Side panel</span>
@@ -354,7 +355,7 @@ export function MobileUI(props: {
               ))}
             </div>
 
-            <div class="phone-row">
+            {host.can("filters") && <div class="phone-row">
               <span class="phone-label">Filter</span>
               {FILTERS.map(({ id, label }) => (
                 <button
@@ -364,7 +365,7 @@ export function MobileUI(props: {
                   {label}
                 </button>
               ))}
-            </div>
+            </div>}
 
             {host.input.system === "n64" && (
               <div class="phone-row">
@@ -422,14 +423,15 @@ export function MobileUI(props: {
               </span>
             </div>
             <div class="phone-row">
-              <button class="phone-btn" onClick={() => void host.measureSpeed()}>
+              {host.can("measuring") && <button class="phone-btn" onClick={() => void host.measureSpeed()}>
                 Measure speed
-              </button>
-              <span class="text-ink-dim min-w-0 flex-1 self-center">{host.speedReport}</span>
+              </button>}
+              <span class="text-ink-dim min-w-0 flex-1 self-center">{host.speedReport || host.drawingReport}</span>
             </div>
             {props.error && <div class="text-accent">{props.error}</div>}
           </div>
         )}
+        {props.discSheet}
       </div>
 
       {/* Always mounted: PluginManager owns the DOM inside. */}

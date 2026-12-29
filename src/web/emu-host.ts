@@ -26,10 +26,16 @@
  * at a time, so that the worker can go straight on to the next one after a
  * slow frame. With plugins it is one: they expect the console to stand still
  * while they look at it, and their input to be in the very next frame.
+ *
+ * The GameCube also runs in a worker, but draws in another one, straight to
+ * the screen (gamecube/remote-gamecube.ts). So its frames have no reason to
+ * wait for the display's tick. Each is ordered at the moment when the sound
+ * needs it: see orderPunctually(). Less sound has to be waiting that way, so
+ * one hears and sees earlier what one does.
  */
 
 import { createMachine, romSystem } from "../cores/factory";
-import { type Machine, type MachineHandle, PLAYERS, PORTS } from "../cores/machine";
+import { type Feature, type Machine, type MachineHandle, type Player, PLAYERS, PORTS } from "../cores/machine";
 import { describeHardware, type HardwareChoice, parseHardware } from "../cores/n64/library";
 import {
   exportFm2,
@@ -45,6 +51,9 @@ import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
 import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
 import type { FrameReply } from "./n64-server";
+import type { DiscSource } from "./gamecube/disc-file";
+import type { DiscInfo } from "./gamecube/discs";
+import { RemoteGameCube } from "./gamecube/remote-gamecube";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
@@ -70,12 +79,19 @@ import { type FilterId, isFilterId } from "./filters";
  */
 const AUDIO_LOW = 0.03;
 const AUDIO_BAND = 0.06;
+/** With punctual frames (GameCube), the least that is waiting. The audio
+ *  thread doesn't start before it has 40 ms, so below that, it and the game
+ *  would wait for each other forever. */
+const PUNCTUAL_LOW = 0.05;
 /** Longest frame to allow for: a bigger buffer means later sound. */
 const MAX_FRAME_ALLOWANCE = 0.1;
 /** How fast a slow frame is forgotten: halves in ~140 frames. */
 const ALLOWANCE_DECAY = 0.995;
 /** Most emulated frames per rAF tick (spiral-of-death guard). */
 const MAX_FRAMES_PER_TICK = 5;
+
+/** The part of a worker's answer that is used here. */
+type FrameDone = Pick<FrameReply, "ms" | "sound"> & { busy: number };
 
 export type HostState = "empty" | "running" | "paused";
 
@@ -90,7 +106,7 @@ export class EmuHost {
   /** The console, if it runs on this thread... */
   private local: Machine | null = null;
   /** ...or if it doesn't. At most one of the two is there. */
-  private remote: RemoteN64 | null = null;
+  private remote: RemoteN64 | RemoteGameCube | null = null;
   romName = "";
   romHash = "";
   state: HostState = "empty";
@@ -156,6 +172,11 @@ export class EmuHost {
   private due = 0;
   /** Frames ordered since the last one whose picture will be shown. */
   private unshown = 0;
+  /** For the next frame that has to be punctual. */
+  private alarm: ReturnType<typeof setTimeout> | undefined;
+  /** GameCube: what it's doing before the game can start, and how to stop it. */
+  starting = "";
+  private stopStarting: (() => void) | null = null;
   /** Frames still on order when the game was paused: not to be heard. */
   private stragglers = 0;
   /** Times the sound broke off since the game was opened, and how many
@@ -264,6 +285,11 @@ export class EmuHost {
     return this.remote ?? this.local;
   }
 
+  /** Is there a game, and can its console do this? */
+  can(feature: Feature): boolean {
+    return !!this.machine && !this.machine.lacks?.has(feature);
+  }
+
   /** Build a console around a ROM, on another thread if it is an N64.
    *  Throws if the ROM is no good. */
   private async build(
@@ -291,16 +317,16 @@ export class EmuHost {
   }
 
   /** Make `machine` the one that is running. */
-  private install(machine: Machine | RemoteN64): void {
+  private install(machine: Machine | RemoteN64 | RemoteGameCube): void {
     this.remote?.stop();
     this.remote = this.local = null;
     // A worker that was stopped while measuring never answers. The new
     // machine must not wait for that.
     this.measured = null;
     this.speedReport = "";
-    if (machine instanceof RemoteN64) {
+    if (machine instanceof RemoteN64 || machine instanceof RemoteGameCube) {
       this.remote = machine;
-      machine.onFrame = (frame) => this.frameDone(frame);
+      machine.onFrame = (frame: FrameDone) => this.frameDone(frame);
       machine.onCrash = (message) => this.crashed(message);
     } else {
       this.local = machine;
@@ -319,6 +345,7 @@ export class EmuHost {
    * and connect picture, sound and input to it.
    */
   async loadRom(bytes: Uint8Array, name: string): Promise<void> {
+    this.cancelStart();
     // ROM loading is always a user gesture → safe moment to unlock audio.
     // First of all, because browsers soon forget that there was a gesture.
     void this.audio.init().then(() => this.connectAudio());
@@ -331,13 +358,83 @@ export class EmuHost {
     const battery = (await Storage.loadBattery(batteryKey(hash, hardware))) ?? null;
     const machine = await this.build(bytes, name, battery, hardware);
 
-    // Once more, for anything it saved while the new one was being built.
+    this.romBytes = bytes;
+    this.begin(machine, name, hash, hardware);
+    if (this.rememberSession) void Storage.saveSetting("lastRom", { name, bytes });
+  }
+
+  /**
+   * Start a GameCube game. Its disc is never loaded as a whole: `source` is
+   * the file, or a copy that is kept in the browser (gamecube/discs.ts).
+   * Returns false if cancelStart() was called before it was ready.
+   */
+  async loadDisc(source: DiscSource, info: DiscInfo): Promise<boolean> {
+    void this.audio.init().then(() => this.connectAudio());
+    this.cancelStart();
+    let cancelled = false;
+    this.stopStarting = () => (cancelled = true);
+    await this.flushBattery();
+    // Two machines at once would be too much for a phone, and the start takes
+    // some seconds.
+    if (this.state === "running") this.togglePause();
+    const canvas = this.video.createForeign();
+    let machine: RemoteGameCube;
+    try {
+      machine = await RemoteGameCube.start(
+        source, canvas,
+        (text) => {
+          this.starting = text;
+          this.onChange();
+        },
+        (stop) => {
+          this.stopStarting = () => {
+            cancelled = true;
+            stop();
+          };
+          if (cancelled) stop(); // while the save was being written
+        },
+      );
+    } catch (e) {
+      canvas.remove();
+      if (cancelled) return false;
+      this.starting = "";
+      throw e;
+    }
+    this.starting = "";
+    this.stopStarting = null;
+    this.romBytes = null;
+    this.begin(machine, info.title, machine.hash, {}, canvas);
+    if (this.rememberSession) {
+      const kept = typeof source === "object" && "kept" in source;
+      void Storage.saveSetting("lastRom", kept ? { name: info.title, disc: info } : null);
+    }
+    if (machine.warning) this.setNotice(machine.warning, 15_000);
+    return true;
+  }
+
+  /** Stop getting a GameCube game ready. */
+  cancelStart(): void {
+    this.stopStarting?.();
+    this.stopStarting = null;
+    this.starting = "";
+  }
+
+  /** How the GameCube's pictures are doing. They don't pass through here. */
+  get drawingReport(): string {
+    return this.remote instanceof RemoteGameCube ? this.remote.drawingReport : "";
+  }
+
+  /** The machine is ready: put it in the place of the last one. */
+  private begin(
+    machine: Machine | RemoteN64 | RemoteGameCube, name: string, hash: string, hardware: HardwareChoice, canvas: HTMLCanvasElement | null = null,
+  ): void {
+    // Once more, for anything the last one saved while this one was being built.
     void this.flushBattery();
     this.install(machine);
     this.savesKept = true;
     this.input.setSystem(machine.system);
-    this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
-    this.romBytes = bytes;
+    this.video.showForeign(canvas, machine.displayAspect);
+    if (!canvas) this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
     this.romName = name;
     this.romHash = hash;
     this.hardware = hardware;
@@ -365,7 +462,6 @@ export class EmuHost {
       : null;
 
     if (!this.rafId) this.rafId = requestAnimationFrame(this.loop);
-    if (this.rememberSession) void Storage.saveSetting("lastRom", { name, bytes });
     this.onPluginRomLoad();
     this.onChange();
   }
@@ -420,7 +516,7 @@ export class EmuHost {
   rememberSession = false;
 
   private async snapshotSession(): Promise<void> {
-    if (!this.rememberSession || !this.machine || this.movieSession.mode !== "idle") return;
+    if (!this.rememberSession || !this.machine || !this.can("states") || this.movieSession.mode !== "idle") return;
     if (!this.savesKept) return; // states contain save memory, too
     const { romHash } = this;
     await Storage.saveState(romHash, 0, await this.machine.saveState());
@@ -428,12 +524,17 @@ export class EmuHost {
 
   /** Name of the ROM that continueSession() would load. */
   async lastSession(): Promise<string | null> {
-    return (await Storage.loadSetting<{ name: string }>("lastRom"))?.name ?? null;
+    return (await Storage.loadSetting<{ name: string } | null>("lastRom"))?.name ?? null;
   }
 
   async continueSession(): Promise<void> {
-    const rom = await Storage.loadSetting<{ name: string; bytes: Uint8Array }>("lastRom");
+    const rom = await Storage.loadSetting<{ name: string; bytes: Uint8Array } | { name: string; disc: DiscInfo } | null>("lastRom");
     if (!rom) return;
+    // (Without states, a GameCube game starts from the beginning.)
+    if ("disc" in rom) {
+      await this.loadDisc({ kept: rom.disc.key }, rom.disc);
+      return;
+    }
     const state = await Storage.loadState(await sha256Hex(rom.bytes), 0);
     await this.loadRom(rom.bytes, rom.name);
     if (!state) return;
@@ -448,7 +549,7 @@ export class EmuHost {
   // ---- savestates ------------------------------------------------------------
 
   async saveStateSlot(slot: number): Promise<void> {
-    if (!this.machine) return;
+    if (!this.machine || !this.can("states")) return;
     if (this.movieSession.mode !== "idle") {
       // TAS bookmarks live in memory and remember their movie frame.
       this.tasSlots.set(slot, {
@@ -464,7 +565,7 @@ export class EmuHost {
   }
 
   async loadStateSlot(slot: number): Promise<void> {
-    if (!this.machine) return;
+    if (!this.machine || !this.can("states")) return;
     if (this.movieSession.mode !== "idle") {
       const entry = this.tasSlots.get(slot);
       if (!entry) {
@@ -520,7 +621,7 @@ export class EmuHost {
     this.setNotice("state imported");
   }
 
-  private setNotice(text: string): void {
+  private setNotice(text: string, ms = 2500): void {
     this.notice = text;
     this.onChange();
     setTimeout(() => {
@@ -528,7 +629,7 @@ export class EmuHost {
         this.notice = "";
         this.onChange();
       }
-    }, 2500);
+    }, ms);
   }
 
   togglePause(): void {
@@ -568,6 +669,7 @@ export class EmuHost {
     this.unshown = 0;
     this.stragglers = this.state === "paused" || this.measuring ? (this.remote?.inFlight ?? 0) : 0;
     this.audio.flush();
+    clearTimeout(this.alarm);
   }
 
   reset(): void {
@@ -589,7 +691,7 @@ export class EmuHost {
   /** Time the game from this point on, on a copy of the machine; the
    *  real one waits and then continues as if nothing happened. */
   async measureSpeed(): Promise<void> {
-    const machine = this.remote ?? this.local;
+    const machine = this.remote instanceof RemoteGameCube ? null : (this.remote ?? this.local);
     if (!machine || !this.romBytes || this.measuring) return;
     this.countGaps();
     this.measured = machine;
@@ -668,7 +770,7 @@ export class EmuHost {
       }
     }
 
-    pads.forEach((word, player) => machine.setButtons(player, word));
+    pads.forEach((word, player) => machine.setButtons(player, word, this.input.pollMore(player as Player)));
   }
 
   /**
@@ -725,18 +827,60 @@ export class EmuHost {
   }
 
   private orderFrame(show: boolean): void {
+    const remote = this.remote!;
+    const sound = show && this.audio.running;
+    if (remote instanceof RemoteGameCube) {
+      // When this frame should start: when the sound that is waiting has gone
+      // down to its target. That's about now, but pictures follow it exactly.
+      const early = this.audioPaced ? this.audioLevel() - this.audioTarget : 0;
+      const steady = this.state === "running" && this.speed === 1;
+      this.prepareFrame();
+      remote.order({ sound, began: steady ? performance.now() + 1000 * early : null });
+      return;
+    }
     this.prepareFrame();
-    this.remote!.order({
-      sound: show && this.audio.running,
-      picture: show,
-      skip: this.picturesToSkip(),
-      watched: this.pluginsActive(),
-    });
+    remote.order({ sound, picture: show, skip: this.picturesToSkip(), watched: this.pluginsActive() });
+  }
+
+  /**
+   * For a console whose pictures don't come to the page: order a frame when
+   * the sound that is waiting has gone down to its target, to the
+   * millisecond, and set an alarm for the next one. If the last frame isn't
+   * done by then, the worker gets one more, so that it can go straight on.
+   */
+  private orderPunctually(): void {
+    clearTimeout(this.alarm);
+    const most = this.pluginsActive() ? 1 : 2;
+    while (this.remote!.inFlight < most) {
+      const early = this.audioLevel() - this.audioTarget;
+      if (early > 0) {
+        this.alarm = setTimeout(() => this.keepGoing(), 1000 * early);
+        return;
+      }
+      this.orderFrame(true);
+    }
+  }
+
+  /** Order what is due now, without waiting for the next display tick. (Unless
+   *  there are no ticks: the browser stops them while the page is hidden.) */
+  private keepGoing(): void {
+    if (this.state !== "running" || this.measuring || !this.remote) return;
+    const ticking = performance.now() - this.lastTick < 100;
+    if (this.punctual) {
+      if (ticking) this.orderPunctually();
+      return;
+    }
+    if (ticking && this.due === 0 && this.audioPaced && this.audioLevel() < this.audioTarget) this.due = 1;
+    this.orderDueFrames();
+  }
+
+  private get punctual(): boolean {
+    return this.remote instanceof RemoteGameCube && this.audioPaced;
   }
 
   /** The worker has finished a frame. Until something new is ordered, the
    *  console stands still. */
-  private frameDone(frame: FrameReply & { busy: number }): void {
+  private frameDone(frame: FrameDone): void {
     this.frameCounter++;
     this.workMs += frame.ms;
     this.allowFor(frame.busy);
@@ -752,17 +896,14 @@ export class EmuHost {
       this.present();
       return;
     }
-    // Don't wait for the next display tick if the sound can't. (Unless there
-    // are no ticks: the browser stops them while the page is hidden.)
-    const ticking = performance.now() - this.lastTick < 100;
-    if (ticking && this.due === 0 && this.audioPaced && this.audioLevel() < AUDIO_LOW + this.frameAllowance) this.due = 1;
-    this.orderDueFrames();
+    this.keepGoing();
   }
 
   private crashed(message: string): void {
-    console.error("the N64 stopped:", message);
+    const text = `the ${this.remote instanceof RemoteGameCube ? "GameCube" : "N64"} stopped: ${message}`;
+    console.error(text);
     if (this.state === "running") this.togglePause();
-    this.setNotice(`the N64 stopped: ${message}`);
+    this.setNotice(text, 15_000);
   }
 
   // ---- TAS ---------------------------------------------------------------------
@@ -790,7 +931,7 @@ export class EmuHost {
     void this.flushBattery();
     this.savesKept = false;
     this.restartPacing();
-    if (this.remote) {
+    if (this.remote instanceof RemoteN64) {
       void this.remote.powerOn(null, null, hardware).catch((e) => this.crashed(String(e)));
     } else {
       this.local = createMachine(this.romBytes!, this.romName, hardware);
@@ -846,21 +987,28 @@ export class EmuHost {
 
   /** Show the newest picture there is, now. */
   private present(): void {
-    this.remote?.latestPicture();
+    if (this.remote instanceof RemoteN64) this.remote.latestPicture();
     this.show();
   }
 
   private show(): void {
-    if (!this.machine) return;
+    const { framebuffer } = this.machine ?? {};
+    if (!this.machine || !framebuffer) return;
     // Some machines change output size at runtime (N64 VI mode switch);
     // configure() is a no-op when the dimensions already match.
     this.video.configure(this.machine.screenWidth, this.machine.screenHeight, this.machine.displayAspect);
-    this.video.present(this.machine.framebuffer);
+    this.video.present(framebuffer);
   }
 
   /** Is sound setting the pace? */
   private get audioPaced(): boolean {
     return this.audio.running && this.speed === 1;
+  }
+
+  /** So much should be waiting when the next frame starts. */
+  private get audioTarget(): number {
+    const target = AUDIO_LOW + this.frameAllowance;
+    return this.remote instanceof RemoteGameCube ? Math.max(target, PUNCTUAL_LOW) : target;
   }
 
   /** Seconds of sound that are waiting or on their way. */
@@ -876,7 +1024,7 @@ export class EmuHost {
       // 2 when the buffer runs low (incl. initial fill), 0 when over-
       // full (e.g. a 120 Hz display ticking twice per NES frame).
       const level = this.audioLevel();
-      const low = AUDIO_LOW + this.frameAllowance;
+      const low = this.audioTarget;
       return level < low ? 2 : level > low + AUDIO_BAND ? 0 : 1;
     }
     // Time-paced fallback (no audio yet, or fast-forward).
@@ -907,9 +1055,16 @@ export class EmuHost {
       return;
     }
 
+    if (this.punctual) {
+      // The alarm does the work. This is for the start, and after a delay.
+      this.due = 0;
+      this.orderPunctually();
+      this.updateMeters(timeMs);
+      return;
+    }
     const frames = this.framesForTick(timeMs);
     if (this.remote) {
-      if (this.remote.nextPicture()) this.show();
+      if (this.remote instanceof RemoteN64 && this.remote.nextPicture()) this.show();
       this.due = Math.min(this.due + frames, MAX_FRAMES_PER_TICK * Math.ceil(this.speed));
       this.orderDueFrames();
     } else if (frames > 0) {
@@ -922,7 +1077,11 @@ export class EmuHost {
       this.show();
     }
 
-    // FPS meter (emulated frames per wall second).
+    this.updateMeters(timeMs);
+  }
+
+  /** Frames per second and so on, once a second. */
+  private updateMeters(timeMs: number): void {
     if (timeMs - this.fpsWindowStart >= 1000) {
       this.fps = Math.round(
         (this.frameCounter * 1000) / (timeMs - this.fpsWindowStart),

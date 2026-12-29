@@ -41,6 +41,7 @@ vi.mock("../src/web/audio", () => ({
 vi.mock("../src/web/video", () => ({
   Video: class {
     configure(): void {}
+    showForeign(): void {}
     present(): void {}
   },
 }));
@@ -79,7 +80,7 @@ afterEach(() => {
 });
 
 async function playing(): Promise<InstanceType<typeof EmuHost>> {
-  const input = { setSystem() {}, poll: () => 0, pollGamepads() {} };
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0, pollGamepads() {} };
   const host = new EmuHost({} as HTMLCanvasElement, input as never);
   await host.loadRom(batteryRom(), "game.nes");
   return host;
@@ -243,7 +244,7 @@ async function n64Playing(code: string): Promise<{ host: InstanceType<typeof Emu
   const rom = new Uint8Array(0x2000);
   rom.set([0x80, 0x37, 0x12, 0x40, 0, 0, 0, 0, 0x80, 0x00, 0x04, 0x00]);
   rom.set([...code].map((c) => c.charCodeAt(0)), 0x3b);
-  const input = { setSystem() {}, poll: () => 0, pollGamepads() {} };
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0, pollGamepads() {} };
   const host = new EmuHost({} as HTMLCanvasElement, input as never);
   await host.loadRom(rom, "game.z64");
   return { host, console64: () => host.machine as N64 };

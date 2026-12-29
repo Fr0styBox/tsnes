@@ -22,6 +22,20 @@
 export type ReadFile = (offset: number, length: number) => Uint8Array;
 
 const CISO_HEADER = 0x8000;
+const MAGIC = 0xc2339f3d;
+
+const text = (bytes: Uint8Array): string => String.fromCharCode(...bytes);
+
+/** Is this the beginning of a disc image? 32 bytes are enough. (Of a CISO, it
+ *  may still be one for another console: the header doesn't say.) */
+export function looksLikeDisc(head: Uint8Array): boolean {
+  if (head.length < 32) return false;
+  return text(head.subarray(0, 4)) === "CISO" || new DataView(head.buffer, head.byteOffset).getUint32(0x1c) === MAGIC;
+}
+
+/** So much from the beginning of a file is enough to create a Disc and ask
+ *  for its id, version and title. */
+export const HEAD_BYTES = CISO_HEADER + 0x440;
 
 export class Disc {
   private readonly blockSize: number = 0;
@@ -32,19 +46,32 @@ export class Disc {
    *  begin to fetch them. */
   constructor(private readonly file: ReadFile, private readonly ahead: (offset: number, length: number) => void = () => {}) {
     const head = file(0, CISO_HEADER);
-    if (String.fromCharCode(...head.subarray(0, 4)) === "CISO") {
+    if (text(head.subarray(0, 4)) === "CISO") {
       this.blockSize = new DataView(head.buffer, head.byteOffset).getUint32(4, true);
       this.blocks = new Int32Array(CISO_HEADER - 8);
       let n = 0;
       for (let i = 0; i < this.blocks.length; i++) this.blocks[i] = head[8 + i] ? n++ : -1;
     }
     const magic = this.read(0x1c, 4);
-    if (new DataView(magic.buffer, magic.byteOffset).getUint32(0) !== 0xc2339f3d) throw new Error("not a GameCube disc");
+    if (new DataView(magic.buffer, magic.byteOffset).getUint32(0) !== MAGIC) throw new Error("not a GameCube disc");
   }
 
   /** "GALE01": the game, who made it, and where it's sold. */
   get id(): string {
-    return String.fromCharCode(...this.read(0, 6));
+    return text(this.read(0, 6));
+  }
+  /** Which edition: 0 for the first. A new one has fixes, so its program is
+   *  different, and what's known about addresses in one isn't true for the
+   *  other. */
+  get version(): number {
+    return this.read(7, 1)[0];
+  }
+  /** Of games with two discs, which one this is: 0 or 1. */
+  get number(): number {
+    return this.read(6, 1)[0];
+  }
+  get title(): string {
+    return text(this.read(0x20, 0x60)).replace(/\0.*$/s, "").trim();
   }
 
   read(offset: number, length: number): Uint8Array {

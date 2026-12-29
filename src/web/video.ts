@@ -9,6 +9,10 @@
  * With a picture filter on (filters.ts), the same pixels go to a WebGL
  * canvas instead. A canvas can never switch between 2D and WebGL, so
  * that is a second element, shown in the first one's place.
+ *
+ * The GameCube draws by itself, in a worker, and needs a new canvas each time
+ * it's switched on: one that was handed to a worker can't be had back. So
+ * that is a third kind, which takes the place of the other two.
  */
 
 import { type FilterId, FilterRenderer } from "./filters";
@@ -28,6 +32,8 @@ export class Video {
   private glCanvas: HTMLCanvasElement | null = null;
   private renderer: FilterRenderer | null = null;
   private contextLost = false;
+  /** A canvas that a console draws on by itself. */
+  private foreign: HTMLCanvasElement | null = null;
 
   constructor(private canvas: HTMLCanvasElement) {
     this.ctx = canvas.getContext("2d", { alpha: false })!;
@@ -82,6 +88,28 @@ export class Video {
     } finally {
       this.showActiveCanvas();
     }
+  }
+
+  /** A canvas for a console that draws by itself. It isn't visible before
+   *  showForeign(). */
+  createForeign(): HTMLCanvasElement {
+    const canvas = document.createElement("canvas");
+    canvas.className = `${this.canvas.className} smooth`;
+    canvas.style.display = "none";
+    this.canvas.before(canvas);
+    return canvas;
+  }
+
+  /** Show such a canvas instead of our own; null: ours again. The one before
+   *  is thrown away. */
+  showForeign(canvas: HTMLCanvasElement | null, aspect = 0): void {
+    if (this.foreign !== canvas) this.foreign?.remove();
+    this.foreign = canvas;
+    if (canvas) {
+      canvas.style.aspectRatio = `${aspect}`;
+      canvas.style.display = "";
+    }
+    this.showActiveCanvas();
   }
 
   private createRenderer(): void {
@@ -145,10 +173,11 @@ export class Video {
   }
 
   private showActiveCanvas(): void {
-    this.canvas.style.display = this.filtering ? "none" : "";
+    this.canvas.style.display = this.filtering || this.foreign ? "none" : "";
     if (this.glCanvas) {
-      this.glCanvas.style.display = this.filtering ? "" : "none";
-      if (this.filtering) this.measureGl();
+      const visible = this.filtering && !this.foreign;
+      this.glCanvas.style.display = visible ? "" : "none";
+      if (visible) this.measureGl();
     }
     this.draw();
   }

@@ -164,7 +164,9 @@ function constant(select: number, alpha: boolean): string {
   return all(`d.constant[${select & 3}].${"rgba"[(select - 16) >> 2]}`);
 }
 
-function combine(e: number, alpha: boolean): string {
+/** One stage's calculation, from the number that describes it. (Mind the
+ *  brackets: + comes before << in this language, as in most.) */
+export function combine(e: number, alpha: boolean): string {
   const inputs = alpha ? ALPHA_INPUT : COLOUR_INPUT;
   const at = (shift: number): string => inputs[(e >> shift) & (alpha ? 7 : 15)];
   const [a, b, c, d] = alpha ? [at(13), at(10), at(7), at(4)] : [at(12), at(8), at(4), at(0)];
@@ -181,10 +183,12 @@ function combine(e: number, alpha: boolean): string {
     else if (alpha) result = `${d} + ((${a} & 255) ${test} (${b} & 255) ? (${c} & 255) : 0)`;
     else result = `${d} + (${c} & 255) * ivec3(${minus ? "equal" : "greaterThan"}(${a} & 255, ${b} & 255))`;
   } else {
-    const shift = scale === 1 ? " << 1" : scale === 2 ? " << 2" : "";
-    const half = scale === 3 ? "" : " + 128";
-    const start = `(${d}${bias ? (bias === 1 ? " + 128" : " - 128") : ""})${shift}`;
-    result = `(${start} ${minus ? "-" : "+"} ((mix8(${a}, ${b}, ${c})${shift}${half}) >> 8))${scale === 3 ? " >> 1" : ""}`;
+    const times = (x: string): string => (scale === 1 || scale === 2 ? `(${x} << ${scale})` : x);
+    // For rounding, before the division by 256; so that half goes up, also if
+    // it's subtracted.
+    const half = scale === 3 ? "" : minus ? " + 127" : " + 128";
+    const start = times(`(${d}${bias ? (bias === 1 ? " + 128" : " - 128") : ""})`);
+    result = `(${start} ${minus ? "-" : "+"} ((${times(`mix8(${a}, ${b}, ${c})`)}${half}) >> 8))${scale === 3 ? " >> 1" : ""}`;
   }
   // Clamped to a colour, or to what a register can hold: 11 bits with sign.
   return (e >> 19) & 1 ? `clamp(${result}, 0, 255)` : `clamp(${result}, -1024, 1023)`;

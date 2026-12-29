@@ -146,6 +146,11 @@ canvas.screen {
   min-width: 0;
   min-height: 0;
 }
+/* GameCube pictures aren't made of big pixels, so smooth is better. */
+canvas.smooth,
+.phone-game canvas.smooth {
+  image-rendering: auto;
+}
 .phone-game canvas {
   position: absolute;
   inset: 0;
@@ -343,9 +348,35 @@ canvas.screen {
 .touch-r {
   right: 10px;
 }
+.touch-z {
+  position: absolute;
+  top: 54px;
+  right: 10px;
+  height: 36px;
+}
 .touch-stick {
   border-radius: 50%;
   background: #8883;
+}
+/* The GameCube's D-pad and second stick, beside the big ones. */
+.touch-small {
+  position: absolute;
+  bottom: 12px;
+  width: calc(var(--pad) * 0.62);
+  height: calc(var(--pad) * 0.62);
+}
+.touch-arrows {
+  left: calc(var(--pad) + 26px);
+}
+.touch-arrows .touch-btn {
+  font-size: 0.7rem;
+}
+.touch-cstick {
+  right: calc(var(--pad) + 26px);
+  background: #cc03;
+}
+.touch-cstick .touch-knob {
+  background: #cc09;
 }
 /* The four arms; whichever directions are held light up. */
 .touch-dpad i {

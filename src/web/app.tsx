@@ -6,7 +6,9 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
 import { type Player, PLAYERS, PORTS } from "../cores/machine";
+import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { FILTERS } from "./filters";
+import { recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
@@ -16,6 +18,8 @@ import { PluginManager } from "./plugins/manager";
 const EXAMPLE_PLUGINS = ["memory-watch", "smb-tracker", "alttp-tracker", "input-bot"];
 
 const PHONE = isPhone();
+/** No ROM is bigger. Discs are, but those are opened in another way. */
+const LARGEST_ROM = 0x1000_0000;
 
 /**
  * The page. It renders again whenever something visible changed, but the
@@ -43,6 +47,7 @@ export function App() {
   /** Whose keys the settings show. */
   const [keysOf, setKeysOf] = useState<Player>(0);
   const [showPlugins, setShowPlugins] = useState(false);
+  const [picked, setPicked] = useState<Picked | null>(null);
   const pluginsRef = useRef<PluginManager | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
   const pluginFileRef = useRef<HTMLInputElement>(null);
@@ -129,19 +134,42 @@ export function App() {
     }
   };
 
-  const loadFile = async (file: File) => {
+  /** Returns whether that went well. */
+  const loadFile = async (file: File): Promise<boolean> => {
     try {
+      const disc = await recognize(file);
+      if (disc) {
+        setPicked({ file, info: disc }); // the rest is up to DiscSheet
+        setError("");
+        return true;
+      }
+      if (file.size > LARGEST_ROM) throw new Error("this is no ROM, and no GameCube disc");
       const bytes = new Uint8Array(await file.arrayBuffer());
       await hostRef.current!.loadRom(bytes, file.name);
       setError("");
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     }
   };
 
   // Null during the very first render, hence all the `host?.` below.
   const host = hostRef.current;
   const session = host?.movieSession;
+  const discSheet = host && (
+    <DiscSheet
+      host={host}
+      picked={picked}
+      onDone={(problem = "") => {
+        setPicked(null);
+        setError(problem);
+        // Starting a disc pauses the game before it. If nothing came of it,
+        // that one goes on.
+        if (host.state === "paused") host.togglePause();
+      }}
+    />
+  );
 
   // Same emulator, different surroundings.
   if (PHONE) {
@@ -153,6 +181,8 @@ export function App() {
         plugins={pluginsRef.current}
         examples={EXAMPLE_PLUGINS}
         error={error}
+        onError={setError}
+        discSheet={discSheet}
         onRom={loadFile}
         onPlugin={loadExample}
       />
@@ -206,21 +236,21 @@ export function App() {
         </select>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.saveStateSlot(slotRef.current)}
         >
           Save
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.loadStateSlot(slotRef.current)}
         >
           Load
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => void host?.exportState()}
           title="Download the current state as a file"
         >
@@ -228,7 +258,7 @@ export function App() {
         </button>
         <button
           class="btn"
-          disabled={!host?.machine}
+          disabled={!host?.can("states")}
           onClick={() => stateFileRef.current?.click()}
         >
           Import
@@ -237,7 +267,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc,.z64,.n64,.v64"
+          accept=".nes,.sfc,.smc,.z64,.n64,.v64,.iso,.gcm,.ciso"
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -247,7 +277,7 @@ export function App() {
         />
         <button
           class={`btn ${showCheats ? "btn-active" : ""}`}
-          disabled={!host?.machine}
+          disabled={!host?.can("cheats")}
           onClick={() => setShowCheats((s) => !s)}
         >
           Cheats
@@ -274,7 +304,7 @@ export function App() {
           <>
             <button
               class="btn"
-              disabled={!host?.machine}
+              disabled={!host?.can("movies")}
               onClick={() => host?.startRecording()}
               title="Record a movie from power-on"
             >
@@ -282,7 +312,7 @@ export function App() {
             </button>
             <button
               class="btn"
-              disabled={!host?.machine}
+              disabled={!host?.can("movies")}
               onClick={() => movieFileRef.current?.click()}
               title="Play an .fm2 movie"
             >
@@ -393,6 +423,7 @@ export function App() {
                 <button
                   class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
                   title={hint}
+                  disabled={!!host.machine && !host.can("filters")}
                   onClick={() => host.setFilter(id)}
                 >
                   {label}
@@ -455,20 +486,20 @@ export function App() {
             )}
             <button
               class="btn text-sm"
-              disabled={!host.machine}
+              disabled={!host.can("measuring")}
               title="Time the next 300 frames of this game, from this point on"
               onClick={() => void host.measureSpeed()}
             >
               Measure speed
             </button>
-            <span class="text-ink-dim text-sm">{host.speedReport}</span>
+            <span class="text-ink-dim text-sm">{host.speedReport || host.drawingReport}</span>
           </div>
           <HardwareControls host={host} phone={false} />
         </div>
       )}
 
       {/* ---- cheats: add a code, switch codes on and off ---- */}
-      {showCheats && host?.machine && (
+      {showCheats && host?.machine && host.can("cheats") && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-2">
             <input
@@ -554,15 +585,18 @@ export function App() {
           />
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM or a GameCube disc (.iso / .ciso) here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
                 save · F5-F8 load · on the N64: arrows are the stick,
-                LShift walks, C=Z, IJKL = C buttons
+                LShift walks, C=Z, IJKL = C buttons · on the GameCube the
+                same, with C=X, S=Y, D=Z, Q and W = L and R
               </div>
+              {host && !host.starting && <KeptDiscs host={host} onError={setError} />}
             </div>
           )}
+          {discSheet}
         </div>
 
         {/* Plugins column — lives beside the screen; card DOM is owned

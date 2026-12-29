@@ -1,7 +1,8 @@
 /**
  * On-screen controls for phones without a controller: a D-pad (an analog
- * stick for the N64) under the left thumb, the console's own buttons
- * under the right one.
+ * stick for the N64 and the GameCube) under the left thumb, the console's own
+ * buttons under the right one. The GameCube's second stick and its D-pad are
+ * smaller, next to those, within reach of the same thumbs.
  *
  * Fingers are tracked here rather than with a click handler per button,
  * because game thumbs don't tap: they roll from one button to the next,
@@ -19,7 +20,7 @@ const REACH = 9;
 
 /** Where the round buttons sit: centre and diameter, in % of the pad. */
 type Face = [name: string, x: number, y: number, size: number];
-const LAYOUT: Record<SystemId, { face: Face[]; shoulders: boolean; left: string }> = {
+const LAYOUT: Record<SystemId, { face: Face[]; shoulders: boolean; left?: string; analog?: boolean }> = {
   nes: {
     face: [["B", 24, 64, 42], ["A", 76, 44, 42]],
     shoulders: false,
@@ -38,10 +39,20 @@ const LAYOUT: Record<SystemId, { face: Face[]; shoulders: boolean; left: string 
     ],
     shoulders: true,
     left: "Z",
+    analog: true,
+  },
+  // A in the middle, much bigger than the rest, as on the real one.
+  gamecube: {
+    face: [["A", 54, 54, 42], ["B", 17, 80, 28], ["X", 90, 40, 28], ["Y", 42, 13, 28]],
+    shoulders: true,
+    analog: true,
   },
 };
+/** The GameCube's D-pad: four small buttons. */
+const ARROWS: Face[] = [["D-Up", 50, 18, 36], ["D-Left", 18, 50, 36], ["D-Right", 82, 50, 36], ["D-Down", 50, 82, 36]];
 const LABELS: Record<string, string> = {
   "C-Up": "C▲", "C-Down": "C▼", "C-Left": "C◀", "C-Right": "C▶",
+  "D-Up": "▲", "D-Down": "▼", "D-Left": "◀", "D-Right": "▶",
 };
 
 /**
@@ -56,26 +67,29 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
 
   useEffect(() => {
     const el = root.current!;
-    const stick = el.querySelector<HTMLElement>(".touch-stick")!;
+    /** The one on the left first; only the GameCube has a second. */
+    const sticks = [...el.querySelectorAll<HTMLElement>(".touch-stick")];
     const buttons = [...el.querySelectorAll<HTMLElement>("[data-bit]")];
     /** Fingers down, by pointer id. One that lands on the stick keeps
      *  steering until lifted, wherever it wanders. */
-    const fingers = new Map<number, { x: number; y: number; steering: boolean }>();
+    const fingers = new Map<number, { x: number; y: number; steering: HTMLElement | null }>();
+
+    /** How far a stick is pushed: offset from the centre, -1..1; past the rim
+     *  it counts as full tilt. */
+    const tilt = (stick: HTMLElement | undefined): [number, number] => {
+      const f = [...fingers.values()].find(({ steering }) => steering === stick);
+      if (!stick || !f) return [0, 0];
+      const r = stick.getBoundingClientRect();
+      const dx = (f.x - r.left - r.width / 2) / (r.width / 2);
+      const dy = (f.y - r.top - r.height / 2) / (r.height / 2);
+      const far = Math.max(1, Math.hypot(dx, dy));
+      return [dx / far, dy / far];
+    };
 
     // Work out from scratch what all fingers together are pressing. Simpler
     // than tracking changes, and nothing can get stuck.
     const update = () => {
-      let held = 0, dx = 0, dy = 0;
-      for (const f of fingers.values()) {
-        if (!f.steering) continue;
-        const r = stick.getBoundingClientRect();
-        dx = (f.x - r.left - r.width / 2) / (r.width / 2);
-        dy = (f.y - r.top - r.height / 2) / (r.height / 2);
-        // Offset from the centre, -1..1; past the rim it counts as full tilt.
-        const far = Math.max(1, Math.hypot(dx, dy));
-        dx /= far;
-        dy /= far;
-      }
+      let held = 0;
       for (const b of buttons) {
         const r = b.getBoundingClientRect();
         const down = [...fingers.values()].some(
@@ -87,10 +101,12 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
         b.toggleAttribute("data-down", down);
         if (down) held |= Number(b.dataset.bit);
       }
-      const dirs = input.setTouch(held, dx, dy);
-      stick.dataset.dirs = dirs;
-      stick.style.setProperty("--dx", String(dx));
-      stick.style.setProperty("--dy", String(dy));
+      const tilts = [tilt(sticks[0]), tilt(sticks[1])] as const;
+      sticks[0].dataset.dirs = input.setTouch(held, ...tilts[0], ...tilts[1]);
+      sticks.forEach((stick, i) => {
+        stick.style.setProperty("--dx", String(tilts[i][0]));
+        stick.style.setProperty("--dy", String(tilts[i][1]));
+      });
     };
 
     const onDown = (e: PointerEvent) => {
@@ -98,7 +114,7 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
       e.preventDefault();
       // Keep getting this finger's moves after it leaves the element.
       target.setPointerCapture(e.pointerId);
-      const steering = !!target.closest(".touch-stick");
+      const steering = target.closest<HTMLElement>(".touch-stick");
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY, steering });
       update();
     };
@@ -137,15 +153,27 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
     </div>
   );
 
+  const round = ([name, x, y, size]: Face) => (
+    <div
+      class={`touch-btn touch-face ${name.startsWith("C-") ? "touch-c" : ""}`}
+      data-bit={bit(name)}
+      style={{ left: `${x}%`, top: `${y}%`, width: `${size}%`, height: `${size}%` }}
+    >
+      {LABELS[name] ?? name}
+    </div>
+  );
+
   return (
     // Keyed: another console means other buttons, so start afresh.
     <div class="touch" ref={root} key={system}>
       {layout.shoulders && pill("L", "touch-l")}
       {layout.shoulders && pill("R", "touch-r")}
+      {system === "gamecube" && pill("Z", "touch-z")}
+      {system === "gamecube" && <div class="touch-pad touch-small touch-arrows">{ARROWS.map(round)}</div>}
       <div class="touch-side touch-left">
-        {pill(layout.left)}
-        <div class={`touch-pad touch-stick ${system === "n64" ? "touch-analog" : "touch-dpad"}`}>
-          {system === "n64" ? (
+        {layout.left && pill(layout.left)}
+        <div class={`touch-pad touch-stick ${layout.analog ? "touch-analog" : "touch-dpad"}`}>
+          {layout.analog ? (
             <i class="touch-knob" />
           ) : (
             ["up", "down", "left", "right"].map((d) => <i class={`touch-arm-${d}`} />)
@@ -154,18 +182,13 @@ export function TouchControls({ input, system }: { input: Input; system: SystemI
       </div>
       <div class="touch-side touch-right">
         {pill("Start")}
-        <div class="touch-pad">
-          {layout.face.map(([name, x, y, size]) => (
-            <div
-              class={`touch-btn touch-face ${name.startsWith("C-") ? "touch-c" : ""}`}
-              data-bit={bit(name)}
-              style={{ left: `${x}%`, top: `${y}%`, width: `${size}%`, height: `${size}%` }}
-            >
-              {LABELS[name] ?? name}
-            </div>
-          ))}
-        </div>
+        <div class="touch-pad">{layout.face.map(round)}</div>
       </div>
+      {system === "gamecube" && (
+        <div class="touch-pad touch-small touch-stick touch-cstick">
+          <i class="touch-knob" />
+        </div>
+      )}
     </div>
   );
 }

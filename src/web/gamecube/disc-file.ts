@@ -1,0 +1,155 @@
+/**
+ * The file with a disc's contents, for the game's worker.
+ *
+ * It's read in pieces of 256 KB, which are kept for a while, as games read
+ * neighbouring things.
+ *
+ * The emulated drive needs its data at a fixed time, or the game would not
+ * run the same way each time. So `read` has to have it at once. Workers may
+ * read files and URLs synchronously, which pages may not, but then everything
+ * stands still, for a tenth of a second on some phones. That is only the last
+ * resort: `ahead` is called when the drive gets the command, and fetches the
+ * piece, and some after it, in the background. The drive takes its time
+ * (hw/di.ts), and usually the piece is there before it's done. If not,
+ * `ready` waits for it. Call that before a field in which the drive will be
+ * done. (Emulated time doesn't pass then, so the game doesn't notice.)
+ *
+ * A copy in the browser's own storage (discs.ts) is simpler: workers can read
+ * those directly, without any delay worth mentioning.
+ */
+
+import { type AccessHandle, openKept } from "./discs";
+
+/** A file the player picked; a URL; or the name of a copy in the browser's
+ *  storage. */
+export type DiscSource = File | string | { kept: string };
+
+/** Only in workers, so TypeScript's description of pages doesn't have it. */
+declare class FileReaderSync {
+  readAsArrayBuffer(blob: Blob): ArrayBuffer;
+}
+
+const PIECE = 0x40000;
+/** Pieces to keep: 64 MB. */
+const MOST = 256;
+/** Pieces per command to fetch before the game asks for them: 1 MB. */
+const MORE = 4;
+/** What the emulated drive reads in a field, at most. */
+const PER_FIELD = 60_000;
+
+const range = (at: number): string => `bytes=${at * PIECE}-${(at + 1) * PIECE - 1}`;
+
+export class DiscFile {
+  /** Milliseconds spent waiting for the file, and how often. */
+  waited = 0;
+  waits = 0;
+  /** How long each piece took. */
+  readonly times: number[] = [];
+
+  private readonly pieces = new Map<number, Uint8Array>();
+  private readonly coming = new Map<number, Promise<void>>();
+  /** Pieces for commands that aren't done. */
+  private readonly wanted = new Set<number>();
+
+  private constructor(
+    private readonly source: File | string, private readonly direct: AccessHandle | null, private readonly slow: number,
+  ) {}
+
+  /** `slow`: milliseconds to add to everything that is read in the
+   *  background, to see on a fast computer what a phone does. */
+  static async open(source: DiscSource, slow = 0): Promise<DiscFile> {
+    if (typeof source === "string" || source instanceof File) return new DiscFile(source, null, slow);
+    const { file, direct } = await openKept(source.kept);
+    return new DiscFile(file, direct, slow);
+  }
+
+  // Disc (cores/gamecube/disc.ts) takes these two as functions.
+
+  readonly read = (offset: number, length: number): Uint8Array => {
+    const out = new Uint8Array(length);
+    if (this.direct) {
+      this.direct.read(out, { at: offset });
+      return out;
+    }
+    for (let done = 0; done < length;) {
+      const at = Math.floor((offset + done) / PIECE);
+      const piece = this.pieces.get(at) ?? this.keep(at, this.now(at));
+      const inside = (offset + done) % PIECE;
+      const part = piece.subarray(inside, inside + length - done);
+      if (!part.length) break; // past the end
+      out.set(part, done);
+      done += part.length;
+    }
+    return out;
+  };
+
+  readonly ahead = (offset: number, length: number): void => {
+    if (this.direct) return;
+    const first = Math.floor(offset / PIECE);
+    const last = Math.floor((offset + length - 1) / PIECE);
+    // What comes next on the disc can be read in the same field.
+    const next = Math.floor((offset + length + PER_FIELD) / PIECE);
+    for (let at = first; at <= next; at++) this.wanted.add(at);
+    for (let at = first; at <= last + MORE; at++) {
+      if (!this.pieces.has(at) && !this.coming.has(at)) this.coming.set(at, this.later(at));
+    }
+  };
+
+  /** Wait for what the drive needs now. */
+  async ready(): Promise<void> {
+    const needed = [...this.wanted].flatMap((at) => this.coming.get(at) ?? []);
+    this.wanted.clear();
+    if (!needed.length) return;
+    const start = performance.now();
+    await Promise.all(needed);
+    this.waited += performance.now() - start;
+    this.waits++;
+  }
+
+  private keep(at: number, piece: Uint8Array): Uint8Array {
+    const { pieces } = this;
+    if (pieces.size >= MOST) pieces.delete(pieces.keys().next().value!); // the oldest one
+    pieces.set(at, piece);
+    return piece;
+  }
+
+  private now(at: number): Uint8Array {
+    const { source } = this;
+    const start = performance.now();
+    let result: ArrayBuffer;
+    if (typeof source !== "string") {
+      result = new FileReaderSync().readAsArrayBuffer(source.slice(at * PIECE, (at + 1) * PIECE));
+    } else {
+      const request = new XMLHttpRequest();
+      request.open("GET", source, false);
+      request.responseType = "arraybuffer";
+      request.setRequestHeader("Range", range(at));
+      request.send();
+      if (request.status !== 206) throw new Error(`reading the disc: status ${request.status}`);
+      result = request.response as ArrayBuffer;
+    }
+    this.waited += performance.now() - start;
+    this.waits++;
+    return new Uint8Array(result);
+  }
+
+  private async later(at: number): Promise<void> {
+    const { source, slow } = this;
+    const start = performance.now();
+    try {
+      if (slow) await new Promise((resolve) => setTimeout(resolve, slow));
+      let result: ArrayBuffer;
+      if (typeof source !== "string") result = await source.slice(at * PIECE, (at + 1) * PIECE).arrayBuffer();
+      else {
+        const response = await fetch(source, { headers: { Range: range(at) } });
+        if (response.status !== 206) return;
+        result = await response.arrayBuffer();
+      }
+      if (!this.pieces.has(at)) this.keep(at, new Uint8Array(result));
+    } catch { // then `read` tries again, and says what is wrong
+    } finally {
+      this.coming.delete(at);
+      this.times.push(performance.now() - start);
+    }
+  }
+}

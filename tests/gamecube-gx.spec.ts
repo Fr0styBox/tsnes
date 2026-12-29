@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { LogWriter, playLog } from "../src/cores/gamecube/gx/log";
 import { type Picture, PictureMaker, C, COPY, DRAW, R, RECORD, SHOW } from "../src/cores/gamecube/gx/picture";
 import { Parser } from "../src/cores/gamecube/gx/parser";
-import { pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
+import { combine, pixelShader, vertexShader } from "../src/cores/gamecube/gx/shader";
 import { decodeTexture, textureBytes } from "../src/cores/gamecube/gx/texture";
 import { ARRAYS, decodeSlowly, Decoders, SLOTS, VERTEX_WORDS, VERTICES } from "../src/cores/gamecube/gx/vertices";
 import { GameCubeMemory, RAM, RAM_SIZE } from "../src/cores/gamecube/memory";
@@ -276,5 +276,43 @@ describe("recordings", () => {
     // The end of picture 0 only arrives with the next commands, when `begin`
     // is set already.
     expect(played).toEqual(real.slice(1, 3));
+  });
+});
+
+describe("colour stages", () => {
+  /** What the chip calculates for one number, in small steps. */
+  function stage(e: number, [a, b, c, d]: number[]): number {
+    const [bias, minus, clamped, scale] = [(e >> 16) & 3, (e >> 18) & 1, (e >> 19) & 1, (e >> 20) & 3];
+    [a, b, c] = [a & 255, b & 255, c & 255]; // only d has a sign
+    const part = c === 255 ? 256 : c + (c >= 128 ? 1 : 0);
+    const factor = [1, 2, 4, 1][scale];
+    let mixed = (a * (256 - part) + b * part) * factor;
+    if (scale !== 3) mixed += minus ? 127 : 128;
+    mixed = Math.floor(mixed / 256);
+    let result = (d + [0, 128, -128][bias]) * factor + (minus ? -mixed : mixed);
+    if (scale === 3) result = Math.floor(result / 2);
+    return Math.min(Math.max(result, clamped ? 0 : -1024), clamped ? 255 : 1023);
+  }
+
+  it("add, subtract, multiply and round as the chip does", () => {
+    // For alpha, the generated line is also valid JavaScript, which has the
+    // same rules for what is calculated first. That for colours is the same.
+    const mix8 = (a: number, b: number, c: number): number => {
+      [a, b, c] = [a & 255, b & 255, c & 255];
+      return (a << 8) + (b - a) * (c + (c >> 7));
+    };
+    const clamp = (x: number, low: number, high: number): number => Math.min(Math.max(x, low), high);
+    const inputs = (1 << 13) | (2 << 10) | (3 << 7) | (0 << 4); // c0, c1, c2, prev
+    const wrong: number[][] = [];
+    const values = [0, 1, 90, 127, 128, 200, 255];
+    for (let bias = 0; bias < 3; bias++) for (let rest = 0; rest < 16; rest++) {
+      const e = inputs | (bias << 16) | (rest << 18);
+      const line = new Function("mix8", "clamp", "c0", "c1", "c2", "prev", `return ${combine(e, true)}`);
+      for (const a of values) for (const b of values) for (const c of values) for (const d of [-1024, -114, 0, 1, 135, 1023]) {
+        const result = line(mix8, clamp, { a }, { a: b }, { a: c }, { a: d }) as number;
+        if (result !== stage(e, [a, b, c, d])) wrong.push([e, a, b, c, d, result]);
+      }
+    }
+    expect(wrong).toEqual([]);
   });
 });

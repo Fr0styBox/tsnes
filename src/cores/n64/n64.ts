@@ -45,7 +45,7 @@
  */
 
 import { CheatEngine, type Cheat } from "../shared/cheats";
-import type { Machine } from "../machine";
+import type { Machine, Meters } from "../machine";
 import {
   readEnvelope,
   StateReader,
@@ -62,7 +62,7 @@ import { ViJit } from "./jit/vi";
 import { N64Memory, RDRAM_SIZE, SPMEM_BASE } from "./memory";
 import { PAK_BYTES } from "./pif";
 import { parseN64Rom, type N64Rom } from "./rom";
-import { VideoOutput } from "./vi";
+import { VI_ORIGIN, VI_STATUS, VI_WIDTH, VideoOutput } from "./vi";
 
 /**
  * The buttons, in the bits where the PIF reports them: the first two bytes of a
@@ -174,6 +174,14 @@ export class N64 implements Machine {
    *  直前のフレームで表示するはずだった画像を、高速モードが描いていなかった。
    *  `framebuffer` には前の絵が残っている。 */
   pictureSkipped = false;
+  /** For meters(): pictures that the game has finished, and those of them that
+   *  fast mode left out.
+   *  meters()用。ゲームが完成させた画像の数と、そのうち高速モードが省いた数。 */
+  private pictures = 0;
+  private leftOut = 0;
+  /** Where in memory the image was that the VI showed last.
+   *  VI が最後に表示したイメージの、メモリ上の位置。 */
+  private shownAt = 0;
 
   /** `shared`: let other threads see the memory (memory.ts). `choice`: what
    *  should be different from the console the game expects.
@@ -199,7 +207,10 @@ export class N64 implements Machine {
     // is no SIMD, WebAssembly is too old for the rest as well.
     // 生成されたコードが SIMD を使うのは映像と音だけ。ただし、SIMD のない環境の
     // WebAssembly は古く、ほかの部分にも足りないものがある。
-    if (simdSupported()) this.cpu.jit = new CpuJit(this.cpu, this.bus, this.mem);
+    if (simdSupported()) {
+      this.cpu.jit = new CpuJit(this.cpu, this.bus, this.mem);
+      this.cpu.jit.times = this.bus.times;
+    }
     this.hleBoot();
   }
 
@@ -421,7 +432,50 @@ export class N64 implements Machine {
    *  ほとんどない。 */
   private scanout(): void {
     this.pictureSkipped = this.bus.rdp.shownIsUndrawn();
-    if (!this.pictureSkipped) this.video.scan(this.bus.vi, this.bus.field);
+    this.countPicture();
+    if (this.pictureSkipped) return;
+    const { times } = this.bus;
+    const start = times.now();
+    this.video.scan(this.bus.vi, this.bus.field);
+    times.video += times.now() - start;
+  }
+
+  /**
+   * How many pictures per second does the game make? The console shows 60, but
+   * hardly any game has a new one that often: Ocarina of Time makes 20. A game
+   * draws the next picture somewhere else in memory and then points the VI
+   * there, so a new address means a new picture.
+   *
+   * With interlacing, the address goes back and forth by one line, since each
+   * field shows every other line of the same picture. That doesn't count. Games
+   * that always draw into the image being shown can't be counted this way.
+   *
+   * ゲームが毎秒何枚の画像を作っているかを数える。本体は毎秒 60 回表示するが、毎
+   * 回新しい画像を用意するゲームはほとんどない。「時のオカリナ」では毎秒 20 枚。
+   * ゲームは、次の画像をメモリの別の場所に描いてから、VI の表示先をそこに切り替え
+   * る。そのため、アドレスが変われば新しい画像ということになる。
+   *
+   * インターレースでは、フィールドごとに同じ画像を 1 ラインおきに表示するので、
+   * アドレスが 1 ライン分だけ行き来する。これは数えない。表示中のイメージにいつも
+   * 直接描くゲームは、この方法では数えられない。
+   */
+  private countPicture(): void {
+    const { vi } = this.bus;
+    const origin = vi[VI_ORIGIN] & 0xffffff;
+    const line = (vi[VI_WIDTH] & 0xfff) * ((vi[VI_STATUS] & 3) === 3 ? 4 : 2);
+    if (Math.abs(origin - this.shownAt) <= 2 * line) return;
+    this.shownAt = origin;
+    this.pictures++;
+    if (this.pictureSkipped) this.leftOut++;
+  }
+
+  set stopwatch(clock: (() => number) | null) {
+    this.bus.times.clock = clock;
+  }
+
+  meters(): Meters {
+    const { rsp, rdp, video, compiled, compiling, longest } = this.bus.times;
+    return { pictures: this.pictures, leftOut: this.leftOut, rsp, rdp, video, compiled, compiling, longest };
   }
 
   /** The reset button. On the console, an NMI starts the boot code again; here

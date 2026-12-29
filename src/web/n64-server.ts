@@ -78,6 +78,7 @@
 import type { HardwareChoice } from "../cores/n64/library";
 import { N64 } from "../cores/n64/n64";
 import { SPMEM_BASE } from "../cores/n64/memory";
+import type { Meters } from "../cores/machine";
 import type { Cheat } from "../cores/shared/cheats";
 import { AudioRing } from "./audio-ring";
 import { describeSpeed, measureSpeed } from "./benchmark";
@@ -122,6 +123,11 @@ export interface RunRequest {
   /** Fast mode: pictures that may be left out in a row.
    *  高速モード: 続けて省いてよい画像の枚数。 */
   skip: number;
+  /** Is somebody looking at the performance monitor? Then the answer comes with
+   *  the console's meters, and only then are its parts timed.
+   *  パフォーマンスモニターが表示されているか。表示されていれば、返事に本体の
+   *  累計（meters）を付ける。各部の時間を計るのも、そのときだけ。 */
+  meters: boolean;
   /** Buffers from earlier frames, to be used again.
    *  以前のフレームで使ったバッファ。使い回すために返す。 */
   spare: ArrayBuffer[];
@@ -154,6 +160,8 @@ export interface FrameReply {
   /** The cartridge's save memory, if the game has written to it.
    *  カートリッジのセーブ用メモリ。ゲームが書き込んだ場合だけ入る。 */
   battery: Uint8Array | null;
+  /** Null if not asked for. / 頼まれていなければ null。 */
+  meters: Meters | null;
 }
 
 /** The console as it is after being switched on or loading a state.
@@ -175,6 +183,8 @@ export type Reply =
   /** Without an id: a frame went wrong.
    *  id がない場合は、フレームの実行中に失敗したことを示す。 */
   | { type: "failed"; id: number | null; message: string };
+
+const clock = (): number => performance.now();
 
 /** The part of memory that plugins can see. / メモリのうち、プラグインから見える範囲。 */
 const VISIBLE_BYTES = SPMEM_BASE + 0x2000;
@@ -248,6 +258,7 @@ export class N64Server {
     this.spare.push(...r.spare);
     r.pads.forEach((buttons, player) => machine.setButtons(player, buttons));
     machine.skipPictures(r.skip);
+    machine.stopwatch = r.meters ? clock : null;
     machine.runFrame();
 
     // Sound first: it is what must not be late.
@@ -268,7 +279,8 @@ export class N64Server {
     const ms = performance.now() - start;
     const { rumble } = machine;
     const fps = machine.nominalFps();
-    this.send({ type: "frame", count: machine.frameCount(), ms, picture, sound, ram, battery, fps, rumble }, transfer);
+    const meters = r.meters ? machine.meters() : null;
+    this.send({ type: "frame", count: machine.frameCount(), ms, picture, sound, ram, battery, fps, rumble, meters }, transfer);
   }
 
   private answerWithCondition(id: number): void {

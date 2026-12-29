@@ -40,6 +40,7 @@ N64 のエミュレーターの多くは、ゲームが使うグラフィック�
 | [vi.ts](vi.ts)、[ai.ts](ai.ts) | 映像と音の出力 |
 | [pif.ts](pif.ts) | コントローラー、コントローラパック、振動パック、EEPROM、セキュリティチップのチャレンジ |
 | [cart.ts](cart.ts)、[library.ts](library.ts) | ROM、SRAM、FlashRAM と、どのゲームに何が載っているかの一覧 |
+| [times.ts](times.ts) | 各プロセッサの処理にかかった時間の記録。パフォーマンスモニターで使います |
 | [jit/](jit/) | コンパイラ。[docs/WEBASSEMBLY.ja.md](../../../docs/WEBASSEMBLY.ja.md) で説明しています。 |
 
 ブラウザでは、コアは専用のスレッドで動きます（[n64-server.ts](../../web/n64-server.ts) と [remote-n64.ts](../../web/remote-n64.ts)）。アドレスに `?threads=off` を付けると、代わりにページのスレッドで動きます。バグを探すときに便利です。

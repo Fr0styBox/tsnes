@@ -21,6 +21,7 @@ import { KeptDiscs } from "./discs";
 import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
 import { HardwareControls } from "./hardware";
+import { MonitorChoice, MonitorView } from "./monitor-view";
 import type { PluginManager } from "./plugins/manager";
 import { TouchControls } from "./touch";
 
@@ -266,6 +267,8 @@ export function MobileUI(props: {
       <div class="phone-game">
         <canvas ref={props.canvasRef} />
         <div ref={props.overlayRef} class="plugin-overlay" />
+        {/* Below the menu button. / メニューボタンの下。 */}
+        {playing && !menu && <MonitorView host={host} top={48} />}
 
         {playing && !menu && showTouch && (
           <TouchControls input={host.input} system={host.input.system} />
@@ -428,6 +431,11 @@ export function MobileUI(props: {
                 </button>
               </div>
             )}
+
+            <div class="phone-row">
+              <span class="phone-label">Performance monitor</span>
+              <MonitorChoice host={host} button="phone-btn" />
+            </div>
 
             <HardwareControls host={host} phone />
 

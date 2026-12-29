@@ -165,6 +165,9 @@ export class Bus implements Serializable {
    *  見える）。 */
   private lastPadRead = [-2, -2];
   private lastPadBit = [0, 0];
+  /** Times the game has read a controller, for Nes.meters().
+   *  ゲームがコントローラーを読んだ回数。Nes.meters()で使う。 */
+  padReads = 0;
 
   private cpu!: Cpu;
 
@@ -506,6 +509,7 @@ export class Bus implements Serializable {
    * がこれ。
    */
   private readPad(port: number): number {
+    this.padReads++;
     const contiguous = this.clock.cpuCycles === this.lastPadRead[port] + 1;
     this.lastPadRead[port] = this.clock.cpuCycles;
     if (!contiguous) this.lastPadBit[port] = this.controllers[port].read();

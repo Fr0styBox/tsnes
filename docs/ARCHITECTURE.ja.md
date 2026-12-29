@@ -62,6 +62,7 @@ DMC チャンネルが DMA でサンプルを読むときは、バスを通じ�
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): ゲームキューブ用の同じ仕組み。こちらはスレッドが 2 つ必要です。1 つは本体を動かし、もう 1 つはグラフィックスチップを使って、専用のキャンバスに絵を描きます。そのピクセルがページに渡ることはありません。
 - [video.ts](../src/web/video.ts): PPU のフレームバッファ（ABGR）は、メモリ上の並びが ImageData と同じなので、1 回コピーするだけで表示できます。
 - [filters.ts](../src/web/filters.ts): 完成したフレームにかける画面フィルタ（Smooth、Soft、Scanlines、CRT）。WebGL2 のシェーダーで、初期設定ではオフです。設定画面かスマートフォンのメニューで選びます。
+- [monitor.ts](../src/web/monitor.ts) と [monitor-view.tsx](../src/web/monitor-view.tsx): ゲームの上に表示するパフォーマンスモニター。それぞれのコアは、ゲームがコントローラーを読んだフレームの数などの累計を持っています（[machine.ts](../src/cores/machine.ts) の `meters()`）。モニターは 1 秒に 1 回、それがどれだけ増えたかを調べます。コアは時計を持たないので、時間を計るときは外から時計を渡します。渡すのは、モニターが表示されている間だけです。
 - [touch.tsx](../src/web/touch.tsx): スマートフォンの画面に出る操作ボタン。キーボードやゲームパッドと同じ、フレームごとのコントローラーの値になります。
 - [movie.ts](../src/cores/shared/movie.ts): TAS の記録は、コントローラーごと、フレームごとに数値 1 つです。NES のムービーは、FCEUX で使える FM2 形式で読み書きします。ほかのゲーム機では `.tsm` を使います。
 - [input.ts](../src/web/input.ts) と [rumble.ts](../src/web/rumble.ts): キーボード、ゲームパッド、タッチの入力を、プレイヤーごとに 1 つの値にまとめます。N64 の振動パックは、振動できる機器があればそれを震わせます。

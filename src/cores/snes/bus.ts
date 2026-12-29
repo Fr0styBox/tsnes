@@ -135,6 +135,12 @@ export class SBus implements Bus65816 {
    *  現在のパッドの状態。SNES の 12 ビットの配置（本体側が設定する）。 */
   readonly pads = [0, 0];
   private autoJoy = [0, 0];
+  /** Times the game has looked at a controller, for Snes.meters(). The
+   *  automatic reading isn't one: that happens whether or not anybody wants to
+   *  know.
+   *  ゲームがコントローラーの状態を見た回数。Snes.meters()で使う。自動読み取り
+   *  そのものは数えない。ゲームが見るかどうかに関係なく行われるため。 */
+  padReads = 0;
 
   // DMA channel registers, raw ($4300-$437F).
   // DMA チャンネルのレジスタの値をそのまま持つ（$4300-$437F）。
@@ -533,6 +539,7 @@ export class SBus implements Bus65816 {
   }
 
   private joySerialRead(off: number): number {
+    this.padReads++;
     const i = off & 1;
     let bit: number;
     if (this.joyStrobe) {
@@ -602,10 +609,12 @@ export class SBus implements Bus65816 {
       case 0x4215: return (this.rdDiv >> 8) & 0xff;
       case 0x4216: return this.rdMpy & 0xff;
       case 0x4217: return (this.rdMpy >> 8) & 0xff;
-      case 0x4218: return this.autoJoy[0] & 0xff;
-      case 0x4219: return (this.autoJoy[0] >> 8) & 0xff;
-      case 0x421a: return this.autoJoy[1] & 0xff;
-      case 0x421b: return (this.autoJoy[1] >> 8) & 0xff;
+      case 0x4218: case 0x4219: case 0x421a: case 0x421b: {
+        // Two pads, the lower byte first. / パッド 2 つ分。下位バイトが先。
+        this.padReads++;
+        const pad = this.autoJoy[(off >> 1) & 1];
+        return (off & 1 ? pad >> 8 : pad) & 0xff;
+      }
       case 0x421c: case 0x421d: case 0x421e: case 0x421f:
         return 0; // pads 3/4 (multitap): absent / パッド 3/4（マルチタップ）: なし
       default:

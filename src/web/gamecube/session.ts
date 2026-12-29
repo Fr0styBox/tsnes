@@ -40,6 +40,7 @@ import { PictureMaker } from "../../cores/gamecube/gx/picture";
 import { buffersOf, type Buffers, trimmed } from "../../cores/gamecube/gx/records";
 import { CLOCK } from "../../cores/gamecube/hw/machine";
 import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
+import type { Meters } from "../../cores/machine";
 import { DiscFile, type DiscSource } from "./disc-file";
 import { recall, remember } from "./remember";
 import type { Hello, Sent } from "./render-worker";
@@ -169,6 +170,25 @@ export class Session {
     if (this.gc.di.due < this.gc.now + 1.1 * FIELD_CYCLES) await this.file.ready();
   }
 
+  /** Whether to time the graphics commands, for meters().
+   *  グラフィックスコマンドの処理時間を計るかどうか。meters()のためのもの。 */
+  set timed(on: boolean) {
+    this.gc.clock = on ? this.jit.clock : null;
+  }
+
+  /** For the performance monitor. Times are in milliseconds.
+   *  パフォーマンスモニター用。時間の単位はミリ秒。 */
+  meters(): Meters {
+    const { stats } = this.jit;
+    return {
+      pictures: this.drawing?.pictures ?? 0,
+      graphics: this.gc.graphicsTime,
+      compiled: stats.modules,
+      compiling: stats.time,
+      disc: this.file.waited,
+    };
+  }
+
   /** Call this now and then: writes down what was compiled.
    *  ときどき呼ぶ。コンパイルしたものを書き出す。 */
   remember(now: number): void {
@@ -279,6 +299,8 @@ export class Drawing {
    *  だった時刻（Sent を参照）。 */
   field = 0;
   began = NaN;
+  /** How many the game has made so far. / ゲームがこれまでに作った画像の数。 */
+  pictures = 0;
   /** Shaders from the last time are compiled.
    *  前回使われたシェーダーのコンパイルが終わると完了する。 */
   readonly prepared: Promise<void>;
@@ -289,6 +311,7 @@ export class Drawing {
   constructor(gc: GameCube, port: MessagePort) {
     this.maker = new PictureMaker(gc.mem, gc.parser);
     this.maker.onPicture = (picture) => {
+      this.pictures++;
       // Not copied, but handed over ("transferred"): afterwards, we don't have
       // the arrays any more. They come back when the picture is drawn, and are
       // used again, as making new ones for each picture would keep the browser

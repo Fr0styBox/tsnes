@@ -8,7 +8,7 @@ measuring. Nothing of it is in the app yet.
 |---|---|---|---|
 | 1 | Is recompiled CPU code fast enough? | wide program after 5 minutes: up to 2 ns per instruction, go on; up to 3.5, only for 30 fps or lighter games; above, stop | **passed**: 1.78 on a Pixel 7a |
 | 2 | Does a real game's CPU work fit, without graphics? | slowest 5% of frames: 12 ms (60 fps game) or 24 ms (30 fps) | **as good as passed**: 14.8 ms on a Pixel 7a, a flagship needs to be 1.25 times as fast |
-| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | measuring if a phone can draw as much as Melee does; an M4 can, with WebGPU and WebGL 2 |
+| 3 | Can one scene be drawn at full speed? | full speed for 10 minutes, slowest 5% within 1.25 frames | a Pixel 7a can draw as much as Melee does; writing the renderer, with WebGL 2 |
 
 Where the limits come from: a 60 fps frame has 16.7 ms, of which the CPU
 thread may take 12. If a demanding game executes 4 million instructions in
@@ -238,8 +238,8 @@ Anyone in the same network can read the image while that is running. Or leave
 
 ## Stage 3
 
-**Question:** can one scene be drawn at full speed? The plan is to draw with
-WebGPU, in a worker of its own.
+**Question:** can one scene be drawn at full speed? Drawing happens in a worker
+of its own. The plan was to use WebGPU; it became WebGL 2 (see below).
 
 ### First: is it possible at all?
 
@@ -273,6 +273,22 @@ times per picture:
 translates them later, in a process of its own. How much that costs only
 shows in how many pictures are possible at most. The numbers of the last two
 rows varied by a factor of two between runs, as other programs were running.
+
+The same on the Pixel 7a, in Brave (which has WebGPU, unlike Vanadium):
+
+| | WebGPU | WebGL 2 |
+|---|---|---|
+| Joined, 640 x 528 | 59.2 per second, 10 missed | 59.8, 1 missed |
+| Joined, 1280 x 1056 | 59.8, 1 missed | 59.6, 3 missed |
+| Not joined, 640 x 528 | **45.9, 209 missed** | 59.2, 11 missed |
+| As fast as possible, in the same order | 133, 48, 40 per second | 109, 78, 69 per second |
+| Our commands, joined, 640 x 528 | 2.7 ms, slowest 5% from 4.7 | 2.2 ms, slowest 5% from 5.6 |
+| Compiling 90 | 1.0 s | 1.3 s |
+
+**So the renderer uses WebGL 2.** It is fast enough, less sensitive to many
+small draw commands, and works in more browsers. What this doesn't show is how
+it goes together with the emulator, which keeps another core busy and warms
+the phone.
 
 Compiling is the weak spot. Without precautions, a new shader in the middle of
 a fight is a visible stutter. But there aren't many: the first two fights need

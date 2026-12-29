@@ -30,6 +30,7 @@
  * その後は、割り込みが来るまで別の処理をする。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { Disc } from "../disc";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
@@ -125,7 +126,7 @@ const NO_DISC = 0x03023a00;
 /** Commands that don't read. / 読み込み以外のコマンド。 */
 const SHORT = CLOCK * 0.0002;
 
-export class DiscInterface implements Device {
+export class DiscInterface implements Device, Serializable {
   readonly width = 4;
   private readonly regs = new Uint32Array(16);
   /** Bytes read so far. / これまでに読んだバイト数。 */
@@ -263,5 +264,21 @@ export class DiscInterface implements Device {
   private update(): void {
     const s = this.regs[STATUS >> 2];
     this.m.irq(Irq.Disc, (s & (s << 1) & HAPPENED) !== 0);
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    for (const v of [this.total, this.from, this.limit, this.since, this.due]) w.f64(v);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.total = r.f64();
+    this.from = r.f64();
+    this.limit = r.f64();
+    this.since = r.f64();
+    this.due = r.f64();
+    // In the middle of a read: its data has to be fetched once more.
+    // 読み込みの途中だった場合、そのデータをもう一度取り寄せる必要がある。
+    if (this.due !== Infinity) this.disc.prepare(this.offset(), this.regs[LENGTH >> 2]);
   }
 }

@@ -32,9 +32,10 @@
  * （別のプログラムに場所を空ける）か CDD1 0003（続けてよい）と答える。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { Ax } from "./ax";
 
-export interface Program {
+export interface Program extends Serializable {
   /** It was loaded, and starts at its beginning.
    *  読み込まれて、最初から動き始める。 */
   start(): void;
@@ -109,5 +110,14 @@ export class AxProgram implements Program {
   nudge(): void {}
   due(): void {
     this.voice.say(0xdcd10002, true);
+  }
+
+  saveState(w: StateWriter): void {
+    w.bool(this.listNext);
+    this.ax.saveState(w);
+  }
+  loadState(r: StateReader): void {
+    this.listNext = r.bool();
+    this.ax.loadState(r);
   }
 }

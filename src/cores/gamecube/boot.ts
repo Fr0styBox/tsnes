@@ -40,6 +40,7 @@
 
 import { IDLE_JUMPS } from "./cpu/idle";
 import type { GameCube } from "./gamecube";
+import { checksum } from "./hw/dsp";
 import { CLOCK } from "./hw/machine";
 import { CTR, GPR, LR, MSR, RAM_MASK } from "./memory";
 
@@ -131,6 +132,7 @@ export function boot(gc: GameCube): void {
   const word = (at: number, v: number): void => mem.writePhysical(at, v);
   const read = (at: number): number => mem.readPhysical(at);
   prepare(gc);
+  gc.program = `${disc.id}-${disc.version}`;
 
   // The apploader. Its header says where its first function is, and the length
   // of its two parts, which are loaded in one piece.
@@ -153,7 +155,7 @@ export function boot(gc: GameCube): void {
   gc.cpu.pc = call(gc, close) >>> 0;
   // Loops that only wait, for games where they can't be recognized (cpu/idle.ts).
   // 待つだけのループ。自動では見分けられないゲームのためのもの（cpu/idle.ts）。
-  gc.cpu.idleJumps = new Set(IDLE_JUMPS[`${disc.id}-${disc.version}`]);
+  gc.cpu.idleJumps = new Set(IDLE_JUMPS[gc.program]);
   // There is a new program everywhere: the compiler has to forget what it knows.
   // メモリ全体に新しいプログラムが入ったので、コンパイラは今までの情報を捨てな
   // ければならない。
@@ -182,6 +184,7 @@ export function bootProgram(gc: GameCube, file: Uint8Array): void {
   const { mem } = gc;
   const head = new DataView(file.buffer, file.byteOffset);
   prepare(gc);
+  gc.program = `program-${checksum(file).toString(16)}`;
   mem.store(head.getUint32(ZEROS) & RAM_MASK, new Uint8Array(head.getUint32(ZEROS + 4)));
   for (let at = 0; at < 4 * PARTS; at += 4) {
     const length = head.getUint32(LENGTHS + at);

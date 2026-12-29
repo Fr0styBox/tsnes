@@ -56,6 +56,7 @@
  * なしで受け入れられる。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { CLOCK } from "./machine";
 import type { SerialDevice } from "./exi";
 
@@ -77,7 +78,7 @@ const BUSY = 0x80;
 const PROGRAM_TIME = CLOCK * 0.2e-3;
 const ERASE_TIME = CLOCK * 2e-3;
 
-export class MemoryCard implements SerialDevice {
+export class MemoryCard implements SerialDevice, Serializable {
   /** Counts up with each change, for whoever stores the contents.
    *  変更のたびに増える。中身を保存する側のためのもの。 */
   changes = 0;
@@ -194,6 +195,30 @@ export class MemoryCard implements SerialDevice {
     this.changes++;
     this.busy = true;
     this.start(cycles);
+  }
+
+  /** With all that is stored on it: the game has read some of that already, and what it
+   *  remembers has to fit.
+   *  記録されている内容もすべて含める。ゲームはその一部をすでに読んでいて、覚えている
+   *  内容と合っていなければならない。 */
+  saveState(w: StateWriter): void {
+    w.bytes(this.data);
+    w.bytes(this.sent);
+    w.bytes(this.page);
+    w.f64(this.count);
+    w.f64(this.given);
+    w.bool(this.interrupts);
+    w.bool(this.busy);
+  }
+  loadState(r: StateReader): void {
+    r.bytes(this.data);
+    r.bytes(this.sent);
+    r.bytes(this.page);
+    this.count = r.f64();
+    this.given = r.f64();
+    this.interrupts = r.bool();
+    this.busy = r.bool();
+    this.changes++;
   }
 }
 

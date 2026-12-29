@@ -39,9 +39,18 @@ const MAGIC = 0x54534e53; // "TSNS"
 /** Appends numbers to a growing buffer, little-endian.
  *  数値をリトルエンディアンで、伸びていくバッファの末尾に追加する。 */
 export class StateWriter {
-  private buf = new Uint8Array(64 * 1024);
-  private view = new DataView(this.buf.buffer);
+  private buf: Uint8Array;
+  private view: DataView;
   private pos = 0;
+
+  /** `size`: room for so many bytes from the start. It grows if that isn't enough,
+   *  but for a big state, knowing it saves copying.
+   *  `size`: 最初から確保しておくバイト数。足りなければ伸びるが、大きなステートで
+   *  は、先に分かっていればコピーを減らせる。 */
+  constructor(size = 64 * 1024) {
+    this.buf = new Uint8Array(size);
+    this.view = new DataView(this.buf.buffer);
+  }
 
   // Make room for n more bytes. Doubling keeps the number of copies small
   // however long the state gets.
@@ -101,6 +110,21 @@ export class StateWriter {
 
   i32s(arr: Int32Array): void {
     for (let i = 0; i < arr.length; i++) this.i32(arr[i]);
+  }
+
+  /** An array of any type of number, as the bytes it has in memory. (All computers that
+   *  this runs on are little-endian.)
+   *  どの型の数の配列でも、メモリにあるバイト列のまま書く。（これが動くコンピュータ
+   *  は、すべてリトルエンディアン。） */
+  array(arr: ArrayBufferView): void {
+    this.bytes(new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength));
+  }
+
+  /** Its length, and the text in UTF-8. / 長さと、UTF-8 の文字列。 */
+  text(s: string): void {
+    const bytes = new TextEncoder().encode(s);
+    this.u32(bytes.length);
+    this.bytes(bytes);
   }
 
   finish(): Uint8Array {
@@ -164,6 +188,16 @@ export class StateReader {
 
   i32s(out: Int32Array): void {
     for (let i = 0; i < out.length; i++) out[i] = this.i32();
+  }
+
+  array(out: ArrayBufferView): void {
+    this.bytes(new Uint8Array(out.buffer, out.byteOffset, out.byteLength));
+  }
+
+  text(): string {
+    const bytes = new Uint8Array(this.u32());
+    this.bytes(bytes);
+    return new TextDecoder().decode(bytes);
   }
 
   /** Sanity check: a correct load consumes the entire snapshot.

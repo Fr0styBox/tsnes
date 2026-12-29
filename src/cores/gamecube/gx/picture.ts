@@ -82,6 +82,7 @@
  *   pixels     テクスチャのサイズ、フォグ（霧）、アルファと比べる値
  */
 
+import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { ShownPicture } from "../hw/vi";
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import type { Drawing, Parser } from "./parser";
@@ -214,6 +215,8 @@ const LEVELS = 0x60;
 interface Known {
   id: number;
   hash: number;
+  /** Its colours, if it has a palette. / パレットがある場合は、その色。 */
+  colours?: Uint16Array<ArrayBuffer> | null;
   /** The picture in which it was last looked at. / 最後に調べたのがどの画像のときか。 */
   picture: number;
 }
@@ -309,6 +312,11 @@ export class PictureMaker implements Drawing, Drawn {
     this.colours = new Int32Array(b.colours);
     this.setBlocks(b.blocks);
     this.records = new Int32Array(b.records);
+    this.clear();
+  }
+
+  /** Nothing is drawn yet. / まだ何も描かれていない状態にする。 */
+  private clear(): void {
     this.vertexCount = this.extraCount = this.indexCount = this.matrixCount = this.colourCount = this.blockBytes = this.recordCount = 0;
     [this.programs, this.textures, this.gone] = [[], [], []];
     this.slots.fill(-1);
@@ -828,7 +836,13 @@ export class PictureMaker implements Drawing, Drawn {
       s[n++] = count < 3 ? 0 : bp[0x26] & (count > 3 ? 0xffff : 0xff);
       for (let i = 0; i < stages; i++) s[n++] = bp[0x10 + i] & 0x1fffff;
     }
+    return this.find(n);
+  }
 
+  /** The program with the first `n` numbers of `settings`. A new one gets an id.
+   *  `settings` の最初の `n` 個の数を持つプログラム。新しければ ID を付ける。 */
+  private find(n: number): number {
+    const s = this.settings;
     // 0x01000193 is a prime number from FNV, a common hash. It spreads each bit
     // over many others.
     // 0x01000193 は、よく使われるハッシュ FNV の素数。1 つのビットの影響を、
@@ -847,6 +861,7 @@ export class PictureMaker implements Drawing, Drawn {
     const settings = s.slice(0, n);
     const id = this.programCount++;
     same.push({ id, settings });
+    const [channels, coordinates, stages] = [settings[0] & 15, (settings[0] >> 4) & 15, settings[0] >> 8];
     let at = 1;
     const take = (count: number): number[] => Array.from(settings.subarray(at, (at += count)));
     const key: ProgramKey = {
@@ -1224,13 +1239,21 @@ export class PictureMaker implements Drawing, Drawn {
       if (known.hash === hash) return known.id;
       this.gone.push(known.id);
     }
+    return this.send(
+      name, hash, { at, width, height, levels, format, palette: start << 8, paletteFormat: (palette >> 10) & 3 },
+      colours ? this.paletteMemory.slice(start << 8, (start << 8) + colours) : null,
+    );
+  }
+
+  /** Give a texture an id, and send it with this picture.
+   *  テクスチャに ID を付けて、この画像と一緒に送る。 */
+  private send(name: string, hash: number, source: Source, palette: Uint16Array<ArrayBuffer> | null): number {
+    const { at, width, height, levels, format, paletteFormat } = source;
     const id = this.nextId++;
-    this.found.set(name, { id, hash, picture: this.n });
-    this.sources.set(id, { at, width, height, levels, format, palette: start << 8, paletteFormat: (palette >> 10) & 3 });
-    this.textures.push({
-      id, width, height, levels, format, bytes: this.mem.load(at, bytes) as Uint8Array<ArrayBuffer>,
-      palette: colours ? this.paletteMemory.slice(start << 8, (start << 8) + colours) : null, paletteFormat: (palette >> 10) & 3,
-    });
+    const bytes = this.mem.load(at, levelsBytes(format, width, height, levels)) as Uint8Array<ArrayBuffer>;
+    this.found.set(name, { id, hash, colours: palette, picture: this.n });
+    this.sources.set(id, source);
+    this.textures.push({ id, width, height, levels, format, bytes, palette, paletteFormat });
     return id;
   }
 
@@ -1742,6 +1765,186 @@ export class PictureMaker implements Drawing, Drawn {
       r.decoders = this.decoders.get(r, size);
     }
     return r.decoders!;
+  }
+
+  // ---- save states / ステートセーブ --------------------------------------------------
+
+  /**
+   * The unfinished picture is part of the state. A game that makes 30 pictures per second
+   * is in the middle of one at the end of every other field, and when it asks for a pixel
+   * later, the answer must be the same as without loading.
+   *
+   * Textures and programs are the difficulty. The picture only has their numbers, and
+   * whoever draws it knows what belongs to a number. When a state is loaded, perhaps
+   * weeks later, other things have these numbers. So the state says what each of them is,
+   * and in loadState() everything gets a new number, one that was never used:
+   *
+   *   programs    their settings
+   *   textures    where they are in RAM: they are read from there again
+   *   copies      nothing but their number. These pictures exist only where they were
+   *               drawn, so whoever draws has to save them (see `images`).
+   *
+   * 作りかけの画像もステートに含まれる。毎秒 30 枚の画像を作るゲームでは、2 フィールド
+   * に 1 回、画像の途中でフィールドが終わる。しかも、後でゲームがピクセルを読んだとき、
+   * 答えは、ステートを読み込まなかった場合と同じでなければならない。
+   *
+   * 難しいのは、テクスチャとプログラム。画像の中にあるのはその番号だけで、番号が何を
+   * 指すかは描く側が知っている。ステートを読み込むのは何週間も後かもしれず、そのとき、
+   * 番号は別のものを指している。そこで、それぞれが何なのかをステートに書いておき、
+   * loadState()で、まだ使ったことのない新しい番号をすべてに付け直す。
+   *
+   *   プログラム  設定
+   *   テクスチャ  RAM のどこにあるか。そこから読み直す
+   *   コピー      番号だけ。この画像は描いた側にしかないので、保存するのも描く側
+   *               （`images` を参照）
+   */
+  saveState(w: StateWriter): void {
+    const { mem, records, kept } = this;
+    for (const a of [this.start, this.constants, this.paletteMemory, this.paletteHashes]) w.array(a);
+    w.u32(this.cleared);
+    w.u32(this.clearedColour);
+    w.i32(this.written);
+    w.u32(this.made.length);
+    for (const { at, bytes, hash } of this.made) [at, bytes, hash].forEach((v) => w.i32(v));
+
+    // What the numbers mean. / 番号が指すもの。
+    const programs = new Set<number>([kept[R.program - 1]]);
+    for (let at = 0; at < this.recordCount * RECORD; at += RECORD) if (records[at] === DRAW) programs.add(records[at + R.program]);
+    w.u32(programs.size);
+    const all = [...this.known.values()].flat();
+    for (const wanted of programs) {
+      const settings = all.find(({ id }) => id === wanted)?.settings ?? new Int32Array(0);
+      w.u32(wanted);
+      w.u32(settings.length);
+      w.array(settings);
+    }
+    const used = [...this.found].filter(([, t]) => t.picture === this.n);
+    w.u32(used.length);
+    for (const [name, { id, hash, colours }] of used) {
+      const { at, width, height, levels, format, palette, paletteFormat } = this.sources.get(id)!;
+      w.text(name);
+      for (const v of [id, hash, at, width, height, levels, format, palette, paletteFormat, colours?.length ?? 0]) w.i32(v);
+      if (colours) w.array(colours);
+    }
+    w.u32(this.copies.size);
+    for (const [at, { id, width, height, bytes, hash, picture }] of this.copies) {
+      for (const v of [at, id, width, height, bytes, hash, picture === this.n ? 1 : 0]) w.i32(v);
+    }
+    const replaced = this.images.slice(this.copies.size);
+    w.u32(replaced.length);
+    for (const id of replaced) w.u32(id);
+
+    // The picture. / 画像そのもの。
+    for (const n of [this.vertexCount, this.extraCount, this.indexCount, this.matrixCount, this.colourCount, this.blockBytes, this.recordCount]) w.u32(n);
+    w.bytes(mem.u8.subarray(VERTICES, VERTICES + 4 * VERTEX_WORDS * this.vertexCount));
+    w.bytes(mem.u8.subarray(EXTRAS, EXTRAS + 4 * EXTRA_WORDS * this.extraCount));
+    w.array(this.indices.subarray(0, this.indexCount));
+    w.array(this.matrices.subarray(0, this.matrixCount * MATRIX_FLOATS));
+    w.array(this.colours.subarray(0, this.colourCount * COLOUR_WORDS));
+    w.array(this.blockBits.subarray(0, this.blockBytes >> 2));
+    w.array(records.subarray(0, this.recordCount * RECORD));
+
+    // How far we are with it. / 画像の作成がどこまで進んでいるか。
+    for (const a of [kept, this.latest, this.latestWords, this.slots, this.rowsSeen, this.rows]) w.array(a);
+    for (const v of [this.changed, this.current, this.ownRow, this.shape, this.extraBase]) w.i32(v);
+    for (const v of [this.recoloured, this.indirect, this.ownMatrices, this.extras]) w.bool(v);
+  }
+
+  loadState(r: StateReader): void {
+    const { mem, kept } = this;
+    for (const a of [this.start, this.constants, this.paletteMemory, this.paletteHashes]) r.array(a);
+    this.cleared = r.u32();
+    this.clearedColour = r.u32();
+    this.written = r.i32();
+    this.made = Array.from({ length: r.u32() }, () => ({ at: r.i32(), bytes: r.i32(), hash: r.i32() }));
+
+    // The current picture is given up. But programs that would have been sent with it
+    // keep their numbers, so they come with the next one.
+    // 今作っている画像は捨てる。ただし、その画像と一緒に送るはずだったプログラムは番号
+    // を持ち続けるので、次の画像と一緒に送る。
+    const { programs } = this;
+    this.clear();
+    this.programs = programs;
+    this.found.clear();
+    this.copies.clear();
+    this.sources.clear();
+
+    const newProgram = new Map<number, number>();
+    for (let k = r.u32(); k > 0; k--) {
+      const id = r.u32();
+      const n = r.u32();
+      r.array(this.settings.subarray(0, n));
+      if (n) newProgram.set(id, this.find(n));
+    }
+    const newId = new Map<number, number>();
+    for (let k = r.u32(); k > 0; k--) {
+      const name = r.text();
+      const [id, hash, at, width, height, levels, format, palette, paletteFormat, colours] = Array.from({ length: 10 }, () => r.i32());
+      const list = new Uint16Array(colours);
+      r.array(list);
+      newId.set(id, this.send(name, hash, { at, width, height, levels, format, palette, paletteFormat }, colours ? list : null));
+    }
+    const image = (id: number): number => {
+      newId.set(id, this.nextId);
+      this.sources.set(this.nextId, null);
+      return this.nextId++;
+    };
+    for (let k = r.u32(); k > 0; k--) {
+      const [at, id, width, height, bytes, hash, now] = Array.from({ length: 7 }, () => r.i32());
+      this.copies.set(at, { id: image(id), width, height, bytes, hash, picture: now ? this.n : this.n - 1 });
+    }
+    for (let k = r.u32(); k > 0; k--) this.gone.push(image(r.u32()));
+
+    [this.vertexCount, this.extraCount, this.indexCount, this.matrixCount, this.colourCount, this.blockBytes, this.recordCount] = Array.from({ length: 7 }, () => r.u32());
+    r.bytes(mem.u8.subarray(VERTICES, VERTICES + 4 * VERTEX_WORDS * this.vertexCount));
+    r.bytes(mem.u8.subarray(EXTRAS, EXTRAS + 4 * EXTRA_WORDS * this.extraCount));
+    if (this.indexCount > this.indices.length) this.indices = new Uint32Array(this.indexCount);
+    r.array(this.indices.subarray(0, this.indexCount));
+    if (this.matrixCount * MATRIX_FLOATS > this.matrices.length) this.matrices = new Float32Array(this.matrixCount * MATRIX_FLOATS);
+    r.array(this.matrices.subarray(0, this.matrixCount * MATRIX_FLOATS));
+    if (this.colourCount * COLOUR_WORDS > this.colours.length) this.colours = new Int32Array(this.colourCount * COLOUR_WORDS);
+    r.array(this.colours.subarray(0, this.colourCount * COLOUR_WORDS));
+    if (this.blockBytes > this.blocks.byteLength) this.setBlocks(new ArrayBuffer(this.blockBytes));
+    r.array(this.blockBits.subarray(0, this.blockBytes >> 2));
+    if (this.recordCount * RECORD > this.records.length) this.records = new Int32Array(this.recordCount * RECORD);
+    const records = this.records.subarray(0, this.recordCount * RECORD);
+    r.array(records);
+
+    for (const a of [kept, this.latest, this.latestWords, this.slots, this.rowsSeen, this.rows]) r.array(a);
+    [this.changed, this.current, this.ownRow, this.shape, this.extraBase] = Array.from({ length: 5 }, () => r.i32());
+    [this.recoloured, this.indirect, this.ownMatrices, this.extras] = Array.from({ length: 4 }, () => r.bool());
+
+    // The new numbers. `kept` is a record without its first word.
+    // 新しい番号に置き換える。`kept` は、最初のワードを除いたレコード。
+    const renumber = (a: Int32Array, at: number): void => {
+      a[at + R.program] = newProgram.get(a[at + R.program]) ?? 0;
+      for (let i = at + R.texture; i < at + R.texture + 8; i++) a[i] = newId.get(a[i]) ?? -1;
+    };
+    renumber(kept, -1);
+    for (let at = 0; at < records.length; at += RECORD) {
+      if (records[at] === DRAW) renumber(records, at);
+      else records[at + C.texture] = newId.get(records[at + C.texture]) ?? -1;
+    }
+    for (let i = 0; i < 12; i++) this.array(i);
+  }
+
+  /** Numbers of the pictures that exist only where they were drawn, always in the same
+   *  order: the copies of the screen, and those that were replaced since the unfinished
+   *  picture used them. Whoever saves a state has to save these as well, and after
+   *  loading, they are the ones with the numbers in this list.
+   *  描いた側にしかない画像の番号。順序はいつも同じで、画面のコピーが先、作りかけの
+   *  画像が使った後で置き換えられたものが後。ステートを保存する側は、これらの画像も保存
+   *  しなければならない。読み込んだ後は、この一覧の番号がそれらの画像を指す。 */
+  get images(): number[] {
+    const images = new Set([...this.copies.values()].map(({ id }) => id));
+    for (let at = 0; at < this.recordCount * RECORD; at += RECORD) {
+      const draw = this.records[at] === DRAW;
+      for (let i = 0; i < (draw ? 8 : 1); i++) {
+        const id = this.records[at + (draw ? R.texture + i : C.texture)];
+        if (this.sources.get(id) === null) images.add(id);
+      }
+    }
+    return [...images];
   }
 }
 

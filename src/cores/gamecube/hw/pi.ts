@@ -39,6 +39,7 @@
  * どのデバイスかを調べ、次にそのデバイスのレジスタを読む。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { PENDING, PIPE, PIPE_COUNT, type GameCubeMemory } from "../memory";
 import { type Device, Irq } from "./machine";
 
@@ -54,7 +55,7 @@ const REVISION = 0x2c; //   which version of the chip this is / このチップ�
  *  CAUSE のビット: リセットボタンは押されていない。 */
 const NOT_PRESSED = 0x10000;
 
-export class ProcessorInterface implements Device {
+export class ProcessorInterface implements Device, Serializable {
   readonly width = 4;
   private cause = NOT_PRESSED;
   private mask = 0;
@@ -153,5 +154,16 @@ export class ProcessorInterface implements Device {
     }
     u8.copyWithin(PIPE, PIPE + whole, PIPE + count);
     u32[PIPE_COUNT >> 2] = count - whole;
+  }
+
+  saveState(w: StateWriter): void {
+    for (const v of [this.cause, this.mask, this.start, this.end, this.at]) w.u32(v);
+  }
+  loadState(r: StateReader): void {
+    this.cause = r.u32();
+    this.mask = r.u32();
+    this.start = r.u32();
+    this.end = r.u32();
+    this.at = r.u32();
   }
 }

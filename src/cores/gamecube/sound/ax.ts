@@ -109,6 +109,7 @@
  * バスは 32 ビットある。16 ビットに収めるのは最後の結果だけ。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { type GameCubeMemory, RAM, RAM_MASK } from "../memory";
 import { makeFilters, TAPS } from "./filters";
 import { MIXES } from "./mixes";
@@ -232,7 +233,7 @@ const TIME_PER_VOICE = 40_000;
 
 const clamp16 = (v: number): number => (v > 32767 ? 32767 : v < -32768 ? -32768 : v);
 
-export class Ax {
+export class Ax implements Serializable {
   /** What is on the buses, one after the other.
    *  各バスの内容。1 本ずつ順に並んでいる。 */
   private readonly buses = new Int32Array(9 * LENGTH);
@@ -703,5 +704,20 @@ export class Ax {
       }
     }
     voice[lastAt] = clamp16(v);
+  }
+
+  /** Voices are in RAM. Here is only what a list may still find from the one before.
+   *  ボイスは RAM にある。ここで保存するのは、前のリストから次のリストに残るものだけ。 */
+  saveState(w: StateWriter): void {
+    w.array(this.buses);
+    w.array(this.samples);
+    w.u32(this.lastStep);
+    w.u32(this.firstVoice);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.buses);
+    r.array(this.samples);
+    this.lastStep = r.u32();
+    this.firstVoice = r.u32();
   }
 }

@@ -39,6 +39,7 @@
  *   20010000   シリアルポート: 開発者の画面に出す文字
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { SerialDevice } from "./exi";
 
 const CARD_IDS = 0x14;
@@ -53,7 +54,7 @@ const CARD_CHECKS = 0x3a;
  *  にするため。 */
 const TIME = 0x2a000000;
 
-export class SettingsChip implements SerialDevice {
+export class SettingsChip implements SerialDevice, Serializable {
   readonly sram = new Uint8Array(64);
   /** Counts up with each change, for whoever stores them.
    *  変更のたびに増える。設定を保存する側のためのもの。 */
@@ -134,6 +135,24 @@ export class SettingsChip implements SerialDevice {
     if (isSram(what)) return this.sram[(((what - 0x20000100) >> 6) + i) & 63];
     return 0; // the serial port is always ready; there is no boot ROM
               // シリアルポートはいつも準備ができている。ブート ROM はない
+  }
+
+  saveState(w: StateWriter): void {
+    w.bytes(this.sram);
+    w.f64(this.time);
+    for (const v of [this.command, this.bytes, this.position]) w.u32(v);
+  }
+  /** What changed the settings doesn't matter to whoever stores them, so this counts as
+   *  a change, too.
+   *  設定を保存する側にとって、何が設定を変えたかは関係ない。そこで、これも変更として
+   *  数える。 */
+  loadState(r: StateReader): void {
+    r.bytes(this.sram);
+    this.time = r.f64();
+    this.command = r.u32();
+    this.bytes = r.u32();
+    this.position = r.u32();
+    this.changes++;
   }
 }
 

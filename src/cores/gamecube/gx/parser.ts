@@ -106,6 +106,7 @@
  * まで待つ。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { ShownPicture } from "../hw/vi";
 import { type GameCubeMemory, RAM_MASK } from "../memory";
 import { COMMANDS, COMMANDS_SIZE, LIST, makeCopier } from "./vertices";
@@ -148,6 +149,12 @@ export interface Drawing {
   /** A field has ended. This is what the TV shows (hw/vi.ts).
    *  フィールドが終わった。テレビに映っているのはこの画像（hw/vi.ts）。 */
   field(shown: ShownPicture | null): void;
+  /** Part of a save state (gamecube.ts): the unfinished picture, and all else that isn't
+   *  in the registers.
+   *  ステートセーブの一部（gamecube.ts）。作りかけの画像と、レジスタにはないほかのもの
+   *  すべて。 */
+  saveState(w: StateWriter): void;
+  loadState(r: StateReader): void;
 }
 
 /** Bytes of one coordinate: u8, s8, u16, s16, float. (The numbers 5 to 7 mean
@@ -161,7 +168,7 @@ export const NUMBER = [1, 1, 2, 2, 4, 4, 4, 4];
  *  888x、4444、6666、8888。x は誰も使わないバイト。 */
 export const COLOUR = [2, 3, 4, 2, 3, 4, 4, 4];
 
-export class Parser {
+export class Parser implements Serializable {
   readonly cp = new Uint32Array(256);
   /** XF has memory for matrices and lights below 0x1000, in words, and its
    *  registers after that. Most of both are floats, kept here as their bits.
@@ -439,5 +446,19 @@ export class Parser {
     const formats = [a >> 21, b, b >> 9, b >> 18, b >> 27, c >> 5, c >> 14, c >> 23];
     formats.forEach((f, i) => add((textures >> (2 * i)) & 3, (f & 1 ? 2 : 1) * NUMBER[(f >> 1) & 7]));
     return (this.sizes[format] = n);
+  }
+
+  saveState(w: StateWriter): void {
+    for (const registers of [this.cp, this.xf, this.bp]) w.array(registers);
+    w.u32(this.mask);
+    w.u32(this.length);
+    w.bytes(this.bytes.subarray(COMMANDS, COMMANDS + this.length));
+  }
+  loadState(r: StateReader): void {
+    for (const registers of [this.cp, this.xf, this.bp]) r.array(registers);
+    this.mask = r.u32();
+    this.length = r.u32();
+    r.bytes(this.bytes.subarray(COMMANDS, COMMANDS + this.length));
+    this.sizes.fill(0);
   }
 }

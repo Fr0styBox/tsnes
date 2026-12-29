@@ -167,6 +167,8 @@ export class LogWriter {
       depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
       colourAt: (x, y) => drawing?.colourAt(x, y) ?? 0,
       field: (shown) => drawing?.field(shown),
+      saveState: (w) => drawing?.saveState(w),
+      loadState: (r) => drawing?.loadState(r),
       bp: (reg, before) => {
         drawing?.bp(reg, before);
         const v = parser.bp[reg];

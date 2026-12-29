@@ -17,6 +17,7 @@
  * 起こせる。プログラムはこれを使って、どこまで再生されたかを知る。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 const CONTROL = 0x0; // AICR
@@ -34,7 +35,7 @@ const RESET = 0x20; //   the counter goes to 0 / カウンタを 0 に戻す
 export const DMA_SLOW = 0x40; // the DMA's rate: 32 kHz instead of 48
                               // DMA のサンプリング周波数。48 kHz ではなく 32 kHz
 
-export class AudioInterface implements Device {
+export class AudioInterface implements Device, Serializable {
   readonly width = 4;
   private readonly regs = new Uint32Array(4);
   /** The count at a time, from which it goes on by itself: nobody has to add
@@ -89,5 +90,16 @@ export class AudioInterface implements Device {
 
   private update(): void {
     this.m.irq(Irq.Audio, (this.regs[0] & IRQ) !== 0 && (this.regs[0] & IRQ_ALLOWED) !== 0);
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.f64(this.base);
+    w.f64(this.since);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.base = r.f64();
+    this.since = r.f64();
   }
 }

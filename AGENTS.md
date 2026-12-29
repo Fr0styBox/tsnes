@@ -49,9 +49,11 @@ BENCH=1 npx vitest run tests/bench.spec.ts
 # AccuracyCoin: every page on a fresh console, or single pages by name
 npx vite-node scripts/accuracycoin-all.ts
 npx vite-node scripts/accuracycoin-page.ts -- <suite>
-# GameCube: draw the same graphics commands here and in Dolphin, and compare.
-# Needs Dolphin and a disc; the head of the file has the arguments.
+# GameCube: draw the same graphics commands here and in Dolphin, and compare: those of
+# a game or free program, or a test of every setting. Both need Dolphin; the heads of
+# the files have the arguments.
 npx vite-node scripts/compare-gx.ts
+npx vite-node scripts/test-gx.ts
 ```
 
 ## Rules for the cores

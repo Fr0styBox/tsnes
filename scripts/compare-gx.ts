@@ -3,7 +3,7 @@
  * them drawn by us and by Dolphin, and compares pixel by pixel.
  *
  *   npx esbuild scripts/compare-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<somewhere>.mjs
- *   node <somewhere>.mjs <disc image> <Dolphin.app> <Chromium browser> <new folder> <field,field,...> [picture]
+ *   node <somewhere>.mjs <disc image or .dol> <Dolphin.app> <Chromium browser> <new folder> <field,field,...> [picture]
  *
  * Start it in the project's folder. For each field, the folder then has
  * <field>.png: ours, Dolphin's, and the difference, four times as bright.
@@ -29,7 +29,7 @@
  * エミュレーターと Dolphin の両方に描かせて、ピクセル単位で比べる。
  *
  *   npx esbuild scripts/compare-gx.ts --bundle --platform=node --format=esm --packages=external --outfile=<出力先>.mjs
- *   node <出力先>.mjs <ディスクイメージ> <Dolphin.app> <Chromium 系ブラウザ> <新しいフォルダ> <フィールド,フィールド,...> [picture]
+ *   node <出力先>.mjs <ディスクイメージまたは .dol> <Dolphin.app> <Chromium 系ブラウザ> <新しいフォルダ> <フィールド,フィールド,...> [picture]
  *
  * プロジェクトのフォルダで起動する。終わると、フィールドごとに<field>.png が
  * できる。中身は、このエミュレーターの絵、Dolphin の絵、4 倍明るくした差の 3
@@ -54,10 +54,10 @@
  * ウィンドウを開くが、ブラウザは開かない。
  */
 
-import { existsSync, mkdirSync, openSync, readSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { GameBench } from "../src/cores/gamecube/bench/game";
-import { boot } from "../src/cores/gamecube/boot";
+import { boot, bootProgram } from "../src/cores/gamecube/boot";
 import { Disc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
 import { LogWriter } from "../src/cores/gamecube/gx/log";
@@ -83,15 +83,19 @@ const COMPARED = Number(compared);
 function record(): void {
   const fields = names.filter((name) => !existsSync(recording(name))).map(Number).sort((a, b) => a - b);
   if (!fields.length) return;
+  // A program without a disc, like those that people write at home, or a disc.
+  // 個人が作ったもののような、ディスクのないプログラムか、ディスク。
+  const alone = image.endsWith(".dol");
   const file = openSync(image, "r");
-  const gc = new GameCube(new Disc((at, n) => {
+  const gc = new GameCube(alone ? Disc.none() : new Disc((at, n) => {
     const bytes = new Uint8Array(n);
     readSync(file, bytes, 0, n, at);
     return bytes;
   }));
   const jit = new CpuJit(gc.cpu, gc.mem);
   gc.runner = jit;
-  boot(gc);
+  if (alone) bootProgram(gc, new Uint8Array(readFileSync(image)));
+  else boot(gc);
   const bench = new GameBench(gc, jit, () => performance.now());
   for (const field of fields) {
     // A few fields earlier, so that it knows all constants by then.

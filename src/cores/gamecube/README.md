@@ -5,7 +5,8 @@ English | [日本語](README.ja.md)
 **Experimental.** A GameCube that runs Super Smash Bros. Melee and the beginning
 of The Legend of Zelda: The Wind Waker at full speed on a phone. It is made to
 run any game, but these two (both from the USA, Melee in version 1.02) are the
-only ones that have been tried so far.
+only games that have been tried so far. Free programs, among them Dolphin's tests for
+the real console, check the rest.
 
 ## Three decisions behind it
 
@@ -41,14 +42,14 @@ nobody here has ever seen.
 | File | What it is |
 |---|---|
 | [gamecube.ts](gamecube.ts) | The console: connects the parts, and decides what happens when. **Start here.** |
-| [boot.ts](boot.ts), [disc.ts](disc.ts) | From a disc image to a running game |
+| [boot.ts](boot.ts), [disc.ts](disc.ts) | From a disc image, or the file of a single program, to a running game |
 | [memory.ts](memory.ts) | All memory in one block that compiled code can reach |
 | [cpu/](cpu/) | Gekko, the processor: the interpreter, and which loops only wait |
 | [jit/](jit/) | The compiler. Start with [cpu-code.ts](jit/cpu-code.ts). |
 | [hw/](hw/) | Interrupts, video timing, disc drive, controllers, memory cards, clock |
 | [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
 | [dsp/](dsp/) | The sound processor, for all other sound programs. Start with [state.ts](dsp/state.ts) and [interpreter.ts](dsp/interpreter.ts). Its compiler is [code.ts](dsp/code.ts). |
-| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [peek.ts](gx/peek.ts), [pixel.ts](gx/pixel.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
+| [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [peek.ts](gx/peek.ts), [pixel.ts](gx/pixel.ts), [pokes.ts](gx/pokes.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
 
@@ -86,13 +87,18 @@ the work:
 
 - **Discs**: `.iso`, `.gcm` and `.ciso`. Dolphin can convert compressed formats
   to `.iso`.
+- **Programs without a disc** (`.dol`), as people write them for the console at home.
+  The core can start them (`bootProgram()`), but the app can't open them yet.
 - **Controllers**: four, with both sticks, shoulder buttons that feel how far
   they are pressed, and rumble. Keyboard, gamepads and touch.
 - **Memory cards**: each game has a card of its own, with 251 blocks. Cards
   (`.raw`) and single saves (`.gci`) can be exchanged with Dolphin.
-- **Graphics**: what Melee and the beginning of The Wind Waker use. That includes
-  all texture formats, mipmaps, 16 colour stages, 8 lights, fog, copies of the
-  screen and of its depth, depth from textures, and indirect textures.
+- **Graphics**: all that the chip can do, except for what is listed at the end. That
+  includes all formats of vertices and textures, matrices for each vertex, 8 lights,
+  bumps, mipmaps, 16 colour stages, indirect textures, fog, blending, logic operations,
+  lines and points, copies of the screen and of its depth, and depth from textures. The
+  processor can read and write single pixels of the screen, and draw whole pictures
+  without the graphics chip.
 
 ## What it passes
 
@@ -100,20 +106,44 @@ All of this runs with `npm test`. Nothing has to be downloaded.
 
 | Test | Result |
 |---|---|
-| 173 processor instructions with 120 random inputs each, against Dolphin's interpreter | 68 of 20,760 results differ, for known reasons (below) |
+| 173 processor instructions with 120 random inputs each, against Dolphin's interpreter | 22 of 20,760 results differ, for known reasons (below) |
 | Compiled code against the interpreter, on random programs | identical |
 | AX: every format, loop, pitch and volume ramp, against the original program on Dolphin's exact DSP | identical, except for voices that go through the pitch filters (below): there, the difference is below -30 dB |
 | The Zelda program: the same, and its filters, echoes and chorus | identical |
 | The sound processor: every instruction and 1,500 short programs, against Dolphin's interpreter | identical, interpreted and compiled |
 | Memory cards, disc, controllers, graphics commands | small programs of our own |
 
-These need a disc, and Dolphin for comparison, so they are run by hand:
+These need Dolphin for comparison, and most of them a disc, so they are run by hand:
 
-- **Pictures.** [compare-gx.ts](../../../scripts/compare-gx.ts) records what
-  a game sends to the graphics chip and has both emulators draw it. In a dozen
-  moments from Melee's fights, menus and Classic mode, the average difference is
-  1 to 4 of 255. In The Wind Waker, from the title to the first island, it is
-  below 2. Dolphin's own two renderers differ from each other by 3 to 6.
+- **Every setting of the graphics chip.** [test-gx.ts](../../../scripts/test-gx.ts)
+  has both emulators draw 1,988 small pictures, which use the chip's features one by one
+  and in combination ([all-scenes.ts](../../../scripts/gx/all-scenes.ts)). It needs no
+  disc. Dolphin has two renderers, one for the graphics card, and one in software. In
+  1,267 pictures, ours is the same as both, apart from rounding. In 710, those two differ, and
+  ours is the same as one of them, in 9 it's between them, and 2 are different: a copy of the
+  screen at half size, in a format with few colours. The core's own answers for single
+  pixels are right in all of them except the copies of the screen (below), and in 7
+  where a graphics card rounds the corners of triangles.
+- **Pictures of games.** [compare-gx.ts](../../../scripts/compare-gx.ts) records what
+  a game sends to the graphics chip and has both emulators draw it. In 13
+  moments from Melee's fights, menus and Classic mode, the average difference to
+  Dolphin's normal renderer is 0.0 to 0.8 of 255. In 12 of The Wind Waker, from the title
+  to the first island, it's 0.0 to 0.6, and 2.0 in one view of the sea (see "Fog" below).
+  Dolphin's own two renderers differ from each other by 1 to 6.
+- **Free programs.** GC Controller Test 1.2, SuDokuL 1.5, Trogdor Reburninated 2.4,
+  Swiss r2191, not64 (20260410) and the 240p Test Suite run. Apart from the first, which
+  draws its text with the processor, their pictures were compared as well: the difference
+  is 0.0 to 0.5.
+- **Tests for the real console.** The Dolphin project has
+  [programs](https://github.com/dolphin-emu/hwtests) that contain what a real console
+  answered. Compiled with devkitPPC, they run here as well. All results are right for loads,
+  carries, rotations, special registers, and in the graphics chip for colour stages
+  (63,554), light (65,536), and which pixels a triangle covers (519). So are those for the
+  conversion to integers and the estimate of 1 / x, but these tests have billions of inputs, and
+  were stopped after 0.1 and 3.0 billion. For clipping, 12 of 16 are; the other 4 expect a pixel outside of the
+  shape that they draw, and Dolphin doesn't draw it either. The tests for the flags in FPSCR,
+  for rounding to singles, for tiny numbers, for NaNs and for moving halves of a pair have
+  errors, all for the reasons below.
 - **Saves.** Dolphin's Melee continued a save made here, and the other way
   round.
 - **Original sound programs.** AX and the Zelda program, run by our sound
@@ -156,7 +186,9 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 - **Processor.** Multiply-add rounds twice, so in rare cases the last bit
   differs. Numbers below 2^-126 aren't made zero. Doing it right would cost
   much time, and no game is known to notice. Results are always rounded to the
-  nearest number, and arithmetic doesn't report anything in FPSCR.
+  nearest number, and arithmetic doesn't report anything in FPSCR. When halves of a pair
+  of numbers are only moved, they aren't rounded, even if they are more precise than
+  the real registers' halves can be.
 - **Addresses** are translated in the one fixed way that games use. There are no
   page tables.
 - **Timing.** Every instruction counts as one cycle: the real processor
@@ -166,13 +198,25 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   too complicated for it, so its address is in a list ([idle.ts](cpu/idle.ts)).
 - **The pitch filters** of AX use a table from the console's ROM, which
   can't be included. [filters.ts](sound/filters.ts) calculates one of its own.
-- **Reading the depth.** Games can ask how far away a pixel of the unfinished
-  picture is, for example whether something hides the sun. The graphics card
-  can't answer that, or games would run differently on each one. So the core
-  calculates it from the triangles, leaving out those with holes
-  ([peek.ts](gx/peek.ts)).
+- **Reading pixels.** Games can ask how far away a pixel of the unfinished
+  picture is, for example whether something hides the sun, or which colour it has. The
+  graphics card can't answer that, or games would run differently on each one. So the
+  core calculates such a pixel itself, from everything that was drawn so far
+  ([peek.ts](gx/peek.ts), [pixel.ts](gx/pixel.ts)). It doesn't know textures that are
+  copies of the screen: they count as transparent.
+- **Writing pixels.** What the processor writes to the chip's screen is drawn as small
+  rectangles ([pokes.ts](gx/pokes.ts)). There is room for 50,000 of them per picture.
 - **Copies of the screen** stay on the graphics card. A game that looks at them
   with the processor would find something old in memory.
+- **Logic operations.** The triangles of one draw are combined with what was there
+  before it, and don't see each other where they overlap.
+- **Switched off clipping.** The chip can draw what is too near or too far. Here, such
+  corners are moved to the limit, so depths in between are a little different.
+- **Fog** can depend on the direction, with a table for how much more there is
+  at the sides of the picture. We use it as the console's documentation says. Dolphin
+  calculates in another way, so there the sea in The Wind Waker looks slightly different.
+- **The font in the console's ROM** can't be included. Programs that write with it show no
+  text.
 
 ## What is missing
 
@@ -180,10 +224,7 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
   game's memory.
 - **Sound**: music that the disc drive plays by itself, and routines in the sound
   processor's ROM that are only used for talking to a Game Boy Advance.
-- **Graphics**: more than two texture coordinates per vertex (Melee uses them,
-  with little effect), more than one texture matrix per vertex, lines, logic
-  operations, and reading colours of the screen with the processor. The report
-  of `gamecube.html` lists which missing features a
-  game asked for.
+- **Graphics**: the mode with smoothed edges, which takes three samples per pixel (such
+  pictures are drawn without it), and the filter against flickering on old televisions.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

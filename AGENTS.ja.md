@@ -37,9 +37,11 @@ BENCH=1 npx vitest run tests/bench.spec.ts
 # AccuracyCoin: すべてのページを毎回新しい本体で実行。または名前を指定して1ページだけ
 npx vite-node scripts/accuracycoin-all.ts
 npx vite-node scripts/accuracycoin-page.ts -- <suite>
-# ゲームキューブ: 同じグラフィックスコマンドをこのコアとDolphinで描いて比べる。
-# Dolphinとディスクが必要。引数の説明はファイルの先頭にある。
+# ゲームキューブ: 同じグラフィックスコマンドをこのコアとDolphinで描いて比べる。1つ目は
+# ゲームやフリーのプログラムのコマンド、2つ目はすべての設定のテスト。どちらもDolphinが
+# 必要。引数の説明はファイルの先頭にある。
 npx vite-node scripts/compare-gx.ts
+npx vite-node scripts/test-gx.ts
 ```
 
 ## コアの規則

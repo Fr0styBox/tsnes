@@ -66,6 +66,7 @@
 
 import { Gekko, type Hardware, MSR_EE, Vector } from "./cpu/gekko";
 import type { Disc } from "./disc";
+import { FARTHEST } from "./gx/depth";
 import { Parser } from "./gx/parser";
 import { AudioInterface } from "./hw/ai";
 import { CommandProcessor, PixelEngine } from "./hw/cp";
@@ -439,6 +440,15 @@ export class GameCube implements Machine, Hardware {
   read(addr: number, size: number): number {
     const device = this.deviceAt(addr);
     if (!device) {
+      // The graphics chip's own memory with the unfinished picture, and bit 22: how
+      // far away each pixel is. See gx/depth.ts. If nobody draws, it's empty.
+      // グラフィックスチップ自身のメモリにある、描きかけの画像。ビット 22 が 1
+      // なら、各ピクセルの深度になる。gx/depth.ts を参照。描画する側がなけれ
+      // ば、何も描かれていない。
+      if ((addr >>> 22) === (0xc8400000 >>> 22)) {
+        if (this.mem.u32[PIPE_COUNT >> 2]) this.drain();
+        return this.parser.drawing?.depthAt((addr >> 2) & 0x3ff, (addr >> 12) & 0x3ff) ?? FARTHEST;
+      }
       this.onUnknown("read", addr);
       return 0;
     }

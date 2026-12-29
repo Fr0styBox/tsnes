@@ -70,7 +70,9 @@
  * （WebGL のほかの癖については、gl-bench.ts にも説明がある。）
  */
 
-import { C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, type ProgramKey, R, RECORD, SHOW } from "../../cores/gamecube/gx/picture";
+import {
+  C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT, type ProgramKey, R, RECORD, SHOW,
+} from "../../cores/gamecube/gx/records";
 import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
@@ -95,10 +97,19 @@ interface Program {
   /** Which of the 8 maps it reads. / 8 枚のマップのうち、どれを読むか。 */
   maps: number[];
   /** Bytes of its first block, which has room for as many matrices as it has
-   *  texture coordinates. The others always have the same size.
+   *  texture coordinates; and of its third, which is longer with indirect
+   *  textures. The second always has the same size.
    *  最初のブロックのバイト数。テクスチャ座標と同じ数の行列が入る大きさになる。
-   *  ほかのブロックの大きさは一定。 */
+   *  次が 3 つ目のブロックで、インダイレクトテクスチャがあると長くなる。2 つ目の
+   *  大きさは一定。 */
   transform: number;
+  pixels: number;
+  /** Where to set the alpha for the screen, if it isn't the pixel's own, and what
+   *  it was set to last. -1: none.
+   *  ピクセル自身のものとは別のアルファを画面に書くときの設定先と、最後に設定した
+   *  値。-1: なし。 */
+  alphaPlace: WebGLUniformLocation | null;
+  alpha: number;
   /** When it was given to the compiler. / コンパイラに渡した時刻。 */
   since: number;
 }
@@ -135,12 +146,12 @@ void main() {
 }`;
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
- *  gx/picture.ts. Of the formats for depth, only 6 is known from a game.
+ *  gx/picture.ts. Of the formats for depth, only 6 and 11 are known from games.
  *  Brightness goes from 16 to 235, as on television, not from 0 to 255.
  *  スクリーンの色のどの成分をどこに入れるかを、フォーマットごとに決める。輝度
  *  なら 16、深度なら 32、スクリーンにアルファがあれば 64 が加わる。
  *  gx/picture.ts の copy()を参照。深度のフォーマットのうち、ゲームで使われて
- *  いるのが確認できているのは 6 だけ。輝度の範囲は 0〜255 ではなく、テレビと
+ *  いるのが確認できているのは 6 と 11 だけ。輝度の範囲は 0〜255 ではなく、テレビと
  *  同じ 16〜235。 */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
@@ -156,7 +167,7 @@ void main() {
     // 24 ビットなので、最も遠い深度が 1 つ増え、ここでは 0 になってしまう。）
     int z = int(round(texture(far, at).r * 16777215.0));
     vec4 c = vec4(ivec4(z >> 16, z >> 8, z, 255) & 255) / 255.0;
-    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 12 ? c.bbbg : c;
+    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.bbbg : c;
     return;
   }
   vec4 c = texture(screen, at);
@@ -317,7 +328,8 @@ export class Renderer {
     const key = JSON.parse(settings) as ProgramKey;
     const program: Program = {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
-      transform: 64 + 96 * Math.max(key.coordinates.length, 1), since: performance.now(),
+      transform: 64 + 96 * Math.max(key.coordinates.length, 1), pixels: key.indirect ? PIXELS_BYTES_INDIRECT : PIXELS_BYTES,
+      alphaPlace: null, alpha: -1, since: performance.now(),
     };
     this.known.set(settings, program);
     this.pending.push(program);
@@ -413,6 +425,8 @@ export class Renderer {
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
     gl.uniform1i(gl.getUniformLocation(p.program, "colours"), 9);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
+    p.alphaPlace = gl.getUniformLocation(p.program, "constantAlpha");
+    gl.uniform1f(p.alphaPlace, p.alpha);
     for (const s of p.shaders) gl.deleteShader(s);
     const now = performance.now();
     this.stats.blocked += now - start;
@@ -454,13 +468,13 @@ export class Renderer {
   }
 
   /** How to read a texture: beyond its edges, smoothed or not, and which of
-   *  its levels. `mode` is explained at R and findTextures() in picture.ts. In
+   *  its levels. `mode` is explained at findTextures() in picture.ts. In
    *  WebGL, that is a "sampler", an object of its own, as one texture may be read
    *  in different ways. MAG is for textures that are enlarged, MIN for smaller
    *  ones. In names like LINEAR_MIPMAP_NEAREST, the first part is about texels,
    *  the second about levels: mix the nearest ones, or take only one.
    *  テクスチャの読み方。端の外側をどうするか、滑らかにするか、どのレベルを使う
-   *  か。`mode` の説明は、picture.ts の R と findTextures()にある。1 枚の
+   *  か。`mode` の説明は、picture.ts の findTextures()にある。1 枚の
    *  テクスチャを違う方法で読むことがあるので、WebGL ではこれを「サンプラー」
    *  （sampler）という別のオブジェクトにする。MAG は拡大するとき、MIN は縮小
    *  するときの設定。LINEAR_MIPMAP_NEAREST のような名前では、前半がテクセル、
@@ -620,7 +634,7 @@ export class Renderer {
    *  最後に設定した値。同じ設定をくり返さないためのもの。WebGL の呼び出しには 1
    *  回ごとにコストがかかり、描画と描画の間で変わるものは少ない。 */
   private readonly last = {
-    program: -1, state: "", blocks: new Int32Array(3), size: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
+    program: -1, state: "", blocks: new Int32Array(3), size: 0, pixels: 0, textures: new Int32Array(8), samplers: new Int32Array(8),
   };
   /** Something else has changed the switches: set everything anew.
    *  ほかの処理が設定を変えたので、すべて設定し直す。 */
@@ -641,10 +655,10 @@ export class Renderer {
     this.forget();
   }
 
-  /** One DRAW: the record's words are explained at R in picture.ts. 704 and 128
-   *  are the sizes of the blocks "Lights" and "Pixels".
-   *  DRAW を 1 つ処理する。レコードの各ワードの説明は、picture.ts の R にある。
-   *  704 と 128 は、ブロック"Lights"と"Pixels"の大きさ。 */
+  /** One DRAW: the record's words are explained in records.ts. 704 is the
+   *  size of the block "Lights".
+   *  DRAW を 1 つ処理する。レコードの各ワードの説明は records.ts にある。704 は、
+   *  ブロック"Lights"の大きさ。 */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
     const { gl, last } = this;
     if (!r[at + R.count]) return;
@@ -662,7 +676,10 @@ export class Renderer {
       gl.bindBufferRange(gl.UNIFORM_BUFFER, 0, blocks, (last.blocks[0] = r[at + R.transform]), program.transform);
     }
     if (last.blocks[1] !== r[at + R.lights]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, blocks, (last.blocks[1] = r[at + R.lights]), 704);
-    if (last.blocks[2] !== r[at + R.pixels]) gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, (last.blocks[2] = r[at + R.pixels]), 128);
+    if (last.blocks[2] !== r[at + R.pixels] || last.pixels !== program.pixels) {
+      last.pixels = program.pixels;
+      gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, blocks, (last.blocks[2] = r[at + R.pixels]), program.pixels);
+    }
     for (const map of program.maps) {
       const [id, sampler] = [r[at + R.texture + map], r[at + R.sampler + map]];
       if (last.textures[map] !== id) {
@@ -672,18 +689,37 @@ export class Renderer {
       }
       if (last.samplers[map] !== sampler) gl.bindSampler(map, this.sampler((last.samplers[map] = sampler)));
     }
-    if (!this.setState(r, at)) return;
-    gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
-    this.stats.draws++;
+    const draw = (depth: number, blend: number, alpha: number): void => {
+      if (alpha !== program.alpha) gl.uniform1f(program.alphaPlace, (program.alpha = alpha));
+      if (!this.setState(r, at, depth, blend, alpha >= 0)) return;
+      gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+      this.stats.draws++;
+    };
+    const [depth, blend] = [r[at + R.depth], r[at + R.blend]];
+    if (!r[at + R.alpha]) return draw(depth, blend, -1);
+    // The screen shall get another alpha than the one from the program. But if that
+    // one is needed for blending (factors 4 and 5), a program can't put out both.
+    // So draw it twice: first only colour, then only alpha. The second time, the
+    // depth is that of the first (2: "equal"), if it was written.
+    // 画面に、プログラムの計算とは別のアルファを書く。ただし、ブレンド（係数 4
+    // と 5）で計算したアルファも必要なら、1 つのプログラムで両方は出力できな
+    // い。その場合は 2 回描く。最初は色だけ、次にアルファだけ。深度を書いていれ
+    // ば、2 回目の深度は 1 回目と同じになる（2: 等しい）。
+    const alpha = (r[at + R.alpha] - 1) / 255;
+    if (!(blend & 1 && blend & 8 && (((blend >> 8) & 6) === 4 || ((blend >> 5) & 6) === 4) && !(blend & 0x800))) return draw(depth, blend, alpha);
+    draw(depth, blend & ~16, -1);
+    draw((depth & 17) === 17 ? 1 | (2 << 1) : depth, blend & ~9, alpha);
   }
 
   /** Depth, blending and so on, from the registers 40 and 41: their bits are at
-   *  BP_CHANGES and blending() in picture.ts. False if nothing would be seen.
+   *  BP_CHANGES and blending() in picture.ts. `constant`: alpha isn't blended, but
+   *  simply written. False if nothing would be seen.
    *  深度やブレンドなどの設定。レジスタ 40 と 41 から決まり、ビットの意味は
-   *  picture.ts の BP_CHANGES と blending()にある。何も見えないなら false。 */
-  private setState(r: Int32Array, at: number): boolean {
+   *  picture.ts の BP_CHANGES と blending()にある。`constant`: アルファはブレンド
+   *  せず、そのまま書く。何も見えないなら false。 */
+  private setState(r: Int32Array, at: number, depth: number, blend: number, constant: boolean): boolean {
     const { gl, scale } = this;
-    const [depth, blend, cull] = [r[at + R.depth], r[at + R.blend], r[at + R.cull]];
+    const cull = r[at + R.cull];
     if (cull === 3) return false;
     // "Scissor": the part of the screen to draw to. It may begin outside.
     // 「シザー」（scissor）は、スクリーンのうち描画してよい範囲。スクリーンの外
@@ -692,7 +728,7 @@ export class Renderer {
     const y = Math.max(r[at + R.y], 0);
     const [w, h] = [r[at + R.x] + r[at + R.width] - x, r[at + R.y] + r[at + R.height] - y];
     if (w <= 0 || h <= 0) return false;
-    const state = `${depth},${blend},${cull},${x},${y},${w},${h}`;
+    const state = `${depth},${blend},${constant},${cull},${x},${y},${w},${h}`;
     if (state === this.last.state) return true;
     this.last.state = state;
     gl.scissor(x * scale, y * scale, w * scale, h * scale);
@@ -713,8 +749,8 @@ export class Renderer {
       gl.enable(gl.BLEND);
       if (blend & 0x800) { // the old colour minus the new one, whatever the factors are
                            // 係数に関係なく、元の色から新しい色を引く
-        gl.blendEquation(gl.FUNC_REVERSE_SUBTRACT);
-        gl.blendFunc(gl.ONE, gl.ONE);
+        gl.blendEquationSeparate(gl.FUNC_REVERSE_SUBTRACT, constant ? gl.FUNC_ADD : gl.FUNC_REVERSE_SUBTRACT);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, constant ? gl.ZERO : gl.ONE);
       } else {
         gl.blendEquation(gl.FUNC_ADD);
         // By number. 2 and 3 are "the other colour", so they depend on which of
@@ -724,7 +760,8 @@ export class Renderer {
         // いたもの」になっている。
         const factors = (other: number): number[] =>
           [gl.ZERO, gl.ONE, other, other + 1, gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.DST_ALPHA, gl.ONE_MINUS_DST_ALPHA];
-        gl.blendFunc(factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]);
+        const [source, target] = [factors(gl.DST_COLOR)[(blend >> 8) & 7], factors(gl.SRC_COLOR)[(blend >> 5) & 7]];
+        gl.blendFuncSeparate(source, target, constant ? gl.ONE : source, constant ? gl.ZERO : target);
       }
     } else gl.disable(gl.BLEND);
     return true;

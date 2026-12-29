@@ -336,13 +336,13 @@ describe("code for other number formats", () => {
 
 describe("the disc drive", () => {
   it("needs time to move its head, but not for what comes next on the disc", () => {
-    const gc = new GameCube(discOf(image(0x100000)));
+    const gc = new GameCube(discOf(image(0x400000)));
     gc.mem.writePhysical(START, 0x48000000); // wait here / ここで待つ
     gc.cpu.pc = START;
     const PIECE = 0x4000;
     /** Milliseconds until a piece has been read.
      *  1 かたまりを読み終わるまでのミリ秒数。 */
-    const read = (offset: number): number => {
+    const read = (offset: number, PIECE = 0x4000): number => {
       const [start, before] = [gc.now, gc.di.total];
       // The registers from COMMAND to CONTROL: see hw/di.ts.
       // COMMAND から CONTROL までのレジスタ。hw/di.ts を参照。
@@ -353,7 +353,19 @@ describe("the disc drive", () => {
     expect(read(0x40000)).toBeGreaterThan(100);
     expect(read(0x40000 + PIECE)).toBeLessThan(6);
     expect(read(0x40000 + 2 * PIECE)).toBeLessThan(6);
-    expect(read(0x40000)).toBeGreaterThan(100); // back / 戻る
+    // It has read on meanwhile, so what comes next is in its buffer.
+    // その間に先まで読んでいるので、続きはバッファにある。
+    gc.run(CLOCK / 10);
+    expect(read(0x40000 + 3 * PIECE)).toBeLessThan(2);
+    // So is what came before, and the rest of the block of 32 KB.
+    // 手前の部分と、32 KB のブロックの残りも同じ。
+    expect(read(0x40000, 32)).toBeLessThan(1);
+    expect(read(0x100000 + 0x7000, 32)).toBeGreaterThan(100); // far away / 遠く離れた場所
+    expect(read(0x100000, 32)).toBeLessThan(1);
+    // The buffer has 1 MB. Read more than that, and the beginning is gone.
+    // バッファは 1 MB。それより多く読むと、初めの部分は残っていない。
+    for (let at = 0x108000; at < 0x280000; at += 0x20000) read(at, 0x20000);
+    expect(read(0x100000)).toBeGreaterThan(100);
   });
 });
 

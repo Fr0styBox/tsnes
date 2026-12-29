@@ -99,7 +99,7 @@ How time works is different in each core:
 - `UPDATE_GOLDEN=1` records new reference pictures for the RDP. Only use it if
   you know why they changed.
 - Reference results for the GameCube come from Dolphin
-  (`scripts/record-{gekko,ax}-golden.ts`), not from our own core.
+  (`scripts/record-{gekko,ax,zelda}-golden.ts`), not from our own core.
 - Report what you ran and what came out. If something is untested or was
   skipped, say so.
 

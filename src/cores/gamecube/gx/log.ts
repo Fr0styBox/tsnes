@@ -72,6 +72,7 @@
  */
 
 import { type GameCubeMemory, RAM, RAM_MASK, RAM_SIZE } from "../memory";
+import { FARTHEST } from "./depth";
 import type { Drawing, Parser } from "./parser";
 
 const MAGIC = 0x0d01f1f0; // how to recognize such a file / この形式のファイルを見分けるための値
@@ -139,6 +140,7 @@ export class LogWriter {
   /** The parser's own feed(), which take() replaces.
    *  パーサー本来の feed()。take()に差し替える。 */
   private readonly feed: Parser["feed"];
+  private readonly drawing: Drawing | null;
   /** The last line of commands. / 直前に届いたコマンドの 1 ライン。 */
   private last: Uint8Array = new Uint8Array(32);
 
@@ -147,13 +149,19 @@ export class LogWriter {
    *  取り付けておくこと。 */
   constructor(private readonly mem: GameCubeMemory, private readonly parser: Parser, private readonly pictures: number) {
     this.feed = parser.feed.bind(parser);
-    // Nothing is drawn, but we hear of registers: 52 with bit 14 is the end of a
-    // picture, and bit 23 of a constant is its kind.
-    // 描画はしないが、レジスタへの書き込みは知らせてもらう。52 への書き込みで
-    // ビット 14 が 1 なら画像の終わり、定数のビット 23 はその種類を表す。
+    // We hear of registers: 52 with bit 14 is the end of a picture, and bit 23 of
+    // a constant is its kind. Whoever draws hears of everything, as before.
+    // レジスタへの書き込みを知らせてもらう。52 への書き込みでビット 14 が 1 なら
+    // 画像の終わり、定数のビット 23 はその種類を表す。描画する側には、これまで
+    // どおりすべてを知らせる。
+    const drawing = (this.drawing = parser.drawing);
     const watch: Drawing = {
-      cp() {}, xf() {}, primitive() {},
-      bp: (reg) => {
+      cp: (reg) => drawing?.cp(reg),
+      xf: (from, count) => drawing?.xf(from, count),
+      primitive: (kind, format, count, at, size) => drawing?.primitive(kind, format, count, at, size),
+      depthAt: (x, y) => drawing?.depthAt(x, y) ?? FARTHEST,
+      bp: (reg, before) => {
+        drawing?.bp(reg, before);
         const v = parser.bp[reg];
         if (reg === 0x52 && v & 0x4000) this.shown = true;
         else if (reg >= 0xe0 && reg < 0xe8) this.constants[(reg - 0xe0) * 2 + (v >>> 23)] = v;
@@ -169,11 +177,10 @@ export class LogWriter {
   get done(): boolean {
     return this.frames.length === this.pictures;
   }
-  /** Give the parser back as it was, with nothing attached to it that draws.
-   *  パーサーを元に戻す。描画する側は何も取り付けない。 */
+  /** Give the parser back as it was. / パーサーを元に戻す。 */
   stop(): void {
     this.parser.feed = this.feed;
-    this.parser.drawing = null;
+    this.parser.drawing = this.drawing;
   }
 
   /** Commands arrive. They are passed on in lines of 32 bytes, so as to see

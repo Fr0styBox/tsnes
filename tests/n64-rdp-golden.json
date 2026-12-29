@@ -90,7 +90,7 @@
  "RDP/32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA4B320x240/Cycle1TextureTriangle32BPPTLUTRGBA4B320X240.N64": "d46de16d",
  "RDP/32BPP/Triangle/TextureTriangle/TLUT/Cycle1TextureTriangleTLUTRGBA8B320x240/Cycle1TextureTriangle32BPPTLUTRGBA8B320X240.N64": "bc51ee62",
  "RDP/8BPP/Rectangle/TextureRectangle/TLUT/InternalPalette/InternalPalette.N64": "f8b3b234",
- "RDP/AlphaCompare/AlphaCompare.N64": "c721db7c",
+ "RDP/AlphaCompare/AlphaCompare.N64": "535c6fe8",
  "RDP/AlphaCoverage/AlphaCoverage.N64": "cc131050",
  "RDP/CombinerLongTailConstants/CombinerLongTailConstants.N64": "6eed0fa",
  "RDP/CombinerOverflow/CombinerOverflow.N64": "726cda1f",

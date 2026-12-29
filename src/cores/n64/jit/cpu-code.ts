@@ -46,11 +46,14 @@
  */
 
 import { BLOCK_SPAN, cyclesOf, isIdleLoop } from "../cpu/blocks";
-import { NAN_D_HI, NAN_D_LO, NAN_S } from "../cpu/cop1";
+import { NOTHING } from "../cpu/cop1";
 import {
   CPU_COP0,
   CPU_FCR31,
   CPU_FPR,
+  CPU_FPU_DOUBLES,
+  CPU_FPU_LAST,
+  CPU_FPU_SINGLES,
   CPU_GPR,
   CPU_LEFT,
   CPU_LOAD_MAP,
@@ -74,6 +77,9 @@ const READ = 0;
 const WRITE = 1;
 const MFC0 = 2;
 const FINISH = 3;
+/** Functions of our own that every module has (see oddTest()). */
+const ODD_SINGLES = IMPORTS.length;
+const ODD_DOUBLES = IMPORTS.length + 1;
 
 /** finish(): complete the block with the interpreter, starting at CPU_PC. */
 export const BAIL = 0x400;
@@ -87,7 +93,13 @@ const HI = 32;
 const LO = 33;
 
 const CU1 = 1 << 29;
-const CONDITION = 1 << 23; // in FCR31
+// In FCR31 (cpu/cop1.ts):
+const CONDITION = 1 << 23;
+/** What decides if arithmetic can be compiled, and what it has to be:
+ *  rounding to nearest, "inexact" not wanted as an exception, but reported
+ *  before. */
+const ARITHMETIC = 3 | (1 << 7) | (1 << 2);
+const ORDINARY = 1 << 2;
 
 /** How an instruction ends its block. */
 const enum End {
@@ -127,7 +139,7 @@ function endOf(op: number): End {
     case 0x04: case 0x05: case 0x06: case 0x07:
     case 0x14: case 0x15: case 0x16: case 0x17: return End.Branch;
     case 0x10: return rs < 2 ? End.None : rs >= 0x10 && fn === 0x18 ? End.Stop : End.After;
-    case 0x11: return rs === 0x08 ? End.Branch : End.None;
+    case 0x11: return rs === 0x08 && (op & 0x1c0000) === 0 ? End.Branch : End.None;
   }
   return End.None;
 }
@@ -158,7 +170,8 @@ const NATIVE_MAJOR = set([2, 0x0f], [0x14, 0x17], [0x19, 0x19], [0x20, 0x2b], [0
   [0x35, 0x35], [0x37, 0x37], [0x39, 0x39], [0x3d, 0x3d], [0x3f, 0x3f]);
 const NATIVE_FLOAT = set([0, 7], [0x0c, 0x0f], [0x24, 0x24], [0x30, 0x3f]);
 
-/** Can this be compiled? Everything else is left to the interpreter. */
+/** Can this be compiled? Everything else is left to the interpreter. For
+ *  instance, reading and writing FCR31: few do, and they need all of it. */
 function isNative(op: number): boolean {
   const rs = (op >>> 21) & 31;
   const fn = op & 0x3f;
@@ -170,7 +183,7 @@ function isNative(op: number): boolean {
       if (rs === 0x10) return NATIVE_FLOAT.has(fn) || fn === 0x21;
       if (rs === 0x11) return NATIVE_FLOAT.has(fn) || fn === 0x20;
       if (rs === 0x14) return fn === 0x20 || fn === 0x21;
-      return rs === 0x08 || (rs < 7 && rs !== 3);
+      return endOf(op) === End.Branch || (rs < 6 && rs !== 2 && rs !== 3);
   }
   return NATIVE_MAJOR.has(op >>> 26);
 }
@@ -319,6 +332,9 @@ function targetOf(op: number, pc: number): number {
   return (pc + 4 + (((op << 16) >> 16) << 2)) >>> 0;
 }
 
+/** An FPU instruction that calculates or compares. */
+const isArithmetic = (op: number): boolean => op >>> 26 === 0x11 && ((op >>> 21) & 31) >= 0x10;
+
 /** A branch goes to the interpreter together with its slot. */
 const compilableSlot = (op: number): boolean => op >= 0 && endOf(op) === End.None && isNative(op);
 
@@ -375,7 +391,16 @@ class RegionCompiler {
   private readonly pc = this.f.local(I32);
   private readonly next = this.f.local(I32);
   private readonly info = this.f.local(I32);
+  /** Not 0: the FPU is on; and set up for arithmetic. */
   private readonly cu1 = this.f.local(I32);
+  private readonly arithmetic = this.f.local(I32);
+  /** The last calculation, for CPU_FPU_LAST: the instruction, 0 if there
+   *  was none yet, and its operands. */
+  private readonly last = this.f.local(I32);
+  private readonly operands = {
+    [F32]: [this.f.local(F32), this.f.local(F32)],
+    [F64]: [this.f.local(F64), this.f.local(F64)],
+  } as Record<ValType, [number, number]>;
   /** Temporaries: address, its map entry, others. */
   private readonly addr = this.f.local(I32);
   private readonly map = this.f.local(I32);
@@ -400,10 +425,12 @@ class RegionCompiler {
   private readonly known = new Map<number, number>();
   /** Registers known to be `offset` past a multiple of `size`. */
   private readonly aligned = new Map<number, { size: number; offset: number }>();
-  /** FPU registers also held in locals. Key: 32-bit half (0-63). */
-  private readonly cells = new Map<number, { type: ValType; local: number }>();
+  /** FPU registers also held in locals. Key: 32-bit half (0-63). `good`: it
+   *  is zero or an ordinary number (see "FPU" below). */
+  private readonly cells = new Map<number, { type: ValType; local: number; good: boolean }>();
   private readonly cellLocals = new Map<string, number>();
   private fpuChecked = false;
+  private arithmeticChecked = false;
   private conditionHeld = false;
   /** The instruction being written: address, how long it takes, cycles
    *  since the segment began, and for a delay slot, code that pushes the
@@ -436,11 +463,25 @@ class RegionCompiler {
     for (const [r, local] of this.regs) f.i32(0).mem(Mem.i64_load, CPU_GPR + 8 * r).set(local);
     f.i32(0).mem(Mem.i32_load, CPU_LEFT).set(this.left);
     f.i32(0).mem(Mem.i32_load, CPU_COP0 + 4 * 12).i32(CU1).op(Op.i32_and).set(this.cu1);
+    const calculates = segments.some((s) => s.ops.some(isArithmetic));
+    if (calculates) {
+      f.i32(0).mem(Mem.i32_load, CPU_FCR31).i32(ARITHMETIC).op(Op.i32_and).i32(ORDINARY).op(Op.i32_eq);
+      f.get(this.cu1).i32(0).op(Op.i32_ne, Op.i32_and).set(this.arithmetic);
+    }
     this.exit = f.block();
     this.writeGroup(root);
     f.op(Op.unreachable).end();
     for (const r of this.changed) f.i32(0).get(this.regs.get(r)!).mem(Mem.i64_store, CPU_GPR + 8 * r);
     f.i32(0).get(this.left).mem(Mem.i32_store, CPU_LEFT);
+    if (calculates) {
+      f.get(this.last).if_();
+      f.i32(0).get(this.last).mem(Mem.i32_store, CPU_FPU_LAST);
+      for (const i of [0, 1]) {
+        f.i32(0).get(this.operands[F32][i]).mem(Mem.f32_store, CPU_FPU_SINGLES + 4 * i);
+        f.i32(0).get(this.operands[F64][i]).mem(Mem.f64_store, CPU_FPU_DOUBLES + 8 * i);
+      }
+      f.end();
+    }
     // `info` is zero unless something is left to do for the interpreter.
     f.get(this.info).if_(I32);
     f.i32(0).get(this.pc).mem(Mem.i32_store, CPU_PC);
@@ -634,7 +675,7 @@ class RegionCompiler {
     this.known.clear();
     this.aligned.clear();
     this.cells.clear();
-    this.fpuChecked = this.conditionHeld = false;
+    this.fpuChecked = this.arithmeticChecked = this.conditionHeld = false;
     this.slotNext = null;
     if (this.numbers.has(i)) f.i32(0).set(this.entry);
 
@@ -1167,15 +1208,27 @@ class RegionCompiler {
     };
     if (rd === 0 && !(fn >= 0x10 && fn <= 0x1b) && fn !== 0x20 && fn !== 0x22) return; // NOP and relatives
     switch (fn) {
-      case 0x00: case 0x02: case 0x03: // SLL, SRL, SRA
-        this.low(rt);
-        if (sa) f.i32(sa).op(fn === 0x00 ? Op.i32_shl : fn === 0x02 ? Op.i32_shr_u : Op.i32_shr_s);
+      case 0x03: // SRA. It shifts all 64 bits, then takes the lower half.
+        this.push(rt);
+        if (sa) f.i64(sa).op(Op.i64_shr_s);
+        f.op(Op.i32_wrap_i64);
         this.pop32(rd);
         return;
-      case 0x04: case 0x06: case 0x07: // SLLV, SRLV, SRAV
+      case 0x07: // SRAV
+        this.push(rt);
+        this.push(rs);
+        f.i64(31).op(Op.i64_and, Op.i64_shr_s, Op.i32_wrap_i64);
+        this.pop32(rd);
+        return;
+      case 0x00: case 0x02: // SLL, SRL
+        this.low(rt);
+        if (sa) f.i32(sa).op(fn === 0x00 ? Op.i32_shl : Op.i32_shr_u);
+        this.pop32(rd);
+        return;
+      case 0x04: case 0x06: // SLLV, SRLV
         this.low(rt);
         this.low(rs);
-        f.op(fn === 0x04 ? Op.i32_shl : fn === 0x06 ? Op.i32_shr_u : Op.i32_shr_s);
+        f.op(fn === 0x04 ? Op.i32_shl : Op.i32_shr_u);
         this.pop32(rd);
         return;
       case 0x0f: return; // SYNC
@@ -1273,6 +1326,20 @@ class RegionCompiler {
 
   // ---- FPU -----------------------------------------------------------------------
   //
+  // Wasm's float arithmetic is IEEE 754 like the VR4300's, down to the last
+  // bit, when rounding to nearest, which is what everybody uses. But that is
+  // all it does. It can't round another way, doesn't say if it had to round,
+  // and has its own ideas about NaN and denormals, where the VR4300 has an
+  // exception. cpu/float.ts can do all that, at a price.
+  //
+  // So compiled code only does ordinary calculations: rounding to nearest,
+  // with operands and results that are normal numbers or zero. Anything else
+  // it leaves to the interpreter. All that remains to report is whether the
+  // result was exact. That is put off until somebody asks: `last` has the
+  // instruction and `operands` its operands, to do it again (Cop1.catchUp).
+  // FCR31 also collects these reports, but if one of them has said "inexact"
+  // already, another makes no difference; hence ORDINARY.
+  //
   // FPU registers stay in memory: how they overlap depends on FR and on
   // the format each instruction uses. Values that were just read or
   // written are also kept in locals, until the segment ends.
@@ -1286,16 +1353,22 @@ class RegionCompiler {
     this.f.end();
   }
 
-  /** Which 32-bit half a register number means, by format (see the same
-   *  functions in ../cpu/cop1.ts). */
+  /** And so can FCR31, apart from the condition. */
+  private checkArithmetic(): void {
+    if (this.arithmeticChecked) return;
+    this.fpuChecked = this.arithmeticChecked = true;
+    this.f.get(this.arithmetic).op(Op.i32_eqz).if_();
+    this.bail();
+    this.f.end();
+  }
+
+  /** Which 32-bit half a register number means to loads, stores and moves
+   *  of 32 and 64 bits (see the same functions in ../cpu/cop1.ts). */
   private word(i: number): number {
     return this.fr ? 2 * i : 2 * (i & ~1) + (i & 1);
   }
-  private single(i: number): number {
-    return this.fr ? 2 * i : 2 * (i & ~1);
-  }
   private double(i: number): number {
-    return this.single(i);
+    return this.fr ? 2 * i : 2 * (i & ~1);
   }
 
   private cellLocal(cell: number, type: ValType): number {
@@ -1321,7 +1394,7 @@ class RegionCompiler {
     if (held) return;
     const local = this.cellLocal(cell, type);
     f.tee(local);
-    this.cells.set(cell, { type, local });
+    this.cells.set(cell, { type, local, good: false });
   }
 
   /** Read an FPU register ahead of code that may be skipped. */
@@ -1331,41 +1404,71 @@ class RegionCompiler {
     this.f.op(Op.drop);
   }
 
-  /** Pop into an FPU register. */
-  private writeCell(cell: number, type: ValType): void {
+  /** A register was written: the local has its value now. */
+  private setCell(cell: number, type: ValType, local: number, good: boolean): void {
+    // A double also covers the next half; a half may be part of a double.
+    if (type === F64) this.cells.delete(cell + 1);
+    else if (cell & 1 && this.cells.get(cell - 1)?.type === F64) this.cells.delete(cell - 1);
+    this.cells.set(cell, { type, local, good });
+  }
+
+  /** Pop into an FPU register, or half of one. */
+  private writeCell(cell: number, type: ValType, good = false): void {
     const { f } = this;
     const local = this.cellLocal(cell, type);
     f.set(local).i32(0).get(local);
     f.mem(type === F32 ? Mem.f32_store : type === F64 ? Mem.f64_store : Mem.i32_store, CPU_FPR + 4 * cell);
-    // A double also covers the next half; a half may be part of a double.
-    if (type === F64) this.cells.delete(cell + 1);
-    else if (cell & 1 && this.cells.get(cell - 1)?.type === F64) this.cells.delete(cell - 1);
-    this.cells.set(cell, { type, local });
+    this.setCell(cell, type, local, good);
   }
 
-  /** The same for a computed value: any NaN becomes the VR4300's own. */
-  private writeResult(cell: number, double: boolean): void {
+  /** Pop the result of a calculation. If it has 32 bits, the other half of
+   *  the register becomes zero. */
+  private writeResult(cell: number, type: ValType, good = true): void {
     const { f } = this;
-    const type = double ? F64 : F32;
+    if (type === F64) {
+      this.writeCell(cell, type, good);
+      return;
+    }
     const local = this.cellLocal(cell, type);
-    // A NaN is the only value that isn't equal to itself. Which NaN an
-    // operation gives is one of the few things WebAssembly leaves open,
-    // because processors differ. The VR4300 always gives the same one, and
-    // the test costs little, as it is never true.
-    f.tee(local).get(local).op(double ? Op.f64_ne : Op.f32_ne).if_();
-    if (double) f.i64((BigInt(NAN_D_HI) << 32n) | BigInt(NAN_D_LO)).op(Op.f64_reinterpret_i64);
-    else f.i32(NAN_S).op(Op.f32_reinterpret_i32);
-    f.set(local).end().get(local);
-    this.writeCell(cell, type);
+    f.set(local).i32(0).get(local);
+    if (type === F32) f.op(Op.i32_reinterpret_f32);
+    f.op(Op.i64_extend_i32_u).mem(Mem.i64_store, CPU_FPR + 4 * cell);
+    this.cells.delete(cell + 1);
+    this.setCell(cell, type, local, good);
   }
 
-  /**
-   * The FPU. Wasm's float arithmetic is IEEE 754 like the VR4300's, down to
-   * the last bit, in the rounding mode everybody uses (to nearest). There is
-   * no way to select another one, so instructions with one of their own are
-   * built from f32.floor and the like, and for arithmetic we don't have the
-   * others.
-   */
+  /** Is it known already that a register has an ordinary value, or zero? */
+  private isGood(cell: number, type: ValType): boolean {
+    const held = this.cells.get(cell);
+    return held !== undefined && (held.type === F64) === (type === F64) && held.good;
+  }
+
+  /** Bail unless it has. */
+  private checkCell(cell: number, type: ValType): void {
+    const { f } = this;
+    if (this.isGood(cell, type)) return;
+    const read = (): void => this.readCell(cell, type);
+    suspicious(f, type, read);
+    f.if_();
+    read();
+    if (type === F64) f.f64(0).op(Op.f64_ne);
+    else f.f32(0).op(Op.f32_ne);
+    f.if_();
+    this.bail();
+    f.end().end();
+    this.markGood(cell, type);
+  }
+
+  private markGood(cell: number, type: ValType): void {
+    const held = this.cells.get(cell);
+    if (held && (held.type === F64) === (type === F64)) held.good = true;
+  }
+
+  /** What to put in CPU_FPU_LAST. */
+  private note(op: number): void {
+    this.f.i32(op).set(this.last);
+  }
+
   private cop1(op: number): void {
     const { f } = this;
     const fmt = (op >>> 21) & 31;
@@ -1373,7 +1476,7 @@ class RegionCompiler {
     const fs = (op >>> 11) & 31;
     const fd = (op >>> 6) & 31;
     const fn = op & 0x3f;
-    this.checkFpu();
+    if (fmt < 0x10) this.checkFpu();
     switch (fmt) {
       case 0x00: this.readCell(this.word(fs), I32); this.pop32(ft); return; // MFC1
       case 0x01: // DMFC1
@@ -1381,133 +1484,240 @@ class RegionCompiler {
         f.op(Op.i64_reinterpret_f64);
         this.pop(ft);
         return;
-      case 0x02: // CFC1
-        if (fs === 31) f.i32(0).mem(Mem.i32_load, CPU_FCR31);
-        else f.i32(fs === 0 ? 0xb00 : 0);
-        this.pop32(ft);
+      case 0x04: { // MTC1
+        // Usually a constant: that is how 1.0 gets into the FPU.
+        const known = ft === 0 ? 0 : this.known.get(ft);
+        this.low(ft);
+        this.writeCell(this.word(fs), I32, known !== undefined && isOrdinary(known));
         return;
-      case 0x04: this.low(ft); this.writeCell(this.word(fs), I32); return; // MTC1
+      }
       case 0x05: // DMTC1
         this.push(ft);
         f.op(Op.f64_reinterpret_i64);
         this.writeCell(this.double(fs), F64);
         return;
-      case 0x06: // CTC1
-        if (fs !== 31) return;
-        f.i32(0);
-        this.low(ft);
-        f.mem(Mem.i32_store, CPU_FCR31);
-        this.conditionHeld = false;
-        return;
-      case 0x14: // from a 32-bit integer
-        this.readCell(this.word(fs), I32);
-        f.op(fn === 0x20 ? Op.f32_convert_i32_s : Op.f64_convert_i32_s);
-        this.writeCell(this.single(fd), fn === 0x20 ? F32 : F64);
-        return;
     }
-    const double = fmt === 0x11;
-    const type = double ? F64 : F32;
-    const a = this.single(fs);
-    const b = this.single(ft);
-    const d = this.single(fd);
-    const pick = (single: number, wide: number): number => (double ? wide : single);
-    const two = (code: number): void => {
-      this.readCell(a, type);
-      this.readCell(b, type);
-      f.op(code);
-      this.writeResult(d, double);
-    };
+    // Arithmetic. The first operand follows the rules above, but the others
+    // count the 64-bit registers whatever FR says.
+    const type = fmt === 0x11 ? F64 : F32;
+    const a = this.double(fs);
+    const b = 2 * ft;
+    const d = 2 * fd;
+    if (fn === 0x06) { // MOV: all 64 bits, whatever they are
+      this.checkFpu();
+      this.move(a, d, type);
+      return;
+    }
+    this.checkArithmetic();
+    const pick = (single: number, wide: number): number => (type === F64 ? wide : single);
+    if (fmt === 0x14) { // CVT.S or CVT.D from a 32-bit integer
+      this.readCell(a, I32);
+      if (fn === 0x21) {
+        f.op(Op.f64_convert_i32_s);
+        this.note(NOTHING); // a double can hold them all
+      } else {
+        f.op(Op.f32_reinterpret_i32).set(this.operands[F32][0]);
+        this.note(op);
+        this.readCell(a, I32);
+        f.op(Op.f32_convert_i32_s);
+      }
+      this.writeResult(d, fn === 0x20 ? F32 : F64);
+      return;
+    }
     switch (fn) {
-      case 0x00: two(pick(Op.f32_add, Op.f64_add)); return;
-      case 0x01: two(pick(Op.f32_sub, Op.f64_sub)); return;
-      case 0x02: two(pick(Op.f32_mul, Op.f64_mul)); return;
-      case 0x03: two(pick(Op.f32_div, Op.f64_div)); return;
+      case 0x00: this.calculate(op, type, a, b, d, pick(Op.f32_add, Op.f64_add), Zero.Exact); return;
+      case 0x01: this.calculate(op, type, a, b, d, pick(Op.f32_sub, Op.f64_sub), Zero.Exact); return;
+      case 0x02: this.calculate(op, type, a, b, d, pick(Op.f32_mul, Op.f64_mul), Zero.Either); return;
+      case 0x03: this.calculate(op, type, a, b, d, pick(Op.f32_div, Op.f64_div), Zero.First); return;
       case 0x04: // SQRT
+        this.calculate(op, type, a, -1, d, pick(Op.f32_sqrt, Op.f64_sqrt), Zero.Exact);
+        return;
+      case 0x05: case 0x07: // ABS, NEG
+        this.checkCell(a, type);
         this.readCell(a, type);
-        f.op(pick(Op.f32_sqrt, Op.f64_sqrt));
-        this.writeResult(d, double);
+        f.op(fn === 0x05 ? pick(Op.f32_abs, Op.f64_abs) : pick(Op.f32_neg, Op.f64_neg));
+        this.writeResult(d, type);
+        this.note(NOTHING);
         return;
-      case 0x05: // ABS, MOV, NEG: only bits move
-        this.readCell(a, type);
-        f.op(pick(Op.f32_abs, Op.f64_abs));
-        this.writeCell(d, type);
-        return;
-      case 0x06: this.readCell(a, type); this.writeCell(d, type); return;
-      case 0x07:
-        this.readCell(a, type);
-        f.op(pick(Op.f32_neg, Op.f64_neg));
-        this.writeCell(d, type);
-        return;
-      case 0x0c: this.toInteger(a, fd, double, pick(Op.f32_nearest, Op.f64_nearest)); return; // ROUND.W
-      case 0x0d: this.toInteger(a, fd, double, pick(Op.f32_trunc, Op.f64_trunc)); return; // TRUNC.W
-      case 0x0e: this.toInteger(a, fd, double, pick(Op.f32_ceil, Op.f64_ceil)); return; // CEIL.W
-      case 0x0f: this.toInteger(a, fd, double, pick(Op.f32_floor, Op.f64_floor)); return; // FLOOR.W
-      case 0x24: this.toInteger(a, fd, double, 0); return; // CVT.W
-      case 0x20: // CVT.S from a double
-        this.readCell(a, F64);
-        f.op(Op.f32_demote_f64);
-        this.writeResult(d, false);
-        return;
-      case 0x21: // CVT.D from a single
+      case 0x0c: this.toInteger(op, a, d, type, pick(Op.f32_nearest, Op.f64_nearest)); return; // ROUND.W
+      case 0x0d: this.toInteger(op, a, d, type, pick(Op.f32_trunc, Op.f64_trunc)); return; // TRUNC.W
+      case 0x0e: this.toInteger(op, a, d, type, pick(Op.f32_ceil, Op.f64_ceil)); return; // CEIL.W
+      case 0x0f: this.toInteger(op, a, d, type, pick(Op.f32_floor, Op.f64_floor)); return; // FLOOR.W
+      case 0x24: this.toInteger(op, a, d, type, pick(Op.f32_nearest, Op.f64_nearest)); return; // CVT.W
+      case 0x20: this.toSingle(op, a, d); return; // CVT.S from a double
+      case 0x21: // CVT.D from a single: always exact
+        this.checkCell(a, F32);
         this.readCell(a, F32);
         f.op(Op.f64_promote_f32);
-        this.writeResult(d, true);
+        this.writeResult(d, F64);
+        this.note(NOTHING);
         return;
     }
-    // C.cond: any of "less", "equal", "unordered", by the low three bits.
-    const both = (code: number): void => {
+    // C.cond: any of "less", "equal" and "unordered", by the low three bits.
+    // Unordered means NaN, and we have none here.
+    this.checkCell(a, type);
+    this.checkCell(b, type);
+    if (fn & 6) {
       this.readCell(a, type);
       this.readCell(b, type);
-      f.op(code);
-    };
-    f.i32(0);
-    if (fn & 4) {
-      both(pick(Op.f32_lt, Op.f64_lt));
-      f.op(Op.i32_or);
-    }
-    if (fn & 2) {
-      both(pick(Op.f32_eq, Op.f64_eq));
-      f.op(Op.i32_or);
-    }
-    if (fn & 1) {
-      for (const cell of [a, b]) {
-        this.readCell(cell, type);
-        this.readCell(cell, type);
-        f.op(pick(Op.f32_ne, Op.f64_ne), Op.i32_or);
-      }
-    }
+      f.op(fn & 4 ? (fn & 2 ? pick(Op.f32_le, Op.f64_le) : pick(Op.f32_lt, Op.f64_lt)) : pick(Op.f32_eq, Op.f64_eq));
+    } else f.i32(0);
     f.set(this.condition);
     f.i32(0).i32(0).mem(Mem.i32_load, CPU_FCR31).i32(~CONDITION).op(Op.i32_and);
     f.get(this.condition).i32(23).op(Op.i32_shl, Op.i32_or).mem(Mem.i32_store, CPU_FCR31);
     this.conditionHeld = true;
+    this.note(NOTHING);
   }
 
-  /** Float to 32-bit integer. `round` is an instruction, or 0 to go by
-   *  FCR31's rounding mode. */
-  private toInteger(from: number, fd: number, double: boolean, round: number): void {
+  /** d = a op b, or op a. `zero` says when a result of zero is right. */
+  private calculate(op: number, type: ValType, a: number, b: number, d: number, code: number, zero: Zero): void {
     const { f } = this;
-    const type = double ? F64 : F32;
-    const value = this.cellLocal(-1, type);
-    this.readCell(from, type);
-    if (round) f.op(round).set(value);
-    else {
-      f.set(value);
-      // Modes: 0 nearest, 1 towards zero. The others are rare.
-      f.i32(0).mem(Mem.i32_load, CPU_FCR31).i32(3).op(Op.i32_and).tee(this.a).i32(1).op(Op.i32_gt_u).if_();
-      this.bail();
-      f.end();
-      f.get(value).op(double ? Op.f64_trunc : Op.f32_trunc);
-      f.get(value).op(double ? Op.f64_nearest : Op.f32_nearest);
-      f.get(this.a).op(Op.select).set(value);
+    const [x, y] = this.operands[type];
+    const result = this.cellLocal(-1, type);
+    // `last` and `operands` don't agree for a moment. If we bail here, it
+    // doesn't matter: the interpreter does this instruction again.
+    this.readCell(a, type);
+    f.tee(x);
+    if (b >= 0) {
+      this.readCell(b, type);
+      f.tee(y);
     }
-    // Out of range is too rare to spell out what the interpreter does.
-    f.get(value).op(double ? Op.f64_abs : Op.f32_abs);
-    if (double) f.i32(0x7fffffff).op(Op.f64_convert_i32_s, Op.f64_lt);
-    else f.i32(0x7fffffff).op(Op.f32_convert_i32_s, Op.f32_lt); // 2^31 as a single
+    f.op(code).set(result);
+    // One test for everything. It finds zero suspicious too, so there is
+    // a second one behind it.
+    suspicious(f, type, () => f.get(result));
+    for (const [cell, local] of [[a, x], [b, y]]) {
+      if (cell < 0 || this.isGood(cell, type)) continue;
+      suspicious(f, type, () => f.get(local));
+      f.op(Op.i32_or);
+    }
+    f.if_();
+    f.get(x).get(b < 0 ? x : y).get(result).i32(zero).call(type === F64 ? ODD_DOUBLES : ODD_SINGLES).if_();
+    this.bail();
+    f.end().end();
+    this.markGood(a, type);
+    if (b >= 0) this.markGood(b, type);
+    f.get(result);
+    this.writeResult(d, type);
+    this.note(op);
+  }
+
+  private toSingle(op: number, a: number, d: number): void {
+    const { f } = this;
+    const [x] = this.operands[F64];
+    const result = this.cellLocal(-1, F32);
+    this.readCell(a, F64);
+    f.tee(x).op(Op.f32_demote_f64).set(result);
+    suspicious(f, F32, () => f.get(result));
+    if (!this.isGood(a, F64)) {
+      suspicious(f, F64, () => f.get(x));
+      f.op(Op.i32_or);
+    }
+    // Suspicious and not zero: too small, too big, or worse.
+    f.if_();
+    f.get(x).f64(0).op(Op.f64_ne).if_();
+    this.bail();
+    f.end().end();
+    this.markGood(a, F64);
+    f.get(result);
+    this.writeResult(d, F32);
+    this.note(op);
+  }
+
+  /** Float to 32-bit integer, rounded by `round`. */
+  private toInteger(op: number, a: number, d: number, type: ValType, round: number): void {
+    const { f } = this;
+    const value = this.cellLocal(-1, type);
+    this.checkCell(a, type);
+    this.readCell(a, type);
+    f.tee(this.operands[type][0]).op(round).set(value);
+    // Out of range is an exception.
+    f.get(value).op(type === F64 ? Op.f64_abs : Op.f32_abs);
+    if (type === F64) f.f64(2 ** 31).op(Op.f64_lt);
+    else f.f32(2 ** 31).op(Op.f32_lt);
     f.op(Op.i32_eqz).if_();
     this.bail();
     f.end();
-    f.get(value).truncToI32(double);
-    this.writeCell(this.word(fd), I32);
+    f.get(value).truncToI32(type === F64);
+    this.writeResult(d, I32, false);
+    this.note(op);
   }
+
+  /** MOV.S or MOV.D: they do the same, but the value is held as what it is. */
+  private move(a: number, d: number, type: ValType): void {
+    if (a === d) return;
+    const good = this.isGood(a, type);
+    this.readCell(a, type);
+    this.writeCell(d, type, good);
+    if (type === F64) return;
+    this.readCell(a + 1, I32);
+    this.writeCell(d + 1, I32);
+  }
+}
+
+/** When is a result of zero really zero, and not just too small? */
+const enum Zero {
+  /** Always: a sum that is too small still has all its digits. */
+  Exact,
+  /** If one of the operands is. */
+  Either,
+  /** If the first one is. */
+  First,
+}
+
+/**
+ * Push whether a value is anything but an ordinary number, or perhaps one of
+ * the smallest, which too small results can be rounded to.
+ *
+ * Without its sign, a float is an exponent followed by digits. Exponent 0
+ * means zero or a denormal; all ones, infinity or NaN. Adding 1 to the
+ * exponent makes all of these the smallest numbers, so one comparison finds
+ * them. Shifting left by one gets rid of the sign and lets the exponent
+ * overflow. For a double, the upper 32 bits will do.
+ */
+function suspicious(f: Func, type: ValType, value: Emit): void {
+  value();
+  if (type === F64) f.op(Op.i64_reinterpret_f64).i64(32).op(Op.i64_shr_u, Op.i32_wrap_i64);
+  else f.op(Op.i32_reinterpret_f32);
+  const one = type === F64 ? 0x200000 : 0x1000000;
+  f.i32(1).op(Op.i32_shl).i32(one).op(Op.i32_add).i32(2 * one).op(Op.i32_le_u);
+}
+
+/**
+ * A function (a, b, result, zero) for calculations that look suspicious: 1 if
+ * the interpreter should do them, 0 if there was only a zero. Being the same
+ * for all, it is one function per module instead of a piece of every
+ * calculation.
+ */
+export function oddTest(type: ValType): Func {
+  const f = new Func([type, type, type, I32], [I32]);
+  const [a, b, result, zero] = [0, 1, 2, 3];
+  const notZero = (local: number): void => {
+    if (type === F64) f.get(local).f64(0).op(Op.f64_ne);
+    else f.get(local).f32(0).op(Op.f32_ne); // true for NaN
+  };
+  for (const operand of [a, b]) {
+    suspicious(f, type, () => f.get(operand));
+    notZero(operand);
+    f.op(Op.i32_and).if_();
+    f.i32(1).op(Op.return_).end();
+  }
+  suspicious(f, type, () => f.get(result));
+  f.op(Op.i32_eqz).if_();
+  f.i32(0).op(Op.return_).end();
+  notZero(result);
+  f.if_();
+  f.i32(1).op(Op.return_).end();
+  // It is zero. Should it be?
+  f.get(zero).i32(Zero.Exact).op(Op.i32_ne);
+  notZero(a);
+  notZero(b);
+  f.get(zero).i32(Zero.First).op(Op.i32_eq, Op.i32_or, Op.i32_and, Op.i32_and);
+  return f;
+}
+
+/** The same question about a constant, a single. */
+function isOrdinary(bits: number): boolean {
+  const exponent = (bits >>> 23) & 0xff;
+  return bits << 1 === 0 || (exponent > 1 && exponent < 0xff);
 }

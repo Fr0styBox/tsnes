@@ -15,9 +15,17 @@
  *    (debuggers, tracers and plugins poll it freely).
  */
 
+import type { Hardware } from "./n64/library";
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
 export type SystemId = "nes" | "snes" | "n64";
+
+/** Which controller, counted from 0. */
+export type Player = 0 | 1 | 2 | 3;
+export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
+/** Controllers that can be connected. The NES and SNES had adapters for
+ *  more, which aren't emulated. */
+export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4 };
 
 /**
  * Read-only views into PPU graphics memory, for plugins that render the
@@ -53,7 +61,7 @@ export interface MachineHandle {
   /** ABGR32 pixels, screenWidth*screenHeight, rewritten as frames render. */
   readonly framebuffer: Uint32Array;
 
-  /** Nominal video frame rate in Hz (NES/SNES ≈60.0988, N64 VI ≈60).
+  /** Nominal video frame rate in Hz (NES/SNES ≈60.0988, N64 ≈60 or 50).
    *  Drives the host's time-paced fallback loop; the audio-paced main
    *  loop never needs it. */
   nominalFps(): number;
@@ -86,8 +94,15 @@ export interface MachineHandle {
   saveState(): Uint8Array | Promise<Uint8Array>;
   loadState(data: Uint8Array | Promise<Uint8Array>): void | Promise<void>;
 
-  /** Persistent cartridge RAM (null when the cart has none). */
+  /** Persistent cartridge RAM (null when the cart has none). On the N64
+   *  also what is on the Controller Paks, once a game has used one. */
   batteryRam(): Uint8Array | null;
+  /** N64 only: how this game saves, and what is in the controllers; and what
+   *  the emulator would choose for it. */
+  readonly hardware?: Hardware;
+  readonly soldWith?: Hardware;
+  /** N64 only: which controllers are shaking, a bit for each player. */
+  readonly rumble?: number;
   /** Parse a cheat code in this system's dialects. Throws on garbage. */
   parseCheatInput(input: string, label?: string): Cheat;
   /** Short status-bar text ("mapper 4", "LoROM + SRAM"...). */
@@ -103,7 +118,14 @@ export interface Machine extends MachineHandle {
   loadState(data: Uint8Array): void;
 
   setSampleRate(hz: number): void;
+  /** Take the sound made since the last call. Returns how many values that
+   *  is: in stereo, left and right take turns. */
   drainSamples(out: Float32Array): number;
+  readonly stereo?: boolean;
+
+  /** Restore what batteryRam() was in an earlier session. Ignored if it
+   *  isn't from the same kind of cartridge. */
+  loadBattery(saved: Uint8Array): void;
 
   /** Fast mode, for consoles that have one: how many pictures in a row may
    *  be left out to save time. 0, the default, is exact. */

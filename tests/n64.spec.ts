@@ -157,10 +157,77 @@ describe("n64 GameShark cheats", () => {
     expect(m.peek(0x10aabd)).toBe(0x34);
   });
 
-  it("rejects unsupported types and malformed codes", () => {
+  /** RAM after a frame with these codes. */
+  function run(codes: string, before: Record<number, number> = {}, pad = 0): (address: number) => number {
     const m = new N64(z64);
-    expect(() => m.parseCheatInput("D010AABB 0001")).toThrow(/not supported/);
+    for (const [address, value] of Object.entries(before)) m.pokeRam(Number(address), value);
+    m.cheats.add(m.parseCheatInput(codes));
+    m.setButtons(0, pad);
+    m.runFrame();
+    return (address) => m.peek(address);
+  }
+
+  it("does a code only if the condition before it is true", () => {
+    const at = 0x10aabb;
+    const write = "8010AABB 0055";
+    for (const [condition, ram, met] of [
+      ["D0100001 0012", { 0x100001: 0x12 }, true], ["D0100001 0012", { 0x100001: 0x13 }, false],
+      ["D2100001 0012", { 0x100001: 0x12 }, false], ["D2100001 0012", { 0x100001: 0x13 }, true],
+      ["D1100002 1234", { 0x100002: 0x12, 0x100003: 0x34 }, true], ["D1100002 1234", { 0x100003: 0x34 }, false],
+      ["D3100002 1234", { 0x100002: 0x12, 0x100003: 0x34 }, false], ["D3100002 1234", { 0x100003: 0x34 }, true],
+    ] as const) {
+      expect(run(`${condition}\n${write}`, ram)(at), condition).toBe(met ? 0x55 : 0);
+    }
+    // Only the one code; and two conditions have to be true both.
+    const both = "D0100001 0001 D0100002 0001 8010AABB 0055 8010AABC 0066";
+    expect([run(both)(at), run(both)(at + 1)]).toEqual([0, 0x66]);
+    expect(run(both, { 0x100001: 1 })(at)).toBe(0);
+    expect(run(both, { 0x100002: 1 })(at)).toBe(0);
+    expect(run(both, { 0x100001: 1, 0x100002: 1 })(at)).toBe(0x55);
+  });
+
+  it("repeats a code with rising address and value", () => {
+    const ram = run("50000304 0101 81100000 1020 80100020 0009");
+    expect([0, 1, 2, 4, 5, 8, 9, 12].map((i) => ram(0x100000 + i))).toEqual([0x10, 0x20, 0, 0x11, 0x21, 0x12, 0x22, 0]);
+    expect(ram(0x100020)).toBe(9);
+    // A condition before it is about all of it.
+    expect(run("D0100100 0001 50000304 0000 80100000 0001")(0x100004)).toBe(0);
+  });
+
+  it("has a button, which the game doesn't notice", () => {
+    expect(run("88100000 0007")(0x100000)).toBe(0);
+    expect(run("88100000 0007", {}, N64Button.GameShark)(0x100000)).toBe(7);
+    expect(run("89100000 1234", {}, N64Button.GameShark | N64Button.A)(0x100001)).toBe(0x34);
+    const m = new N64(z64);
+    m.setButtons(2, N64Button.GameShark | N64Button.B);
+    expect(m.bus.readPad(2)).toBe(N64Button.B);
+  });
+
+  it("writes F0 and F1 codes only when the console starts", () => {
+    const m = new N64(z64);
+    m.cheats.add(m.parseCheatInput("F1100000 2400"));
+    m.runFrame();
+    expect(m.peek(0x100000)).toBe(0);
+    m.reset();
+    expect(m.peek(0x100000)).toBe(0x24);
+    m.pokeRam(0x100000, 0x11);
+    m.runFrame();
+    expect(m.peek(0x100000)).toBe(0x11);
+  });
+
+  it("takes several codes however they are separated, and says what is wrong", () => {
+    const m = new N64(z64);
+    for (const text of ["8010AABB 00018010AABC 0002", "8010aabb0001, 8010aabc 0002", "8010AABB:0001 + 8010AABC:0002\r\n"]) {
+      m.cheats.cheats = [m.parseCheatInput(text)];
+      m.pokeRam(0x10aabc, 0);
+      m.runFrame();
+      expect([m.peek(0x10aabb), m.peek(0x10aabc)]).toEqual([1, 2]);
+    }
+    expect(() => m.parseCheatInput("DE000400 0000")).toThrow(/type DE.*not supported/);
     expect(() => m.parseCheatInput("80XYZ")).toThrow();
+    expect(() => m.parseCheatInput("")).toThrow();
     expect(() => m.parseCheatInput("8010AABB 0123")).toThrow(/over FF/);
+    expect(() => m.parseCheatInput("D010AABB 0001")).toThrow(/another one/);
+    expect(() => m.parseCheatInput("50000304 0000 D010AABB 0001 8010AABB 0001")).toThrow(/50 code/);
   });
 });

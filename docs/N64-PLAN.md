@@ -1,4 +1,69 @@
-# N64 support — implementation plan
+# N64 support — status and plan
+
+## Status (2026-12-29): complete for the standard cartridge library
+
+The second round of work (December 2026) finished the core and made it
+fast. What there is now:
+
+| Part | State |
+|---|---|
+| CPU | Interpreter and WebAssembly compiler. FPU exact to the last bit including exceptions; TLB, 64-bit addresses, user and supervisor mode. |
+| RSP | Interpreter and compiler, complete. |
+| RDP | Reference renderer and compiler, complete. Compared with angrylion's renderer: identical except for noise. |
+| VI | Antialiasing, dither and divot filters, gamma, interlacing, the black edge. |
+| Boot | HLE of the PIF, all kinds of CIC; the 6105's challenge-response. NTSC, PAL, MPAL. |
+| Saves | 4 and 16 Kbit EEPROM, SRAM (also 96 KB), both kinds of FlashRAM, Controller Paks. By game code, changeable per game. |
+| Controllers | Four, each with a Controller Pak or a Rumble Pak. |
+| Sound | Stereo, at the game's own rate. |
+| Host | A Web Worker, fast mode, `.tsm` movies for four players, GameShark codes. |
+
+**Speed**, in milliseconds per frame (16.7 is full speed), measured with
+Super Mario 64 in the castle grounds. "Slowest 5%" is what decides whether
+it stutters:
+
+| | Average | Slowest 5% | Target |
+|---|---|---|---|
+| Before (July 2026), title screen, M4 | 40-65 | | |
+| Apple M4, node | 5.0 | 8 | 2.5 / 4 |
+| Mid-range Android phone, before phase 7 | 10.0 | 26.4 | 10 / 15 |
+
+The phone keeps up on average. Its slow frames are longer than one frame's
+time, which the sound buffer has to bridge; the targets for the M4 were
+guesses and turned out too strict for what the phone needs. No single
+processor is the bottleneck any more: on the phone the RDP takes the most,
+then the CPU, then the RSP.
+
+**What is deliberately not exact**
+
+- Time: a fixed cost per kind of instruction, no caches, no waiting for
+  memory. DMA takes as long as on the console.
+- The RDP's noise is a hash of the position, or movies would not replay.
+- The VI's picture is shown at the resolution the game rendered at, not
+  stretched to 640 dots, and is built once per field.
+- In 32-bit kernel mode the upper half of an address is ignored, and the
+  reverse-endian bit does nothing.
+
+**What is not verified**
+
+- The 6105's challenge-response only against its documentation: neither
+  Zelda asked for it in the parts played.
+- PAL and MPAL only by their timing and with made-up ROM headers, no real
+  game.
+- n64-systemtest itself was never run, because building it needs a Rust
+  nightly. Its expected values are in `tests/n64-cpu.spec.ts`,
+  `n64-fpu.spec.ts` and `n64-cart.spec.ts`.
+
+**Where to look**: `src/cores/n64/n64.ts` is the way in.
+[WEBASSEMBLY.md](WEBASSEMBLY.md) is about the compilers, `library.ts` lists
+the games, `src/web/n64-server.ts` explains the worker.
+
+---
+
+# History
+
+Everything from here on was written in July 2026 and is kept for the
+reasoning behind the design. Its figures and open points are superseded by
+the status above.
 
 > **Status (2026-07-07):** N0-N1 complete. N0: `SystemId`/factory/host/
 > video/input generalized, `src/cores/n64` skeleton, packed-analog pad

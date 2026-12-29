@@ -11,6 +11,7 @@ import type { RefObject } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { FILTERS } from "./filters";
 import type { EmuHost } from "./emu-host";
+import { HardwareControls } from "./hardware";
 import type { PluginManager } from "./plugins/manager";
 import { TouchControls } from "./touch";
 
@@ -382,6 +383,8 @@ export function MobileUI(props: {
                 </button>
               </div>
             )}
+
+            <HardwareControls host={host} phone />
 
             <div class="phone-row">
               <label class="flex items-center gap-2">

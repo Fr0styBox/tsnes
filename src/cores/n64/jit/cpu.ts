@@ -52,8 +52,8 @@ import {
   type N64Memory,
   RDRAM_SIZE,
 } from "../memory";
-import { BAIL_SLOT, compileRegion, IDLE, IMPORTS, type Region } from "./cpu-code";
-import { buildModule, Func, I32, Mem, Op } from "./wasm";
+import { BAIL_SLOT, compileRegion, IDLE, IMPORTS, oddTest, type Region } from "./cpu-code";
+import { buildModule, F32, F64, Func, I32, Mem, Op } from "./wasm";
 
 const RDRAM_PAGES = RDRAM_SIZE >>> 12;
 const ENTRY_BITS = 10;
@@ -142,6 +142,10 @@ export class CpuJit {
     const LEFT = CPU_LEFT >> 2;
     // Compiled code as far as it goes, then one block interpreted, and again.
     for (;;) {
+      while (cpu.special) { // see "Addressing" in cpu.ts
+        cpu.runBlock();
+        if (i32[LEFT] <= 0) return;
+      }
       cpu.pc = this.dispatch(cpu.pc) >>> 0;
       cpu.nextPc = (cpu.pc + 4) >>> 0;
       if (i32[LEFT] <= 0) return;
@@ -227,7 +231,8 @@ export class CpuJit {
     // Many regions in one module: a module has overhead of its own, for its
     // header, for connecting its imports and for memory pages with permission
     // to execute.
-    const funcs = Object.fromEntries(batch.map((r, i) => [`f${i}`, r.func]));
+    const funcs: Record<string, Func> = { oddSingles: oddTest(F32), oddDoubles: oddTest(F64) };
+    batch.forEach((r, i) => (funcs[`f${i}`] = r.func));
     const module = new WebAssembly.Module(buildModule(IMPORTS, funcs, this.mem));
     const { exports } = new WebAssembly.Instance(module, { env: this.imports });
     this.stats.modules++;
@@ -408,11 +413,10 @@ export class CpuJit {
     const V = CPU_VALUE >> 2;
     this.codeChanged = false;
     switch (op) {
-      case 0x28: bus.write8(phys, u32[V] & 0xff); break; // SB
-      case 0x29: bus.write16(phys, u32[V] & 0xffff); break; // SH
+      case 0x28: bus.write8(phys, u32[V]); break; // SB
+      case 0x29: bus.write16(phys, u32[V]); break; // SH
       case 0x3d: case 0x3f: // SDC1, SD
-        bus.write32(phys, u32[V + 1]);
-        bus.write32(phys + 4, u32[V]);
+        bus.write64(phys, u32[V + 1], u32[V]);
         break;
       default: bus.write32(phys, u32[V]); // SW, SWC1
     }

@@ -25,6 +25,7 @@ describe("n64 MI + VI interrupts", () => {
   it("VI interrupt raises MI_INTR each frame and acks via VI_CURRENT", () => {
     const m = new N64(makeZ64());
     const bus = m.bus;
+    bus.write32(0x0440000c, 256); // VI_INTR; the boot code leaves it at "never"
     expect(bus.read32(MI_INTR_REG) & MI_VI).toBe(0);
     bus.tick(bus.cyclesPerFrame); // sweep one full frame
     expect(bus.read32(MI_INTR_REG) & MI_VI).toBe(MI_VI);
@@ -37,6 +38,7 @@ describe("n64 MI + VI interrupts", () => {
   it("MI_MASK gates the CPU IP2 line via set/clear bit pairs", () => {
     const m = new N64(makeZ64());
     const bus = m.bus;
+    bus.write32(0x0440000c, 256); // VI_INTR
     bus.tick(bus.cyclesPerFrame);
     expect(m.cpu.cop0[13] & (1 << 10)).toBe(0); // IP2 clear while masked
     bus.write32(MI_MASK_REG, 2 << 6); // set VI mask (bit pair 3)
@@ -53,6 +55,11 @@ describe("n64 PI DMA", () => {
     bus.write32(0x04600000, 0x2000); //   PI_DRAM_ADDR
     bus.write32(0x04600004, 0x10001000); // PI_CART_ADDR (ROM + 0x1000)
     bus.write32(0x0460000c, 0xff); //     PI_WR_LEN: 256 bytes
+    expect(bus.read32(0x04600010) & 3).toBe(1); // busy
+    expect(bus.read32(MI_INTR_REG) & MI_PI).toBe(0);
+    // This ROM's header asks for the usual speed, about 5 MB a second.
+    bus.tick(256 / 5e6 * 93.75e6 * 1.1);
+    expect(bus.read32(0x04600010) & 3).toBe(0);
     for (let i = 0; i < 256; i++) {
       expect(m.peek(0x2000 + i)).toBe(((0x1000 + i) * 7) & 0xff);
     }
@@ -95,7 +102,13 @@ describe("n64 PIF joybus", () => {
     m.bus.write32(0x3008, 0xfe000000);
     m.bus.write32(0x04800000, 0x3000); // SI_DRAM_ADDR
     m.bus.write32(0x04800010, 0); //     WR64B: RDRAM → PIF
+    m.bus.tick(10000);
+    m.bus.write32(0x04800018, 0); //     done, thanks
+    expect(m.bus.read32(MI_INTR_REG) & MI_SI).toBe(0);
     m.bus.write32(0x04800004, 0); //     RD64B: joybus + PIF → RDRAM
+    expect(m.bus.read32(0x04800018) & 1).toBe(1); // busy
+    expect(m.peek(0x3003)).toBe(0);
+    m.bus.tick(100000);
     expect(m.bus.read32(MI_INTR_REG) & MI_SI).toBe(MI_SI);
     expect(m.peek(0x3003)).toBe(0x10); // Start in buttons byte 0
   });
@@ -110,7 +123,7 @@ describe("n64 PIF joybus", () => {
     };
     // Channels 0-3 skipped, then ch4: write block 2.
     run([0, 0, 0, 0, 10, 1, 0x05, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0xfe]);
-    expect(Array.from(bus.eeprom.slice(16, 24))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(Array.from(m.batteryRam()!.slice(16, 24))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
     // Separate block: read block 2 back.
     run([0, 0, 0, 0, 2, 8, 0x04, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0xfe]);
     expect(Array.from(bus.pifRam.slice(8, 16))).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
@@ -118,25 +131,177 @@ describe("n64 PIF joybus", () => {
 });
 
 describe("n64 AI audio", () => {
-  it("queues buffers, completes on schedule, and feeds drainSamples", () => {
+  const AI_LEN = 0x04500004;
+  const AI_STATUS = 0x0450000c;
+  /** Queue `n` stereo samples: left counts up, right is its negative. */
+  function queue(m: N64, at: number, n: number): void {
+    for (let i = 0; i < n; i++) m.bus.write32(at + 4 * i, ((i * 16) << 16) | ((-i * 16) & 0xffff));
+    m.bus.write32(0x04500000, at); // AI_DRAM_ADDR
+    m.bus.write32(AI_LEN, 4 * n); //  starts it
+  }
+  const pending = (m: N64) => (m.bus.read32(MI_INTR_REG) & MI_AI) !== 0;
+
+  it("interrupts when a buffer starts to play, and says how much is left", () => {
     const m = new N64(makeZ64());
-    const bus = m.bus;
-    // 256 bytes of a square wave at 0x4000.
-    for (let i = 0; i < 256; i += 4) {
-      const v = i % 8 < 4 ? 0x4000 : 0xc000;
-      bus.write16(0x4000 + i, v);
-      bus.write16(0x4000 + i + 2, v);
-    }
-    bus.write32(0x04500010, 0x3fff & 1012); // AI_DACRATE ≈ 48 kHz
-    bus.write32(0x04500000, 0x4000); //       AI_DRAM_ADDR
-    bus.write32(0x04500004, 256); //          AI_LEN — starts the DMA
-    expect(bus.read32(0x0450000c) >>> 30).toBe(1); // busy
-    bus.tick(200000); // well past the 64-sample buffer duration
-    expect(bus.read32(MI_INTR_REG) & MI_AI).toBe(MI_AI);
+    const { bus } = m;
+    bus.write32(0x04500010, 1521); // AI_DACRATE: 48681812 / 1522 = 31985 Hz
+    const cycles = (samples: number) => Math.round((samples / 31985.4) * 93.75e6);
+    expect(bus.read32(AI_STATUS) >>> 30).toBe(0);
+
+    queue(m, 0x4000, 320); // 10 ms
+    expect(pending(m)).toBe(true);
+    bus.write32(AI_STATUS, 0);
+    expect(pending(m)).toBe(false);
+    expect(bus.read32(AI_STATUS) >>> 30).toBe(1); // busy
+    expect(bus.read32(AI_LEN)).toBe(1280);
+
+    bus.tick(cycles(100));
+    expect(bus.read32(AI_LEN)).toBe(880);
+    queue(m, 0x5000, 160);
+    expect(bus.read32(AI_STATUS) >>> 30).toBe(3); // and full
+    expect(pending(m)).toBe(false);
+    queue(m, 0x6000, 160); // no room, ignored
+
+    bus.tick(cycles(230)); // 10 into the second
+    expect(pending(m)).toBe(true);
+    expect(bus.read32(AI_STATUS) >>> 30).toBe(1);
+    expect(bus.read32(AI_LEN)).toBe(600);
+    bus.tick(cycles(160));
+    expect(bus.read32(AI_STATUS) >>> 30).toBe(0);
+    expect(bus.read32(AI_LEN)).toBe(0);
+  });
+
+  it("comes out in stereo, at the page's sample rate", () => {
+    const m = new N64(makeZ64());
     m.setSampleRate(48000);
-    const out = new Float32Array(256);
-    expect(m.drainSamples(out)).toBeGreaterThan(30);
-    expect(Math.max(...out)).toBeGreaterThan(0.2);
+    m.bus.write32(0x04500010, 2027); // half of 48011 Hz
+    queue(m, 0x4000, 240);
+    const out = new Float32Array(4096);
+    const n = m.drainSamples(out);
+    expect(n / 2).toBeGreaterThan(470);
+    expect(n / 2).toBeLessThan(482);
+    for (let i = 20; i < 400; i++) {
+      expect(out[2 * i]).toBeCloseTo((i * 8) / 32768, 3);
+      expect(out[2 * i + 1]).toBe(-out[2 * i]);
+    }
+  });
+
+  it("is silent, but not absent, when a game plays nothing", () => {
+    // The page lets sound set the pace, so there has to be some.
+    const m = new N64(makeZ64());
+    m.setSampleRate(48000);
+    const out = new Float32Array(8192);
+    let n = 0;
+    for (let f = 0; f < 60; f++) {
+      m.bus.tick(m.bus.cyclesPerFrame);
+      n += m.drainSamples(out);
+    }
+    expect(n / 2 / 48000).toBeCloseTo(60 / m.nominalFps(), 3);
+    expect(out.every((s) => s === 0)).toBe(true);
+  });
+});
+
+describe("n64 VI timing", () => {
+  const VI_INTR = 0x0440000c;
+  const VI_CURRENT = 0x04400010;
+  const console64 = (region: string) => {
+    const rom = makeZ64();
+    rom[0x3e] = region.charCodeAt(0);
+    return new N64(rom);
+  };
+
+  it("fields are as long as the TV standard, and the game, want", () => {
+    // Before a game has set the VI up.
+    expect(console64("E").nominalFps()).toBeCloseTo(59.83, 1);
+    expect(console64("P").nominalFps()).toBeCloseTo(49.92, 1);
+    expect(console64("B").nominalFps()).toBeCloseTo(59.8, 0);
+    // With what libultra sets for a picture that isn't interlaced.
+    for (const [region, vSync, hSync, fps] of [["E", 0x20d, 0xc15, 59.83], ["P", 0x271, 0xc69, 49.92]] as const) {
+      const m = console64(region);
+      m.bus.write32(0x04400018, vSync);
+      m.bus.write32(0x0440001c, hSync);
+      m.bus.tick(m.bus.cyclesPerFrame);
+      expect(m.nominalFps()).toBeCloseTo(fps, 1);
+    }
+  });
+
+  it("the beam moves down the screen", () => {
+    const { bus } = console64("E");
+    const lines: number[] = [];
+    for (let i = 0; i < 21; i++) {
+      lines.push(bus.read32(VI_CURRENT));
+      bus.tick(bus.cyclesPerFrame / 20);
+    }
+    expect(lines[0]).toBe(0);
+    expect(lines[10]).toBeGreaterThanOrEqual(260);
+    expect(lines[10]).toBeLessThanOrEqual(264);
+    expect(lines[20]).toBeLessThan(4);
+    expect(lines.slice(0, 20)).toEqual([...lines.slice(0, 20)].sort((a, b) => a - b));
+  });
+
+  it("interrupts at the line that was asked for, once per field", () => {
+    const { bus } = console64("E");
+    const lines: number[] = [];
+    const watch = (fields: number) => {
+      lines.length = 0;
+      for (let i = 0; i < 500 * fields; i++) {
+        bus.tick(bus.cyclesPerFrame / 500);
+        if (!(bus.read32(MI_INTR_REG) & MI_VI)) continue;
+        lines.push(bus.read32(VI_CURRENT));
+        bus.write32(VI_CURRENT, 0);
+      }
+      return lines;
+    };
+    expect(watch(2)).toEqual([]); // the boot code asks for a line that doesn't exist
+    bus.write32(VI_INTR, 100);
+    expect(watch(2)).toHaveLength(2);
+    for (const line of lines) expect(Math.abs(line - 101)).toBeLessThan(3);
+    // Changed to a line that has gone by: not in this field.
+    bus.tick(bus.cyclesPerFrame / 2);
+    bus.write32(VI_CURRENT, 0);
+    bus.write32(VI_INTR, 50);
+    expect(bus.read32(MI_INTR_REG) & MI_VI).toBe(0);
+    expect(watch(1)).toHaveLength(1);
+    expect(Math.abs(lines[0] - 51)).toBeLessThan(3);
+  });
+});
+
+describe("n64 boot", () => {
+  it("leaves behind what the boot code would, by kind of security chip", () => {
+    const m = new N64(makeZ64());
+    expect(m.bus.read32(0x300)).toBe(1); // NTSC, by default
+    expect(m.bus.read32(0x308)).toBe(0xb0000000);
+    expect(m.bus.read32(0x310)).toBe(0x3f); // the 6102's seed
+    expect(m.bus.read32(0x318)).toBe(0x800000); // memory
+    expect(m.bus.read32(0x04040010)).toBe(1); // RSP: halted
+    expect(m.cpu.cop0[16] >>> 0).toBe(0x7006e463);
+    expect(m.cpu.pc).toBe(0x80000400);
+  });
+
+  it("PAL games find a PAL console", () => {
+    const rom = makeZ64();
+    rom[0x3e] = "P".charCodeAt(0);
+    const m = new N64(rom);
+    expect(m.bus.read32(0x300)).toBe(0);
+    expect(m.cpu.gpr[2 * 20]).toBe(0);
+  });
+
+  it("the reset button stops everything but keeps memory", () => {
+    const m = new N64(makeZ64());
+    const { bus } = m;
+    bus.write32(0x00200000, 1234);
+    bus.write32(MI_MASK_REG, 0xaaa); // all on
+    bus.write32(0x04400000, 0x320e);
+    bus.write32(0x04500004, 4096);
+    bus.write32(0x04040010, 1); // RSP: run
+    m.reset();
+    expect(bus.read32(0x00200000)).toBe(1234);
+    expect(bus.read32(MI_MASK_REG)).toBe(0);
+    expect(bus.read32(MI_INTR_REG)).toBe(0);
+    expect(bus.read32(0x04400000)).toBe(0);
+    expect(bus.read32(0x0450000c) >>> 30).toBe(0);
+    expect(bus.read32(0x04040010) & 1).toBe(1);
+    expect(bus.read32(0x30c)).toBe(1); // how the game knows
   });
 });
 

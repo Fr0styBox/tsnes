@@ -8,13 +8,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 const stored = new Map<string, Uint8Array>();
 const states = new Map<string, Uint8Array>();
+const settings = new Map<string, unknown>();
 
 vi.mock("../src/web/storage", () => ({
   // Test cartridges carry a number in a byte that is never used.
   sha256Hex: async (rom: Uint8Array) => (rom[100] ? `hash${rom[100]}` : "hash"),
   Storage: {
-    loadSetting: async () => undefined,
-    saveSetting: async () => {},
+    loadSetting: async (name: string) => settings.get(name),
+    saveSetting: async (name: string, value: unknown) => void settings.set(name, value),
     loadBattery: async (hash: string) => stored.get(hash),
     saveBattery: async (hash: string, ram: Uint8Array) => void stored.set(hash, ram.slice()),
     loadState: async (hash: string, slot: number) => states.get(`${hash}:${slot}`),
@@ -46,6 +47,7 @@ vi.mock("../src/web/video", () => ({
 
 const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
+type N64 = import("../src/cores/n64/n64").N64;
 
 /** A cartridge with 8KB of battery RAM whose program is an endless loop. */
 function batteryRom(number = 0): Uint8Array {
@@ -64,6 +66,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   stored.clear();
   states.clear();
+  settings.clear();
   const document = { hidden: false, addEventListener: (_: string, f: () => void) => (hide = f) };
   vi.stubGlobal("document", document);
   vi.stubGlobal("location", { search: "" });
@@ -232,4 +235,63 @@ it("opening another game doesn't wait for the measurement", async () => {
   for (let i = 0; i < 100; i++) await vi.advanceTimersByTimeAsync(20);
   await measuring;
   expect(host.speedReport).toBe(""); // those figures were the old game's
+});
+
+/** An N64 game that does nothing, with this code in its header. */
+async function n64Playing(code: string): Promise<{ host: InstanceType<typeof EmuHost>; console64: () => N64 }> {
+  vi.stubGlobal("location", { search: "?threads=off" }); // there are no workers here
+  const rom = new Uint8Array(0x2000);
+  rom.set([0x80, 0x37, 0x12, 0x40, 0, 0, 0, 0, 0x80, 0x00, 0x04, 0x00]);
+  rom.set([...code].map((c) => c.charCodeAt(0)), 0x3b);
+  const input = { setSystem() {}, poll: () => 0, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(rom, "game.z64");
+  return { host, console64: () => host.machine as N64 };
+}
+
+it("N64: save memory that the player chose has a place of its own", async () => {
+  const { host, console64 } = await n64Playing("N??E"); // not on the list
+  expect(console64().hardware.save).toBe("eeprom4k");
+  console64().batteryRam()![0] = 1;
+  await host.setHardware({ save: "sram" });
+  expect(console64().batteryRam()).toHaveLength(0x8000);
+  console64().batteryRam()![0] = 2;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect([stored.get("hash")!.length, stored.get("hash")![0]]).toEqual([512, 1]);
+  expect([stored.get("hash:sram")!.length, stored.get("hash:sram")![0]]).toEqual([0x8000, 2]);
+  await host.setHardware({ paks: ["rumble", null, null, null] }); // the usual memory again
+  expect(console64().batteryRam()![0]).toBe(1);
+  expect(console64().hardware.paks[0]).toBe("rumble");
+  await host.setHardware({ save: "sram" });
+  expect(console64().batteryRam()![0]).toBe(2);
+});
+
+it("N64: a game that only saves to a Controller Pak is stored once it does", async () => {
+  const { console64 } = await n64Playing("N8ME");
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(stored.size).toBe(0);
+  console64().loadBattery(new Uint8Array(4 * 0x8000).fill(3)); // as if the game had
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(stored.get("hash")).toHaveLength(4 * 0x8000);
+  expect(first()).toBe(3);
+});
+
+it("N64: movies are played with the hardware they were recorded with", async () => {
+  const { host, console64 } = await n64Playing("N??E");
+  await host.setHardware({ paks: ["rumble", null, null, null] });
+  host.startRecording();
+  const { hardware } = host.movieSession.movie.meta;
+  expect(hardware).toBe("save=eeprom4k paks=rumble,rumble,rumble,rumble");
+  host.stopMovie();
+
+  const movie = new Movie();
+  movie.meta.hardware = "save=flash paks=none,controller,none,none";
+  host.playMovie(movie);
+  expect(console64().hardware).toEqual({ save: "flash", paks: ["none", "controller", "none", "none"] });
+  await host.setHardware({ save: "sram" }); // not in the middle of a movie
+  expect(console64().hardware.save).toBe("flash");
+  await vi.advanceTimersByTimeAsync(6000);
+  expect([...stored.keys()]).toEqual(["hash"]); // from before the movie
+  host.playMovie(new Movie()); // an old one, which doesn't say
+  expect(console64().hardware.save).toBe("eeprom4k");
 });

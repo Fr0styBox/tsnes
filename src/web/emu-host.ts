@@ -29,7 +29,8 @@
  */
 
 import { createMachine, romSystem } from "../cores/factory";
-import type { Machine, MachineHandle } from "../cores/machine";
+import { type Machine, type MachineHandle, PLAYERS, PORTS } from "../cores/machine";
+import { describeHardware, type HardwareChoice, parseHardware } from "../cores/n64/library";
 import {
   exportFm2,
   exportTsm,
@@ -42,16 +43,17 @@ import {
 } from "../cores/shared/movie";
 import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
-import { DEFAULT_BINDINGS, Input, type AllBindings } from "./input";
+import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
 import type { FrameReply } from "./n64-server";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
+import { Rumble } from "./rumble";
 import { sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
 import { type FilterId, isFilterId } from "./filters";
 
 // Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
-// NES/SNES, 60 for N64 — only the time-paced fallback loop needs it.
+// NES/SNES, 60 or in European games 50 for the N64.
 
 /**
  * Audio-buffer hysteresis band (seconds). The loop runs exactly ONE
@@ -77,6 +79,13 @@ const MAX_FRAMES_PER_TICK = 5;
 
 export type HostState = "empty" | "running" | "paused";
 
+/** Where a game's save memory is stored. With a kind of memory that the
+ *  player chose, somewhere else: its contents mean nothing to the usual kind,
+ *  and must not replace them. */
+function batteryKey(romHash: string, { save }: HardwareChoice): string {
+  return save ? `${romHash}:${save}` : romHash;
+}
+
 export class EmuHost {
   /** The console, if it runs on this thread... */
   private local: Machine | null = null;
@@ -98,6 +107,12 @@ export class EmuHost {
   savesKept = true;
   // Writes save RAM to storage every few seconds.
   private batteryTimer: ReturnType<typeof setInterval> | null = null;
+  /** The save memory that was stored last. A worker sends a new copy when
+   *  something was saved, so the same one again means: nothing new. */
+  private stored: Uint8Array | null = null;
+  /** N64: what the player chose for this game (hardware.tsx). */
+  hardware: HardwareChoice = {};
+  private readonly rumble = new Rumble();
 
   /** TAS recording/playback state. */
   readonly movieSession = new MovieSession();
@@ -183,7 +198,7 @@ export class EmuHost {
 
   private async restoreSettings(): Promise<void> {
     const s = await Storage.loadSetting<{
-      bindings?: AllBindings | Record<string, { player: 0 | 1; button: number }>;
+      bindings?: AllBindings | AllBindings["nes"];
       volume?: number;
       muted?: boolean;
       overscan?: boolean;
@@ -195,10 +210,7 @@ export class EmuHost {
       if ("nes" in s.bindings && "snes" in s.bindings) {
         // Merge over defaults so systems added since the prefs were
         // saved (n64) keep their default maps.
-        this.input.bindings = {
-          ...structuredClone(DEFAULT_BINDINGS),
-          ...(s.bindings as Partial<AllBindings>),
-        };
+        this.input.bindings = restoreBindings(s.bindings as Partial<AllBindings>);
       } else {
         // Pre-multisystem prefs stored a flat NES map — migrate it.
         this.input.bindings = {
@@ -258,6 +270,7 @@ export class EmuHost {
     bytes: Uint8Array,
     name: string,
     battery: Uint8Array | null,
+    hardware: HardwareChoice,
   ): Promise<Machine | RemoteN64> {
     // "?threads=off" is for comparing the two, and for finding bugs.
     const threads = new URLSearchParams(location.search).get("threads") !== "off";
@@ -265,16 +278,15 @@ export class EmuHost {
       try {
         // Vite recognizes this exact form and bundles the worker's code.
         const worker = new Worker(new URL("./n64-worker.ts", import.meta.url), { type: "module" });
-        return await RemoteN64.start(worker, bytes, battery, crossOriginIsolated);
+        return await RemoteN64.start(worker, bytes, battery, crossOriginIsolated, hardware);
       } catch (e) {
         if (!(e instanceof WorkerFailure)) throw e;
         console.warn("the N64 has to run on the page:", e.message);
       }
     }
-    const machine = createMachine(bytes, name);
+    const machine = createMachine(bytes, name, hardware);
     // Battery-backed games expect their save RAM present from boot.
-    const ram = machine.batteryRam();
-    if (ram && battery?.length === ram.length) ram.set(battery);
+    if (battery) machine.loadBattery(battery);
     return machine;
   }
 
@@ -315,8 +327,9 @@ export class EmuHost {
     await this.flushBattery();
     // Saves are keyed by content hash, so renamed files keep their data.
     const hash = await sha256Hex(bytes);
-    const machine = await this.build(bytes, name, (await Storage.loadBattery(hash)) ?? null);
-    const battery = machine.batteryRam();
+    const hardware = (await Storage.loadSetting<HardwareChoice>(`hardware:${hash}`)) ?? {};
+    const battery = (await Storage.loadBattery(batteryKey(hash, hardware))) ?? null;
+    const machine = await this.build(bytes, name, battery, hardware);
 
     // Once more, for anything it saved while the new one was being built.
     void this.flushBattery();
@@ -327,6 +340,8 @@ export class EmuHost {
     this.romBytes = bytes;
     this.romName = name;
     this.romHash = hash;
+    this.hardware = hardware;
+    this.stored = null;
     this.state = "running";
     this.restartPacing();
     this.frameAllowance = 0;
@@ -338,7 +353,8 @@ export class EmuHost {
 
     // Flush battery RAM on a timer + when the tab goes to background.
     if (this.batteryTimer) clearInterval(this.batteryTimer);
-    this.batteryTimer = battery
+    // (An N64 game may turn out to save to a Controller Pak at any time.)
+    this.batteryTimer = machine.batteryRam() || machine.system === "n64"
       ? setInterval(() => {
           void this.flushBattery();
           // Keep the two in step, or continuing could bring back an old
@@ -381,9 +397,20 @@ export class EmuHost {
 
   async flushBattery(): Promise<void> {
     const battery = this.machine?.batteryRam();
-    if (battery && this.romHash && this.savesKept) {
-      await Storage.saveBattery(this.romHash, battery);
-    }
+    if (!battery || !this.romHash || !this.savesKept) return;
+    if (this.remote && battery === this.stored) return;
+    this.stored = battery;
+    await Storage.saveBattery(batteryKey(this.romHash, this.hardware), battery);
+  }
+
+  /** Give this game other save hardware or paks from now on, and start it
+   *  anew: games look only once, when they start, at what there is. */
+  async setHardware(hardware: HardwareChoice): Promise<void> {
+    if (!this.romBytes || this.movieSession.mode !== "idle") return;
+    // Before the setting changes, for the old kind of save memory.
+    await this.flushBattery();
+    await Storage.saveSetting(`hardware:${this.romHash}`, hardware);
+    await this.loadRom(this.romBytes, this.romName);
   }
 
   // ---- continue where you left off (phone UI) --------------------------------
@@ -577,7 +604,7 @@ export class EmuHost {
       if (machine instanceof RemoteN64) {
         result = await machine.measureSpeed(skip);
       } else {
-        const copy = createMachine(this.romBytes, this.romName);
+        const copy = createMachine(this.romBytes, this.romName, machine.hardware);
         copy.loadState(machine.saveState());
         if (this.audio.ready) copy.setSampleRate(this.audio.sampleRate);
         copy.skipPictures?.(skip);
@@ -621,18 +648,18 @@ export class EmuHost {
     const machine = this.machine!;
     // Plugin overrides land BEFORE recording: a bot's inputs are real
     // movie inputs (and during playback the movie still wins below).
-    let p1 = this.pluginOverrides.consume(0, this.input.poll(0));
-    let p2 = this.pluginOverrides.consume(1, this.input.poll(1));
+    let pads = PLAYERS.slice(0, PORTS[machine.system]).map((player) =>
+      this.pluginOverrides.consume(player, this.input.poll(player)),
+    );
 
     const session = this.movieSession;
     if (session.mode === "recording") {
-      session.record(p1, p2, this.pendingMovieCmd);
+      session.record(pads, this.pendingMovieCmd);
       this.pendingMovieCmd = MovieCommand.None;
     } else if (session.mode === "playing") {
       const rec = session.play();
       if (rec) {
-        p1 = rec.p1;
-        p2 = rec.p2;
+        pads = rec.pads.slice(0, pads.length);
         if (rec.cmd & MovieCommand.SoftReset) machine.reset();
       } else {
         // Movie over: the player seizes the controls seamlessly.
@@ -641,8 +668,7 @@ export class EmuHost {
       }
     }
 
-    machine.setButtons(0, p1);
-    machine.setButtons(1, p2);
+    pads.forEach((word, player) => machine.setButtons(player, word));
   }
 
   /**
@@ -657,9 +683,14 @@ export class EmuHost {
     machine.runFrame();
     this.frameCounter++;
     const n = machine.drainSamples(this.drainBuf);
-    if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n);
+    if (pushAudio && this.audio.running) this.audio.push(this.drainBuf, n, machine.stereo === true);
+    this.shake(machine);
     this.onPluginFrame();
     this.allowFor(performance.now() - start);
+  }
+
+  private shake(machine: MachineHandle): void {
+    if (machine.rumble !== undefined) this.rumble.update(machine.rumble, this.input.gamepads, performance.now());
   }
 
   /** Keep enough audio waiting to survive another frame as slow as this. */
@@ -709,7 +740,8 @@ export class EmuHost {
     this.frameCounter++;
     this.workMs += frame.ms;
     this.allowFor(frame.busy);
-    if (frame.sound) this.audio.push(frame.sound, frame.sound.length);
+    if (frame.sound) this.audio.push(frame.sound, frame.sound.length, true);
+    this.shake(this.remote!);
     if (this.stragglers > 0) {
       this.stragglers--;
       this.audio.flush();
@@ -739,38 +771,41 @@ export class EmuHost {
    *  no battery restore — replays must not depend on prior saves). */
   startRecording(): void {
     if (!this.romBytes) return;
-    this.powerCycle();
+    this.powerCycle(this.hardware);
     this.tasSlots.clear();
+    const { hardware } = this.machine!;
     this.movieSession.startRecording({
       romFilename: this.romName,
       romChecksumMd5: fm2Checksum(this.romBytes),
+      hardware: hardware && describeHardware(hardware),
     });
     this.state = "running";
     this.setNotice("recording from power-on");
   }
 
   /** A fresh console with the same game, and empty save memory. */
-  private powerCycle(): void {
+  private powerCycle(hardware: HardwareChoice): void {
     // The last few seconds may not be stored yet. (Reads the save memory
     // right away; only the writing takes a while.)
     void this.flushBattery();
     this.savesKept = false;
     this.restartPacing();
     if (this.remote) {
-      void this.remote.powerOn().catch((e) => this.crashed(String(e)));
+      void this.remote.powerOn(null, null, hardware).catch((e) => this.crashed(String(e)));
     } else {
-      this.local = createMachine(this.romBytes!, this.romName);
+      this.local = createMachine(this.romBytes!, this.romName, hardware);
       this.connectAudio();
     }
   }
 
   /**
    * Replay from power-on: a fresh console, given the same input frame by
-   * frame, does the same thing again.
+   * frame, does the same thing again. On the N64 it needs the same save
+   * memory and paks, too; the movie says which.
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
-    this.powerCycle();
+    this.powerCycle(parseHardware(movie.meta.hardware ?? "") ?? this.hardware);
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";

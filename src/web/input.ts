@@ -8,12 +8,62 @@
  */
 
 import { Button as NesButton } from "../cores/nes/controller";
-import { N64Button, packPad } from "../cores/n64/n64";
+import { N64Button, packPad, padStickX, padStickY } from "../cores/n64/n64";
 import { SnesButton } from "../cores/snes/snes";
-import type { SystemId } from "../cores/machine";
+import { type Player, PORTS, type SystemId } from "../cores/machine";
 
-export type KeyBindings = Record<string, { player: 0 | 1; button: number }>;
+export type KeyBindings = Record<string, { player: Player; button: number }>;
 export type AllBindings = Record<SystemId, KeyBindings>;
+
+/**
+ * Keys that stand for the N64's analog stick. The game gets the stick as two
+ * numbers (packPad), not as buttons, so these exist only in here; they use
+ * the bits above the 16 real buttons.
+ */
+export const StickKey = {
+  Up: 0x10000,
+  Down: 0x20000,
+  Left: 0x40000,
+  Right: 0x80000,
+  /** Held with the others: tilt it only a little. */
+  Walk: 0x100000,
+} as const;
+
+/** How far a real stick goes: about 84 of the 127 that would fit, and 70
+ *  each way in the corners, because it moves in an eight-sided hole. Games
+ *  are made for that (Mario only runs near the edge). */
+const STICK_EDGE = 84;
+const STICK_CORNER = 70;
+const WALK = 0.45;
+/** Sticks don't come back to the exact centre. */
+const DEAD_ZONE = 0.1;
+
+/** What a keyboard's keys add up to, as an N64 pad word. */
+function n64Keys(held: number): number {
+  const key = (bit: number): number => (held & bit ? 1 : 0);
+  const x = key(StickKey.Right) - key(StickKey.Left);
+  const y = key(StickKey.Up) - key(StickKey.Down);
+  const tilt = (x && y ? STICK_CORNER : STICK_EDGE) * (held & StickKey.Walk ? WALK : 1);
+  return packPad(held, Math.round(x * tilt), Math.round(y * tilt));
+}
+
+/** A stick's position (-1..1, y down, as browsers have it), as part of an N64
+ *  pad word. */
+function n64Stick(buttons: number, x: number, y: number): number {
+  const tilt = Math.hypot(x, y);
+  if (tilt < DEAD_ZONE) return packPad(buttons, 0, 0);
+  // Start from 0 at the edge of the dead zone, not with a jump.
+  const scale = (STICK_EDGE * (Math.min(tilt, 1) - DEAD_ZONE)) / (1 - DEAD_ZONE) / tilt;
+  return packPad(buttons, Math.round(x * scale), Math.round(-y * scale));
+}
+
+/** Two devices for the same player: buttons from both, and the stick from
+ *  the one where it is tilted further. */
+function mergeN64(a: number, b: number): number {
+  const tilt = (word: number): number => Math.hypot(padStickX(word), padStickY(word));
+  const stick = tilt(a) >= tilt(b) ? a : b;
+  return (((a | b) & 0xffff) | (stick & ~0xffff)) >>> 0;
+}
 
 /** Default bindings (KeyboardEvent.code values — layout-independent). */
 export const DEFAULT_BINDINGS: AllBindings = {
@@ -41,14 +91,17 @@ export const DEFAULT_BINDINGS: AllBindings = {
     ShiftRight: { player: 0, button: SnesButton.Select },
     Enter: { player: 0, button: SnesButton.Start },
   },
-  // Keyboard drives the N64's digital controls; the analog stick needs
-  // a gamepad (a keyboard-as-full-tilt mode is planned for N6 —
-  // docs/N64-PLAN.md).
+  // Nearly every N64 game is played with the stick, so it gets the arrows.
   n64: {
-    ArrowUp: { player: 0, button: N64Button.Up },
-    ArrowDown: { player: 0, button: N64Button.Down },
-    ArrowLeft: { player: 0, button: N64Button.Left },
-    ArrowRight: { player: 0, button: N64Button.Right },
+    ArrowUp: { player: 0, button: StickKey.Up },
+    ArrowDown: { player: 0, button: StickKey.Down },
+    ArrowLeft: { player: 0, button: StickKey.Left },
+    ArrowRight: { player: 0, button: StickKey.Right },
+    ShiftLeft: { player: 0, button: StickKey.Walk },
+    KeyT: { player: 0, button: N64Button.Up },
+    KeyG: { player: 0, button: N64Button.Down },
+    KeyF: { player: 0, button: N64Button.Left },
+    KeyH: { player: 0, button: N64Button.Right },
     KeyX: { player: 0, button: N64Button.A },
     KeyZ: { player: 0, button: N64Button.B },
     KeyC: { player: 0, button: N64Button.Z },
@@ -59,8 +112,28 @@ export const DEFAULT_BINDINGS: AllBindings = {
     KeyJ: { player: 0, button: N64Button.CLeft },
     KeyL: { player: 0, button: N64Button.CRight },
     Enter: { player: 0, button: N64Button.Start },
+    KeyB: { player: 0, button: N64Button.GameShark },
   },
 };
+
+/**
+ * Key settings from an earlier visit. Before keys could move the N64's stick,
+ * the arrows were its D-pad. Everything is stored as soon as any setting is
+ * changed, so those who never chose that have it stored, too.
+ */
+export function restoreBindings(stored: Partial<AllBindings>): AllBindings {
+  const bindings = { ...structuredClone(DEFAULT_BINDINGS), ...stored };
+  const { n64 } = bindings;
+  if (Object.values(n64).some(({ button }) => button > 0xffff)) return bindings;
+  const { Up, Down, Left, Right } = N64Button;
+  for (const [code, binding] of Object.entries(DEFAULT_BINDINGS.n64)) {
+    const now = n64[code];
+    if (!now || (code.startsWith("Arrow") && [Up, Down, Left, Right].some((b) => b === now.button))) {
+      n64[code] = { ...binding };
+    }
+  }
+  return bindings;
+}
 
 /** Button display order for remap UIs. */
 export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> = {
@@ -89,6 +162,11 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "Start", button: SnesButton.Start },
   ],
   n64: [
+    { name: "Stick up", button: StickKey.Up },
+    { name: "Stick down", button: StickKey.Down },
+    { name: "Stick left", button: StickKey.Left },
+    { name: "Stick right", button: StickKey.Right },
+    { name: "Walk", button: StickKey.Walk },
     { name: "D-Up", button: N64Button.Up },
     { name: "D-Down", button: N64Button.Down },
     { name: "D-Left", button: N64Button.Left },
@@ -103,6 +181,7 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "C-Left", button: N64Button.CLeft },
     { name: "C-Right", button: N64Button.CRight },
     { name: "Start", button: N64Button.Start },
+    { name: "GameShark", button: N64Button.GameShark },
   ],
 };
 
@@ -110,8 +189,10 @@ export class Input {
   /** Which system's bindings/layout are live (set by the host on load). */
   system: SystemId = "nes";
   bindings: AllBindings = structuredClone(DEFAULT_BINDINGS);
-  private held = [0, 0];
-  private padState = [0, 0];
+  private held = [0, 0, 0, 0];
+  private padState = [0, 0, 0, 0];
+  /** Each player's gamepad, as of the last poll. */
+  readonly gamepads: (Gamepad | null)[] = [null, null, null, null];
   private touch = 0;
 
   /** Hotkey hooks the app can attach (pause, savestate, etc.). */
@@ -164,7 +245,7 @@ export class Input {
   };
 
   /** Rebind a button to a key (clearing the key's old use). */
-  rebind(player: 0 | 1, button: number, code: string): void {
+  rebind(player: Player, button: number, code: string): void {
     const map = this.bindings[this.system];
     for (const k of Object.keys(map)) {
       const b = map[k];
@@ -176,7 +257,7 @@ export class Input {
   }
 
   /** UI helper: which key currently drives a button? */
-  keyFor(player: 0 | 1, button: number): string {
+  keyFor(player: Player, button: number): string {
     for (const [code, b] of Object.entries(this.bindings[this.system])) {
       if (b.player === player && b.button === button) return code;
     }
@@ -185,17 +266,19 @@ export class Input {
 
   /**
    * Poll connected gamepads (snapshot API — once per display tick).
-   * Pad 0 → player 1, pad 1 → player 2. The "standard" layout maps
+   * Pad 0 → player 1, pad 1 → player 2, and so on. The "standard" layout maps
    * 1:1 onto a SNES pad (bottom/right/left/top = B/A/Y/X, shoulders =
    * L/R); for NES both right-hand columns act as B/A.
    */
   pollGamepads(): void {
-    this.padState[0] = this.padState[1] = 0;
+    this.padState.fill(0);
+    this.gamepads.fill(null);
     if (typeof navigator === "undefined" || !navigator.getGamepads) return;
     const pads = navigator.getGamepads();
     let player = 0;
     for (const pad of pads) {
-      if (!pad || player > 1) continue;
+      if (!pad || player >= PORTS[this.system]) continue;
+      this.gamepads[player] = pad;
       const pressed = (i: number) => pad.buttons[i]?.pressed ?? false;
       let b = 0;
       if (this.system === "nes") {
@@ -211,13 +294,14 @@ export class Input {
         // N64 layout on a "standard" pad: face bottom = A, face left =
         // B (where B sits on the real controller), triggers = Z,
         // shoulders = L/R, right stick = C buttons, left stick =
-        // the analog stick (raw axes, packed into the word — dead-zone
-        // and calibration UI come with N6).
+        // the analog stick, and Select, which the N64 doesn't have, is
+        // the button on the GameShark.
         if (pressed(0)) b |= N64Button.A;
         if (pressed(2)) b |= N64Button.B;
         if (pressed(6) || pressed(7)) b |= N64Button.Z;
         if (pressed(4)) b |= N64Button.L;
         if (pressed(5)) b |= N64Button.R;
+        if (pressed(8)) b |= N64Button.GameShark;
         if (pressed(9)) b |= N64Button.Start;
         if (pressed(12)) b |= N64Button.Up;
         if (pressed(13)) b |= N64Button.Down;
@@ -229,11 +313,7 @@ export class Input {
         if (cy > 0.5 || pressed(1)) b |= N64Button.CDown;
         if (cx < -0.5) b |= N64Button.CLeft;
         if (cx > 0.5) b |= N64Button.CRight;
-        // Real sticks report ~±84 at the gates, not the encoding's
-        // ±127 — games calibrated to that (SM64's run threshold).
-        const sx = Math.round((pad.axes[0] ?? 0) * 84);
-        const sy = Math.round(-(pad.axes[1] ?? 0) * 84); // N64 Y is up-positive
-        this.padState[player] = packPad(b, sx, sy);
+        this.padState[player] = n64Stick(b, pad.axes[0] ?? 0, pad.axes[1] ?? 0);
         player++;
         continue;
       } else {
@@ -270,8 +350,7 @@ export class Input {
    */
   setTouch(buttons: number, dx: number, dy: number): string {
     if (this.system === "n64") {
-      // Same ±84 full tilt as gamepads; see pollGamepads.
-      this.touch = packPad(buttons, Math.round(dx * 84), Math.round(-dy * 84));
+      this.touch = packPad(buttons, Math.round(dx * STICK_EDGE), Math.round(-dy * STICK_EDGE));
       return "";
     }
     const dir = this.system === "nes" ? NesButton : SnesButton;
@@ -294,14 +373,17 @@ export class Input {
 
   /** Controller word for the coming frame (keyboard OR gamepad OR touch).
    *  Unsigned: N64 words use bit 31 (stick Y sign — see packPad). */
-  poll(player: 0 | 1): number {
+  poll(player: Player): number {
     const touch = player === 0 ? this.touch : 0;
+    if (this.system === "n64") {
+      return mergeN64(mergeN64(n64Keys(this.held[player]), this.padState[player]), touch);
+    }
     return (this.held[player] | this.padState[player] | touch) >>> 0;
   }
 
   /** Forget held keys, whose "up" event may never arrive. */
   releaseAll(): void {
-    this.held[0] = this.held[1] = 0;
+    this.held.fill(0);
     this.touch = 0;
   }
 }

@@ -8,6 +8,7 @@
 
 import { describe, expect, it } from "vitest";
 import type { Machine } from "../src/cores/machine";
+import { describeHardware, parseHardware } from "../src/cores/n64/library";
 import { N64Button, packPad } from "../src/cores/n64/n64";
 import { exportTsm, importTsm, Movie, MovieSession } from "../src/cores/shared/movie";
 import { haveN64Rom, loadN64 } from "./n64_helpers";
@@ -83,11 +84,11 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
     const session = new MovieSession();
     session.startRecording({ romFilename: "test" });
     for (let f = 0; f < 60; f++) {
-      const { p1 } = session.record(scripted(f), 0);
-      rec.setButtons(0, p1);
+      session.record([scripted(f)]);
+      rec.setButtons(0, scripted(f));
       rec.runFrame();
       recorded.push(hashFrame(rec));
-      expect(session.movie.p1[f], "recorded word").toBe(scripted(f));
+      expect(session.movie.pads[0][f], "recorded word").toBe(scripted(f));
     }
 
     const play = loadN64(ROM);
@@ -97,7 +98,7 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
     for (;;) {
       const r = playback.play();
       if (!r) break;
-      play.setButtons(0, r.p1);
+      play.setButtons(0, r.pads[0]);
       play.runFrame();
       replayed.push(hashFrame(play));
     }
@@ -110,17 +111,36 @@ describe.skipIf(!haveN64Rom(ROM))("N64 determinism", () => {
     const movie = new Movie();
     movie.meta.romFilename = "n64test";
     for (let f = 0; f < 40; f++) {
-      movie.setFrame(f, packPad(N64Button.A, -84, -84), scripted(f), 0);
+      movie.setFrame(f, [packPad(N64Button.A, -84, -84), scripted(f)]);
     }
     const text = exportTsm(movie, "n64");
+    expect(text.split("\n").at(-2)!.split("|")).toHaveLength(5); // as it always was
     const back = importTsm(text);
     expect(back.system).toBe("n64");
     expect(back.movie.length).toBe(40);
     // Against the source words, so truncation on the way in fails too.
     for (let f = 0; f < 40; f++) {
-      expect(back.movie.p1[f]).toBe(packPad(N64Button.A, -84, -84));
-      expect(back.movie.p2[f]).toBe(scripted(f));
+      expect(back.movie.pads[0][f]).toBe(packPad(N64Button.A, -84, -84));
+      expect(back.movie.pads[1][f]).toBe(scripted(f));
     }
+  });
+});
+
+describe("N64 movie files", () => {
+  it("have room for four players and the hardware", () => {
+    const movie = new Movie();
+    movie.meta.hardware = describeHardware({ save: "sram", paks: ["rumble", "controller", "none", "none"] });
+    for (let f = 0; f < 5; f++) movie.setFrame(f, [f, 0, 0, f === 3 ? packPad(N64Button.B, 5, -84) : 0]);
+    const { movie: back } = importTsm(exportTsm(movie, "n64"));
+    expect(back.pads).toEqual(movie.pads);
+    expect(parseHardware(back.meta.hardware!)).toEqual({ save: "sram", paks: ["rumble", "controller", "none", "none"] });
+  });
+
+  it("from before are still read", () => {
+    const { movie } = importTsm("tsm 1\nsystem n64\nrerecordCount 1\nromFilename x\n|0|8000|ab540000|\n|1|0000|0000|\n");
+    expect(movie.pads).toEqual([[0x8000, 0], [0xab540000, 0], [0, 0], [0, 0]]);
+    expect(movie.commands.get(1)).toBe(1);
+    expect(movie.meta.hardware).toBeUndefined();
   });
 });
 

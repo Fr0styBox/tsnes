@@ -45,13 +45,16 @@ export interface MovieMeta {
   romChecksumMd5: string;
   rerecordCount: number;
   author: string;
+  /** N64: save memory and paks it was recorded with, as describeHardware()
+   *  puts it. A game behaves differently with another one. */
+  hardware?: string;
 }
 
 export class Movie {
   /** Per-frame pad words, exactly as setButtons takes them: 8 bits on
-   *  the NES, 12 on the SNES, 32 on the N64 (buttons + analog stick). */
-  p1: number[] = [];
-  p2: number[] = [];
+   *  the NES, 12 on the SNES, 32 on the N64 (buttons + analog stick). One
+   *  list for each of four players; on most consoles two stay at 0. */
+  readonly pads: readonly number[][] = [[], [], [], []];
   /** Sparse frame → command map (resets mid-movie). */
   commands = new Map<number, number>();
   meta: MovieMeta = {
@@ -62,21 +65,20 @@ export class Movie {
   };
 
   get length(): number {
-    return this.p1.length;
+    return this.pads[0].length;
   }
 
-  setFrame(frame: number, p1: number, p2: number, cmd = MovieCommand.None): void {
+  /** `words`: one per player. Missing ones count as 0. */
+  setFrame(frame: number, words: readonly number[], cmd = MovieCommand.None): void {
     // Unsigned, full width: the N64's stick Y sign sits in bit 31.
-    this.p1[frame] = p1 >>> 0;
-    this.p2[frame] = p2 >>> 0;
+    this.pads.forEach((pad, player) => (pad[frame] = (words[player] ?? 0) >>> 0));
     if (cmd !== MovieCommand.None) this.commands.set(frame, cmd);
     else this.commands.delete(frame);
   }
 
   /** Drop everything from `frame` on — the re-record primitive. */
   truncateFrom(frame: number): void {
-    this.p1.length = Math.min(this.p1.length, frame);
-    this.p2.length = Math.min(this.p2.length, frame);
+    for (const pad of this.pads) pad.length = Math.min(pad.length, frame);
     for (const f of [...this.commands.keys()]) {
       if (f >= frame) this.commands.delete(f);
     }
@@ -143,7 +145,7 @@ export function exportFm2(movie: Movie): string {
   for (let f = 0; f < movie.length; f++) {
     const cmd = movie.commands.get(f) ?? 0;
     lines.push(
-      `|${cmd}|${buttonsToFm2(movie.p1[f])}|${buttonsToFm2(movie.p2[f])}||`,
+      `|${cmd}|${buttonsToFm2(movie.pads[0][f])}|${buttonsToFm2(movie.pads[1][f])}||`,
     );
   }
   return lines.join("\n") + "\n";
@@ -157,8 +159,8 @@ export function exportFm2(movie: Movie): string {
 function pseudoGuid(movie: Movie): string {
   const bytes = new Uint8Array(movie.length * 2 + 16);
   for (let f = 0; f < movie.length; f++) {
-    bytes[f * 2] = movie.p1[f];
-    bytes[f * 2 + 1] = movie.p2[f];
+    bytes[f * 2] = movie.pads[0][f];
+    bytes[f * 2 + 1] = movie.pads[1][f];
   }
   const h = md5(bytes);
   const hex = [...h].map((b) => b.toString(16).padStart(2, "0")).join("");
@@ -173,12 +175,7 @@ export function importFm2(text: string): Movie {
       // |commands|port0|port1|port2|
       const parts = raw.split("|");
       const cmd = Number(parts[1] || "0");
-      movie.setFrame(
-        frame,
-        fm2ToButtons(parts[2] ?? ""),
-        fm2ToButtons(parts[3] ?? ""),
-        cmd,
-      );
+      movie.setFrame(frame, [fm2ToButtons(parts[2] ?? ""), fm2ToButtons(parts[3] ?? "")], cmd);
       frame++;
     } else if (raw.includes(" ")) {
       const key = raw.slice(0, raw.indexOf(" "));
@@ -199,8 +196,8 @@ export type MovieMode = "idle" | "recording" | "playing";
  * Drives a Movie against the host's frame loop. The host calls exactly
  * one of these per emulated frame:
  *
- *   recording:  movieSession.record(liveP1, liveP2)  → inputs to apply
- *   playing:    movieSession.play()                  → inputs to apply
+ *   recording:  movieSession.record(live)  with the inputs being applied
+ *   playing:    movieSession.play()        → inputs to apply
  *
  * Savestate integration: the host stores `frameIndex` with any state
  * saved while recording, and calls `rewindTo(frame)` after loading one.
@@ -228,22 +225,17 @@ export class MovieSession {
   }
 
   /** Recording: persist this frame's live inputs and advance. */
-  record(p1: number, p2: number, cmd = MovieCommand.None): { p1: number; p2: number } {
-    this.movie.setFrame(this.frameIndex, p1, p2, cmd);
+  record(pads: readonly number[], cmd = MovieCommand.None): void {
+    this.movie.setFrame(this.frameIndex, pads, cmd);
     this.frameIndex++;
-    return { p1, p2 };
   }
 
   /** Playback: produce the recorded inputs for the next frame, or null
    *  when the movie ends (host then hands control back to the player). */
-  play(): { p1: number; p2: number; cmd: number } | null {
+  play(): { pads: number[]; cmd: number } | null {
     if (this.frameIndex >= this.movie.length) return null;
     const f = this.frameIndex++;
-    return {
-      p1: this.movie.p1[f],
-      p2: this.movie.p2[f],
-      cmd: this.movie.commands.get(f) ?? 0,
-    };
+    return { pads: this.movie.pads.map((pad) => pad[f]), cmd: this.movie.commands.get(f) ?? 0 };
   }
 
   /**
@@ -263,7 +255,7 @@ export class MovieSession {
 // ---- The native .tsm movie format ------------------------------------------
 //
 // FM2 carries NES interop; for other systems (and as a self-describing
-// archival format) we use a similar text shape with 16-bit hex pads:
+// archival format) we use a similar text shape with the pads in hex:
 //
 //   tsm 1
 //   system snes
@@ -271,7 +263,11 @@ export class MovieSession {
 //   romFilename smw
 //   |0|0080|0000|
 //
-// One line per frame: |commands|p1hex|p2hex|.
+// One line per frame: |commands|p1hex|p2hex|, and |p3hex|p4hex| behind that if
+// anybody used the third or fourth controller. N64 movies also have a line
+// about the hardware, unless they are from before there was a choice:
+//
+//   hardware save=sram paks=rumble,none,none,none
 
 export function exportTsm(movie: Movie, system: string): string {
   const m = movie.meta;
@@ -281,11 +277,11 @@ export function exportTsm(movie: Movie, system: string): string {
     `rerecordCount ${m.rerecordCount}`,
     `romFilename ${m.romFilename}`,
   ];
+  if (m.hardware) lines.push(`hardware ${m.hardware}`);
+  const used = movie.pads.slice(2).some((pad) => pad.some((word) => word !== 0)) ? 4 : 2;
   for (let f = 0; f < movie.length; f++) {
-    const cmd = movie.commands.get(f) ?? 0;
-    const p1 = movie.p1[f].toString(16).padStart(4, "0");
-    const p2 = movie.p2[f].toString(16).padStart(4, "0");
-    lines.push(`|${cmd}|${p1}|${p2}|`);
+    const words = movie.pads.slice(0, used).map((pad) => pad[f].toString(16).padStart(4, "0"));
+    lines.push(`|${movie.commands.get(f) ?? 0}|${words.join("|")}|`);
   }
   return lines.join("\n") + "\n";
 }
@@ -297,13 +293,10 @@ export function importTsm(text: string): { movie: Movie; system: string } {
   for (const raw of text.split(/\r?\n/)) {
     if (raw.startsWith("|")) {
       const parts = raw.split("|");
-      movie.setFrame(
-        frame++,
-        parseInt(parts[2] ?? "0", 16),
-        parseInt(parts[3] ?? "0", 16),
-        Number(parts[1] ?? "0"),
-      );
-    } else if (raw.startsWith("system ")) system = raw.slice(7).trim();
+      const words = parts.slice(2, 6).map((word) => parseInt(word || "0", 16));
+      movie.setFrame(frame++, words, Number(parts[1] ?? "0"));
+    } else if (raw.startsWith("hardware ")) movie.meta.hardware = raw.slice(9).trim();
+    else if (raw.startsWith("system ")) system = raw.slice(7).trim();
     else if (raw.startsWith("rerecordCount ")) {
       movie.meta.rerecordCount = Number(raw.slice(14)) || 0;
     } else if (raw.startsWith("romFilename ")) {

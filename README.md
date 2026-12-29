@@ -4,8 +4,9 @@ A multi-system emulator in TypeScript, running in the browser — written
 to be **read**: the source doubles as a guided tour of how these
 consoles actually work, with test ROMs and CPU vector suites to prove
 it's telling the truth. Cores: **NES** (cycle-accurate, certified
-against the full blargg matrix) and **SNES** (in active development —
-CPUs vector-certified, full system boots real programs).
+against the full blargg matrix), **SNES** (in active development —
+CPUs vector-certified, full system boots real programs) and **N64**
+(low-level emulation, compiled to WebAssembly while it runs).
 
 ## Quick start
 
@@ -15,8 +16,9 @@ npm run download-roms        # NES accuracy test ROMs (gitignored)
 npm run download-65816       # SNES CPU vectors (~700 MB gz)
 npm run download-spc700      # SNES audio-CPU vectors
 npm run download-snes-tests  # PeterLemon on-console test ROMs
+npm run download-n64-tests   # the same for the N64
 npm test                     # ~940 accuracy/determinism tests, headless
-npm run dev                  # then drop a .nes or .sfc file onto the page
+npm run dev                  # then drop a .nes, .sfc or .z64 file onto the page
 ```
 
 ## What's here
@@ -48,7 +50,7 @@ npm run dev                  # then drop a .nes or .sfc file onto the page
 - **Cheats** — Game Genie 6/8-letter decoder, compare-gated patches,
   PAR-style RAM freezes.
 - **Input** — remappable keyboard + standard-layout gamepads (two
-  players).
+  players, four on the N64).
 - **Picture filters** — optional CRT, scanline, smoothing and soft-blur
   shaders, off by default ([filters.ts](src/web/filters.ts)).
 - **Plugins** — load JavaScript modules that read memory (side-effect
@@ -133,31 +135,44 @@ cheats, plugins, gamepads) by construction:
 - **Cheats** — SNES Game Genie (canonical transposition) + PAR codes;
   **TAS** — same session machinery, native `.tsm` movie format.
 
-## N64 core (in development — see docs/N64-PLAN.md)
+## N64 core (see docs/N64-PLAN.md)
 
-The third core behind the same `Machine` interface — and the first
-fully **LLE** one: the RSP executes real microcode and the RDP is a
-software rasterizer, so every ucode variant works by construction and
-headless tests hash the same bytes a console would scan out.
+The third core behind the same `Machine` interface, and fully **LLE**:
+the graphics and sound processor (RSP) runs each game's own microcode,
+and the triangles are drawn in software exactly as the RDP does. Nothing
+is recognized and replaced by a shortcut, so there are no per-game hacks.
 
-- **VR4300** — full MIPS III interpreter (64-bit GPRs as split 32-bit
-  halves, COP0 + 32-entry TLB + Count/Compare timer, COP1 FPU with
-  FR pairing), certified against krom's on-console instruction battery
-  (91/91 test ROMs, FPU compares pinned to IEEE truth tables).
-- **RCP** — MI interrupt fabric, VI beam timing/interrupts, PI/SI/AI
-  DMA, PIF joybus (pads with analog + 4Kbit EEPROM), RSP LLE with the
-  complete vector unit (47/47 krom RSP ROMs incl. the SORT and
-  matrix-transpose algorithm tests), RDP LLE (triangles, TMEM formats
-  + TLUT, two-cycle combiner, blender, Z; krom RDP + XBUS + demoscene
-  N64NICCC verified).
-- **Feature parity** — savestates (~8MB, total serialization through
-  TLB/vector/TMEM state), bit-exact determinism + TAS with the analog
-  stick packed into movie words, GameShark codes, plugins.
-- **Honest caveats** — timing is game-accurate, not cycle-accurate
-  (instant DMA, 1 instr/PCLK); no coverage/AA or LOD yet; the
-  interpreter runs ~0.2x realtime on a triangle-heavy demo — the
-  documented N7 escalation (Worker offload + MIPS→JS block compiler)
-  is still open. Commercial-game bring-up needs user-supplied ROMs.
+What makes that fast enough is **WebAssembly generated while the game
+runs**: all three processors, and the video filters, are compiled from
+the game's code ([WEBASSEMBLY.md](docs/WEBASSEMBLY.md) explains how). A
+readable interpreter exists for each of them, and tests hold the compiled
+version to the same result, bit for bit.
+
+- **CPU (VR4300)** — all of MIPS III, with the FPU's rounding modes,
+  exceptions and refused operations, the TLB, 64-bit addresses, and user
+  and supervisor mode. Checked against krom's 91 CPU test ROMs and the
+  tables of n64-systemtest, which were measured on consoles.
+- **RSP and RDP** — the complete vector unit (47 test ROMs); coverage,
+  antialiasing, all texture formats, mipmaps, depth and blender modes,
+  compared with an accurate reference renderer. The one deliberate
+  difference is noise, which must be the same on every replay.
+- **Cartridges** — every kind of security chip, NTSC, PAL and MPAL;
+  EEPROM, SRAM and FlashRAM, chosen by a list of games and changeable in
+  the settings.
+- **Controllers** — four players, analog stick (arrow keys, left shift to
+  walk), Controller Pak and Rumble Pak.
+- **On a thread of its own**, with stereo sound, and an optional fast mode
+  that leaves out pictures when a device can't keep up.
+- **Everything else the other cores have** — savestates, bit-exact TAS
+  movies, GameShark codes (with conditions and repeats), plugins.
+
+Tried with Super Mario 64, Ocarina of Time and Majora's Mask, from
+switching on into the game. In Mario's castle grounds a frame takes about
+5 ms on an Apple M4 and 10 ms on a mid-range Android phone; it has 16.7.
+
+Not included: the Transfer Pak, the 64DD, and exact timing. DMA takes as
+long as it should, but the CPU has a fixed cost per kind of instruction
+and no caches, like in other N64 emulators.
 
 ## Reading the code
 

@@ -29,12 +29,72 @@ export interface N64Rom {
   /** ROM version (header 0x3F). */
   readonly version: number;
   /** Boot address from header 0x08 — where IPL3 jumps after loading
-   *  the first megabyte (some CICs displace it; handled at boot HLE). */
+   *  the first megabyte, less the CIC's displacement. */
   readonly entryPC: number;
   /** Header CRCs (0x10/0x14) — the IPL3 checksum seeds, useful as a
    *  stable ROM identity for save/movie metadata. */
   readonly crc1: number;
   readonly crc2: number;
+  readonly cic: Cic;
+  readonly tv: TvStandard;
+}
+
+/**
+ * The CIC is a small chip on the cartridge that talks to its twin in the
+ * console all the time; without the right answers the console locks up. That
+ * was to keep others from making cartridges. Five kinds were made (each with
+ * a different number for PAL), and each comes with its own boot code, IPL3,
+ * at the start of the ROM. What a game can notice is this:
+ */
+export interface Cic {
+  readonly name: string;
+  /** The number that unlocks the boot code. It ends up in a register and in
+   *  low memory, where some games check it. */
+  readonly seed: number;
+  /** This boot code loads the game this much lower than the header says. An
+   *  obstacle for people reading the ROM, presumably. */
+  readonly displacement: number;
+}
+
+const CIC_6101: Cic = { name: "6101", seed: 0x3f, displacement: 0 };
+const CIC_6102: Cic = { name: "6102", seed: 0x3f, displacement: 0 };
+/** Each boot code by the sum of its 1008 words. */
+const CICS = new Map<number, Cic>([
+  [0xd0027fdf31, CIC_6101], // Star Fox 64
+  [0xcffb631223, CIC_6101], // its PAL version, the only game with a 7102
+  [0xd057c85244, CIC_6102], // nine out of ten games
+  [0xd6497e414b, { name: "6103", seed: 0x78, displacement: 0x100000 }],
+  [0x11a49f60e96, { name: "6105", seed: 0x91, displacement: 0 }], // has a second trick: Pif.challenge()
+  [0xd6d5be5580, { name: "6106", seed: 0x85, displacement: 0x200000 }],
+]);
+
+/**
+ * Televisions differed by region, and the console with them. Everything about
+ * the picture's timing and the sample rate of sound derives from one clock,
+ * chosen to suit the color signal.
+ */
+export interface TvStandard {
+  readonly name: "NTSC" | "PAL" | "MPAL";
+  /** As the boot code tells the game (osTvType). */
+  readonly type: number;
+  /** The VI's clock in Hz. */
+  readonly clock: number;
+  /** What libultra puts into VI_V_SYNC and VI_H_SYNC: half lines per field
+   *  and clocks per line, both less one. */
+  readonly vSync: number;
+  readonly hSync: number;
+}
+
+const PAL: TvStandard = { name: "PAL", type: 0, clock: 49656530, vSync: 625, hSync: 3177 };
+const NTSC: TvStandard = { name: "NTSC", type: 1, clock: 48681812, vSync: 525, hSync: 3093 };
+/** Brazil: PAL's colors at NTSC's speed. */
+const MPAL: TvStandard = { name: "MPAL", type: 2, clock: 48628316, vSync: 525, hSync: 3089 };
+
+/** By the last letter of the game code: Germany, France, the Netherlands,
+ *  Italy, Europe, Spain, Australia, Scandinavia, and more of Europe. */
+function tvStandard(region: string): TvStandard {
+  if (region === "B") return MPAL;
+  return "DFHILPSUWXYZ".includes(region) ? PAL : NTSC;
 }
 
 /** Identify the dump's byte order from the PI config word, or null if
@@ -87,6 +147,9 @@ export function parseN64Rom(bytes: Uint8Array): N64Rom {
     gameCode += ch >= 0x20 && ch < 0x7f ? String.fromCharCode(ch) : "?";
   }
 
+  let ipl3 = 0;
+  for (let i = 0x40; i < 0x1000; i += 4) ipl3 += be32(i);
+
   return {
     data,
     byteOrder,
@@ -96,5 +159,7 @@ export function parseN64Rom(bytes: Uint8Array): N64Rom {
     entryPC: be32(0x08),
     crc1: be32(0x10),
     crc2: be32(0x14),
+    cic: CICS.get(ipl3) ?? CIC_6102,
+    tv: tvStandard(gameCode[3]),
   };
 }

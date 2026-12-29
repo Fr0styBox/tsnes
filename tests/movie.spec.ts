@@ -41,21 +41,23 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
       nes.runFrame();
     };
 
-    for (let f = 0; f < 60; f++) step(rec, session.record(liveInput(f), 0).p1);
+    const record = (input: number) => {
+      session.record([input, 0]);
+      step(rec, input);
+    };
+    for (let f = 0; f < 60; f++) record(liveInput(f));
 
     // Bookmark, push on 30 more frames, then re-record from the bookmark
     // with different input — exactly the TAS workflow.
     const bookmark = { state: rec.saveState(), frame: session.frameIndex };
-    for (let f = 60; f < 90; f++)
-      step(rec, session.record(liveInput(f), 0).p1);
+    for (let f = 60; f < 90; f++) record(liveInput(f));
 
     rec.loadState(bookmark.state);
     session.rewindTo(bookmark.frame);
     expect(session.movie.meta.rerecordCount).toBe(1);
     expect(session.movie.length).toBe(60);
 
-    for (let f = 60; f < 150; f++)
-      step(rec, session.record(liveInput(f * 7 + 3), 0).p1);
+    for (let f = 60; f < 150; f++) record(liveInput(f * 7 + 3));
 
     const recordedHash = hashFrame(rec);
     const movie = session.movie;
@@ -68,7 +70,7 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
     for (;;) {
       const rec2 = playback.play();
       if (!rec2) break;
-      step(play, rec2.p1);
+      step(play, rec2.pads[0]);
     }
     expect(hashFrame(play)).toBe(recordedHash);
     expect(Buffer.from(play.saveState()).equals(Buffer.from(rec.saveState()))).toBe(
@@ -82,7 +84,7 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
     movie.meta.rerecordCount = 42;
     movie.meta.romChecksumMd5 = "base64:abcdefghijklmnopqstuv==";
     for (let f = 0; f < 200; f++) {
-      movie.setFrame(f, (f * 37) & 0xff, (f * 11) & 0xff, f === 50 ? 1 : 0);
+      movie.setFrame(f, [(f * 37) & 0xff, (f * 11) & 0xff], f === 50 ? 1 : 0);
     }
 
     const text = exportFm2(movie);
@@ -92,15 +94,14 @@ describe.skipIf(!haveRom(ROM))("TAS movies", () => {
     const back = importFm2(text);
     expect(back.length).toBe(200);
     expect(back.meta.rerecordCount).toBe(42);
-    expect([...back.p1]).toEqual([...movie.p1]);
-    expect([...back.p2]).toEqual([...movie.p2]);
+    expect(back.pads).toEqual(movie.pads);
     expect(back.commands.get(50)).toBe(1);
     expect(back.commands.size).toBe(1);
   });
 
   it("FM2 button columns encode RLDUTSBA", () => {
     const movie = new Movie();
-    movie.setFrame(0, Button.A | Button.Right, Button.Up | Button.Select);
+    movie.setFrame(0, [Button.A | Button.Right, Button.Up | Button.Select]);
     const line = exportFm2(movie)
       .split("\n")
       .find((l) => l.startsWith("|"))!;

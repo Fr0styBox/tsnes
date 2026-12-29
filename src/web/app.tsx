@@ -5,7 +5,9 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
+import { type Player, PLAYERS, PORTS } from "../cores/machine";
 import { FILTERS } from "./filters";
+import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { PluginManager } from "./plugins/manager";
@@ -38,6 +40,8 @@ export function App() {
   const [cheatLabel, setCheatLabel] = useState("");
   const [showSettings, setShowSettings] = useState(false);
   const [capturing, setCapturing] = useState<string | null>(null);
+  /** Whose keys the settings show. */
+  const [keysOf, setKeysOf] = useState<Player>(0);
   const [showPlugins, setShowPlugins] = useState(false);
   const pluginsRef = useRef<PluginManager | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
@@ -397,29 +401,42 @@ export function App() {
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <span class="text-ink-dim mr-1">P1 keys ({host.input.system}):</span>
+            <span class="text-ink-dim">keys ({host.input.system}) for</span>
+            <select
+              class="btn text-sm"
+              value={keysOf}
+              onChange={(e) => {
+                setKeysOf(Number(e.currentTarget.value) as Player);
+                setCapturing(null);
+                host.input.captureNext = null;
+              }}
+            >
+              {PLAYERS.slice(0, PORTS[host.input.system]).map((p) => (
+                <option value={p}>player {p + 1}</option>
+              ))}
+            </select>
             {/* Click a button, then press the key it should have. */}
             {BUTTON_ORDER[host.input.system].map(({ name, button }) => {
-              const id = `0:${button}`;
+              const id = `${keysOf}:${button}`;
               return (
                 <button
                   class={`btn text-sm ${capturing === id ? "btn-active" : ""}`}
                   onClick={() => {
                     setCapturing(id);
                     host.input.captureNext = (code) => {
-                      host.input.rebind(0, button, code);
+                      host.input.rebind(keysOf, button, code);
                       host.persistSettings();
                       setCapturing(null);
                     };
                   }}
                 >
                   {name}:{" "}
-                  {capturing === id ? "press a key…" : host.input.keyFor(0, button)}
+                  {capturing === id ? "press a key…" : host.input.keyFor(keysOf, button)}
                 </button>
               );
             })}
             <span class="text-ink-dim text-sm">
-              · gamepads: standard layout, auto-detected
+              · gamepads: standard layout, auto-detected, the first one is player 1
             </span>
           </div>
           <div class="flex flex-wrap items-center gap-2">
@@ -446,6 +463,7 @@ export function App() {
             </button>
             <span class="text-ink-dim text-sm">{host.speedReport}</span>
           </div>
+          <HardwareControls host={host} phone={false} />
         </div>
       )}
 
@@ -455,7 +473,7 @@ export function App() {
           <div class="flex flex-wrap items-center gap-2">
             <input
               class="btn w-44"
-              placeholder="GOSSIP or 04A7:09"
+              placeholder={host.machine.system === "n64" ? "8011A5D9 00FF" : "GOSSIP or 04A7:09"}
               value={cheatInput}
               onInput={(e) => setCheatInput(e.currentTarget.value)}
             />
@@ -484,7 +502,9 @@ export function App() {
               Add
             </button>
             <span class="text-ink-dim text-sm">
-              Game Genie (6/8 letters) or hex addr:value / addr?compare:value
+              {host.machine.system === "n64"
+                ? "GameShark: one code, or several that belong together, one after the other"
+                : "Game Genie (6/8 letters) or hex addr:value / addr?compare:value"}
             </span>
           </div>
           {host.machine.cheats.cheats.map((c, i) => (
@@ -499,11 +519,17 @@ export function App() {
               />
               <span class="text-ink">{c.label}</span>
               <span class="text-ink-dim">
-                ${c.address.toString(16).toUpperCase().padStart(4, "0")} ←{" "}
-                {c.value.toString(16).toUpperCase().padStart(2, "0")}
-                {c.compare !== null &&
-                  ` (if ${c.compare.toString(16).toUpperCase().padStart(2, "0")})`}
-                {c.isRamFreeze && " · RAM freeze"}
+                {host.machine!.system === "n64" ? (
+                  c.source // says more than one address and value could
+                ) : (
+                  <>
+                    ${c.address.toString(16).toUpperCase().padStart(4, "0")} ←{" "}
+                    {c.value.toString(16).toUpperCase().padStart(2, "0")}
+                    {c.compare !== null &&
+                      ` (if ${c.compare.toString(16).toUpperCase().padStart(2, "0")})`}
+                    {c.isRamFreeze && " · RAM freeze"}
+                  </>
+                )}
               </span>
               <button
                 class="btn px-1.5 py-0"
@@ -532,7 +558,8 @@ export function App() {
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
-                save · F5-F8 load
+                save · F5-F8 load · on the N64: arrows are the stick,
+                LShift walks, C=Z, IJKL = C buttons
               </div>
             </div>
           )}
@@ -585,7 +612,7 @@ export function App() {
             <span class="text-ink">{host.romName}</span>
             <span>{host.machine.statusText()}</span>
             {host.savesKept && host.machine.batteryRam() && <span title="battery save">🔋</span>}
-            <span class={host.fps >= 59 ? "text-ok" : "text-warn"}>
+            <span class={host.fps >= host.machine.nominalFps() - 1.5 ? "text-ok" : "text-warn"}>
               {host.fps} fps
             </span>
             <span>{host.measuring ? "measuring" : host.state}</span>

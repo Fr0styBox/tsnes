@@ -162,7 +162,7 @@ describe.skipIf(!haveN64Rom(ROM)).each([
     const there = await RemoteN64.start(new FakeWorker(), rom(), battery, shared);
     expect([...there.batteryRam()!]).toEqual([...battery]);
     const loaded = new N64(rom());
-    loaded.bus.eeprom[3] = 99;
+    loaded.batteryRam()![3] = 99;
     await there.loadState(loaded.saveState());
     expect(there.batteryRam()![3]).toBe(99);
     await there.powerOn(); // as for a movie: nothing saved
@@ -171,6 +171,25 @@ describe.skipIf(!haveN64Rom(ROM)).each([
 });
 
 describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
+  it("has the hardware it is told to, and says how fast it should run", async () => {
+    const there = await start(true);
+    expect(there.hardware).toEqual(new N64(rom()).hardware);
+    await there.powerOn(null, null, { save: "flash", paks: [null, "controller", null, null] });
+    expect(there.batteryRam()).toHaveLength(0x20000);
+    expect(there.hardware.save).toBe("flash");
+    expect(there.hardware.paks).toEqual([there.soldWith.paks[0], "controller", ...there.soldWith.paks.slice(2)]);
+    const here = new N64(rom(), false, there.hardware);
+    for (let f = 0; f < 5; f++) {
+      const { fps } = await frame(there);
+      here.runFrame();
+      expect(fps).toBe(here.nominalFps());
+      expect(there.nominalFps()).toBe(fps);
+    }
+    expectSame(await there.saveState(), here.saveState());
+    // A state from a console with other chips can't be loaded.
+    await expect(there.loadState(new N64(rom()).saveState())).rejects.toThrow(/save hardware/);
+  });
+
   it("writes sound straight into the ring", async () => {
     const here = new N64(rom());
     const there = await start(true);
@@ -183,7 +202,7 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
       here.runFrame();
       expected += here.drainSamples(new Float32Array(16384));
     }
-    expect(ring.waiting).toBe(expected);
+    expect(ring.waiting).toBe(expected / 2); // pairs
   });
 
   it("tells a bad ROM from a broken worker", async () => {
@@ -211,13 +230,17 @@ describe.skipIf(!haveN64Rom(ROM))("n64 in a worker", () => {
 describe("audio ring", () => {
   it("wraps around, drops what doesn't fit, and flushes", () => {
     const ring = AudioRing.withRoomFor(8);
-    ring.push(Float32Array.of(1, 2, 3, 4, 5), 5);
+    /** Left and right, so that it shows if they are ever swapped. */
+    const pairs = (...left: number[]) => Float32Array.from(left.flatMap((v) => [v, -v]));
+    ring.push(pairs(1, 2, 3, 4, 5), 5);
     expect(ring.waiting).toBe(5);
-    ring.push(Float32Array.of(6, 7, 8, 9), 4);
+    ring.push(pairs(6, 7, 8, 9), 4);
     expect(ring.waiting).toBe(7); // one slot stays free
     ring.flush();
     expect(ring.waiting).toBe(0);
-    ring.push(Float32Array.of(10, 11), 2);
+    ring.push(pairs(10, 11), 2);
     expect(ring.waiting).toBe(2);
+    const samples = [...new Float32Array(ring.buffer, 16)];
+    expect(samples).toEqual([...pairs(11, 2, 3, 4, 5, 6, 7, 10)]);
   });
 });

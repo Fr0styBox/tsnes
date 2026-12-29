@@ -98,14 +98,14 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
 
     session.startRecording({ romFilename: "test" });
     for (let f = 0; f < 30; f++) {
-      session.record(f & 0xff, 0);
+      session.record([f & 0xff, 0]);
       nes.runFrame();
     }
     const handle = api.state.save();
     expect(handle.movieFrame).toBe(30);
 
     for (let f = 30; f < 50; f++) {
-      session.record(f & 0xff, 0);
+      session.record([f & 0xff, 0]);
       nes.runFrame();
     }
     expect(session.movie.length).toBe(50);

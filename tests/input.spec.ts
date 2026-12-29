@@ -1,0 +1,154 @@
+/** Keyboard, gamepads and rumble, without a browser: the few things of it
+ *  that are needed are made up here. */
+
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
+import { type AllBindings, DEFAULT_BINDINGS, Input, restoreBindings, StickKey } from "../src/web/input";
+import { Rumble } from "../src/web/rumble";
+
+/** An Input that listens to `press` and `release`. */
+function keyboard(system: "nes" | "snes" | "n64") {
+  const input = new Input();
+  input.setSystem(system);
+  let listener: (e: unknown) => void = () => {};
+  input.attach({ addEventListener: (_: string, f: typeof listener) => (listener = f) } as unknown as Window);
+  const send = (type: string) => (code: string) => listener({ type, code, repeat: false, preventDefault() {} });
+  return { input, press: send("keydown"), release: send("keyup") };
+}
+
+const stick = (word: number): [number, number] => [padStickX(word), padStickY(word)];
+
+function gamepads(...pads: { buttons?: number[]; axes?: number[] }[]): void {
+  const list = pads.map(({ buttons = [], axes = [0, 0, 0, 0] }, index) => ({
+    index, axes, buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: buttons.includes(i) })),
+  }));
+  vi.stubGlobal("navigator", { getGamepads: () => [null, ...list] });
+}
+afterEach(() => vi.unstubAllGlobals());
+
+describe("keyboard on the N64", () => {
+  it("moves the stick with the arrows", () => {
+    const { input, press, release } = keyboard("n64");
+    press("ArrowUp");
+    expect(input.poll(0)).toBe(packPad(0, 0, 84));
+    press("ArrowLeft");
+    press("KeyX");
+    expect(input.poll(0)).toBe(packPad(N64Button.A, -70, 70)); // the corner of the hole
+    press("ArrowRight"); // left and right cancel out
+    expect(stick(input.poll(0))).toEqual([0, 84]);
+    release("ArrowLeft");
+    release("ArrowRight");
+    press("ShiftLeft");
+    expect(stick(input.poll(0))).toEqual([0, 38]);
+    release("ArrowUp");
+    expect(input.poll(0)).toBe(N64Button.A);
+    press("KeyT");
+    expect(input.poll(0)).toBe(N64Button.A | N64Button.Up);
+  });
+
+  it("gives players 2 to 4 keys of their own", () => {
+    const { input, press } = keyboard("n64");
+    input.rebind(3, StickKey.Down, "Numpad2");
+    expect(input.keyFor(3, StickKey.Down)).toBe("Numpad2");
+    press("Numpad2");
+    expect([input.poll(0), input.poll(1), input.poll(2)]).toEqual([0, 0, 0]);
+    expect(stick(input.poll(3))).toEqual([0, -84]);
+  });
+
+  it("brings old settings up to date, but not changed ones", () => {
+    const old = structuredClone(DEFAULT_BINDINGS);
+    for (const [code, name] of [["ArrowUp", "Up"], ["ArrowDown", "Down"], ["ArrowLeft", "Left"], ["ArrowRight", "Right"]] as const) {
+      old.n64[code] = { player: 0, button: N64Button[name] };
+    }
+    for (const code of ["KeyT", "KeyG", "KeyF", "KeyH", "ShiftLeft", "KeyB"]) delete old.n64[code];
+    old.n64.KeyG = { player: 0, button: N64Button.Z }; // the player's own choice
+    const now = restoreBindings(structuredClone(old));
+    expect(now.n64.ArrowUp.button).toBe(StickKey.Up);
+    expect(now.n64.KeyT.button).toBe(N64Button.Up);
+    expect(now.n64.KeyG.button).toBe(N64Button.Z);
+    expect(now.nes).toEqual(old.nes);
+    // Whoever puts the D-pad back on the arrows keeps it there.
+    now.n64.ArrowUp = { player: 0, button: N64Button.Up };
+    expect(restoreBindings(structuredClone(now))).toEqual(now);
+    // From before there was an N64.
+    const { nes, snes } = old;
+    expect(restoreBindings({ nes, snes } as Partial<AllBindings>).n64).toEqual(DEFAULT_BINDINGS.n64);
+  });
+});
+
+describe("gamepads", () => {
+  it("are for four players on the N64 and two elsewhere", () => {
+    const { input } = keyboard("n64");
+    gamepads({ buttons: [0] }, { buttons: [2] }, { buttons: [9] }, { buttons: [6] }, { buttons: [0] });
+    input.pollGamepads();
+    expect([0, 1, 2, 3].map((p) => input.poll(p as 0))).toEqual([N64Button.A, N64Button.B, N64Button.Start, N64Button.Z]);
+    expect(input.gamepads.map((p) => p?.index)).toEqual([0, 1, 2, 3]);
+    input.setSystem("snes");
+    input.pollGamepads();
+    expect(input.gamepads.map((p) => p?.index)).toEqual([0, 1, undefined, undefined]);
+    expect([input.poll(2), input.poll(3)]).toEqual([0, 0]);
+  });
+
+  it("have a dead zone, and reach the edge", () => {
+    const { input } = keyboard("n64");
+    const at = (x: number, y: number): [number, number] => {
+      gamepads({ axes: [x, y, 0, 0] });
+      input.pollGamepads();
+      return stick(input.poll(0));
+    };
+    expect(at(0.06, -0.07)).toEqual([0, 0]);
+    expect(at(0.11, 0)).toEqual([1, 0]); // no jump behind it
+    expect(at(0, -1)).toEqual([0, 84]);
+    expect(at(-1, 0)).toEqual([-84, 0]);
+    const [x, y] = at(0.75, 0.75);
+    expect(Math.hypot(x, y)).toBeGreaterThan(80);
+    expect(Math.hypot(x, y)).toBeLessThan(86);
+  });
+
+  it("share a player with keyboard and screen: the stick is one of them, not a mix", () => {
+    const { input, press } = keyboard("n64");
+    gamepads({ buttons: [0], axes: [0.2, 0, 0, 0] });
+    input.pollGamepads();
+    press("ArrowLeft");
+    input.setTouch(N64Button.Z, 0, 0.5);
+    expect(input.poll(0)).toBe(packPad(N64Button.A | N64Button.Z, -84, 0));
+  });
+});
+
+describe("rumble", () => {
+  /** Frames of a motor, and the effects that a gamepad got. */
+  function play(motor: (frame: number) => boolean, frames = 60): { at: number; strength: number }[] {
+    const effects: { at: number; strength: number }[] = [];
+    let now = 1000;
+    const pad = {
+      vibrationActuator: {
+        playEffect: async (_: string, e: { strongMagnitude: number }) => void effects.push({ at: now, strength: e.strongMagnitude }),
+      },
+    } as unknown as Gamepad;
+    const rumble = new Rumble();
+    for (let f = 0; f < frames; f++, now += 1000 / 60) rumble.update(motor(f) ? 0b0100 : 0, [null, null, pad, null], now);
+    return effects;
+  }
+
+  it("is as strong as the motor is on, on average", () => {
+    vi.stubGlobal("navigator", {});
+    expect(play(() => false)).toEqual([]);
+    const full = play(() => true);
+    expect(full.at(-1)!.strength).toBeCloseTo(1, 2);
+    // Not a message per frame.
+    expect(full.length).toBeGreaterThan(8);
+    expect(full.length).toBeLessThan(14);
+    const third = play((f) => f % 3 === 0);
+    for (const { strength } of third.slice(3)) expect(Math.abs(strength - 1 / 3)).toBeLessThan(0.17);
+    // It ends soon after the motor.
+    expect(play((f) => f < 30).at(-1)!.at).toBeLessThan(1000 + 40 * (1000 / 60));
+  });
+
+  it("shakes the phone if player 1 has no gamepad, and copes with gamepads that can't", () => {
+    const vibrate = vi.fn();
+    vi.stubGlobal("navigator", { vibrate });
+    const rumble = new Rumble();
+    for (let f = 0; f < 10; f++) rumble.update(0b0011, [null, {} as Gamepad, null, null], 1000 + f * 17);
+    expect(vibrate).toHaveBeenCalledTimes(2);
+  });
+});

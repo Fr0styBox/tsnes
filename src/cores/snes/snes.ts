@@ -219,6 +219,11 @@ export class Snes implements Machine {
     return this.cart.hasBattery ? this.cart.sram : null;
   }
 
+  loadBattery(saved: Uint8Array): void {
+    const ram = this.batteryRam();
+    if (ram?.length === saved.length) ram.set(saved);
+  }
+
   parseCheatInput(input: string, label?: string): Cheat {
     return parseSnesCheat(input, label);
   }

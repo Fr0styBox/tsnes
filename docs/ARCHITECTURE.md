@@ -119,7 +119,9 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   holds ~60 ms. Video can't drift because it never had its own clock.
 - [audio.ts](../src/web/audio.ts) + `public/audio-worklet.js`: a
   lock-free SharedArrayBuffer ring into the audio thread (postMessage
-  fallback when the page isn't cross-origin isolated).
+  fallback when the page isn't cross-origin isolated). Always in stereo;
+  the NES is mono, and the SNES core mixes its two channels into one for
+  now, so both play the same on either side.
 - [n64-server.ts](../src/web/n64-server.ts) and
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
@@ -132,8 +134,12 @@ flip), MMC3 (fine banking + the A12 scanline counter).
   default; chosen in Settings or the phone menu.
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
   feed the same per-frame controller word as keyboard and gamepads.
-- [movie.ts](../src/cores/shared/movie.ts): TAS recording = one byte per
-  controller per frame; FM2 import/export for FCEUX interop.
+- [movie.ts](../src/cores/shared/movie.ts): TAS recording = one number per
+  controller per frame; FM2 import/export for FCEUX interop, and `.tsm` for
+  the other consoles.
+- [input.ts](../src/web/input.ts) and [rumble.ts](../src/web/rumble.ts):
+  keyboard, gamepads and touch become one pad word per player, and the N64's
+  Rumble Pak shakes whatever can.
 - [cheats.ts](../src/cores/nes/cheats.ts): the Game Genie's bit-transposed
   letter cipher and its read-intercept model, plus RAM freezes.
 

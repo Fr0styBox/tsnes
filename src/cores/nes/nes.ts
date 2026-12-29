@@ -162,6 +162,11 @@ export class Nes implements Machine {
     return this.rom.battery ? this.mapper.prgRam : null;
   }
 
+  loadBattery(saved: Uint8Array): void {
+    const ram = this.batteryRam();
+    if (ram?.length === saved.length) ram.set(saved);
+  }
+
   parseCheatInput(input: string, label?: string): Cheat {
     return parseCheat(input, label);
   }

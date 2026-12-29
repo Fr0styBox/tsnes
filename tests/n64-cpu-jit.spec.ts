@@ -186,6 +186,8 @@ describe("N64 CPU recompiler", () => {
     program(3).forEach((op, i) => bus.write32(0x1fc007c0 + 4 * i, op));
     bus.write32(0x04800000, at);
     bus.write32(0x04800004, 0);
+    expect(run()).toBe(2); // the data isn't there yet
+    while (bus.read32(0x04800018) & 1) run();
     expect(run()).toBe(3);
     // PI DMA, from the cartridge, which is empty: zeros are NOPs.
     const { dropped } = stats;

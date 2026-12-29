@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <title>GameCube CPU speed test</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 42rem; padding: 1rem; }
+      h1 { font-size: 1.3rem; }
+      button { font: inherit; padding: 0.7rem 1rem; margin: 0 0.5rem 0.5rem 0; border-radius: 0.5rem; border: 1px solid; }
+      pre { font: 13px/1.5 ui-monospace, monospace; white-space: pre-wrap; padding: 0.8rem; border: 1px solid; border-radius: 0.5rem; }
+      #now { min-height: 1.5rem; font-weight: 600; }
+    </style>
+  </head>
+  <body>
+    <h1>GameCube CPU speed test</h1>
+    <p>
+      How fast can this device run recompiled GameCube code? Keep this page in front and the screen on, unplug the
+      charger, and close other apps.
+    </p>
+    <button id="quick">Quick test (2 minutes)</button>
+    <button id="full">Full test (7 minutes)</button>
+    <p id="now" role="status"></p>
+    <pre id="report" hidden></pre>
+    <button id="copy" hidden>Copy results</button>
+    <script type="module" src="/src/web/gamecube/bench-page.ts"></script>
+  </body>
+</html>

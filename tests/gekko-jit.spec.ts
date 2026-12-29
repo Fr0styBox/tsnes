@@ -1,0 +1,145 @@
+/**
+ * The GameCube's CPU compiler (src/cores/gamecube/jit/) against its
+ * interpreter: the same random programs on both, stopped at random times.
+ * Registers, memory, the place where they stopped and the time it took have
+ * to be the same, to the bit.
+ */
+
+import { describe, expect, it } from "vitest";
+import { BLR } from "../src/cores/gamecube/bench/asm";
+import { Gekko, type Hardware } from "../src/cores/gamecube/cpu/gekko";
+import { CpuJit } from "../src/cores/gamecube/jit/cpu";
+import { CTR, FPR, GameCubeMemory, GPR, LEFT, LOCKED_CACHE, LR, RAM, SPR, XER_CA } from "../src/cores/gamecube/memory";
+import { ENTRY, float, integer, type Options, randomProgram, randomRegisters } from "./gekko_gen";
+import { Rng } from "./n64_cpu_gen";
+
+/** Hardware that remembers what was done to it. */
+class Recorder implements Hardware {
+  log: string[] = [];
+  read(addr: number, size: number): number {
+    this.log.push(`read ${addr.toString(16)} ${size}`);
+    return Math.imul(addr, 0x9e3779b1) >>> 7;
+  }
+  write(addr: number, size: number, value: number): void {
+    this.log.push(`write ${addr.toString(16)} ${size} ${value}`);
+  }
+}
+
+const hardware = [new Recorder(), new Recorder()];
+const cpus = hardware.map((h) => new Gekko(new GameCubeMemory(), h));
+const [plain, compiled] = cpus;
+const jit = new CpuJit(compiled, compiled.mem);
+jit.hot = 1; // everything, right away
+jit.batch = 1;
+
+/** What differs, or an empty string. */
+function differences(): string {
+  const out: string[] = [];
+  const compare = (name: string, from: number, to: number): void => {
+    for (let i = from >> 2; i < to >> 2 && out.length < 20; i++) {
+      const [p, q] = cpus.map((c) => c.mem.u32[i]);
+      if (p !== q) out.push(`${name} ${(4 * i - from).toString(16)}: ${p.toString(16)}, compiled ${q.toString(16)}`);
+    }
+  };
+  if (plain.pc !== compiled.pc) out.push(`pc: ${plain.pc.toString(16)}, compiled ${compiled.pc.toString(16)}`);
+  compare("gpr", GPR, GPR + 0x80);
+  compare("fpr", FPR, FPR + 0x200);
+  compare("lr", LR, LR + 4);
+  compare("ctr", CTR, CTR + 4);
+  compare("xer", XER_CA, XER_CA + 16);
+  compare("left", LEFT, LEFT + 4);
+  compare("spr", SPR, SPR + 0x1000);
+  for (let i = 0; i < 8; i++) {
+    if (plain.getCr(i) !== compiled.getCr(i)) out.push(`cr${i}: ${plain.getCr(i)}, compiled ${compiled.getCr(i)}`);
+  }
+  const memory = cpus.map((c) => Buffer.from(c.mem.memory.buffer, RAM, 0x200000));
+  if (!memory[0].equals(memory[1])) compare("memory", RAM, RAM + 0x200000);
+  compare("locked cache", LOCKED_CACHE, LOCKED_CACHE + 0x4000);
+  const logs = hardware.map((h) => h.log.join("\n"));
+  if (logs[0] !== logs[1]) out.push("different use of hardware");
+  return out.join("\n");
+}
+
+/** Programs given up because they overwrote themselves without saying so.
+ *  Compiled code then does what the old instructions said, as a real
+ *  instruction cache might; there is no right result to compare with. */
+let givenUp = 0;
+
+function race(seed: number, options: Options): void {
+  let starts: number[] = [];
+  for (const c of cpus) {
+    c.powerOn();
+    starts = randomProgram(c, new Rng(seed), options);
+    c.onCodeChange(0x80000000, 0x10000);
+  }
+  // All but the last line, which is overwritten properly.
+  const code = plain.mem.u8.subarray(RAM + (ENTRY & 0x1ffffff), RAM + (starts[starts.length - 1] & 0x1ffffff));
+  const original = code.slice();
+  const r = new Rng(seed ^ 0x5bd1e995);
+  for (let slice = 0; slice < 90; slice++) {
+    if (slice % 3 === 0) {
+      const values = r.next();
+      for (const c of cpus) randomRegisters(c, new Rng(values), starts);
+    }
+    for (const h of hardware) h.log = [];
+    const cycles = 1 + r.below(seed % 2 ? 60 : 900);
+    plain.run(cycles);
+    jit.run(cycles);
+    if (Buffer.compare(code, original) !== 0) {
+      givenUp++;
+      return;
+    }
+    const found = differences();
+    if (found) expect.fail(`seed ${seed}, slice ${slice}, ${cycles} cycles\n${found}`);
+  }
+}
+
+describe("Gekko recompiler", () => {
+  // When something is wrong, this says with which instruction.
+  it.each([["integer", integer], ["floating point", float]] as const)("every %s instruction by itself", (_, make) => {
+    const wrong = new Map<string, string>();
+    const r = new Rng(1);
+    for (const c of cpus) {
+      c.powerOn();
+      randomProgram(c, new Rng(1), { float: 0, system: 0, branch: 0 });
+    }
+    const at = (RAM + (ENTRY & 0x1ffffff)) >> 2;
+    for (let i = 0; i < 6000; i++) {
+      const op = make(r);
+      const values = r.next();
+      cpus.forEach((c, n) => {
+        c.mem.u32[at] = op;
+        c.mem.u32[at + 1] = BLR;
+        c.onCodeChange(ENTRY, 8);
+        randomRegisters(c, new Rng(values), [ENTRY]);
+        hardware[n].log = [];
+      });
+      plain.run(2);
+      jit.run(2);
+      const found = differences();
+      if (!found) continue;
+      const major = op >>> 26;
+      const x = (op >>> 1) & 0x3ff;
+      wrong.set(`${major}${[4, 19, 31, 59, 63].includes(major) ? `, ${x & 31} or ${x}` : ""}`, `${op.toString(16)}\n${found}`);
+      compiled.mem.u8.set(plain.mem.u8.subarray(0, RAM + 0x200000));
+      compiled.mem.u8.set(plain.mem.u8.subarray(LOCKED_CACHE, LOCKED_CACHE + 0x4000), LOCKED_CACHE);
+    }
+    if (wrong.size) expect.fail([...wrong].map(([k, v]) => `${k}: ${v}`).join("\n"));
+  });
+
+  for (const nested of [true, false]) {
+    it.each<[string, Options]>([
+      ["integers", { float: 0, system: 0, branch: 8 }],
+      ["mostly jumps", { float: 5, system: 0, branch: 45 }],
+      ["floating point", { float: 70, system: 0, branch: 8 }],
+      ["formats, flags and code that change", { float: 25, system: 20, branch: 15 }],
+    ])(`random programs, calls ${nested ? "nested" : "not nested"}: %s`, (_, options) => {
+      jit.options = { ...jit.options, nested };
+      const before = jit.stats.regions;
+      givenUp = 0;
+      for (let seed = 1; seed <= 60; seed++) race(seed, options);
+      expect(jit.stats.regions - before).toBeGreaterThan(100);
+      expect(givenUp).toBeLessThan(10); // of 60
+    });
+  }
+});

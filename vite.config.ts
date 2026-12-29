@@ -23,7 +23,11 @@ export default defineConfig(({ command }) => ({
   plugins: [preact(), tailwindcss()],
   server: { headers: crossOriginIsolation },
   preview: { headers: crossOriginIsolation },
-  build: { target: "es2022" },
+  build: {
+    target: "es2022",
+    // The app, and a speed test for the GameCube feasibility study.
+    rollupOptions: { input: ["index.html", "gekko.html"] },
+  },
   test: {
     // The emulator core is DOM-free by design, so accuracy tests run in
     // plain node — no browser, no jsdom. See tests/.

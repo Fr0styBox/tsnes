@@ -11,6 +11,9 @@ roms/
 *.z64
 *.n64
 *.v64
+*.iso
+*.gcm
+*.rvz
 
 # Editor/OS noise
 .DS_Store

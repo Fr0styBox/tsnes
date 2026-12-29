@@ -1,0 +1,284 @@
+/**
+ * Programs to measure the CPU compiler with. They are generated here, so
+ * that the benchmark page needs no files and nobody's game.
+ *
+ * == Tight loops ==
+ *
+ * What compilers are usually measured with, and what matters least: a few
+ * instructions over and over, always in the processor's fastest cache.
+ *
+ * == The wide program ==
+ *
+ * A game doesn't sit in a loop. In each frame it goes through its objects
+ * and runs a different bit of code for each: hundreds of kilobytes of it,
+ * most of it once or twice. The processor then waits for instructions to
+ * arrive from slower memory more than it calculates, and compiled code is
+ * several times larger than the original. So this program has thousands of
+ * functions that look like what a C++ compiler makes of game code: a stack
+ * frame, saved registers, an object pointer, loads and stores of its
+ * fields, a condition every few instructions, short loops, some vector
+ * math, and calls to smaller functions, some through a table.
+ *
+ * It is still not a game. The mix of instructions is my estimate, and stage 2
+ * of the plan replaces it by the real thing.
+ */
+
+import { GPR, GQR0, LR, RAM, RAM_MASK, SPR, FPR } from "../memory";
+import type { Gekko } from "../cpu/gekko";
+import {
+  add, addi, b, bc, BCTRL, bdnz, bf, bl, BLR, bt, cmplwi, cmpw, cmpwi, EQ, fadds, fcmpo, fmadds, fmuls, fsubs, GT, lbz, lfs,
+  lfsx, lhz, li, lis, LT, lwz, lwzx, mflr, mr, mtctr, mtlr, mullw, ori, ps, psq_l, psq_st, rlwinm, srawi, stb, stfs, sth,
+  stw, stwu, subf, xor,
+} from "./asm";
+
+const CODE = 0x80010000;
+const DATA = 0x80800000;
+const STACK = 0x80780000;
+
+export interface Program {
+  readonly name: string;
+  /** One line for people. */
+  readonly about: string;
+  /** Put it in memory, ready to run. It never ends. */
+  load(cpu: Gekko): void;
+}
+
+/** Repeatable numbers. */
+class Random {
+  constructor(private s: number) {}
+  below(n: number): number {
+    this.s = (Math.imul(this.s, 1664525) + 1013904223) >>> 0;
+    return (this.s >>> 8) % n;
+  }
+  pick<T>(a: readonly T[]): T {
+    return a[this.below(a.length)];
+  }
+}
+
+function start(cpu: Gekko, code: readonly number[], entry = 0): void {
+  cpu.powerOn();
+  const { u32, i32 } = cpu.mem;
+  u32.fill(0, RAM >> 2, (RAM + (24 << 20)) >> 2);
+  u32.set(code, (RAM + (CODE & RAM_MASK)) >> 2);
+  for (let i = 0; i < 8; i++) u32[(SPR >> 2) + GQR0 + i] = 0; // plain floats
+  i32[(GPR >> 2) + 1] = STACK;
+  i32[LR >> 2] = CODE;
+  cpu.pc = CODE + 4 * entry;
+  cpu.onCodeChange(0x80000000, 24 << 20);
+}
+
+/** 3x4 matrices times points, as in the SDK's math library: all paired
+ *  singles, as skinned characters would keep it busy. */
+const matrix: Program = {
+  name: "matrix",
+  about: "transform points with paired singles",
+  load(cpu) {
+    const loop = [
+      psq_l(0, 0, 4), psq_l(1, 8, 4, 1), // x y, z 1
+      ps(6, 2, 0, 0, 25), // ps_mul   f6 = m00 m01 * x y
+      ps(8, 4, 0, 0, 25), // ps_mul   f8 = m10 m11 * x y
+      ps(7, 3, 6, 1, 29), // ps_madd  f7 = m02 m03 * z 1 + f6
+      ps(9, 5, 8, 1, 29),
+      ps(10, 7, 7, 7, 10), // ps_sum0
+      ps(11, 9, 9, 9, 10),
+      ps(12, 13, 0, 0, 25),
+      ps(12, 14, 12, 1, 29),
+      ps(12, 12, 12, 12, 10),
+      ps(10, 10, 11, 0, 528), // ps_merge00, spelled as A-form
+      addi(4, 4, 12),
+      psq_st(12, 8, 5, 1), stfs(10, 0, 5), stfs(11, 4, 5),
+      addi(5, 5, 12),
+    ];
+    loop[11] = ((4 << 26) | (10 << 21) | (10 << 16) | (11 << 11) | (528 << 1)) >>> 0;
+    const code = [lis(4, DATA >>> 16), lis(5, (DATA >>> 16) + 1), li(6, 1000), mtctr(6), ...loop, bdnz(-loop.length)];
+    start(cpu, [...code, b(-code.length)]);
+    const { f32, f64 } = cpu.mem;
+    for (let i = 0; i < 3000; i++) f32[((RAM + (DATA & RAM_MASK)) >> 2) + i] = i / 7;
+    for (const r of [2, 3, 4, 5, 13, 14]) f64.fill(Math.fround(r / 9), (FPR >> 3) + 2 * r, (FPR >> 3) + 2 * r + 2);
+  },
+};
+
+const copy: Program = {
+  name: "copy",
+  about: "copy memory, eight words at a time",
+  load(cpu) {
+    const loop: number[] = [];
+    for (let i = 0; i < 8; i++) loop.push(lwz(6 + i, 4 * i, 4));
+    loop.push(addi(4, 4, 32));
+    for (let i = 0; i < 8; i++) loop.push(stw(6 + i, 4 * i, 5));
+    loop.push(addi(5, 5, 32));
+    const code = [lis(4, DATA >>> 16), lis(5, (DATA >>> 16) + 1), li(6, 512), mtctr(6), ...loop, bdnz(-loop.length)];
+    start(cpu, [...code, b(-code.length)]);
+  },
+};
+
+const branches: Program = {
+  name: "branches",
+  about: "integer work with a decision every few instructions",
+  load(cpu) {
+    const loop = [
+      rlwinm(6, 3, 2, 20, 29), lwzx(7, 4, 6), //  a number from a table of 1024
+      cmpwi(7, 0), bt(EQ, 5),
+      rlwinm(8, 7, 0, 31, 31), cmplwi(8, 0), bt(EQ, 2),
+      add(3, 3, 7),
+      cmpw(3, 9), bf(GT, 3),
+      srawi(3, 3, 3), xor(3, 3, 7),
+      mullw(10, 7, 3), addi(3, 10, 13), stw(3, 0x1000, 4),
+    ];
+    const code = [lis(4, DATA >>> 16), lis(9, 0x1000), li(6, 1000), mtctr(6), ...loop, bdnz(-loop.length)];
+    start(cpu, [...code, b(-code.length)]);
+    const r = new Random(5);
+    for (let i = 0; i < 1024; i++) cpu.mem.i32[((RAM + (DATA & RAM_MASK)) >> 2) + i] = r.below(4) ? r.below(100000) : 0;
+  },
+};
+
+// ---- the wide program ----------------------------------------------------------------
+
+const OBJECTS = 4096;
+const OBJECT = 256; // bytes
+/** Offsets in an object: pointers to others, floats, integers, bytes. */
+const field = {
+  pointer: (r: Random): number => 4 * r.below(8),
+  float: (r: Random): number => 0x20 + 4 * r.below(16),
+  int: (r: Random): number => 0x60 + 4 * r.below(24),
+  half: (r: Random): number => 0xc0 + 2 * r.below(16),
+  byte: (r: Random): number => 0xe0 + r.below(32),
+};
+const TABLES = DATA + OBJECTS * OBJECT;
+
+/** One function. r31 is its object, r30 another one. */
+function makeFunction(r: Random, at: number, callees: readonly number[], size: number): number[] {
+  const code: number[] = [];
+  const leaf = callees.length === 0;
+  const self = leaf ? 3 : 31;
+  const other = leaf ? 4 : 30;
+  if (!leaf) {
+    code.push(stwu(1, -32, 1), mflr(0), stw(0, 36, 1), stw(31, 28, 1), stw(30, 24, 1), stw(29, 20, 1), mr(31, 3));
+  }
+  code.push(lwz(other, field.pointer(r), self));
+  const temp = (): number => 5 + r.below(6);
+  const f = (): number => r.below(8);
+
+  const statement = (deep: number): void => {
+    switch (r.below(leaf ? 9 : 12)) {
+      case 0: case 1: { // self.a = other.b + self.c
+        const [x, y] = [temp(), 11];
+        code.push(lwz(x, field.int(r), self), lwz(y, field.int(r), r.below(2) ? self : other));
+        code.push(r.pick([add, subf, xor])(x, x, y), stw(x, field.int(r), self));
+        return;
+      }
+      case 2: { // a flag in a byte
+        const x = temp();
+        code.push(lbz(x, field.byte(r), self), rlwinm(x, x, 0, 31 - r.below(8), 31) | 1, bt(EQ, 3));
+        code.push(addi(x, x, 1), stb(x, field.byte(r), self));
+        return;
+      }
+      case 3: case 4: case 5: { // position += speed * time, and the like
+        const [x, y, z] = [f(), 8 + f(), f()];
+        code.push(lfs(x, field.float(r), self), lfs(y, field.float(r), other));
+        // f30 is a half and f31 a quarter: numbers stay in range.
+        code.push(fmuls(z, x, 30), r.below(3) ? fmadds(z, y, 31, z) : fadds(z, z, 31));
+        if (r.below(3) === 0) code.push(fsubs(y, y, z), fmuls(y, y, 31), stfs(y, field.float(r), self));
+        code.push(stfs(z, field.float(r), self));
+        return;
+      }
+      case 6: { // if (a.x < b.x)
+        if (deep > 1) return;
+        const [x, y] = [f(), 8 + f()];
+        if (r.below(2)) {
+          code.push(lfs(x, field.float(r), self), lfs(y, field.float(r), other), fcmpo(x, y));
+        } else code.push(lwz(12, field.int(r), self), cmpwi(12, r.below(64) - 32));
+        const from = code.length;
+        code.push(0);
+        statement(deep + 1);
+        if (r.below(2)) {
+          const over = code.length;
+          code.push(0);
+          code[from] = r.pick([bt, bf])(r.pick([LT, GT, EQ]), code.length - from);
+          statement(deep + 1);
+          code[over] = b(code.length - over);
+        } else code[from] = r.pick([bt, bf])(r.pick([LT, GT, EQ]), code.length - from);
+        return;
+      }
+      case 7: { // look something up
+        const x = temp();
+        code.push(lhz(x, field.half(r), self), lis(12, TABLES >>> 16), ori(12, 12, r.below(16) << 10));
+        code.push(rlwinm(x, x, 2, 24, 29));
+        if (r.below(2)) code.push(lwzx(x, 12, x), stw(x, field.int(r), self));
+        else code.push(lfsx(f(), 12, x));
+        code.push(sth(x, field.half(r), self));
+        return;
+      }
+      case 8: { // a short loop over a few fields
+        if (deep || r.below(3)) return;
+        code.push(li(0, 2 + r.below(6)), mtctr(0), addi(12, self, 0x60), li(11, 0));
+        const top = code.length;
+        code.push(lwz(10, 0, 12), addi(12, 12, 4), add(11, 11, 10), cmpwi(10, 0), bf(LT, 2), addi(11, 11, 1));
+        code.push(bdnz(top - code.length), stw(11, field.int(r), self));
+        return;
+      }
+      default: { // call something
+        const to = r.pick(callees);
+        code.push(r.below(3) ? mr(3, r.below(2) ? 31 : 30) : lwz(3, field.pointer(r), 31));
+        code.push(bl(to - (at + code.length)));
+        if (r.below(3) === 0) code.push(mr(29, 3), cmpwi(29, 0), bt(EQ, 2), stw(29, field.int(r), 31));
+      }
+    }
+  };
+  while (code.length < size) statement(0);
+  code.push(lwz(3, field.int(r), self));
+  if (!leaf) code.push(lwz(0, 36, 1), lwz(31, 28, 1), lwz(30, 24, 1), lwz(29, 20, 1), mtlr(0), addi(1, 1, 32));
+  code.push(BLR);
+  return code;
+}
+
+/** `functions` of them, in layers: each calls only functions of the layer
+ *  below, so that it always comes to an end. */
+function wide(name: string, functions: number): Program {
+  return {
+    name,
+    about: `${functions} different functions, like game code`,
+    load(cpu) {
+      const r = new Random(functions);
+      const code: number[] = [];
+      const layers: number[][] = [[], [], [], []];
+      const share = [0.4, 0.3, 0.2, 0.1];
+      layers.forEach((layer, n) => {
+        const below = n ? layers[n - 1] : [];
+        for (let i = 0; i < functions * share[n]; i++) {
+          layer.push(code.length);
+          // A few neighbors, as related functions tend to be together.
+          const near = Math.floor((i / (functions * share[n])) * below.length);
+          const callees = n ? [0, 1, 2, 3, 4].map((k) => below[(near + k * (1 + r.below(9))) % below.length]) : [];
+          code.push(...makeFunction(r, code.length, callees, n ? 40 + r.below(120) : 15 + r.below(60)));
+        }
+      });
+      // The main loop calls the top layer through a table, with a different
+      // object each time: for (;;) for (i...) table[i](objects[n++ % 4096]).
+      const tops = layers[3];
+      const entry = code.length;
+      const table = TABLES + 0x10000;
+      code.push(lis(28, table >>> 16), ori(28, 28, table & 0xffff), li(27, 0), li(26, 0), li(25, tops.length));
+      const top = code.length;
+      code.push(rlwinm(5, 27, 2, 0, 29), lwzx(12, 28, 5), rlwinm(3, 26, 8, 12, 23), lis(4, DATA >>> 16), add(3, 3, 4));
+      code.push(mtctr(12), BCTRL, addi(26, 26, 7), addi(27, 27, 1), cmpw(27, 25), bc(12, LT, top - (code.length + 4) - 0));
+      code[code.length - 1] = bt(LT, top - (code.length - 1));
+      code.push(li(27, 0), b(top - (code.length + 1)));
+      start(cpu, code, entry);
+      const { u32, f32, u8, f64 } = cpu.mem;
+      const data = RAM + (DATA & RAM_MASK);
+      for (let i = 0; i < OBJECTS; i++) {
+        const o = data + i * OBJECT;
+        for (let k = 0; k < 8; k++) u32[(o >> 2) + k] = DATA + r.below(OBJECTS) * OBJECT;
+        for (let k = 0; k < 16; k++) f32[((o + 0x20) >> 2) + k] = (r.below(2000) - 1000) / 16;
+        for (let k = 0; k < 24; k++) u32[((o + 0x60) >> 2) + k] = r.below(200) - 100;
+        for (let k = 0xc0; k < 0x100; k++) u8[o + k] = r.below(256);
+      }
+      for (let i = 0; i < 0x4000; i++) f32[((RAM + (TABLES & RAM_MASK)) >> 2) + i] = r.below(100) / 8;
+      tops.forEach((t, i) => (u32[((RAM + (table & RAM_MASK)) >> 2) + i] = CODE + 4 * t));
+      for (const [n, v] of [[30, 0.5], [31, 0.25]]) f64.fill(v, (FPR >> 3) + 2 * n, (FPR >> 3) + 2 * n + 2);
+    },
+  };
+}
+
+export const PROGRAMS: readonly Program[] = [matrix, copy, branches, wide("medium", 600), wide("wide", 4000)];

@@ -4,14 +4,16 @@
  *  必要なものだけを、ここで作る。 */
 
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GameBoyButton } from "../src/cores/gameboy/joypad";
 import * as Gc from "../src/cores/gamecube/pad";
 import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
+import type { SystemId } from "../src/cores/machine";
 import { type AllBindings, DEFAULT_BINDINGS, GcKey, Input, restoreBindings, StickKey } from "../src/web/input";
 import { Rumble } from "../src/web/rumble";
 
 /** An Input that listens to `press` and `release`.
  *  `press` と `release` を受け取る Input。 */
-function keyboard(system: "nes" | "snes" | "n64" | "gamecube") {
+function keyboard(system: SystemId) {
   const input = new Input();
   input.setSystem(system);
   let listener: (e: unknown) => void = () => {};
@@ -88,6 +90,19 @@ describe("keyboard on the N64", () => {
   });
 });
 
+it("the keyboard has the Game Boy's buttons, also with settings from before there was one", () => {
+  const { input, press, release } = keyboard("gameboy");
+  const { nes, snes, n64 } = DEFAULT_BINDINGS;
+  input.bindings = restoreBindings({ nes, snes, n64 } as Partial<AllBindings>);
+  press("ArrowUp");
+  press("KeyX");
+  expect(input.poll(0)).toBe(GameBoyButton.Up | GameBoyButton.A);
+  release("ArrowUp");
+  release("KeyX");
+  press("Enter");
+  expect(input.poll(0)).toBe(GameBoyButton.Start);
+});
+
 describe("gamepads", () => {
   it("are for four players on the N64 and two elsewhere", () => {
     const { input } = keyboard("n64");
@@ -99,6 +114,22 @@ describe("gamepads", () => {
     input.pollGamepads();
     expect(input.gamepads.map((p) => p?.index)).toEqual([0, 1, undefined, undefined]);
     expect([input.poll(2), input.poll(3)]).toEqual([0, 0]);
+  });
+
+  it("have two columns of buttons for A and B, and a stick that is a D-pad", () => {
+    const { input } = keyboard("gameboy");
+    const press = (buttons: number[], axes?: number[]): number => {
+      gamepads({ buttons, axes }, { buttons: [9] }); // the second one has no console to go to
+                                                     // 2 つ目には、つなぐ先の本体がない
+      input.pollGamepads();
+      return input.poll(0);
+    };
+    expect([press([0]), press([1])]).toEqual([GameBoyButton.A, GameBoyButton.A]);
+    expect([press([2]), press([3])]).toEqual([GameBoyButton.B, GameBoyButton.B]);
+    expect(press([8, 9])).toBe(GameBoyButton.Select | GameBoyButton.Start);
+    expect(press([12, 14])).toBe(GameBoyButton.Up | GameBoyButton.Left);
+    expect(press([], [0.9, 0.9])).toBe(GameBoyButton.Right | GameBoyButton.Down);
+    expect(press([4, 5, 6, 7])).toBe(0);
   });
 
   it("have a dead zone, and reach the edge", () => {

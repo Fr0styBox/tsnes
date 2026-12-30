@@ -1,7 +1,7 @@
 {
   "name": "tsnes",
   "short_name": "tsnes",
-  "description": "NES, SNES, N64 and GameCube emulator",
+  "description": "NES, SNES, N64, GameCube and Game Boy emulator",
   "start_url": ".",
   "scope": ".",
   "display": "fullscreen",

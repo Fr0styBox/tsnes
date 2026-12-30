@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import { createMachine } from "../src/cores/factory";
 import type { Machine } from "../src/cores/machine";
 import { GRAPH_FRAMES, isMonitorMode, Monitor, type Reading } from "../src/web/monitor";
+import { makeRom } from "./gameboy_helpers";
 
 const reading = (r: Partial<Reading>): Reading => ({
   system: "nes", nominalFps: 60.0988, fps: 60, seconds: 1, meters: {}, sound: { waiting: 0.052, gaps: 0 }, ...r,
@@ -178,4 +179,32 @@ describe.each([
     expect(updates([0xe6, 0x10, 0xa5, 0x10, 0x4a, 0xb0, read.length, ...read])).toBe(30);
   });
   it("in none", () => expect(updates([])).toBe(0));
+});
+
+describe("gameboy, $FF00: frames in which the game looks at the buttons", () => {
+  const look = (rows: number): number[] => [0x3e, rows, 0xe0, 0x00, 0xf0, 0x00]; // LD A,rows; LDH ($00),A; LDH A,($00)
+  const updates = (handler: number[]): number => {
+    const machine = createMachine(makeRom({
+      program: [0x3e, 0x01, 0xe0, 0xff, 0xfb, 0x76, 0x00, 0x18, 0xfc], // LD A,1; LDH ($FF),A; EI; then HALT; NOP; JR to the HALT
+      at: {
+        0x40: [0xc3, 0x00, 0x02], // VBlank: JP $0200
+        0x200: [0xf5, ...handler, 0xf1, 0xd9], // PUSH AF; the handler; POP AF; RETI
+      },
+    }), "game.gb");
+    for (let i = 0; i < 5; i++) machine.runFrame();
+    const before = machine.meters().updates;
+    for (let i = 0; i < 60; i++) {
+      machine.runFrame();
+      machine.peek(0xff00); // a plugin looks, too / プラグインも見ている
+    }
+    return machine.meters().updates - before;
+  };
+
+  it("in every one", () => expect(updates(look(0x20))).toBe(60));
+  it("in every second one", () => {
+    // LD HL,$C000; INC (HL); BIT 0,(HL); JR NZ past the looking / 読み込みを飛ばす
+    expect(updates([0x21, 0x00, 0xc0, 0x34, 0xcb, 0x46, 0x20, look(0x20).length, ...look(0x20)])).toBe(30);
+  });
+  it("in none", () => expect(updates([])).toBe(0));
+  it("reading without a row of buttons selected doesn't count", () => expect(updates(look(0x30))).toBe(0));
 });

@@ -1,6 +1,7 @@
 /**
- * The motor in the N64's Rumble Pak and in GameCube controllers, on whatever
- * can shake here: a gamepad, or for player 1 without one, the phone.
+ * The motor in the N64's Rumble Pak, in GameCube controllers and in some Game
+ * Boy cartridges, on whatever can shake here: a gamepad, or for player 1 without
+ * one, the phone.
  *
  * The motor was either on or off, so games made it weaker by switching it on
  * and off quickly, for one frame in three, say. The real one was too heavy to

@@ -79,7 +79,7 @@ describe.skipIf(!haveRom(ROM))("plugin API", () => {
     let machine: object | null = null;
     const api = createPluginApi({ ...bridge, getMachine: () => machine as Nes | null }, "t", null, []);
     expect([api.system(), api.mem.read16(0), api.mem.read32(0)]).toEqual([null, 0, 0]);
-    for (const system of ["nes", "snes", "n64", "gamecube"] as const) {
+    for (const system of ["nes", "snes", "n64", "gamecube", "gameboy"] as const) {
       machine = { system, peek: (addr: number) => bytes[addr] };
       expect(api.system()).toBe(system);
       const big = system === "n64" || system === "gamecube";

@@ -2,11 +2,11 @@
 
 English | [日本語](README.ja.md)
 
-An emulator for the NES, SNES, N64 and GameCube that runs in the browser. It
-is written in TypeScript, and written to be **read**: the source explains how
-these consoles work, at the place where each piece of hardware is
-implemented, and test ROMs check that it is right. Comments and documents are
-in English and Japanese.
+An emulator for the NES, SNES, N64, GameCube, Game Boy and Game Boy Color that
+runs in the browser. It is written in TypeScript, and written to be **read**:
+the source explains how these consoles work, at the place where each piece of
+hardware is implemented, and test ROMs check that it is right. Comments and
+documents are in English and Japanese.
 
 **[Try it here](https://jake-middleton.github.io/tsnes/)** with a ROM of your
 own, on a computer or a phone. Nothing is uploaded; the emulator runs
@@ -18,6 +18,7 @@ entirely on your device.
 | [SNES](src/cores/snes/README.md) | Exact CPUs, picture drawn line by line | Both CPUs pass every SingleStepTests vector. No games with extra chips in the cartridge, no high-resolution modes. |
 | [N64](src/cores/n64/README.md) | Low-level, compiled to WebAssembly while it runs | Built for the whole standard cartridge library, without per-game hacks. Instruction timing is approximate. |
 | [GameCube](src/cores/gamecube/README.md) | Processor compiled to WebAssembly, pictures drawn by the graphics chip | **Experimental.** Super Smash Bros. Melee and the beginning of The Wind Waker are playable at full speed on a phone. No other game has been tried yet. |
+| [Game Boy, Game Boy Color](src/cores/gameboy/README.md) | Cycle-accurate | Passes every SM83 vector, blargg's suites and Mooneye. Runs the four common cartridge chips, with clock and rumble. No link cable, no Super Game Boy. |
 
 Each core has a README with what it covers, what it leaves out, and how it is
 tested.
@@ -42,19 +43,20 @@ Needs Node 22 or newer.
 
 ```sh
 npm install
-npm run dev    # then drop a .nes, .sfc, .z64 or GameCube .iso file onto the page
+npm run dev    # then drop a .nes, .sfc, .z64, .gb, .gbc or GameCube .iso file onto the page
 ```
 
 To run the tests, download the test ROMs first. They are not in the
 repository, and tests whose files are missing are skipped.
 
 ```sh
-npm run download-roms        # NES test ROMs
-npm run download-65816       # SNES CPU test vectors (about 600 MB)
-npm run download-spc700      # SNES sound CPU test vectors
-npm run download-snes-tests  # SNES test ROMs
-npm run download-n64-tests   # N64 test ROMs (about 300 MB)
-npm test                     # about 1,700 tests, no browser needed
+npm run download-roms           # NES test ROMs
+npm run download-65816          # SNES CPU test vectors (about 600 MB)
+npm run download-spc700         # SNES sound CPU test vectors
+npm run download-snes-tests     # SNES test ROMs
+npm run download-n64-tests      # N64 test ROMs (about 300 MB)
+npm run download-gameboy-tests  # Game Boy test ROMs and CPU vectors (about 170 MB)
+npm test                        # about 3,500 tests, no browser needed
 ```
 
 The GameCube's tests need no downloads.
@@ -62,8 +64,8 @@ The GameCube's tests need no downloads.
 ## Features
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
-the NES, SNES and N64 have all of them. The GameCube is new, and so far has
-only its in-game saves, the controllers and the performance monitor.
+the NES, SNES, N64 and Game Boy have all of them. The GameCube is new, and so
+far has only its in-game saves, the controllers and the performance monitor.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -72,10 +74,13 @@ only its in-game saves, the controllers and the performance monitor.
   back bit for bit. NES movies import and export as FM2 (FCEUX); the other
   consoles use a text format of their own, `.tsm`.
 - **Cheats**: Game Genie and raw addresses on the NES and SNES (there also as
-  Pro Action Replay codes), GameShark on the N64.
-- **Controllers**: keyboard and gamepads, all remappable. Two players, four on
-  the N64 and GameCube, with rumble.
-- **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
+  Pro Action Replay codes), GameShark on the N64, Game Genie, GameShark and raw
+  addresses on the Game Boy.
+- **Controllers**: keyboard and gamepads, all remappable. Two players on the
+  NES and SNES, four on the N64 and GameCube, one on the Game Boy. Rumble where
+  the console or the cartridge has it.
+- **Picture filters**: smooth and soft, scanlines and CRT for the consoles that
+  were made for a TV set, LCD for the Game Boys. Off by default.
 - **Performance monitor**: frames per second, time per frame with a graph, and
   what each part of the console takes, in the corner of the picture. Off by
   default. Choose *small* or *full* in Settings or the phone menu.
@@ -89,7 +94,7 @@ only its in-game saves, the controllers and the performance monitor.
 
 These are the defaults. Change them in Settings.
 
-| | NES | SNES | N64 | GameCube |
+| | NES, Game Boy | SNES | N64 | GameCube |
 |---|---|---|---|---|
 | Arrow keys | D-pad | D-pad | Analog stick (hold left Shift to walk) | Stick (hold left Shift to walk) |
 | X / Z | A / B | A / B | A / B | A / B |
@@ -142,9 +147,12 @@ the end of the address force either layout.
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) is the place to start: a tour
   of the NES in the order the code runs, then the frontend.
+- [docs/GAMEBOY.md](docs/GAMEBOY.md) is the same for the Game Boy, with what
+  makes it different from a NES. It has a small program to try things with.
 - The core READMEs say where to begin in each one:
   [NES](src/cores/nes/README.md), [SNES](src/cores/snes/README.md),
-  [N64](src/cores/n64/README.md), [GameCube](src/cores/gamecube/README.md).
+  [N64](src/cores/n64/README.md), [GameCube](src/cores/gamecube/README.md),
+  [Game Boy](src/cores/gameboy/README.md).
 - [docs/WEBASSEMBLY.md](docs/WEBASSEMBLY.md) explains what WebAssembly is good
   for, and how the N64 core generates it while a game runs. The GameCube core
   works alike.
@@ -163,17 +171,23 @@ Pages → Source to "GitHub Actions". ROMs are never published.
 tsnes rests on work by others:
 
 - **Documentation**: the [NESDev wiki](https://www.nesdev.org/wiki/), nocash's
-  fullsnes, and the [N64brew](https://n64brew.dev/) community.
+  fullsnes, the [N64brew](https://n64brew.dev/) community, the
+  [Pan Docs](https://gbdev.io/pandocs/), and Gekkio's
+  [Game Boy: Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf).
 - **Tests**: kevtris (nestest); blargg and others, collected in
   [nes-test-roms](https://github.com/christopherpow/nes-test-roms);
   [AccuracyCoin](https://github.com/100thCoin/AccuracyCoin);
   [SingleStepTests](https://github.com/SingleStepTests); PeterLemon's
   [SNES](https://github.com/PeterLemon/SNES) and
   [N64](https://github.com/PeterLemon/N64) ROMs;
-  [nemu64-test](https://github.com/thelemmy/nemu64-test).
+  [nemu64-test](https://github.com/thelemmy/nemu64-test). For the Game Boy, the
+  [collection by c-sp](https://github.com/c-sp/game-boy-test-roms), with ROMs by
+  blargg, Gekkio (Mooneye), Wilbert Pol, Matt Currie (Mealybug Tearoom and the
+  acid tests), Austin Appleby (GBMicrotest), Lior Halphon (SameSuite),
+  Christoph Sprenger (AGE), sinamas (Gambatte) and others.
 - **Reference emulators**: ares, angrylion's RDP, parallel-rdp, snes9x, bsnes,
-  blargg's snes_spc, and [Dolphin](https://dolphin-emu.org/) for the GameCube.
-  Where a table or list was taken from one of them, the file that has it says
-  so.
+  blargg's snes_spc, [Dolphin](https://dolphin-emu.org/) for the GameCube, and
+  [SameBoy](https://sameboy.github.io/) for the Game Boy. Where a table or list
+  was taken from one of them, the file that has it says so.
 
 No games are included. Bring your own.

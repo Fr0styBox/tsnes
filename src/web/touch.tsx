@@ -33,12 +33,15 @@ const REACH = 9;
 /** Where the round buttons sit: centre and diameter, in % of the pad.
  *  丸いボタンの位置。中心と直径を、パッドの大きさに対する割合（%）で表す。 */
 type Face = [name: string, x: number, y: number, size: number];
-const LAYOUT: Record<SystemId, { face: Face[]; shoulders: boolean; left?: string; analog?: boolean }> = {
-  nes: {
-    face: [["B", 24, 64, 42], ["A", 76, 44, 42]],
-    shoulders: false,
-    left: "Select",
-  },
+type Layout = { face: Face[]; shoulders: boolean; left?: string; analog?: boolean };
+const TWO_BUTTONS: Layout = {
+  face: [["B", 24, 64, 42], ["A", 76, 44, 42]],
+  shoulders: false,
+  left: "Select",
+};
+const LAYOUT: Record<SystemId, Layout> = {
+  nes: TWO_BUTTONS,
+  gameboy: TWO_BUTTONS,
   snes: {
     face: [["X", 50, 18, 35], ["Y", 18, 50, 35], ["A", 82, 50, 35], ["B", 50, 82, 35]],
     shoulders: true,

@@ -2,15 +2,16 @@
 
 English | [日本語](AGENTS.ja.md)
 
-tsnes emulates the NES, SNES, N64 and GameCube in the browser. TypeScript, Preact, Vite
-and Tailwind v4; the cores have no dependencies. The code doubles as a guide
-to how these consoles work, so being readable counts as much as being correct.
+tsnes emulates the NES, SNES, N64, GameCube, Game Boy and Game Boy Color in the
+browser. TypeScript, Preact, Vite and Tailwind v4; the cores have no
+dependencies. The code doubles as a guide to how these consoles work, so being
+readable counts as much as being correct.
 
 ## Where things are
 
-- `src/cores/{nes,snes,n64,gamecube}/`: one folder per console, each with a README on
-  scope, design, tests and known gaps. **Read the core's README before
-  changing it.**
+- `src/cores/{nes,snes,n64,gamecube,gameboy}/`: one folder per core, each with a
+  README on scope, design, tests and known gaps. Both Game Boys share one.
+  **Read the core's README before changing it.**
 - `src/cores/machine.ts`: the interface all cores implement. Savestates, TAS,
   cheats, plugins and the page only know this.
 - `src/cores/shared/`: serialization, movies, the cheat engine.
@@ -20,7 +21,8 @@ to how these consoles work, so being readable counts as much as being correct.
 - `plugins/`: the example plugins, and `tsnes.ts`, the types of their API.
   `docs/PLUGINS.md` explains it.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.
-  `docs/WEBASSEMBLY.md`: how the N64's compilers work.
+  `docs/GAMEBOY.md`: the same for the Game Boy. `docs/WEBASSEMBLY.md`: how the
+  N64's compilers work.
 - `tests/`: runs in node, without a browser.
 - `roms/`: downloaded test ROMs and the user's own games. Gitignored.
 
@@ -35,9 +37,10 @@ npx vitest run tests/n64     # only the files whose path contains this
 ```
 
 The tests need downloads: `npm run download-roms` (NES), `download-65816`,
-`download-spc700` and `download-snes-tests` (SNES), `download-n64-tests`
-(N64). The GameCube's need none. **Tests skip themselves if their files are missing**, so a green run
-with skipped suites proves nothing about those.
+`download-spc700` and `download-snes-tests` (SNES), `download-n64-tests` (N64),
+`download-gameboy-tests` (Game Boy). The GameCube's need none. **Tests skip
+themselves if their files are missing**, so a green run with skipped suites
+proves nothing about those.
 
 Tools for debugging:
 
@@ -49,6 +52,10 @@ BENCH=1 npx vitest run tests/bench.spec.ts
 # AccuracyCoin: every page on a fresh console, or single pages by name
 npx vite-node scripts/accuracycoin-all.ts
 npx vite-node scripts/accuracycoin-page.ts -- <suite>
+# Gambatte's Game Boy ROMs, which npm test leaves out: how many pass, all of them
+# or those with this in their path
+npx vite-node scripts/gambatte.ts
+npx vite-node scripts/gambatte.ts -- <part of the path>
 # GameCube: draw the same graphics commands here and in Dolphin, and compare: those of
 # a game or free program, or a test of every setting. Both need Dolphin; the heads of
 # the files have the arguments.
@@ -65,16 +72,18 @@ npx vite-node scripts/test-gx.ts
 - **Savestates contain everything.** A new field that changes while running
   has to be in `saveState()` and `loadState()`, in the same order. Then raise
   the version: `NES_STATE_FORMAT` in `nes.ts`, `N64_STATE_FORMAT` in `n64.ts`,
-  or `STATE_VERSION` in `shared/serialize.ts` for the SNES and shared parts
-  (this one invalidates the states of all consoles). The GameCube has no
-  savestates yet.
+  `GAMEBOY_STATE_FORMAT` in `gameboy.ts`, or `STATE_VERSION` in
+  `shared/serialize.ts` for the SNES and shared parts (this one invalidates the
+  states of all consoles). The GameCube has no savestates yet.
 - **`peek()` has no side effects.** Plugins and debuggers call it all the
   time.
 - **No allocation in hot loops**: CPU step, PPU dot, pixel, sound sample.
 - **No per-game hacks.** If a game misbehaves, find out what the hardware does.
-  There are two lists by game. `n64/library.ts`: which chips a cartridge has
+  There are three lists by game. `n64/library.ts`: which chips a cartridge has
   can't be read from its ROM. `IDLE_JUMPS` in `gamecube/cpu/idle.ts`: loops
   that only wait, but are too complicated to be recognized.
+  `gameboy/old-game-colors.ts`: the Game Boy Color itself has this one, in its
+  boot ROM.
 
 How time works is different in each core:
 
@@ -83,6 +92,9 @@ How time works is different in each core:
   access, dummy reads included.
 - **SNES**: every access costs 6, 8 or 12 master clocks, depending on the
   address.
+- **Game Boy**: every M-cycle of the CPU is one call of the bus, `read()`,
+  `write()` or `idle()`, and moves the PPU, the timer and the sound by four
+  clocks. In double speed, picture and sound only get two.
 - **N64**: each kind of instruction has a fixed cost, and interrupts are taken
   between blocks of code (`cpu/blocks.ts`). For everything that is compiled
   there is an interpreter or reference renderer that defines what is right.
@@ -110,8 +122,8 @@ How time works is different in each core:
 ## Comments
 
 Comments are part of the product. Explain what the hardware does where it is
-implemented, in the terms of the NESDev, SNES or N64brew documentation, for
-someone who is learning. In `n64/jit/`, also explain the WebAssembly being
+implemented, in the terms of the NESDev, SNES or N64brew documentation, or the
+Pan Docs for the Game Boy, for someone who is learning. In `n64/jit/`, also explain the WebAssembly being
 used. When behavior is odd on purpose, name the test ROM or game that needs
 it.
 

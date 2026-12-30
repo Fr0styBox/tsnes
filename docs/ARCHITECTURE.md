@@ -139,17 +139,18 @@ the scanline counter on A12).
 - [n64-server.ts](../src/web/n64-server.ts) and
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
-  delivers them. Each order carries its input, so movies stay exact. NES and
-  SNES need so little time that they run on the page.
+  delivers them. Each order carries its input, so movies stay exact. The NES,
+  SNES and Game Boy need so little time that they run on the page.
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): the same for
   the GameCube, which needs two threads: one runs the console, the other draws
   its pictures with the graphics chip, on a canvas that belongs to it. The
   page never sees those pixels.
 - [video.ts](../src/web/video.ts): the PPU's framebuffer (ABGR) is laid out
   in memory like ImageData, so showing it takes one copy.
-- [filters.ts](../src/web/filters.ts): optional picture filters (Smooth,
-  Soft, Scanlines, CRT) as WebGL2 shaders over the finished frame. Off by
-  default, and chosen in Settings or the phone menu.
+- [filters.ts](../src/web/filters.ts): optional picture filters as
+  WebGL2 shaders over the finished frame: Smooth and Soft for all, Scanlines
+  and CRT for consoles on a TV set, LCD for the Game Boys. Off by default, and
+  chosen in Settings or the phone menu.
 - [monitor.ts](../src/web/monitor.ts) and
   [monitor-view.tsx](../src/web/monitor-view.tsx): the performance monitor over
   the game. Each core keeps totals (`meters()` in
@@ -164,7 +165,9 @@ the scanline counter on A12).
   other consoles use `.tsm`.
 - [input.ts](../src/web/input.ts) and [rumble.ts](../src/web/rumble.ts):
   keyboard, gamepads and touch become one pad word per player, and the N64's
-  Rumble Pak shakes whatever can shake.
+  Rumble Pak or a Game Boy cartridge with a motor shakes whatever can shake.
+- [hardware.tsx](../src/web/hardware.tsx): what a player can choose for each
+  game, such as the N64's save chip, or on which Game Boy it runs.
 - [cheats.ts](../src/cores/nes/cheats.ts): how Game Genie codes are scrambled
   into letters, how they replace what the CPU reads, and codes that hold a
   value in RAM.
@@ -190,8 +193,9 @@ comments, break the code they describe, and see which tests fail and how.
 ## The other consoles (src/cores/)
 
 This tour covers the NES core. The [SNES core](../src/cores/snes/README.md), the
-[N64 core](../src/cores/n64/README.md) and the
-[GameCube core](../src/cores/gamecube/README.md) follow the same principles:
+[N64 core](../src/cores/n64/README.md), the
+[GameCube core](../src/cores/gamecube/README.md) and the
+[Game Boy core](../src/cores/gameboy/README.md) follow the same principles:
 they are deterministic, don't use the DOM, and have the explanations where the
 hardware is implemented. What to know before reading them:
 
@@ -211,3 +215,6 @@ hardware is implemented. What to know before reading them:
   instead of being drawn in software, and the most common sound programs are
   rebuilt instead of executed. So the picture can differ slightly between devices. Memory,
   timing and sound can't. Dolphin is what it is compared with.
+- **Game Boy**: the closest relative of the NES core, and as exact. The unit of
+  time is a machine cycle of the CPU, with or without a memory access.
+  [GAMEBOY.md](GAMEBOY.md) is a tour like this one.

@@ -36,6 +36,7 @@
  *   80               128 バイト。コマンドを書き、応答を読む場所
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { UNPLUGGED } from "../pad";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
@@ -69,7 +70,7 @@ const ERROR = 0x20000000;
 const DATA = 0x10000000;
 const DATA_IRQ = 0x08000000;
 
-export class SerialInterface implements Device {
+export class SerialInterface implements Device, Serializable {
   readonly width = 4;
   private readonly regs = new Uint32Array(64);
   /** What the controllers say (../pad.ts): two numbers for each.
@@ -173,5 +174,16 @@ export class SerialInterface implements Device {
     else regs[CONTROL >> 2] &= ~DATA;
     const c = regs[CONTROL >> 2];
     this.m.irq(Irq.Serial, ((c & DONE) !== 0 && (c & DONE_IRQ) !== 0) || ((c & DATA) !== 0 && (c & DATA_IRQ) !== 0));
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.array(this.pads);
+    w.u8(this.rumble);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    r.array(this.pads);
+    this.rumble = r.u8();
   }
 }

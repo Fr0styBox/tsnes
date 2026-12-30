@@ -12,9 +12,18 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { build } from "esbuild";
+import type { Look } from "../../src/web/gamecube/renderer";
 import { type Pixels, readPng } from "./pictures";
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** What the player can choose (renderer.ts), from the environment: FLICKER=1 is the flicker
+ *  filter, which Dolphin gets as well, and ANTIALIAS=1 smooth edges, which it doesn't.
+ *  プレイヤーが選べる設定（renderer.ts）を環境変数で指定する。FLICKER=1 はちらつき防止フィ
+ *  ルターで、Dolphin にも同じ設定を渡す。ANTIALIAS=1 は輪郭を滑らかにするもので、Dolphin
+ *  には渡さない。 */
+export const lookFromEnvironment = (): Partial<Look> =>
+  ({ flickerFilter: process.env.FLICKER === "1", antialias: process.env.ANTIALIAS === "1" });
 
 /**
  * Have Dolphin draw a recording with one of its renderers.
@@ -36,6 +45,7 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
  */
 export async function playInDolphin(
   dolphin: string, recording: string, backend: string, user: string, pictures: readonly number[], numberOf?: (p: Pixels) => number,
+  look: Partial<Look> = {},
 ): Promise<Pixels[]> {
   mkdirSync(join(user, "Config"), { recursive: true });
   writeFileSync(join(user, "Config", "Dolphin.ini"), `[Analytics]
@@ -61,6 +71,8 @@ DumpFramesAsImages = True
 FrameDumpsResolutionType = 2
 InternalResolution = 1
 WaitForShadersBeforeStarting = True
+[Enhancements]
+DisableCopyFilter = ${look.flickerFilter ? "False" : "True"}
 [Hacks]
 EFBToTextureEnable = False
 XFBToTextureEnable = False
@@ -104,7 +116,9 @@ SkipDuplicateXFBs = False
  *    GET /log/<name>   記録
  *    POST /picture/<name>/<n>, /notes/<name>, /failed   送り返されるもの
  */
-export async function drawOurs(browser: string, recordings: Map<string, string>, numbers: readonly number[], work: string): Promise<Map<string, Pixels[]>> {
+export async function drawOurs(
+  browser: string, recordings: Map<string, string>, numbers: readonly number[], work: string, look: Partial<Look> = {},
+): Promise<Map<string, Pixels[]>> {
   const { outputFiles } = await build({ entryPoints: ["scripts/gx/page.ts"], bundle: true, write: false, format: "iife" });
   const pictures = new Map<string, Pixels[]>();
   let count = 0;
@@ -129,7 +143,7 @@ export async function drawOurs(browser: string, recordings: Map<string, string>,
     else if (what === "log") answer.end(recordings.has(name) ? readFileSync(recordings.get(name)!) : undefined);
     else {
       answer.setHeader("content-type", "text/html");
-      answer.end(`<body data-names="${[...recordings.keys()].join(",")}" data-pictures="${numbers.join(",")}"><script src="/script"></script>`);
+      answer.end(`<body data-names="${[...recordings.keys()].join(",")}" data-pictures="${numbers.join(",")}" data-look='${JSON.stringify(look)}'><script src="/script"></script>`);
     }
   });
   // Port 0: any that is free. Only this computer can reach it.

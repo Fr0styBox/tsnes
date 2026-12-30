@@ -35,6 +35,7 @@ import { keptDiscs } from "./discs";
 import type { Message, StartGame } from "./game-worker";
 import { KeepAwake } from "./keep-awake";
 import type { RenderMessage, Start } from "./render-worker";
+import { PLAIN } from "./renderer";
 
 const find = <T extends HTMLElement>(id: string): T => document.getElementById(id) as T;
 const now = find("now");
@@ -115,7 +116,7 @@ function startDrawing(): { worker: Worker; pictures: MessagePort } {
   worker.onerror = (e) => (drawingNow.textContent = `Drawing failed: ${e.message}`);
   const { port1, port2 } = new MessageChannel();
   const offscreen = canvas.transferControlToOffscreen();
-  const message: Start = { canvas: offscreen, pictures: port1, scale: 1 };
+  const message: Start = { canvas: offscreen, pictures: port1, scale: 1, look: PLAIN };
   worker.postMessage(message, [offscreen, port1]);
   return { worker, pictures: port2 };
 }

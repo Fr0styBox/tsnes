@@ -51,6 +51,7 @@
  * スピーカーでは、音が広がって聞こえるだけになる。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { GameCubeMemory } from "../memory";
 import {
   CENTER, CHORUS, clamp16, ECHOES, FRAME, LEFT, NOISE, OPPOSITE, PAN, PREDICT, REAR_2, REAR_3, REAR_LEFT, REAR_RIGHT, RIGHT,
@@ -113,7 +114,7 @@ const FARTHEST = 48;
  *  普通よりこれだけ速く、または遅く読む。32768 分の 256。 */
 const DETUNE = 0x100;
 
-export class ZeldaMixer {
+export class ZeldaMixer implements Serializable {
   voiceCount = 0;
   private readonly memory: ZeldaMemory;
   private readonly voice: ZeldaVoice;
@@ -418,5 +419,28 @@ export class ZeldaMixer {
     if (uncut >= 0) step = -step;
     let v = last + step;
     for (let i = 0; i < 64; i++, v += step) d[steps + i] = v;
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.memory.d);
+    for (const history of this.turned) w.array(history);
+    for (const v of [this.voiceCount, this.blocks, this.descriptions, this.volume, this.left, this.right]) w.f64(v);
+    for (const v of [this.written, this.readAt, this.readBetween, this.speed]) w.f64(v);
+    w.bool(this.falling);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.memory.d);
+    for (const history of this.turned) r.array(history);
+    this.voiceCount = r.f64();
+    this.blocks = r.f64();
+    this.descriptions = r.f64();
+    this.volume = r.f64();
+    this.left = r.f64();
+    this.right = r.f64();
+    this.written = r.f64();
+    this.readAt = r.f64();
+    this.readBetween = r.f64();
+    this.speed = r.f64();
+    this.falling = r.bool();
   }
 }

@@ -65,6 +65,7 @@
  * を計算し、その時刻にスケジューラから呼び出してもらう。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { GameCubeMemory } from "../memory";
 
 /** What has registers. `reg` is the address within the device's block.
@@ -109,7 +110,7 @@ export const CLOCK = 486_000_000;
  * ので、表が 1 つあれば足りる。種類ごとに予定の時刻が入り、予定がなければ
  * Infinity。
  */
-export class Scheduler {
+export class Scheduler implements Serializable {
   private readonly times = new Float64Array(Event.Count).fill(Infinity);
   private readonly actions: (() => void)[] = [];
   /** The earliest time in the table. / 表の中で、いちばん早い時刻。 */
@@ -155,5 +156,13 @@ export class Scheduler {
       this.findNext();
       this.actions[first]();
     }
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.times);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.times);
+    this.findNext();
   }
 }

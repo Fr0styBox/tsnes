@@ -39,7 +39,13 @@ export function ExportPanel({ host }: { host: EmuHost }) {
   }
   return (
     <>
-      {!host.canExportVideo && <span class="text-ink-dim">Record or play a movie first. The video is made from that.</span>}
+      {!host.canExportVideo && (
+        <span class="text-ink-dim">
+          {machine?.system === "gamecube"
+            ? "Videos can't be made from GameCube movies yet."
+            : "Record or play a movie first. The video is made from that."}
+        </span>
+      )}
       {machine && host.canExportVideo && (
         <>
           <label class="flex items-center gap-2">

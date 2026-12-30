@@ -115,6 +115,12 @@ export class Pokes {
 
   constructor(private readonly parser: Parser) {}
 
+  /** Forget those that wait: they belong to another time (a state was loaded).
+   *  たまっているものを捨てる。ステートが読み込まれ、別の時点のものになったため。 */
+  clear(): void {
+    this.count = 0;
+  }
+
   add(x: number, y: number, colour: number, blend: number, alpha: number, test: number): void {
     if (blend !== this.blend || alpha !== this.alpha || test !== this.test) this.flush();
     if (this.count && colour === this.colour) {

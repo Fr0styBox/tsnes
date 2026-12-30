@@ -128,7 +128,7 @@ export function DiscSheet(props: { host: EmuHost; picked: Picked | null; onDone:
     <Sheet>
       <div class="text-lg font-bold">{info.title}</div>
       <div class="text-ink-dim max-w-md">
-        GameCube games are new here and experimental. They save to a memory card, as on the console, but there are no save states yet.
+        GameCube games are new here and experimental. They save to a memory card, as on the console.
       </div>
       {kept ? (
         <div class="text-ink-dim">This disc is kept on this device.</div>

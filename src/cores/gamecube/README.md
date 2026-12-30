@@ -50,6 +50,7 @@ nobody here has ever seen.
 | [sound/](sound/) | What the sound programs do. Start with [ax.ts](sound/ax.ts), or [zelda.ts](sound/zelda.ts) and [zelda-mixer.ts](sound/zelda-mixer.ts). |
 | [dsp/](dsp/) | The sound processor, for all other sound programs. Start with [state.ts](dsp/state.ts) and [interpreter.ts](dsp/interpreter.ts). Its compiler is [code.ts](dsp/code.ts). |
 | [gx/](gx/) | From graphics commands to a list of what to draw: [parser.ts](gx/parser.ts), [picture.ts](gx/picture.ts), [records.ts](gx/records.ts), [peek.ts](gx/peek.ts), [pixel.ts](gx/pixel.ts), [pokes.ts](gx/pokes.ts), [vertices.ts](gx/vertices.ts), [texture.ts](gx/texture.ts), [shader.ts](gx/shader.ts) |
+| [cheats/](cheats/) | Gecko codes, and Action Replay codes with their cipher. Start with [cheats.ts](cheats/cheats.ts). |
 | [card-files.ts](card-files.ts) | The files on a memory card |
 | [bench/](bench/) | Programs and a player for measuring speed |
 
@@ -82,17 +83,30 @@ the work:
 - **Discs** are too big to load as a whole. They are played from the file, or
   from a copy in the browser's private storage. On a Pixel 7a, reading 256 KB
   takes 67 ms from the file, and 0.1 ms from the copy.
+- **Save states** have two parts: what the console knows (42 MB, nearly all of it
+  memory), and images that only the graphics chip has, because the game copied
+  them from the screen. On an M4, the console is copied in 10 ms, and the game goes on. A
+  worker of its own ([pack.ts](../../web/gamecube/pack.ts)) compresses both: to
+  5 MB for Melee, and 19 MB for The Wind Waker.
 
 ## What it covers
 
 - **Discs**: `.iso`, `.gcm` and `.ciso`. Dolphin can convert compressed formats
   to `.iso`.
 - **Programs without a disc** (`.dol`), as people write them for the console at home.
-  The core can start them (`bootProgram()`), but the app can't open them yet.
 - **Controllers**: four, with both sticks, shoulder buttons that feel how far
   they are pressed, and rumble. Keyboard, gamepads and touch.
 - **Memory cards**: each game has a card of its own, with 251 blocks. Cards
   (`.raw`) and single saves (`.gci`) can be exchanged with Dolphin.
+- **Save states**, and **movies**. A movie begins when the console is switched on,
+  always with an empty memory card and the clock at the same time, as games look at
+  both.
+- **Cheats**: Gecko codes, except for the types F2 to F6 of its later versions. Action
+  Replay codes, encrypted or not.
+- **Settings for the picture**, all off by default: the filters that every console
+  has, smoother edges (anti-aliasing, with 4 samples per pixel), and the chip's own
+  filter against flickering. The last one is what a television showed. It makes the
+  picture softer, and without it, it's sharper than it ever was on the console.
 - **Graphics**: all that the chip can do, except for what is listed at the end. That
   includes all formats of vertices and textures, matrices for each vertex, 8 lights,
   bumps, mipmaps, 16 colour stages, indirect textures, fog, blending, logic operations,
@@ -112,6 +126,8 @@ All of this runs with `npm test`. Nothing has to be downloaded.
 | The Zelda program: the same, and its filters, echoes and chorus | identical |
 | The sound processor: every instruction and 1,500 short programs, against Dolphin's interpreter | identical, interpreted and compiled |
 | Memory cards, disc, controllers, graphics commands | small programs of our own |
+| Save states and movies: going back, in another console too, and interpreted instead of compiled | identical |
+| Cheats: every type of code, and a published encrypted code with its known result | as documented |
 
 These need Dolphin for comparison, and most of them a disc, so they are run by hand:
 
@@ -124,6 +140,8 @@ These need Dolphin for comparison, and most of them a disc, so they are run by h
   screen at half size, in a format with few colours. The core's own answers for single
   pixels are right in all of them except the copies of the screen (below), and in 7
   where a graphics card rounds the corners of triangles.
+  With the filter against flickering switched on in both, the smoothed copies are the same
+  as well.
 - **Pictures of games.** [compare-gx.ts](../../../scripts/compare-gx.ts) records what
   a game sends to the graphics chip and has both emulators draw it. In 13
   moments from Melee's fights, menus and Classic mode, the average difference to
@@ -152,6 +170,9 @@ These need Dolphin for comparison, and most of them a disc, so they are run by h
 - **The whole game.** Interpreter and compiler gave the same memory and sound
   over the first 1,500 fields of Melee, and the same memory over the first 1,200
   of The Wind Waker.
+- **Save states of whole games.** After loading one, memory, sound and pictures of
+  both games are the same as the first time, also in another console. In the browser,
+  the pixels on the screen are.
 
 Melee has been played on a phone: matches, and Classic mode from start to end.
 The Wind Waker has been played on a phone from the start to the first island, and
@@ -194,6 +215,8 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 - **Timing.** Every instruction counts as one cycle: the real processor
   sometimes does two at once, and sometimes waits for memory. The disc drive
   takes about as long as a real one. Memory cards are faster.
+- **Cheats** are executed by the emulator, once per field. The real devices hook
+  themselves into the game's program, and get their turn once per picture.
 - **Waiting loops are skipped.** A general rule finds most of them. Melee's is
   too complicated for it, so its address is in a list ([idle.ts](cpu/idle.ts)).
 - **The pitch filters** of AX use a table from the console's ROM, which
@@ -220,11 +243,12 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 
 ## What is missing
 
-- **Savestates, movies, cheats and picture filters**, and plugins can't read the
-  game's memory.
+- Plugins can't read the game's memory.
+- **Videos**: a movie can't be made into a video file, because the pictures stay on the
+  graphics chip and never reach the page as pixels.
 - **Sound**: music that the disc drive plays by itself, and routines in the sound
   processor's ROM that are only used for talking to a Game Boy Advance.
-- **Graphics**: the mode with smoothed edges, which takes three samples per pixel (such
-  pictures are drawn without it), and the filter against flickering on old televisions.
+- **Graphics**: the mode in which a game asks for smoothed edges, with three samples
+  per pixel. Such pictures are drawn like all others, with the player's setting.
 - **European games** with 50 fields per second: the pace is made for 60.
 - The second memory card slot exists here, but not in the app.

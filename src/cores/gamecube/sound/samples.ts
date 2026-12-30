@@ -67,6 +67,8 @@
  * 決まるまでは、0 しか出てこない。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
+
 /** Bits of the format. AX uses three: 00 is ADPCM, 0A 16 bits, 19 8 bits.
  *  形式を表すビット。AX が使うのは 3 種類で、00 が ADPCM、0A が 16 ビット、19
  *  が 8 ビット。 */
@@ -78,7 +80,7 @@ const WIDE = 0x02; // 16 bits instead of 8 / 8 ビットではなく 16 ビッ�
  *  は、16 ビットでは 1 つ目を使い、8 ビットでは 2 つ目をゲイン 256 で使う。 */
 const SHIFTS = [11, 0, 16, 11];
 
-export class SampleReader {
+export class SampleReader implements Serializable {
   format = 0;
   /** Addresses, in units of the format. / アドレス。単位は形式によって変わる。 */
   start = 0;
@@ -209,5 +211,21 @@ export class SampleReader {
   private wrap(): boolean {
     this.at = this.start;
     return this.onEnd();
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.coefficients);
+    for (const v of [this.format, this.start, this.end, this.at, this.header, this.last, this.before, this.gain]) w.f64(v);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.coefficients);
+    this.format = r.f64();
+    this.start = r.f64();
+    this.end = r.f64();
+    this.at = r.f64();
+    this.header = r.f64();
+    this.last = r.f64();
+    this.before = r.f64();
+    this.gain = r.f64();
   }
 }

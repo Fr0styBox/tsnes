@@ -81,6 +81,7 @@
  * 最上位ビットが最初のボイス。ビットが 0 のボイスは飛ばす。
  */
 
+import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { Program, Voice } from "./program";
 import type { ZeldaMixer } from "./zelda-mixer";
 
@@ -240,5 +241,34 @@ export class Zelda implements Program {
       this.doing = Doing.Asking;
       voice.say(0xdcd10005, true);
     }
+  }
+
+  saveState(w: StateWriter): void {
+    w.u32(this.packets.length);
+    for (const packet of [...this.packets, this.packet]) {
+      w.u32(packet.length);
+      for (const word of packet) w.u32(word);
+    }
+    for (const v of [this.missing, this.doing, this.command, this.frames, this.frame, this.next, this.ready, this.time]) w.u32(v);
+    w.bool(this.readyNext);
+    w.array(this.masks);
+    this.mixer.saveState(w);
+  }
+  loadState(r: StateReader): void {
+    const packet = (): number[] => Array.from({ length: r.u32() }, () => r.u32());
+    this.packets.length = 0;
+    for (let n = r.u32(); n > 0; n--) this.packets.push(packet());
+    this.packet = packet();
+    this.missing = r.u32();
+    this.doing = r.u32();
+    this.command = r.u32();
+    this.frames = r.u32();
+    this.frame = r.u32();
+    this.next = r.u32();
+    this.ready = r.u32();
+    this.time = r.u32();
+    this.readyNext = r.bool();
+    r.array(this.masks);
+    this.mixer.loadState(r);
   }
 }

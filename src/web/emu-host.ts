@@ -97,9 +97,10 @@ import { isMonitorMode, Monitor, type MonitorMode } from "./monitor";
 import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
 import { isUsed, type PadState, playersIn, type ShownInputs } from "./input-viewer";
 import type { FrameReply } from "./n64-server";
-import type { DiscSource } from "./gamecube/disc-file";
 import type { DiscInfo } from "./gamecube/discs";
 import { RemoteGameCube } from "./gamecube/remote-gamecube";
+import type { Look } from "./gamecube/renderer";
+import type { GameSource } from "./gamecube/session";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
 import type { PictureArea } from "./plugins/overlay";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
@@ -277,10 +278,17 @@ export class EmuHost {
    *  ので、選ばれない限りオフ。ムービーには決して適用しない。 */
   fastMode = false;
 
+  /** The GameCube's pictures: smoother edges, and rows mixed as on the console. Both are
+   *  explained in gamecube/renderer.ts.
+   *  ゲームキューブの画像の設定。輪郭を滑らかにする機能と、本体と同じように行を混ぜる機能。
+   *  どちらも gamecube/renderer.ts に説明がある。 */
+  antialias = false;
+  flickerFilter = false;
+
   private romBytes: Uint8Array | null = null;
   /** ... or its disc, to start it again.
    *  ディスクの場合。もう一度始めるために持っておく。 */
-  private disc: { source: DiscSource; info: DiscInfo } | null = null;
+  private disc: { source: GameSource; info: DiscInfo } | null = null;
   private pendingMovieCmd = MovieCommand.None;
   /** Savestate bookmarks taken during a TAS session. They are only kept in
    *  memory, because they carry a movie frame index, which means nothing after
@@ -368,6 +376,7 @@ export class EmuHost {
     this.video.onLayout = () => {
       if (this.state !== "running") this.onPluginDraw();
     };
+    this.video.onForeignSize = () => this.applyLook();
     this.exporter.onChange = () => {
       // The panel that also says this may be closed by now.
       // 同じことを表示するパネルは、もう閉じられているかもしれない。
@@ -404,6 +413,8 @@ export class EmuHost {
       lcdFilter?: string;
       fastMode?: boolean;
       monitor?: string;
+      antialias?: boolean;
+      flickerFilter?: boolean;
       inputs?: boolean;
     }>("prefs");
     if (!s) return;
@@ -432,6 +443,8 @@ export class EmuHost {
     if (isFilterFor("lcd", s.lcdFilter)) this.filters.lcd = s.lcdFilter;
     this.applyFilter();
     this.fastMode = s.fastMode ?? false;
+    this.antialias = s.antialias ?? false;
+    this.flickerFilter = s.flickerFilter ?? false;
     if (isMonitorMode(s.monitor)) this.applyMonitor(s.monitor);
     this.inputsShown = s.inputs ?? false;
     this.onChange();
@@ -449,6 +462,8 @@ export class EmuHost {
       lcdFilter: this.filters.lcd,
       fastMode: this.fastMode,
       monitor: this.monitor.mode,
+      antialias: this.antialias,
+      flickerFilter: this.flickerFilter,
       inputs: this.inputsShown,
     });
   }
@@ -495,6 +510,26 @@ export class EmuHost {
     this.onChange();
   }
 
+  setLook(look: Partial<Pick<Look, "antialias" | "flickerFilter">>): void {
+    Object.assign(this, look);
+    this.applyLook();
+    this.persistSettings();
+    this.onChange();
+  }
+  /** (The filter is the one for TV sets, even while a game for a handheld is still on the
+   *  screen: the GameCube is told before it takes that one's place.)
+   *  （フィルタはテレビ用のもの。携帯機のゲームがまだ画面に出ていても同じ。ゲームキュー
+   *  ブには、入れ替わる前に伝えるため。） */
+  private get look(): Look {
+    const { antialias, flickerFilter, filters } = this;
+    const [width, height] = this.video.foreignSize;
+    return { antialias, flickerFilter, filter: filters.tv, width, height };
+  }
+  /** Tell whoever draws for the GameCube. / ゲームキューブの描画担当に伝える。 */
+  private applyLook(): void {
+    if (this.remote instanceof RemoteGameCube) this.remote.setLook(this.look);
+  }
+
   private applyFilter(): void {
     const filter = this.filters[this.screen];
     if (this.video.filter === filter) return;
@@ -505,6 +540,7 @@ export class EmuHost {
       console.warn(e);
       this.setNotice("this browser can't show picture filters");
     }
+    this.applyLook();
   }
 
   get machine(): MachineHandle | null {
@@ -565,7 +601,10 @@ export class EmuHost {
       this.remote = machine;
       machine.onFrame = (frame: FrameDone) => this.frameDone(frame);
       machine.onCrash = (message) => this.crashed(message);
-      if (machine instanceof RemoteGameCube) machine.onSaved = () => void this.saved(machine);
+      if (machine instanceof RemoteGameCube) {
+        machine.onSaved = () => void this.saved(machine);
+        machine.onCheatFailed = (message) => this.setNotice(message, 10_000);
+      }
     } else {
       this.local = machine;
     }
@@ -625,7 +664,7 @@ export class EmuHost {
    * はファイルそのものか、ブラウザに保存してあるコピー（gamecube/discs.ts）。
    * 準備が終わる前に cancelStart()が呼ばれると false を返す。
    */
-  async loadDisc(source: DiscSource, info: DiscInfo): Promise<boolean> {
+  async loadDisc(source: GameSource, info: DiscInfo): Promise<boolean> {
     void this.audio.init().then(() => this.connectAudio());
     this.cancelStart();
     let cancelled = false;
@@ -644,7 +683,7 @@ export class EmuHost {
     let machine: RemoteGameCube;
     try {
       machine = await RemoteGameCube.start(
-        source, canvas,
+        source, canvas, this.look,
         (text) => {
           this.starting = text;
           this.onChange();
@@ -675,8 +714,10 @@ export class EmuHost {
       // 次に開いたとき、ページは以前選ばれたファイルを自分で開き直せない。
       // そのため、続きから遊べるのは、ディスクがこの端末に保存してある場合
       // だけ。
-      const kept = typeof source === "object" && "kept" in source;
-      void Storage.saveSetting("lastRom", kept ? { name: info.title, disc: info } : null);
+      // (A program from a .dol file is small, so it's stored like a ROM.)
+      // （.dol ファイルのプログラムは小さいので、ROM と同じように保存する。）
+      const again = typeof source === "object" && ("kept" in source || "program" in source);
+      void Storage.saveSetting("lastRom", again ? { name: info.title, disc: info, source } : null);
     }
     if (machine.warning) this.setNotice(machine.warning, 15_000);
     return true;
@@ -830,8 +871,11 @@ export class EmuHost {
    *  する。 */
   private async saved({ settings }: RemoteGameCube): Promise<void> {
     this.onChange();
-    if (settings) await Storage.saveSetting(GAMECUBE_SETTINGS, settings);
+    if (settings && this.savesKept) await Storage.saveSetting(GAMECUBE_SETTINGS, settings);
     await this.flushBattery();
+    // Continuing must not bring back a memory card from before this.
+    // 後で「続きから」を選んだとき、これより前のメモリーカードに戻ってはならない。
+    await this.snapshotSession();
   }
 
   /** The GameCube's memory card, and the game that's running.
@@ -923,12 +967,16 @@ export class EmuHost {
   }
 
   async continueSession(): Promise<void> {
-    const rom = await Storage.loadSetting<{ name: string; bytes: Uint8Array } | { name: string; disc: DiscInfo } | null>("lastRom");
+    const rom = await Storage.loadSetting<{ name: string; bytes: Uint8Array } | { name: string; disc: DiscInfo; source?: GameSource } | null>("lastRom");
     if (!rom) return;
-    // (Without states, a GameCube game starts from the beginning.)
-    // （ステートがないので、ゲームキューブのゲームは最初から始まる。）
     if ("disc" in rom) {
-      await this.loadDisc({ kept: rom.disc.key }, rom.disc);
+      if (!(await this.loadDisc(rom.source ?? { kept: rom.disc.key }, rom.disc))) return;
+      const state = await Storage.loadState(this.romHash, 0);
+      // A state from an older version of the emulator is refused before it changes anything:
+      // then the game goes on from power-on.
+      // 古いバージョンのエミュレーターのステートは、何も変えないうちに拒否される。その場合は、
+      // 電源投入からそのまま続ける。
+      if (state) await this.enterState(state).catch((e) => console.warn(e));
       return;
     }
     const state = await Storage.loadState(await sha256Hex(rom.bytes), 0);
@@ -959,8 +1007,13 @@ export class EmuHost {
       return;
     }
     const { romHash } = this;
-    await Storage.saveState(romHash, slot, await this.machine.saveState());
-    this.setNotice(`state ${slot} saved`);
+    try {
+      await Storage.saveState(romHash, slot, await this.machine.saveState());
+      this.setNotice(`state ${slot} saved`);
+    } catch (e) {
+      // For example, no space left. / たとえば、空き容量がない場合。
+      this.setNotice(`state ${slot} couldn't be saved: ${e instanceof Error ? e.message : String(e)}`, 10_000);
+    }
   }
 
   async loadStateSlot(slot: number): Promise<void> {
@@ -996,8 +1049,13 @@ export class EmuHost {
       this.setNotice(`state ${slot} is empty`);
       return;
     }
-    await this.enterState(data);
-    this.setNotice(`state ${slot} loaded`);
+    try {
+      await this.enterState(data);
+      this.setNotice(`state ${slot} loaded`);
+    } catch (e) {
+      // It may be from an older version. / 古いバージョンのものかもしれない。
+      this.setNotice(`state ${slot} couldn't be loaded: ${e instanceof Error ? e.message : String(e)}`, 10_000);
+    }
   }
 
   private async enterState(data: Uint8Array): Promise<void> {
@@ -1021,13 +1079,21 @@ export class EmuHost {
     if (this.remote && !busy) this.onPluginDraw();
   }
 
+  /** What to call files that belong to this game. A disc's title may have letters that a
+   *  file name can't.
+   *  このゲームのファイルに付ける名前。ディスクのタイトルには、ファイル名に使えない文字が
+   *  入っていることがある。 */
+  private get fileName(): string {
+    return gameName(this.romName).replace(/[\\/:*?"<>|]+/g, " ").trim();
+  }
+
   /** Download the current state as a file, to keep it or to use it in another
    *  browser.
    *  現在のステートをファイルとしてダウンロードする。保管したり、別のブラウザで
    *  使ったりできる。 */
   async exportState(): Promise<void> {
     if (!this.machine) return;
-    download(await this.machine.saveState(), `${gameName(this.romName)}.tsnes-state`);
+    download(await this.machine.saveState(), `${this.fileName}.tsnes-state`);
   }
 
   async importState(bytes: Uint8Array): Promise<void> {
@@ -1193,14 +1259,17 @@ export class EmuHost {
       this.pluginOverrides.consume(player, this.input.poll(player)),
     );
 
+    let more = pads.map((_, player) => this.input.pollMore(player as Player));
+
     const session = this.movieSession;
     if (session.mode === "recording") {
-      session.record(pads, this.pendingMovieCmd);
+      session.record(pads, this.pendingMovieCmd, more);
       this.pendingMovieCmd = MovieCommand.None;
     } else if (session.mode === "playing") {
       const rec = session.play();
       if (rec) {
         pads = rec.pads.slice(0, pads.length);
+        more = rec.more;
         if (rec.cmd & MovieCommand.SoftReset) machine.reset();
       } else {
         // The movie is over. From here on the player has the controls.
@@ -1211,9 +1280,8 @@ export class EmuHost {
     }
 
     pads.forEach((word, player) => {
-      const more = this.input.pollMore(player as Player);
-      machine.setButtons(player, word, more);
-      this.pads[player] = { word, more };
+      machine.setButtons(player, word, more[player]);
+      this.pads[player] = { word, more: more[player] };
       if (isUsed(word) && !this.players.includes(player)) this.players = [...this.players, player].sort();
     });
   }
@@ -1399,13 +1467,14 @@ export class EmuHost {
    *  バッテリーバックアップのセーブデータは復元しない。再生の結果が以前の
    *  セーブデータに左右されてはならないため。 */
   startRecording(): void {
-    if (!this.romBytes) return;
+    if (!this.romBytes && !this.disc) return;
     this.powerCycle(this.hardware);
     this.forgetInputs();
     this.tasSlots.clear();
     this.movieSession.startRecording({
       romFilename: this.romName,
-      romChecksumMd5: fm2Checksum(this.romBytes),
+      romChecksumMd5: this.romBytes ? fm2Checksum(this.romBytes) : "", // (only goes into .fm2 files)
+                                                                       // （.fm2 ファイルにだけ使われる）
       hardware: this.machine!.hardwareText,
     });
     this.state = "running";
@@ -1420,10 +1489,21 @@ export class EmuHost {
     // 直前の数秒分は、まだ保存されていないかもしれない。（セーブ用メモリの
     // 読み取りはその場で済み、時間がかかるのは書き込みだけ。）
     void this.flushBattery();
+    const { savesKept } = this;
+    const key = batteryKey(this.romHash, this.hardware);
     this.savesKept = false;
     this.restartPacing();
     if (this.remote instanceof RemoteN64) {
       void this.remote.powerOn(null, null, hardware).catch((e) => this.crashed(String(e)));
+    } else if (this.remote) {
+      void this.remote.powerOn().then(async (saves) => {
+        // From before the movie, so this is the player's, unless another movie was running.
+        // ムービーより前のものなので、プレイヤーのデータ。ただし、別のムービーの途中だった場合
+        // は違う。
+        if (!saves || !savesKept) return;
+        await Storage.saveBattery(key, saves.card);
+        await Storage.saveSetting(GAMECUBE_SETTINGS, saves.settings);
+      }).catch((e) => this.crashed(String(e)));
     } else {
       this.local = createMachine(this.romBytes!, this.romName, hardware, this.files);
       this.connectAudio();
@@ -1443,7 +1523,7 @@ export class EmuHost {
    * ボーイアドバンスでは BIOS。どれを使うかはムービーに書いてある。
    */
   playMovie(movie: Movie): void {
-    if (!this.romBytes) return;
+    if (!this.romBytes && !this.disc) return;
     const hardware = this.hardwareFor(movie);
     if (!hardware) return;
     this.powerCycle(hardware);
@@ -1527,7 +1607,7 @@ export class EmuHost {
     const blob = new Blob([text], { type: "text/plain" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = `${gameName(this.romName)}.${nes ? "fm2" : "tsm"}`;
+    a.download = `${this.fileName}.${nes ? "fm2" : "tsm"}`;
     a.click();
     URL.revokeObjectURL(a.href);
   }

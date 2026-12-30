@@ -45,6 +45,7 @@
  * しか出てこない。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { type GameCubeMemory, RAM, RAM_MASK } from "../memory";
 import type { Voice } from "../sound/program";
 import { SampleReader } from "../sound/samples";
@@ -85,7 +86,7 @@ function copyOut(mem: GameCubeMemory, to: number, from: Uint16Array, at: number,
   for (let i = 0; i < count; i++) mem.u16[(start + i) ^ 1] = at + i < from.length ? from[at + i] : 0;
 }
 
-export class DspPorts implements Ports {
+export class DspPorts implements Ports, Serializable {
   private readonly regs: Uint16Array;
   private readonly samples: SampleReader;
   /** Where the accelerator puts a sample. / アクセラレータがサンプルを置く場所。 */
@@ -229,5 +230,15 @@ export class DspPorts implements Ports {
       samples.at = samples.start;
       this.dsp.waiting |= 1 << end;
     }
+  }
+
+  /** Its registers are in the DSP's memory. / レジスタは DSP のメモリにある。 */
+  saveState(w: StateWriter): void {
+    this.samples.saveState(w);
+    w.bool(this.ended);
+  }
+  loadState(r: StateReader): void {
+    this.samples.loadState(r);
+    this.ended = r.bool();
   }
 }

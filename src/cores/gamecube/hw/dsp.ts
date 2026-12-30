@@ -80,6 +80,7 @@
  * ない。DSP は ARAM から直接サンプルを読む（../sound/samples.ts）。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { DMA_SLOW, type AudioInterface } from "./ai";
 import { type Load, RunningProgram } from "../dsp/running";
 import { Ax } from "../sound/ax";
@@ -143,7 +144,7 @@ export function checksum(bytes: Uint8Array): number {
  *  の区間でも使い回す。 */
 export type Listener = (samples: Int16Array, count: number, rate: number) => void;
 
-export class Dsp implements Device {
+export class Dsp implements Device, Serializable {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x20);
   private control = HALT | FROM_ROM;
@@ -417,10 +418,13 @@ export class Dsp implements Device {
     this.m.events.at(Event.Aram, this.m.now + length * 6 + 100); // about 80 MB/s / 約 80 MB/s
   }
 
+  /** Samples per second. / 1 秒あたりのサンプル数。 */
+  private get dmaRate(): number {
+    return this.ai.control & DMA_SLOW ? 32000 : 48000;
+  }
   /** How long the speakers play 32 bytes. / スピーカーが 32 バイトを再生する時間。 */
   private get cyclesPerBlock(): number {
-    return (CLOCK / (this.ai.control & DMA_SLOW ? 32000 : 48000)) * 8; // 4 bytes per sample
-                                                                       // 1 サンプルは 4 バイト
+    return (CLOCK / this.dmaRate) * 8; // 4 bytes per sample / 1 サンプルは 4 バイト
   }
 
   /** The DMA takes the next address and length, and interrupts, so that the
@@ -455,12 +459,88 @@ export class Dsp implements Device {
       heard[2 * i] = v; // the lower half: left / 下位半分が左
       heard[2 * i + 1] = v >>> 16;
     }
-    tell(heard, count, this.ai.control & DMA_SLOW ? 32000 : 48000);
+    tell(heard, count, this.dmaRate);
+  }
+
+  /** The speakers never stop. While no DMA runs, they get zeros, which is silence. So
+   *  whoever listens is told about that, too: the page goes by the sound to run a game at
+   *  the right speed, and a program without any would run as fast as the computer can.
+   *  This is called at the end of a field, with the time when that began.
+   *  スピーカーは止まらない。DMA が動いていない間は 0、つまり無音が送られる。そのため、音を
+   *  受け取る側には無音も渡す。ページは音を基準にしてゲームを正しい速さで動かすので、これが
+   *  ないと、音を出さないプログラムはコンピューターの限界の速さで動いてしまう。フィールドの
+   *  終わりに、そのフィールドが始まった時刻を渡して呼ぶ。 */
+  fillWithSilence(fieldBegan: number): void {
+    const { now, events } = this.m;
+    if (!this.onSound || events.waiting(Event.AudioDma)) return;
+    // The last piece may have ended in the middle of this field.
+    // 最後の区間が、このフィールドの途中で終わっていることもある。
+    const since = Math.max(fieldBegan, this.playingSince + this.playing * this.cyclesPerBlock);
+    const count = Math.round(((now - since) / this.cyclesPerBlock) * 8);
+    if (count <= 0) return;
+    if (this.heard.length < 2 * count) this.heard = new Int16Array(2 * count);
+    this.heard.fill(0, 0, 2 * count);
+    this.onSound(this.heard, count, this.dmaRate);
   }
 
   /** Interrupt if something has happened that is allowed to.
    *  発生したもののうち、許可されているものがあれば割り込む。 */
   private update(): void {
     this.m.irq(Irq.Dsp, (this.control & (this.control >> 1) & HAPPENED) !== 0);
+  }
+
+  // Which program runs is saved by its place in this list.
+  // どのプログラムが動いているかは、この一覧での位置で保存する。
+  private get kinds(): readonly (Program | null)[] {
+    return [null, this.axProgram, this.zelda, this.running];
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.u32(this.control);
+    w.bytes(this.aram);
+    w.u32(this.mails.length);
+    for (const { mail, interrupt } of this.mails) {
+      w.u32(mail);
+      w.bool(interrupt);
+    }
+    w.u32(this.high);
+    w.u32(this.booting);
+    w.bool(this.fresh);
+    const { from, length, to, entry, data, dataLength, dataTo } = this.told;
+    for (const v of [from, length, to, entry, data, dataLength, dataTo]) w.u32(v);
+    w.bool(this.change !== null);
+    w.u32(this.change?.length ?? 0);
+    for (const mail of this.change ?? []) w.u32(mail);
+    w.u8(this.kinds.indexOf(this.program));
+    w.u32(this.programs.size);
+    for (const [at, program] of this.programs) {
+      w.u32(at);
+      w.u8(this.kinds.indexOf(program));
+    }
+    w.u32(this.playing);
+    w.f64(this.playingSince);
+    for (const program of this.kinds) program?.saveState(w);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.control = r.u32();
+    r.bytes(this.aram);
+    this.mails.length = 0; // the same array: `voice` has it, too / 同じ配列のまま使う。`voice` も参照しているため
+    for (let n = r.u32(); n > 0; n--) this.mails.push({ mail: r.u32(), interrupt: r.bool() });
+    this.high = r.u32();
+    this.booting = r.u32();
+    this.fresh = r.bool();
+    const [from, length, to, entry, data, dataLength, dataTo] = Array.from({ length: 7 }, () => r.u32());
+    this.told = { from, length, to, entry, data, dataLength, dataTo };
+    const changing = r.bool();
+    const change = Array.from({ length: r.u32() }, () => r.u32());
+    this.change = changing ? change : null;
+    this.program = this.kinds[r.u8()];
+    this.programs.clear();
+    for (let n = r.u32(); n > 0; n--) this.programs.set(r.u32(), this.kinds[r.u8()]!);
+    this.playing = r.u32();
+    this.playingSince = r.f64();
+    for (const program of this.kinds) program?.loadState(r);
   }
 }

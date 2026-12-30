@@ -28,7 +28,7 @@ const EXTENSIONS: Readonly<Record<SystemId, readonly string[]>> = {
   nes: ["nes"],
   snes: ["sfc", "smc"],
   n64: ["z64", "n64", "v64"],
-  gamecube: ["iso", "gcm", "ciso"],
+  gamecube: ["iso", "gcm", "ciso", "dol"],
   gameboy: ["gb", "gbc"],
   gba: ["gba", "agb"],
 };

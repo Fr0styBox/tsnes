@@ -45,6 +45,7 @@
  * の位置かフィールドの終わりに来たときだけ。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
 
 /** The beam moves with 13.5 MHz: 36 processor cycles per position.
@@ -82,7 +83,7 @@ const COMPARATORS = 0x30;
  *  を表示する。`pitch`: 偶数番目の行から次の偶数番目の行までのバイト数。 */
 export interface ShownPicture { even: number; odd: number; pitch: number; width: number; height: number }
 
-export class VideoInterface implements Device {
+export class VideoInterface implements Device, Serializable {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x80);
   /** When the current frame (two fields) began.
@@ -217,5 +218,18 @@ export class VideoInterface implements Device {
       this.done = Math.max(this.m.now - this.start, 0);
       this.schedule();
     }
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.f64(this.start);
+    w.f64(this.done);
+    w.f64(this.fields);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.start = r.f64();
+    this.done = r.f64();
+    this.fields = r.f64();
   }
 }

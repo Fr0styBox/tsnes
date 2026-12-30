@@ -33,7 +33,7 @@
  * の jit/cpu.ts（「先にコンパイルする」とは何をすることか）を参照。
  */
 
-import { boot } from "../../cores/gamecube/boot";
+import { boot, bootProgram } from "../../cores/gamecube/boot";
 import { Disc } from "../../cores/gamecube/disc";
 import { GameCube } from "../../cores/gamecube/gamecube";
 import { PictureMaker } from "../../cores/gamecube/gx/picture";
@@ -43,7 +43,7 @@ import { CpuJit, type Learned } from "../../cores/gamecube/jit/cpu";
 import type { Meters } from "../../cores/machine";
 import { DiscFile, type DiscSource } from "./disc-file";
 import { recall, remember } from "./remember";
-import type { Hello, Sent } from "./render-worker";
+import type { Hello, Load, Save, Saved, Sent } from "./render-worker";
 
 /** Processor cycles in a field. A "field" is what a TV shows in a 60th of a
  *  second; 59.94 is the exact number per second.
@@ -83,6 +83,19 @@ const REMEMBER = 10_000;
  *  はメッセージの受け取りなど、ほかのことを何もしない。 */
 const pause = (): Promise<void> => new Promise((resolve) => setTimeout(resolve));
 
+/** What can be played: a disc, or a program from a file (.dol).
+ *  遊べるもの。ディスクか、ファイルのプログラム（.dol）。 */
+export type GameSource = DiscSource | { program: Uint8Array };
+
+/** A save state: all that the console knows (GameCube.saveState), and the images that only
+ *  the graphics chip has (Renderer.save).
+ *  ステートセーブ。本体が知っていることのすべて（GameCube.saveState）と、グラフィックス
+ *  チップだけが持つ画像（Renderer.save）。 */
+export interface SavedState {
+  core: Uint8Array;
+  images: Uint8Array;
+}
+
 export class Session {
   /** For the name of lists. Other versions of a game have other code.
    *  一覧の名前に使う。同じゲームでも、バージョンが違えばコードも違う。 */
@@ -91,8 +104,10 @@ export class Session {
    *  最後に書き出したものの記録。コードの場所の数と、その時刻。 */
   private lists = { places: 0, at: 0 };
 
-  private constructor(readonly gc: GameCube, readonly jit: CpuJit, readonly file: DiscFile, readonly drawing: Drawing | null) {
-    this.name = `${gc.disc.id}-${gc.disc.version}`;
+  private constructor(
+    readonly gc: GameCube, readonly jit: CpuJit, readonly file: DiscFile, readonly drawing: Drawing | null, private readonly start: (gc: GameCube) => void,
+  ) {
+    this.name = gc.program;
   }
 
   /** Switch a console on. `pictures` leads to who draws (render-worker.ts);
@@ -104,17 +119,49 @@ export class Session {
    *  は、メモリーカードを挿すなど、電源を入れる前に済ませておくことのための
    *  もの。 */
   static async start(
-    source: DiscSource, pictures: MessagePort | null, slow = 0, prepare: (gc: GameCube) => Promise<void> = async () => {},
+    source: GameSource, pictures: MessagePort | null, slow = 0, prepare: (gc: GameCube) => Promise<void> = async () => {},
   ): Promise<Session> {
-    const file = await DiscFile.open(source, slow);
-    const gc = new GameCube(new Disc(file.read, file.ahead));
+    const program = typeof source === "object" && "program" in source ? source.program : null;
+    const file = await DiscFile.open(program ? "" : (source as DiscSource), slow); // (nobody reads from "")
+                                                                                   // （"" からは誰も読まない）
+    const gc = new GameCube(program ? Disc.none() : new Disc(file.read, file.ahead));
+    const start = program ? (gc: GameCube) => bootProgram(gc, program) : boot;
     const jit = new CpuJit(gc.cpu, gc.mem);
     gc.runner = jit;
     jit.clock = () => performance.now(); // only for statistics: the core has no clock
                                          // 統計のためだけに使う。コアに時計はない
     await prepare(gc);
-    boot(gc);
-    return new Session(gc, jit, file, pictures && new Drawing(gc, pictures));
+    start(gc);
+    return new Session(gc, jit, file, pictures && new Drawing(gc, pictures), start);
+  }
+
+  /** The console is copied before this returns, so the game can go on at once. The images
+   *  take a moment: the graphics chip has to finish what it was given before.
+   *  本体の内容は、この関数が戻る前にコピーされる。だから、ゲームはすぐに続けられる。画像
+   *  には少し時間がかかる。グラフィックスチップが、それまでに渡されたものを終えなければ
+   *  ならないため。 */
+  async save(): Promise<SavedState> {
+    const core = this.gc.saveState();
+    return { core, images: (await this.drawing?.save()) ?? new Uint8Array(0) };
+  }
+  load({ core, images }: SavedState): void {
+    this.gc.loadState(core);
+    this.drawing?.load(images);
+  }
+
+  /** Off and on again. It's done by loading a state: that of a second console, which has just
+   *  been switched on. So the compiler and whoever draws can stay as they are. Cheats stay,
+   *  too. `prepare` is the same as for start().
+   *  電源を入れ直す。そのために、電源を入れたばかりの 2 台目の本体のステートを読み込む。
+   *  こうすれば、コンパイラも描画側もそのまま使える。チートもそのまま残る。`prepare` は
+   *  start()と同じ。 */
+  powerOn(prepare: (gc: GameCube) => void): void {
+    const fresh = new GameCube(this.gc.disc);
+    if (this.drawing) fresh.parser.drawing = new PictureMaker(fresh.mem, fresh.parser);
+    prepare(fresh);
+    this.start(fresh);
+    fresh.cheats.cheats = this.gc.cheats.cheats;
+    this.load({ core: fresh.saveState(), images: new Uint8Array(0) });
   }
 
   /**
@@ -283,6 +330,9 @@ export class Backlog {
  *   <-  "ready"            its shaders are compiled
  *   ->  Sent               a picture
  *   <-  Buffers, "drawn"   it's drawn; with its arrays, if they weren't copies
+ *   ->  Save               a save state needs some images
+ *   <-  Saved              here they are
+ *   ->  Load               a state was loaded: go on with these images
  *
  * 描画側（render-worker.ts）とのチャンネルの、ゲーム側の端。
  *
@@ -290,6 +340,9 @@ export class Backlog {
  *   <-  "ready"            そのゲームのシェーダーのコンパイルが終わった
  *   ->  Sent               画像 1 枚
  *   <-  Buffers、"drawn"   描き終わった。配列がコピーでなければ、それも返す
+ *   ->  Save               ステートセーブのために、画像の内容が必要になった
+ *   <-  Saved              その内容
+ *   ->  Load               ステートを読み込んだ。この画像を使って続ける
  */
 export class Drawing {
   readonly maker: PictureMaker;
@@ -307,8 +360,11 @@ export class Drawing {
   private readonly backlog = new Backlog();
   /** Lets keepsUp() go on, if it's waiting. / keepsUp()が待っていれば、先へ進ませる。 */
   private wake = (): void => {};
+  /** Who is waiting for Saved, in the order in which they asked.
+   *  Saved を待っている者。頼んだ順。 */
+  private readonly saving: Array<(images: Uint8Array) => void> = [];
 
-  constructor(gc: GameCube, port: MessagePort) {
+  constructor(gc: GameCube, private readonly port: MessagePort) {
     this.maker = new PictureMaker(gc.mem, gc.parser);
     this.maker.onPicture = (picture) => {
       this.pictures++;
@@ -331,15 +387,19 @@ export class Drawing {
       port.postMessage(message, [...buffersOf(message.picture), ...picture.textures.map((t) => t.bytes.buffer)]);
     };
     this.prepared = new Promise((prepared) => {
-      port.onmessage = (e: MessageEvent<Buffers | "drawn" | "ready">) => {
+      port.onmessage = (e: MessageEvent<Buffers | "drawn" | "ready" | Saved>) => {
         if (e.data === "ready") return prepared();
+        if (e.data !== "drawn" && "saved" in e.data) {
+          this.saving.shift()?.(e.data.saved);
+          return;
+        }
         this.backlog.waiting--;
         if (e.data !== "drawn") this.maker.spare.push(e.data);
         this.wake();
       };
     });
     gc.parser.drawing = this.maker;
-    const hello: Hello = { game: `${gc.disc.id}-${gc.disc.version}` };
+    const hello: Hello = { game: gc.program };
     port.postMessage(hello);
   }
 
@@ -347,5 +407,21 @@ export class Drawing {
    *  次の画像を送れるようになるまで待つ。 */
   async keepsUp(): Promise<void> {
     while (!this.backlog.hasRoom(performance.now())) await new Promise<void>((resolve) => (this.wake = resolve));
+  }
+
+  /** For Session.save() and load(). Messages arrive in the order in which they were sent, so
+   *  this comes after all pictures up to now, and before the next one.
+   *  Session.save()と load()のためのもの。メッセージは送った順に届くので、これまでの画像
+   *  の後、次の画像の前に処理される。 */
+  save(): Promise<Uint8Array> {
+    const message: Save = { save: this.maker.images };
+    this.port.postMessage(message);
+    return new Promise((resolve) => this.saving.push(resolve));
+  }
+  load(images: Uint8Array): void {
+    const own = images.slice(); // may be a part of a bigger buffer, and that can't be handed over
+                                // 大きなバッファの一部かもしれず、そのままでは渡せない
+    const message: Load = { load: own, images: this.maker.images };
+    this.port.postMessage(message, [own.buffer]);
   }
 }

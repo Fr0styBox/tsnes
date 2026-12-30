@@ -53,10 +53,12 @@ vi.mock("../src/web/video", () => ({
   Video: class {
     filter = "off";
     lcdGap = 0;
+    foreignSize = [0, 0];
     overscan = true;
     setOverscan(): void {}
     pictureBox = () => ({ left: 0, top: 0, width: 512, height: 448, crop: 8 });
     configure(): void {}
+    createForeign = () => ({ remove() {} });
     showForeign(): void {}
     present(): void {
       screen.onPresent();
@@ -71,6 +73,7 @@ const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
 const { createPluginApi } = await import("../src/web/plugins/api");
 const { N64Server } = await import("../src/web/n64-server");
+const { RemoteGameCube } = await import("../src/web/gamecube/remote-gamecube");
 type GameBoy = import("../src/cores/gameboy/gameboy").GameBoy;
 type N64 = import("../src/cores/n64/n64").N64;
 type Gba = import("../src/cores/gba/gba").Gba;
@@ -640,6 +643,21 @@ it("the performance monitor is remembered, and follows the game", async () => {
   expect(lines()).toEqual([]);
 });
 
+it("GameCube: starts with the filter for TV sets, even right after a handheld", async () => {
+  const { host } = await gameBoyPlaying();
+  host.setFilter("lcd");
+  await host.loadRom(batteryRom(), "game.nes");
+  host.setFilter("crt");
+  await host.loadRom(makeRom({ type: 0x03, ramSize: 2 }), "game.gb");
+  expect(host.video.filter).toBe("lcd");
+  // What it is told before it takes the Game Boy's place is all that matters here.
+  // ここで調べるのは、ゲームボーイと入れ替わる前に何が伝えられるかだけ。
+  const start = vi.spyOn(RemoteGameCube, "start").mockRejectedValue(new Error("no workers here"));
+  await expect(host.loadDisc("disc" as never, {} as never)).rejects.toThrow("no workers here");
+  expect(start.mock.calls[0][2]).toMatchObject({ filter: "crt", antialias: false });
+  start.mockRestore();
+});
+
 it("a console in a worker is only measured if everything is to be shown", async () => {
   const told = fakeWorkers();
   const { host } = await n64Playing("N??E", true);
@@ -690,6 +708,23 @@ it("shows the inputs of whoever plays: the player, or a movie", async () => {
   const again = new EmuHost({} as HTMLCanvasElement, input as never);
   await vi.advanceTimersByTimeAsync(0);
   expect(again.inputsShown).toBe(true);
+});
+
+it("a movie also decides the second number of each controller, the GameCube's C stick", async () => {
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0x7777, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(batteryRom(), "game.nes");
+  host.showInputs(true);
+  host.frameAdvance();
+  expect(host.shownInputs!.pads[0]).toEqual({ word: 0, more: 0x7777 });
+
+  const movie = new Movie();
+  movie.setFrame(0, [0x02, 0], 0, [0x1234, 0]);
+  host.playMovie(movie);
+  const pressed = vi.spyOn(host.machine!, "setButtons");
+  host.frameAdvance();
+  expect(pressed).toHaveBeenCalledWith(0, 0x02, 0x1234);
+  expect(host.shownInputs!.pads[0]).toEqual({ word: 0x02, more: 0x1234 });
 });
 
 it("makes a video of the last movie, but not of another game's", async () => {

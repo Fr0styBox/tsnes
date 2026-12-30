@@ -151,7 +151,8 @@ the scanline counter on A12).
 - [filters.ts](../src/web/filters.ts): optional picture filters as
   WebGL2 shaders over the finished frame: Smooth and Soft for all, Scanlines
   and CRT for consoles on a TV set, LCD for the handhelds. Off by default, and
-  chosen in Settings or the phone menu.
+  chosen in Settings or the phone menu. The GameCube's worker for drawing uses
+  the same shaders.
 - [monitor.ts](../src/web/monitor.ts) and
   [monitor-view.tsx](../src/web/monitor-view.tsx): the performance monitor over
   the game. Each core keeps totals (`meters()` in
@@ -162,8 +163,8 @@ the scanline counter on A12).
 - [touch.tsx](../src/web/touch.tsx): the phone's on-screen controls. They
   feed the same controller word per frame as keyboard and gamepads.
 - [movie.ts](../src/cores/shared/movie.ts): a TAS recording is one number per
-  controller per frame. NES movies import and export as FM2, for FCEUX. The
-  other consoles use `.tsm`.
+  controller per frame (two on the GameCube, with its analog controls). NES
+  movies import and export as FM2, for FCEUX. The other consoles use `.tsm`.
 - [input-viewer.ts](../src/web/input-viewer.ts): draws the controllers over the
   game. Each is a list of buttons and sticks with their places. The page and the
   videos use the same function.
@@ -181,7 +182,9 @@ the scanline counter on A12).
   game, such as the N64's save chip, or on which Game Boy it runs.
 - [cheats.ts](../src/cores/nes/cheats.ts): how Game Genie codes are scrambled
   into letters, how they replace what the CPU reads, and codes that hold a
-  value in RAM.
+  value in RAM. Each core has its own kinds. The GameCube's
+  [Gecko codes](../src/cores/gamecube/cheats/gecko-codes.ts) are a small
+  programming language.
 
 ## How we know it is right
 

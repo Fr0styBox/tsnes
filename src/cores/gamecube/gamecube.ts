@@ -64,7 +64,9 @@
  * は最後の 1 ビットまで同じになる。
  */
 
-import { Gekko, type Hardware, MSR_EE, Vector } from "./cpu/gekko";
+import { readEnvelope, type Serializable, StateReader, StateWriter, writeEnvelope } from "../shared/serialize";
+import { type CheatMemory, GameCubeCheats } from "./cheats/cheats";
+import { Gekko, type Hardware, MSR_EE, MSR_FP, Vector } from "./cpu/gekko";
 import type { Disc } from "./disc";
 import { FARTHEST } from "./gx/peek";
 import { Parser } from "./gx/parser";
@@ -78,7 +80,7 @@ import { type Device, Event, Irq, type Machine, Scheduler } from "./hw/machine";
 import { ProcessorInterface } from "./hw/pi";
 import { SerialInterface } from "./hw/si";
 import { VideoInterface } from "./hw/vi";
-import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PIPE_COUNT, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, SPR } from "./memory";
+import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, LR, MSR, PENDING, PIPE, PIPE_COUNT, RAM, RAM_BASE, RAM_MASK, RAM_SIZE, RESERVED, SPR } from "./memory";
 
 /** What executes instructions: the interpreter (cpu/gekko.ts), or the compiler
  *  (jit/cpu.ts). It runs for so many cycles, and on to the next checkpoint.
@@ -87,7 +89,30 @@ import { GameCubeMemory, LEFT, LOCKED_CACHE, LOCKED_CACHE_SIZE, MSR, PENDING, PI
  *  まで進む。 */
 export interface Runner {
   run(cycles: number): void;
+  /** RAM has other contents: a save state was loaded.
+   *  ステートが読み込まれ、RAM の内容が変わったときに呼ぶ。 */
+  loaded?(): void;
 }
+
+/** Raise this on any change to what a part of the GameCube saves.
+ *  ゲームキューブのどの部品でも、保存する内容を変えたら、必ず上げること。 */
+const GAMECUBE_STATE_FORMAT = 0x47430001; // "GC", 1
+/** The processor's registers and what goes with them: the first part of memory.ts.
+ *  プロセッサのレジスタと、それに付随するもの。memory.ts の最初の部分。 */
+const STATE_BYTES = 0x2000;
+/** Main memory, the sound's memory, and about 4 MB for the rest.
+ *  メインメモリ、音声用のメモリ、残りのための約 4 MB。 */
+const USUAL_BYTES = RAM_SIZE + 0x1400000;
+
+/** For call(): where functions return to. No program is there.
+ *  call()用。関数の戻り先。ここにプログラムはない。 */
+const NOWHERE = 0x80000000;
+/** And when to give up, if one doesn't: after so many instructions.
+ *  戻ってこない関数を諦めるまでの命令数。 */
+const MOST_INSTRUCTIONS = 1_000_000;
+/** MSR: addresses are translated, for instructions and for data.
+ *  MSR のビット。命令とデータのアドレス変換を有効にする。 */
+const MSR_TRANSLATE = 0x30;
 
 /** The time base, which programs use as a clock, counts every 12th cycle.
  *  タイムベース（time base）。プログラムが時計として使うカウンタで、12 サイクル
@@ -122,7 +147,7 @@ const TEMPERATURE = 45;
  *  MI（メモリインターフェース）。メモリの一部を書き込みから保護し、プログラムの
  *  間違いを見つけるためのもの。ここでは実装していないので、レジスタは書かれた値
  *  を保持するだけ。 */
-class Plain implements Device {
+class Plain implements Device, Serializable {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x800);
   read(reg: number): number {
@@ -130,6 +155,12 @@ class Plain implements Device {
   }
   write(reg: number, v: number): void {
     this.regs[(reg & 0xfff) >> 1] = v;
+  }
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
   }
 }
 
@@ -152,6 +183,11 @@ export class GameCube implements Machine, Hardware {
   readonly parser: Parser;
   private readonly pokes: Pokes;
   private readonly plain = new Plain();
+  readonly cheats: GameCubeCheats;
+
+  /** Which program was started (boot.ts): a save state of another one is of no use.
+   *  起動したプログラム（boot.ts）。別のプログラムのステートは使えない。 */
+  program = "";
 
   /** Told about addresses where there is nothing.
    *  何もないアドレスへのアクセスがあったときに呼ばれる。 */
@@ -174,6 +210,7 @@ export class GameCube implements Machine, Hardware {
     this.di = new DiscInterface(this, disc);
     this.ai = new AudioInterface(this);
     this.dsp = new Dsp(this, this.ai);
+    this.cheats = new GameCubeCheats(this.cheatMemory());
     // What one part causes in another one. They don't know each other.
     // ある部品の動作が、別の部品に引き起こすこと。部品どうしは互いを知らない。
     this.pi.onBurst = () => this.cp.burst();
@@ -271,8 +308,72 @@ export class GameCube implements Machine, Hardware {
   /** Run to the end of the current field: a 60th of a second.
    *  現在のフィールドの終わりまで実行する。1 フィールドは 60 分の 1 秒。 */
   runField(): void {
+    const { now } = this;
     const before = this.vi.fields;
     while (this.vi.fields === before) this.run(100_000);
+    this.dsp.fillWithSilence(now);
+    this.cheats.run();
+  }
+
+  /** RAM as cheats see it: byte by byte, at any address. The processor sees it as
+   *  well, so if this changes an instruction, compiled code has to go.
+   *  チートから見た RAM。どのアドレスでも 1 バイトずつ扱える。プロセッサもこれを読むので、
+   *  命令が変わったら、コンパイル済みのコードは捨てなければならない。 */
+  private cheatMemory(): CheatMemory {
+    const { u8 } = this.mem;
+    // 0x80000000 and 0xC0000000 are two names of the same memory.
+    // 0x80000000 と 0xC0000000 は、同じメモリの 2 つの名前。
+    const find = (address: number, size: number): number => {
+      const at = (address & ~0x40000000) - RAM_BASE;
+      return at >= 0 && at + size <= RAM_SIZE ? RAM + at : -1;
+    };
+    return {
+      read(address, size) {
+        const at = find(address, size);
+        let value = 0;
+        for (let i = 0; at >= 0 && i < size; i++) value = value * 256 + u8[(at + i) ^ 3];
+        return value;
+      },
+      write: (address, size, value) => {
+        const at = find(address, size);
+        let different = false;
+        for (let i = 0; at >= 0 && i < size; i++) {
+          const byte = (value >>> (8 * (size - 1 - i))) & 0xff;
+          different ||= u8[(at + i) ^ 3] !== byte;
+          u8[(at + i) ^ 3] = byte;
+        }
+        if (different) this.cpu.onCodeChange((RAM_BASE + at - RAM) >>> 0, size);
+      },
+      call: (address) => this.call(address),
+    };
+  }
+
+  /**
+   * Run a function in memory until it returns, for cheats that contain one. The game
+   * doesn't notice: its registers are put back afterwards, interrupts wait, and no
+   * time passes. The interpreter does it, as it can stop at any address.
+   *
+   * メモリにある関数を、戻ってくるまで実行する。関数を含むチートのためのもの。ゲームは気づ
+   * かない。レジスタは後で元に戻り、割り込みは待たされ、時間も進まないからだ。どのアドレス
+   * でも止まれるインタプリタで実行する。
+   */
+  private call(address: number): void {
+    const { u8, i32 } = this.mem;
+    const before = u8.slice(0, RESERVED);
+    i32[MSR >> 2] = (i32[MSR >> 2] & ~MSR_EE) | MSR_FP | MSR_TRANSLATE;
+    i32[LR >> 2] = NOWHERE;
+    i32[LEFT >> 2] = MOST_INSTRUCTIONS;
+    this.cpu.pc = address;
+    try {
+      while (this.cpu.pc !== NOWHERE) {
+        // Waiting makes no sense, as no time passes. A loop that does it sets LEFT to 0.
+        // 時間が進まないので、待っても意味がない。待つだけのループは LEFT を 0 にする。
+        if (i32[LEFT >> 2] <= 0) throw new Error("its instructions don't come to an end");
+        this.cpu.runBlock(1 << 16);
+      }
+    } finally {
+      u8.set(before);
+    }
   }
 
   /** Fields until the reset button is released again.
@@ -542,5 +643,80 @@ export class GameCube implements Machine, Hardware {
       device.write(reg + 2, v & 0xffff);
     } else device.write(reg & ~1, v & 0xffff); // (a single byte is taken for all 16 bits)
                                                // （1 バイトの書き込みは、16 ビット全体の値として扱う）
+  }
+
+  // ---- save states / ステートセーブ --------------------------------------------------
+
+  private get parts(): readonly Serializable[] {
+    const { events, pi, vi, si, exi, di, ai, dsp, cp, pe, plain, parser } = this;
+    return [events, pi, vi, si, exi, di, ai, dsp, cp, pe, plain, parser];
+  }
+
+  /**
+   * Everything that can change, to go on from there later. Between two calls of run().
+   *
+   * It's about 42 MB, nearly all of it memory. What isn't there: compiled code, as the
+   * instructions that it was made from are in RAM, and pictures that the graphics chip
+   * has made from others. The machine itself never sees those, but whoever shows the
+   * game needs them, and has to save them as well (src/web/gamecube/renderer.ts).
+   *
+   * 変化しうるものをすべて保存し、後でそこから続けられるようにする。run()の呼び出しの
+   * 合間に使うこと。
+   *
+   * 大きさは約 42 MB で、そのほとんどがメモリの内容。含まれないものが 2 つある。1 つは
+   * コンパイル済みのコードで、元になった命令が RAM にあるので要らない。もう 1 つは、
+   * グラフィックスチップが画面から作った画像。本体自身がそれを見ることはないが、ゲーム
+   * を表示する側には必要なので、そちらでも保存しなければならない
+   * （src/web/gamecube/renderer.ts）。
+   */
+  saveState(): Uint8Array {
+    this.pokes.flush();
+    const w = new StateWriter(USUAL_BYTES);
+    writeEnvelope(w);
+    w.u32(GAMECUBE_STATE_FORMAT);
+    w.text(this.program);
+    const { u8, u32 } = this.mem;
+    w.bytes(u8.subarray(0, STATE_BYTES));
+    w.bytes(u8.subarray(RAM, RAM + RAM_SIZE));
+    w.bytes(u8.subarray(LOCKED_CACHE, LOCKED_CACHE + LOCKED_CACHE_SIZE));
+    w.bytes(u8.subarray(PIPE, PIPE + u32[PIPE_COUNT >> 2]));
+    w.f64(this.turnStart);
+    w.u32(this.resetFields);
+    w.u32(this.timeLow);
+    w.i32(this.timeHigh);
+    w.f64(this.decrementer.value);
+    w.f64(this.decrementer.since);
+    for (const part of this.parts) part.saveState(w);
+    this.cheats.saveState(w);
+    const { drawing } = this.parser;
+    w.bool(drawing !== null);
+    drawing?.saveState(w);
+    return w.finish();
+  }
+
+  loadState(data: Uint8Array): void {
+    const r = new StateReader(data);
+    readEnvelope(r);
+    if (r.u32() !== GAMECUBE_STATE_FORMAT) throw new Error("this GameCube savestate was made by a different version of the emulator");
+    const program = r.text();
+    if (program !== this.program) throw new Error(`this savestate is from another game (${program})`);
+    const { u8, u32 } = this.mem;
+    r.bytes(u8.subarray(0, STATE_BYTES));
+    r.bytes(u8.subarray(RAM, RAM + RAM_SIZE));
+    r.bytes(u8.subarray(LOCKED_CACHE, LOCKED_CACHE + LOCKED_CACHE_SIZE));
+    r.bytes(u8.subarray(PIPE, PIPE + u32[PIPE_COUNT >> 2]));
+    this.pokes.clear();
+    this.turnStart = r.f64();
+    this.resetFields = r.u32();
+    this.timeLow = r.u32();
+    this.timeHigh = r.i32();
+    this.decrementer = { value: r.f64(), since: r.f64() };
+    for (const part of this.parts) part.loadState(r);
+    this.cheats.loadState(r);
+    const { drawing } = this.parser;
+    if (r.bool() !== (drawing !== null)) throw new Error("this savestate was made without pictures, or needs somebody who draws");
+    drawing?.loadState(r);
+    r.expectEnd();
+    this.runner.loaded?.();
   }
 }

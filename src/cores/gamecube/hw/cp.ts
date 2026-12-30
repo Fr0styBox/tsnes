@@ -48,6 +48,7 @@
  * できる。CP はそのアドレスで止まり、続けるように指示されるまで待つ。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import type { Parser } from "../gx/parser";
 import type { Pokes } from "../gx/pokes";
 import { type Device, Event, Irq, type Machine } from "./machine";
@@ -68,7 +69,7 @@ const BREAK_ALLOWED = 0x02;
 const LINKED = 0x10;
 const BREAK_IRQ = 0x20;
 
-export class CommandProcessor implements Device {
+export class CommandProcessor implements Device, Serializable {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x40);
   /** It has stopped at the breakpoint. / ブレークポイントで止まっている。 */
@@ -157,6 +158,17 @@ export class CommandProcessor implements Device {
   private update(): void {
     this.m.irq(Irq.Command, this.atBreak && (this.regs[CONTROL >> 1] & BREAK_IRQ) !== 0);
   }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.bool(this.atBreak);
+    w.bool(this.waiting);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.atBreak = r.bool();
+    this.waiting = r.bool();
+  }
 }
 
 /** Bits 0 and 1: token and finish may interrupt. 2 and 3: they have happened.
@@ -184,7 +196,7 @@ const PE_BLEND = 0x02;
 const PE_ALPHA = 0x04;
 const PE_ALPHA_TEST = 0x06;
 
-export class PixelEngine implements Device {
+export class PixelEngine implements Device, Serializable {
   readonly width = 2;
   private readonly regs = new Uint16Array(0x80);
   /** The token that comes with the next interrupt. / 次の割り込みで渡すトークン。 */
@@ -249,5 +261,16 @@ export class PixelEngine implements Device {
     const s = this.regs[PE_STATUS >> 1];
     this.m.irq(Irq.Token, (s & 5) === 5);
     this.m.irq(Irq.Finish, (s & 10) === 10);
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    w.u16(this.nextToken);
+    w.f64(this.pictures);
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    this.nextToken = r.u16();
+    this.pictures = r.f64();
   }
 }

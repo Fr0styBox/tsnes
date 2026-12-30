@@ -783,10 +783,24 @@ export class CpuJit {
     // The code may have changed since: changed() only looks at regions in use.
     // 取っておいた間にコードが変わったかもしれない。changed()は使用中の
     // リージョンしか調べない。
-    for (const [pc, op] of made.region.code) if (this.fetch(pc) !== op) return;
+    if (!this.isCurrent(made)) return;
     this.install(made, new Set(made.from));
     for (const pc of made.region.code.keys()) this.inside[(pc & RAM_MASK) >> 2] ||= 1;
     this.stats.returned++;
+  }
+
+  /** Are its instructions still those in RAM? / その命令は、今も RAM にあるものと同じか。 */
+  private isCurrent({ region }: Made): boolean {
+    for (const [pc, op] of region.code) if (this.fetch(pc) !== op) return false;
+    return true;
+  }
+
+  /** A save state was loaded, and all of RAM may be different. Mostly it's the same program
+   *  as before, so look at each region, and keep those that are still right.
+   *  ステートが読み込まれ、RAM のすべてが変わったかもしれない。ただし、たいていは前と同じ
+   *  プログラムなので、リージョンを 1 つずつ調べ、今も正しいものは残す。 */
+  loaded(): void {
+    for (const c of this.owners) if (c && !this.isCurrent(c)) this.drop(c);
   }
 
   /** Take a region out of use. All its instructions can get hot again.

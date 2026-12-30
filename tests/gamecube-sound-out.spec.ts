@@ -9,7 +9,8 @@
  */
 
 import { describe, expect, it } from "vitest";
-import type { GameCube } from "../src/cores/gamecube/gamecube";
+import { Disc } from "../src/cores/gamecube/disc";
+import { GameCube } from "../src/cores/gamecube/gamecube";
 import { AudioRing } from "../src/web/audio-ring";
 import { SoundOut } from "../src/web/gamecube/sound-out";
 import { startWorklet } from "./audio_worklet";
@@ -129,5 +130,55 @@ describe("sound as the game's clock", () => {
     // And what is seen and heard fit together again.
     // 見えるものと聞こえるものも、またそろっている。
     expect((1000 * room.ring.waiting) / RATE).toBeLessThan(70);
+  });
+});
+
+describe("what the console sends to the speaker", () => {
+  // Registers of the DMA for sound (hw/dsp.ts), the last with the number of blocks of 32 bytes.
+  // 音声用 DMA のレジスタ（hw/dsp.ts）。最後のものには、32 バイトのブロックの数を入れる。
+  const [HIGH, LOW, CONTROL] = [0x30, 0x32, 0x36];
+  const PLAY = 0x8000;
+  /** Counts the seconds of sound, and those of them that aren't silent.
+   *  音の長さ（秒）と、そのうち無音でない部分の長さを数える。 */
+  function listening(): { gc: GameCube; heard: { all: number; loud: number } } {
+    const gc = new GameCube(Disc.none());
+    gc.mem.writePhysical(0, 0x48000000); // b: the program jumps to itself forever / 自分自身に飛び続けるプログラム
+    const heard = { all: 0, loud: 0 };
+    gc.dsp.onSound = (samples, count, rate) => {
+      heard.all += count / rate;
+      heard.loud += samples.subarray(0, 2 * count).filter((x) => x).length / 2 / rate;
+    };
+    return { gc, heard };
+  }
+  const run = (gc: GameCube, fields: number): number => {
+    for (let i = 0; i < fields; i++) gc.runField();
+    return fields / gc.vi.fieldsPerSecond;
+  };
+
+  it("is silence as long as the field, if a program plays nothing", () => {
+    // Without it, the page would order one field after another, waiting for sound that never
+    // comes. The 240p Test Suite ran six times too fast.
+    // これがないと、ページは来ることのない音を待って、次々とフィールドを依頼してしまう。
+    // 240p Test Suite は 6 倍の速さで動いていた。
+    const { gc, heard } = listening();
+    const seconds = run(gc, 120);
+    expect(heard.all).toBeCloseTo(seconds, 3);
+    expect(heard.loud).toBe(0);
+  });
+
+  it("is the sound alone while there is some, and silence again after it", () => {
+    const { gc, heard } = listening();
+    for (let at = 0; at < 20 * 32; at += 4) gc.mem.writePhysical(0x10000 + at, 0x40004000);
+    gc.dsp.write(HIGH, 1);
+    gc.dsp.write(LOW, 0);
+    gc.dsp.write(CONTROL, PLAY | 20); // 3.3 ms, again and again / 3.3 ms を繰り返す
+    const playing = run(gc, 60);
+    expect(heard.loud).toBe(heard.all);
+    expect(Math.abs(heard.all - playing)).toBeLessThan(0.004); // a piece may be under way
+                                                               // 再生中の区間が 1 つありうる
+    gc.dsp.write(CONTROL, 0);
+    const after = run(gc, 60);
+    expect(Math.abs(heard.all - playing - after)).toBeLessThan(0.0001);
+    expect(heard.loud).toBeLessThan(playing + 0.004);
   });
 });

@@ -33,14 +33,15 @@
  * は、session.ts を参照。
  */
 
+import { prepareForMovie } from "../../cores/gamecube/boot";
 import { newCard } from "../../cores/gamecube/card-files";
 import type { GameCube } from "../../cores/gamecube/gamecube";
 import { CARD_ID_BYTES } from "../../cores/gamecube/hw/settings";
 import type { Meters } from "../../cores/machine";
+import type { Cheat } from "../../cores/shared/cheats";
 import { GAMECUBE_SETTINGS, sha256Hex, Storage } from "../storage";
-import type { DiscSource } from "./disc-file";
 import { optimizerWarning } from "./optimized";
-import { Session } from "./session";
+import { type GameSource, type SavedState, Session } from "./session";
 import { SoundOut } from "./sound-out";
 
 /** What the worker is told. Those with an `id` are answered by "done" or
@@ -50,8 +51,19 @@ import { SoundOut } from "./sound-out";
 export type Request =
   /** Switch on. `pictures`: the end of the channel to who draws.
    *  電源を入れる。`pictures` は、描画側につながるチャンネルの端。 */
-  | { type: "start"; id: number; source: DiscSource; pictures: MessagePort | null }
+  | { type: "start"; id: number; source: GameSource; pictures: MessagePort | null }
+  /** Off and on again, as at the beginning of a movie. The answer is Now, as for "load",
+   *  and with it Saves, if the player's haven't been sent yet.
+   *  電源を入れ直す。ムービーの始まりに使う。返事は、"load"と同じく Now。プレイヤーの
+   *  セーブデータがまだ送られていなければ、Saves も付く。 */
+  | { type: "powerOn"; id: number }
   | RunRequest
+  /** The answer is a SavedState. The next fields don't wait for it.
+   *  返事は SavedState。続くフィールドは、これを待たずに進む。 */
+  | { type: "save"; id: number }
+  | { type: "load"; id: number; state: SavedState }
+  /** The whole list, whenever it changes. / 一覧の全体。変わるたびに送る。 */
+  | { type: "cheats"; cheats: Cheat[] }
   /** The reset button on the console. / 本体のリセットボタン。 */
   | { type: "reset" }
   /** Where sound goes: into the ring, or without one, back by message.
@@ -97,10 +109,20 @@ export interface FieldReply {
   meters: Meters | null;
 }
 
-/** The console once it's on. / 電源が入ったあとの本体の情報。 */
-export interface Condition {
+/** What is different after a jump to another time. / 別の時点に移ったときに変わるもの。 */
+export interface Now {
   count: number;
   fps: number;
+  /** The memory card. When the game starts, it's the one from an earlier time, or a new one.
+   *  メモリーカード。ゲームの開始時は、前回のものがあればそれ、なければ新しいもの。 */
+  card: Uint8Array;
+  /** Those that a state came with. / ステートに含まれていたチート。 */
+  cheats: Cheat[];
+}
+
+/** The console once it's on. / 電源が入ったあとの本体の情報。 */
+export interface Condition extends Now {
+  /** "GALE01", or nothing for a program from a file. / "GALE01"など。ファイルのプログラムなら空。 */
   id: string;
   version: number;
   title: string;
@@ -109,12 +131,16 @@ export interface Condition {
    *  このゲームのために保存したデータを見分けるための値。ディスクのヘッダと
    *  ゲームのプログラムから求める。（1.4 GB 全部を読むと何分もかかる。） */
   hash: string;
-  /** The memory card, if there was one from an earlier time, or a new one.
-   *  メモリーカード。前回のものがあればそれ、なければ新しいもの。 */
-  card: Uint8Array;
   /** Something that makes this browser much too slow.
    *  このブラウザの動作を大幅に遅くする原因があれば、その説明。 */
   warning: string | null;
+}
+
+/** What a console keeps when it's off: the memory card, and the settings.
+ *  電源を切っても本体に残るもの。メモリーカードと設定。 */
+export interface Saves {
+  card: Uint8Array;
+  settings: Uint8Array;
 }
 
 export type Reply =
@@ -126,7 +152,10 @@ export type Reply =
    *  settings, which some games change.
    *  ゲームがセーブした。メモリーカードと本体の設定のコピー。設定を書き換える
    *  ゲームもある。 */
-  | { type: "saved"; card: Uint8Array; settings: Uint8Array }
+  | ({ type: "saved" } & Saves)
+  /** A cheat went wrong, and is off now. `source` says which one.
+   *  チートが失敗し、オフになった。どのチートかは `source` でわかる。 */
+  | { type: "cheatFailed"; source: string; reason: string }
   /** What it's doing before it can start.
    *  始められるようになるまでに、いま何をしているか。 */
   | { type: "progress"; text: string };
@@ -139,6 +168,9 @@ const CARD_BYTES = 0x200000;
 /** Milliseconds without a change after which a save is complete.
  *  変更がこの時間（ミリ秒）なければ、セーブは終わったとみなす。 */
 const QUIET = 500;
+/** How long finishSaving() waits at most: 10 seconds.
+ *  finishSaving()が待つ最大の時間。10 秒。 */
+const MOST_FIELDS = 600;
 
 /** The time where the player is, in seconds since 2000: the console's clock
  *  has no time zones. (getTimezoneOffset() is in minutes, and positive to
@@ -161,8 +193,6 @@ const HEADER_BYTES = 0x440;
 export class GameCubeServer {
   /** The console, once it's ready to be played. / 遊べる状態になった本体。 */
   private session: Session | null = null;
-  /** Fields since power-on. / 電源投入からのフィールド数。 */
-  private count = 0;
   private out: SoundOut | null = null;
   private audio: { ring: SharedArrayBuffer | null; rate: number } | null = null;
   /** Done when everything is that was asked for so far.
@@ -200,8 +230,61 @@ export class GameCubeServer {
     }
     const { session } = this;
     if (!session) throw new Error("the GameCube is off");
-    if (r.type === "reset") session.gc.pressReset();
-    else await this.run(session, r);
+    switch (r.type) {
+      case "reset": return session.gc.pressReset();
+      case "cheats": {
+        const { cheats } = session.gc;
+        cheats.cheats = r.cheats;
+        return cheats.refresh();
+      }
+      case "run": return this.run(session, r);
+      case "save": {
+        // Not awaited, see Request. The console was copied when save() returns.
+        // Request の説明のとおり、待たない。save()が戻った時点で、本体のコピーは済んでいる。
+        const { id } = r;
+        void session.save().then(
+          (value) => this.send({ type: "done", id, value }, [value.core.buffer, value.images.buffer] as ArrayBuffer[]),
+          (e: unknown) => this.send({ type: "failed", id, message: String(e) }, []),
+        );
+        return;
+      }
+      case "load":
+        session.load(r.state);
+        this.send({ type: "done", id: r.id, value: this.now(session) }, []);
+        break;
+      case "powerOn": {
+        const saves = await this.finishSaving(session);
+        session.powerOn(prepareForMovie);
+        this.send({ type: "done", id: r.id, value: { ...this.now(session), saves } }, []);
+      }
+    }
+    this.noticeChanges(session.gc);
+  }
+
+  /** Before the console is switched off: is the game just saving? Then let it finish, as half
+   *  a save is worse than none. It runs on until nothing has changed for half a second. Returns
+   *  what the page doesn't have yet, or null.
+   *  電源を切る前に呼ぶ。ゲームがちょうどセーブ中なら、最後までさせる。途中までのセーブデータ
+   *  は、ないよりも悪いからだ。0.5 秒の間変化がなくなるまで、そのまま実行を続ける。ページがま
+   *  だ持っていない内容を返す。なければ null。 */
+  private async finishSaving(session: Session): Promise<Saves | null> {
+    if (this.saving === undefined) return null;
+    clearTimeout(this.saving);
+    this.saving = undefined;
+    const { exi } = session.gc;
+    const changes = (): number => exi.cards[0]!.changes + exi.settings.changes;
+    if (this.out) this.out.on = false;
+    for (let quiet = 0, last = changes(), fields = 0; quiet < 30 && fields < MOST_FIELDS; fields++) {
+      await session.ready();
+      session.gc.runField();
+      quiet = changes() === last ? quiet + 1 : 0;
+      last = changes();
+    }
+    return { card: exi.cards[0]!.data.slice(), settings: exi.settings.sram.slice() };
+  }
+
+  private now({ gc }: Session): Now {
+    return { count: gc.vi.fields, fps: gc.vi.fieldsPerSecond, card: gc.exi.cards[0]!.data.slice(), cheats: gc.cheats.cheats };
   }
 
   /**
@@ -215,29 +298,30 @@ export class GameCubeServer {
    * スレッドの時間を、シェーダーのコンパイルには描画スレッドの時間を使うので、
    * 両方を同時に進める。終わったら、ゲームの情報をまとめてページに送る。
    */
-  private async start(id: number, source: DiscSource, pictures: MessagePort | null): Promise<void> {
+  private async start(id: number, source: GameSource, pictures: MessagePort | null): Promise<void> {
     const progress = (text: string): void => this.send({ type: "progress", text }, []);
-    progress("starting the disc");
-    const session = await Session.start(source, pictures, 0, (gc) => this.prepare(gc));
+    const program = typeof source === "object" && "program" in source ? source.program : null;
+    progress(program ? "starting the program" : "starting the disc");
+    const session = await Session.start(source, pictures, 0, async (gc) => {
+      this.hash = program ? await sha256Hex(program) : await fingerprint(gc.disc);
+      await this.prepare(gc);
+    });
     const { gc, drawing } = session;
     const { disc } = gc;
-    await session.compileAhead(() => this.field(session), progress);
+    gc.cheats.onFailure = ({ source }, reason) => this.send({ type: "cheatFailed", source, reason }, []);
+    await session.compileAhead(() => gc.runField(), progress);
     progress("getting ready: shaders");
     await drawing?.prepared;
     this.session = session;
     this.connectSound();
-    const { id: game, version, title } = disc;
-    const value: Condition = {
-      count: this.count, fps: gc.vi.fieldsPerSecond, id: game, version, title, hash: this.hash,
-      card: gc.exi.cards[0]!.data.slice(), warning: optimizerWarning(),
-    };
+    const { id: game, version, title } = program ? { id: "", version: 0, title: "" } : disc;
+    const value: Condition = { ...this.now(session), id: game, version, title, hash: this.hash, warning: optimizerWarning() };
     this.send({ type: "done", id, value }, []);
   }
 
   /** Before it's switched on: what it remembers from the last time.
    *  電源を入れる前に、本体が前回から覚えているはずの内容を入れておく。 */
   private async prepare(gc: GameCube): Promise<void> {
-    this.hash = await fingerprint(gc.disc);
     const { settings } = gc.exi;
     const known = await Storage.loadSetting<Uint8Array>(GAMECUBE_SETTINGS);
     if (known?.length === settings.sram.length) settings.sram.set(known);
@@ -269,6 +353,7 @@ export class GameCubeServer {
     this.changes = changes;
     clearTimeout(this.saving);
     this.saving = setTimeout(() => {
+      this.saving = undefined;
       const [data, settings] = [card.data.slice(), exi.settings.sram.slice()];
       this.send({ type: "saved", card: data, settings }, [data.buffer, settings.buffer]);
     }, QUIET);
@@ -283,11 +368,6 @@ export class GameCubeServer {
     this.out = audio && session && new SoundOut(session.gc, audio.ring, audio.rate);
   }
 
-  private field({ gc }: Session): void {
-    gc.runField();
-    this.count++;
-  }
-
   /** One field: wait for what it needs, press the buttons, run it, and tell
    *  the page. Its picture and (if there is a ring) its sound have already gone
    *  their own ways by then.
@@ -300,20 +380,20 @@ export class GameCubeServer {
     const { gc, drawing, file } = session;
     const { waited } = file;
     if (drawing) {
-      drawing.field = this.count;
+      drawing.field = gc.vi.fields;
       drawing.began = r.began;
     }
     for (let i = 0; i < 4; i++) gc.si.setPad(i, r.pads[2 * i], r.pads[2 * i + 1]);
     if (this.out) this.out.on = r.sound;
     session.timed = r.meters;
-    this.field(session);
+    gc.runField();
     const sound = this.out?.take() ?? null;
     const now = performance.now();
     // Sometimes the file has to be read in the middle of a field after all.
     // それでもときどき、フィールドの途中でファイルを読むことになる。
     const ms = now - start - (file.waited - waited);
     const reply: FieldReply = {
-      type: "frame", count: this.count, ms, sound, fps: gc.vi.fieldsPerSecond, rumble: gc.si.rumble,
+      type: "frame", count: gc.vi.fields, ms, sound, fps: gc.vi.fieldsPerSecond, rumble: gc.si.rumble,
       meters: r.meters ? session.meters() : null,
     };
     this.send(reply, sound ? [sound.buffer] : []);

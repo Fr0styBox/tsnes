@@ -76,9 +76,23 @@ import {
 import { mapsOf, pixelShader, readsScreen, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
 import { EXTRA_WORDS, VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
+import { StateReader, StateWriter } from "../../cores/shared/serialize";
+import { type FilterId, FilterRenderer } from "../filters";
 
 const WIDTH = 640;
 const HEIGHT = 528;
+/** Rows of what is shown. / 表示する画像の行数。 */
+const SHOWN_HEIGHT = 480;
+/** Samples per pixel with anti-aliasing. Every WebGL 2 can do four.
+ *  アンチエイリアスでの、1 ピクセルあたりのサンプル数。4 つなら、WebGL 2 の環境では必ず
+ *  使える。 */
+const SAMPLES = 4;
+/** Images that don't come from the game: what the canvas shows, and the screen's depth as
+ *  colours. The game's have numbers from 0 on.
+ *  ゲームのものではない画像。キャンバスに表示中のものと、スクリーンの深度を色で表した
+ *  もの。ゲームの画像の番号は 0 以上。 */
+const SHOWN = -2;
+const DEPTH = -3;
 /** Entries per row of the textures that hold matrices and colours.
  *  行列と色を入れるテクスチャの、1 行あたりの項目数。 */
 const PER_ROW = 128;
@@ -133,6 +147,35 @@ interface Image {
   target: WebGLFramebuffer | null;
 }
 
+/** What the player can choose. The console itself knows nothing of it.
+ *  プレイヤーが選べる設定。本体はこれについて何も知らない。 */
+export interface Look {
+  /** Smooth edges. Each pixel gets four samples, at different places inside of it, and in
+   *  the end the average of them. A pixel at the edge of a triangle gets some of both
+   *  colours in this way. The console can do that as well, but then has only half the
+   *  height for a picture, so hardly any game wants it.
+   *  輪郭を滑らかにする（アンチエイリアス）。1 ピクセルの中の違う位置で 4 つのサンプルを
+   *  取り、最後にその平均を使う。こうすると、三角形の縁にあるピクセルは両方の色が混ざった
+   *  色になる。本体にも同じ機能があるが、使うと画像の高さが半分までに限られるので、使う
+   *  ゲームはほとんどない。 */
+  antialias: boolean;
+  /** Mix each row with those above and below, as much as the game says: see copy() in
+   *  gx/picture.ts.
+   *  各行を、ゲームが決めた割合で上下の行と混ぜる。gx/picture.ts の copy()を参照。 */
+  flickerFilter: boolean;
+  /** Over the whole picture, like an old television (../filters.ts). For that, the canvas
+   *  has as many pixels as the display has there: `width` and `height`. Otherwise, it has
+   *  those of the console, and the browser enlarges it.
+   *  画面全体にかけるフィルタ。古いテレビのような見た目など（../filters.ts）。使うときは、
+   *  キャンバスのピクセル数を、ディスプレイ上での数（`width` と `height`）に合わせる。使わ
+   *  ないときは本体のピクセル数のままで、ブラウザが拡大する。 */
+  filter: FilterId;
+  width: number;
+  height: number;
+}
+/** As the console draws, without anything added. / 本体が描くとおりで、何も加えない。 */
+export const PLAIN: Look = { antialias: false, flickerFilter: false, filter: "off", width: 0, height: 0 };
+
 /** One triangle that is twice as wide and high as what is drawn to, and so covers
  *  all of it. Its corners are made from the numbers 0 to 2, without a buffer.
  *  `part` is which part of the screen: left, top, width, height, from 0 to 1.
@@ -152,22 +195,27 @@ void main() {
  *  Brightness goes from 16 to 235, as on television, not from 0 to 255. It takes the
  *  place of red. In those of green and blue are the "colour differences" (Cb and Cr), as on
  *  television as well: how blue and how red it is, where 128 means not at all.
- *  `light` is what to multiply colours with, in 64ths, and then to raise them to the power
- *  of. The chip calculates with whole numbers; how it rounds is known from Dolphin's hardware
- *  tests gxtest/copyfilter and gxtest/intensity.
+ *  `rows` is what to multiply the colours of three rows with, in 64ths: the one above, the
+ *  row itself, and the one below. `row` is the way from one to the next, and `limits` are the
+ *  first and the last that may be read. `gamma` is a power to raise the sum to. The chip
+ *  calculates with whole numbers; how it rounds is known from Dolphin's hardware tests
+ *  gxtest/copyfilter and gxtest/intensity.
  *  スクリーンの色のどの成分をどこに入れるかを、フォーマットごとに決める。輝度
  *  なら 16、深度なら 32、スクリーンにアルファがあれば 64 が加わる。
  *  gx/picture.ts の copy()を参照。深度には、一部のフォーマットしかない。輝度の
  *  範囲は 0〜255 ではなく、テレビと同じ 16〜235 で、赤の場所に入る。緑と青の場所には、
  *  これもテレビと同じ「色差」（Cb と Cr）が入る。青みと赤みの強さを表し、128 なら
- *  どちらでもない。`light` は、色に掛ける値（64 分の 1 単位）と、その後のべき乗の指数。
- *  チップは整数で計算する。丸め方は、Dolphin のハードウェアテスト gxtest/copyfilter と
- *  gxtest/intensity でわかっている。 */
+ *  どちらでもない。`rows` は、3 つの行の色に掛ける値（64 分の 1 単位）で、上の行、その行
+ *  自身、下の行の順。`row` は隣の行までの距離、`limits` は読んでよい最初と最後の行。
+ *  `gamma` は、合計に対するべき乗の指数。チップは整数で計算する。丸め方は、Dolphin の
+ *  ハードウェアテスト gxtest/copyfilter と gxtest/intensity でわかっている。 */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
-uniform sampler2D screen, far; uniform int format; uniform vec2 light; in vec2 at; out vec4 result;
+uniform sampler2D screen, far; uniform int format; uniform ivec3 rows; uniform vec2 limits; uniform float row, gamma;
+in vec2 at; out vec4 result;
+ivec3 colour(float y) { return ivec3(texture(screen, vec2(at.x, clamp(y, limits.x, limits.y))).rgb * 255.0 + 0.5); }
 // What remains of a colour in so many bits. / 決まったビット数に減らしたあとの色。
 vec4 only(vec4 c, vec4 bits) { return floor(floor(c * 255.0 + 0.5) / exp2(8.0 - bits)) / (exp2(bits) - 1.0); }
 void main() {
@@ -185,8 +233,10 @@ void main() {
   }
   vec4 c = texture(screen, at);
   if ((format & 64) == 0) c.a = 1.0;
-  ivec3 rgb = min(((ivec3(c.rgb * 255.0 + 0.5) * int(light.x)) >> 6) & 511, 255);
-  if (light.y != 1.0) rgb = ivec3(pow(vec3(rgb) / 255.0, vec3(light.y)) * 255.0 + 0.5);
+  ivec3 rgb = ivec3(c.rgb * 255.0 + 0.5) * rows.y;
+  if (rows.x + rows.z > 0) rgb += colour(at.y - row) * rows.x + colour(at.y + row) * rows.z;
+  rgb = min((rgb >> 6) & 511, 255);
+  if (gamma != 1.0) rgb = ivec3(pow(vec3(rgb) / 255.0, vec3(gamma)) * 255.0 + 0.5);
   if ((format & 16) != 0) {
     ivec3 sums = rgb.r * ivec3(66, -38, 112) + rgb.g * ivec3(129, -74, -94) + rgb.b * ivec3(25, 112, -18);
     rgb = ((sums + 128) >> 8) + ivec3(16, 128, 128);
@@ -197,6 +247,21 @@ void main() {
   if (f == 0 || f == 2) result = only(result, vec4(4));
   else if (f == 4) result = only(result, vec4(5, 6, 5, 1));
   else if (f == 5) result = result.a >= 224.0 / 255.0 ? only(result, vec4(5, 5, 5, 1)) : only(result, vec4(4, 4, 4, 3));
+}`;
+
+/** Fill the screen, colours and depths, from two textures. The second one has the depth's 24
+ *  bits in red, green and blue. A program can decide by itself how far away a pixel is.
+ *  2 つのテクスチャから、スクリーンの色と深度を埋める。2 つ目のテクスチャには、24 ビット
+ *  の深度が赤、緑、青に分かれて入っている。ピクセルの深度は、プログラムが自分で決めるこ
+ *  ともできる。 */
+const FILL_PIXEL = `#version 300 es
+precision highp float;
+precision highp int;
+uniform sampler2D colours, depths; in vec2 at; out vec4 result;
+void main() {
+  result = texture(colours, at);
+  ivec3 d = ivec3(texture(depths, at).rgb * 255.0 + 0.5);
+  gl_FragDepth = float((d.r << 16) | (d.g << 8) | d.b) / 16777215.0;
 }`;
 
 /** By how much to brighten a copy, by the two bits for it. They stand for the
@@ -245,7 +310,28 @@ export class Renderer {
    *  少ないので、最初に必要になったときに作る。 */
   private behind: WebGLTexture | null = null;
   private readonly copyProgram: WebGLProgram;
-  private readonly copyPlaces: Record<"part" | "format" | "light", WebGLUniformLocation | null>;
+  private readonly copyPlaces: Record<"part" | "format" | "rows" | "limits" | "row" | "gamma", WebGLUniformLocation | null>;
+  private readonly fillProgram: WebGLProgram;
+  /** With anti-aliasing, this is what is drawn to, instead of `screen`. It has four samples
+   *  for each pixel, and can't be read as a texture. See resolve().
+   *  アンチエイリアスを使うときの描画先。`screen` の代わりになる。1 ピクセルに 4 つのサン
+   *  プルがあり、テクスチャとしては読めない。resolve()を参照。 */
+  private samples: { target: WebGLFramebuffer; buffers: WebGLRenderbuffer[] } | null = null;
+  private flickerFilter = false;
+  private filter: FilterId = "off";
+  private filters: FilterRenderer | null = null;
+  /** What such a filter reads: the picture, with smaller copies of it.
+   *  フィルタが読み取る画像。縮小版も付いている。 */
+  private frame: Image | null = null;
+  /** The last SHOW, and whether its picture is still on the screen: it's cleared only when
+   *  the next picture begins. That way, it can be saved for as long as it's seen.
+   *  最後の SHOW と、その画像がまだスクリーンに残っているかどうか。消去するのは、次の画像
+   *  が始まるとき。そうすれば、表示している間は保存できる。 */
+  private shown: Int32Array | null = null;
+  private uncleared = false;
+  /** What the last picture was the last to use. The canvas may still show it.
+   *  最後の画像で使い終わったもの。まだキャンバスに表示されているかもしれない。 */
+  private gone: readonly number[] = [];
   /** For drawing without vertices from a buffer.
    *  バッファの頂点を使わずに描くためのもの。 */
   private readonly nothing: WebGLVertexArrayObject;
@@ -285,9 +371,15 @@ export class Renderer {
 
     this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
     const place = (name: string): WebGLUniformLocation | null => gl.getUniformLocation(this.copyProgram, name);
-    this.copyPlaces = { part: place("part"), format: place("format"), light: place("light") };
+    this.copyPlaces = {
+      part: place("part"), format: place("format"), rows: place("rows"), limits: place("limits"), row: place("row"), gamma: place("gamma"),
+    };
     gl.useProgram(this.copyProgram);
     gl.uniform1i(place("far"), 1);
+    gl.uniform1f(place("row"), 1 / HEIGHT);
+    this.fillProgram = this.link(COPY_VERTEX, FILL_PIXEL).program;
+    gl.useProgram(this.fillProgram);
+    gl.uniform1i(gl.getUniformLocation(this.fillProgram, "depths"), 1);
 
     // Vertices, see gx/vertices.ts. For each part: how many numbers of which
     // type, if whole numbers become 0 to 1 (or -1 to 1), bytes per vertex, and
@@ -488,9 +580,9 @@ export class Renderer {
     return texture;
   }
   /** A texture that can be drawn to. / 描画先にもなるテクスチャ。 */
-  private newTarget(width: number, height: number): Image {
+  private newTarget(width: number, height: number, levels = 1): Image {
     const { gl } = this;
-    const texture = this.newTexture(width, height);
+    const texture = this.newTexture(width, height, levels);
     const target = gl.createFramebuffer();
     gl.bindFramebuffer(gl.FRAMEBUFFER, target);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
@@ -592,6 +684,7 @@ export class Renderer {
     // 新しいものを送る前に調べる。尋ねると、それまでに送ったものをブラウザの
     // グラフィックス用プロセスが処理し終えるまで、待たされることがあるため。
     this.finishPrograms(4);
+    for (const id of this.gone) this.remove(id);
     for (const { id, key } of p.programs) this.add(id, key);
     for (const t of p.textures) {
       const texture = this.newTexture(t.width, t.height, t.levels);
@@ -619,20 +712,26 @@ export class Renderer {
 
     // And now the list.
     // 次に、リストを処理する。
+    this.clearShown();
+    gl.bindVertexArray(turn.array);
     this.toScreen();
     const r = new Int32Array(p.records, 0, p.recordCount * RECORD);
     for (let at = 0; at < r.length; at += RECORD) {
       if (r[at] === DRAW) this.drawTriangles(r, at, turn.blocks);
       else {
-        if (r[at] === COPY) this.copy(r, at);
-        else if (r[at] === SHOW) this.show(r, at);
-        this.clear(r, at);
+        if (r[at] === COPY) {
+          this.copy(r, at);
+          this.clear(r, at);
+        } else {
+          this.shown = r.slice(at, at + RECORD);
+          this.uncleared = true;
+          this.present();
+        }
         gl.bindVertexArray(turn.array);
         this.toScreen();
       }
     }
-    for (const id of p.gone) this.remove(id); // only now: this picture may have used them
-                                              // ここで初めて消す。この画像で使われていたかもしれないため
+    this.gone = p.gone;
   }
 
   // ---- not too far ahead / 先に進みすぎないようにする ----------------------------------
@@ -687,7 +786,7 @@ export class Renderer {
    *  ほかの処理のあと、描画先をスクリーンに戻す。 */
   private toScreen(): void {
     const { gl, scale } = this;
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.screen.target);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.samples?.target ?? this.screen.target);
     gl.viewport(0, 0, WIDTH * scale, HEIGHT * scale);
     gl.enable(gl.SCISSOR_TEST);
     this.forget();
@@ -732,6 +831,11 @@ export class Renderer {
     // 論理演算のための、今の画面の色。この DRAW の三角形どうしは互いに見えないので、
     // 重なったところでは最後のものだけが効く。
     if (program.behind) {
+      if (this.samples) {
+        this.resolve(0, 0, WIDTH, HEIGHT, false);
+        gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.screen.target);
+        gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.samples.target);
+      }
       gl.activeTexture(gl.TEXTURE0 + 11);
       gl.bindTexture(gl.TEXTURE_2D, this.behind);
       gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, WIDTH * scale, HEIGHT * scale);
@@ -823,6 +927,7 @@ export class Renderer {
    *  ピクセルが 1 つに混ざる。 */
   private copy(r: Int32Array, at: number): void {
     const { gl, scale } = this;
+    this.resolveFor(r, at, (r[at + C.format] & 32) !== 0);
     const half = r[at + C.half];
     const [width, height] = [(r[at + C.width] >> half) * scale, (r[at + C.height] >> half) * scale];
     let image = this.images.get(r[at + C.texture]);
@@ -844,7 +949,12 @@ export class Renderer {
     const [top, height] = [r[at + C.y] / HEIGHT, r[at + C.height] / HEIGHT];
     gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, turned ? top + height : top, r[at + C.width] / WIDTH, turned ? -height : height);
     gl.uniform1i(this.copyPlaces.format, format);
-    gl.uniform2f(this.copyPlaces.light, r[at + C.sum], 1 / GAMMA[r[at + C.gamma]]);
+    if (this.flickerFilter) gl.uniform3i(this.copyPlaces.rows, r[at + C.above], r[at + C.sum] - r[at + C.above] - r[at + C.below], r[at + C.below]);
+    else gl.uniform3i(this.copyPlaces.rows, 0, r[at + C.sum], 0);
+    // The middle of a row, half a pixel from its edge. / 行の中心。縁から半ピクセルの位置。
+    const [first, last] = [top + 0.5 / HEIGHT, top + height - 0.5 / HEIGHT];
+    gl.uniform2f(this.copyPlaces.limits, r[at + C.limits] & 1 ? first : 0, r[at + C.limits] & 2 ? last : 1);
+    gl.uniform1f(this.copyPlaces.gamma, 1 / GAMMA[r[at + C.gamma]]);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
     gl.bindSampler(0, null);
@@ -855,43 +965,99 @@ export class Renderer {
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 
-  /** To the canvas, turned around: its first row is the bottom one. If the canvas
-   *  has another size, "blit" makes it fit. The scissor would count here, too.
-   *  上下を反転してキャンバスに出す。キャンバスでは、先頭の行が一番下になる
-   *  ため。大きさが違えば、"blit"が合わせてくれる。シザーはここでも効くので、
-   *  切っておく。 */
-  private show(r: Int32Array, at: number): void {
-    const { gl, scale, canvas } = this;
-    if (r[at + C.texture] >= 0) return this.showImage(r[at + C.texture]);
-    if (r[at + C.sum] !== 64 || r[at + C.gamma]) { // not as it is: format 6 is all colours
-                                                   // 明るさが変わる場合。形式 6 はすべての色
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, canvas.width, canvas.height);
-      return this.paint(r, at, 6, true);
+  /** Put the picture on the canvas, through the filter if there is one.
+   *  画像をキャンバスに出す。フィルタがあれば、それを通す。 */
+  private present(): void {
+    const { gl, shown, filter, scale } = this;
+    if (!shown) return;
+    if (filter === "off") {
+      this.show(shown, null);
+      return;
     }
-    gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.screen.target);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    const [x, y] = [r[at + C.x] * scale, r[at + C.y] * scale];
-    gl.blitFramebuffer(
-      x, y, x + r[at + C.width] * scale, y + r[at + C.height] * scale, 0, canvas.height, canvas.width, 0,
-      gl.COLOR_BUFFER_BIT, gl.LINEAR,
-    );
+    if (!this.frame) {
+      this.frame = this.newTarget(WIDTH * scale, SHOWN_HEIGHT * scale, Math.floor(Math.log2(WIDTH * scale)) + 1);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    }
+    this.show(shown, this.frame);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE]) gl.disable(x);
+    gl.colorMask(true, true, true, true);
+    gl.clearColor(0, 0, 0, 1);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.frame.texture);
+    gl.bindSampler(0, null);
+    gl.bindVertexArray(this.nothing);
+    this.filters!.paint(filter, this.frame.width, this.frame.height);
   }
 
-  /** The same with a texture: a picture that the processor has written. To be read by
-   *  a blit, it has to belong to a framebuffer.
-   *  テクスチャを同じように表示する。プロセッサが書いた画像の場合。ブリットで読むに
-   *  は、フレームバッファに取り付ける必要がある。 */
-  private showImage(id: number): void {
-    const { gl, canvas } = this;
-    const image = this.images.get(id)!;
-    image.target ??= gl.createFramebuffer();
+  /** With anti-aliasing: make one of four samples, in this part of `screen`. Before
+   *  anything is read from there. (What to read isn't stretched or moved, as WebGL can't do
+   *  that at the same time.)
+   *  アンチエイリアスを使うとき、4 つのサンプルを 1 つにまとめて、`screen` のこの部分に書
+   *  く。`screen` から何かを読む前に呼ぶ。（同時に拡大や移動をすることは、WebGL ではでき
+   *  ない。） */
+  private resolve(x: number, y: number, width: number, height: number, depths: boolean): void {
+    const { gl, scale, samples } = this;
+    if (!samples) return;
     gl.disable(gl.SCISSOR_TEST);
-    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, image.target);
-    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.texture, 0);
-    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
-    gl.blitFramebuffer(0, 0, image.width, image.height, 0, canvas.height, canvas.width, 0, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, samples.target);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.screen.target);
+    const [left, top] = [Math.max(x, 0) * scale, Math.max(y, 0) * scale];
+    const [right, bottom] = [Math.min(x + width, WIDTH) * scale, Math.min(y + height, HEIGHT) * scale];
+    gl.blitFramebuffer(left, top, right, bottom, left, top, right, bottom, gl.COLOR_BUFFER_BIT | (depths ? gl.DEPTH_BUFFER_BIT : 0), gl.NEAREST);
+    gl.enable(gl.SCISSOR_TEST);
+  }
+  /** The part that a copy reads, with a row more on both sides for the flicker filter.
+   *  コピーが読む部分。ちらつき防止フィルターのために、上下に 1 行ずつ広げる。 */
+  private resolveFor(r: Int32Array, at: number, depths: boolean): void {
+    this.resolve(r[at + C.x], r[at + C.y] - 1, r[at + C.width], r[at + C.height] + 2, depths);
+  }
+
+  /** To the canvas, turned around: its first row is the bottom one. If the canvas
+   *  has another size, "blit" makes it fit. The scissor would count here, too. `to`: into
+   *  this image instead, which isn't turned around.
+   *  上下を反転してキャンバスに出す。キャンバスでは、先頭の行が一番下になる
+   *  ため。大きさが違えば、"blit"が合わせてくれる。シザーはここでも効くので、
+   *  切っておく。`to` があれば、キャンバスではなくその画像に、反転せずに出す。 */
+  private show(r: Int32Array, to: Image | null): void {
+    const { gl, scale } = this;
+    const { width, height } = to ?? this.canvas;
+    let [from, x, y, w, h] = [this.screen.target, r[C.x] * scale, r[C.y] * scale, r[C.width] * scale, r[C.height] * scale];
+    const image = this.images.get(r[C.texture]); // a picture that the processor has written, or one from a save state
+                                                 // プロセッサが書いた画像か、ステートの画像
+    if (image) {
+      // To be read by a blit, it has to belong to a framebuffer.
+      // ブリットで読むには、フレームバッファに取り付ける必要がある。
+      image.target ??= gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, image.target);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.texture, 0);
+      [from, x, y, w, h] = [image.target, 0, 0, image.width, image.height];
+    } else {
+      this.resolveFor(r, 0, false);
+      if (r[C.sum] !== 64 || r[C.gamma] || (this.flickerFilter && r[C.above] + r[C.below])) { // not as it is: format 6 is all colours
+                                                                                              // そのままではない場合。形式 6 はすべての色
+        gl.bindFramebuffer(gl.FRAMEBUFFER, to?.target ?? null);
+        gl.viewport(0, 0, width, height);
+        this.paint(r, 0, 6, !to);
+        return;
+      }
+    }
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, from);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, to?.target ?? null);
+    // A canvas that has a new size counts as empty until something is drawn or cleared, and
+    // in Chrome, a blit alone isn't enough: it stays black.
+    // 大きさを変えたキャンバスは、描画か消去をするまで空とみなされる。Chrome では、ブリット
+    // だけでは足りず、黒いままになる。
+    if (!to) gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.blitFramebuffer(x, y, x + w, y + h, 0, to ? 0 : height, width, to ? height : 0, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+  }
+
+  /** What follows after SHOW, but only when nobody needs the picture any more.
+   *  SHOW の後の消去。画像がもう要らなくなってから行う。 */
+  private clearShown(): void {
+    if (this.uncleared) this.clear(this.shown!, 0);
+    this.uncleared = false;
   }
 
   /** After a copy, the part of the screen that was copied can be cleared for the
@@ -911,5 +1077,202 @@ export class Renderer {
     gl.colorMask(visible, visible, visible, (r[at + C.blend] & 16) !== 0);
     gl.depthMask((r[at + C.depth] & 16) !== 0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  }
+
+  // ---- settings, save states / 設定、ステートセーブ ------------------------------------
+
+  /** Make the picture that is seen an image of its own, so that the screen can be cleared.
+   *  表示中の画像を独立した画像にして、スクリーンを消去できるようにする。 */
+  private keepShown(): void {
+    const { scale, shown } = this;
+    if (shown && shown[C.texture] !== SHOWN) {
+      const image = this.newTarget(WIDTH * scale, SHOWN_HEIGHT * scale);
+      this.show(shown, image);
+      this.clearShown();
+      this.showLater(image);
+    }
+    this.gl.bindVertexArray(this.nothing);
+  }
+  /** From now on, this is the picture that is seen. It goes when the next one begins.
+   *  これからは、この画像が表示中の画像になる。次の画像が始まると消える。 */
+  private showLater(image: Image): void {
+    this.images.set(SHOWN, image);
+    this.gone = [...this.gone, SHOWN];
+    this.shown = new Int32Array(RECORD);
+    this.shown[0] = SHOW;
+    this.shown[C.texture] = SHOWN;
+  }
+
+  /** The screen's depths, as an image with their 24 bits in red, green and blue.
+   *  スクリーンの深度を、24 ビットが赤、緑、青に分かれた画像にする。 */
+  private depthImage(): Image {
+    const r = new Int32Array(RECORD);
+    r[C.texture] = DEPTH;
+    [r[C.width], r[C.height], r[C.format]] = [WIDTH, HEIGHT, 32 | 6];
+    this.copy(r, 0);
+    const image = this.images.get(DEPTH)!;
+    this.images.delete(DEPTH);
+    return image;
+  }
+
+  private fillScreen(colours: Image, depths: Image): void {
+    const { gl } = this;
+    this.toScreen();
+    for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.CULL_FACE]) gl.disable(x);
+    gl.colorMask(true, true, true, true);
+    gl.enable(gl.DEPTH_TEST); // or no depth is written / 無効だと、深度は書かれない
+    gl.depthFunc(gl.ALWAYS);
+    gl.depthMask(true);
+    gl.useProgram(this.fillProgram);
+    gl.uniform4f(gl.getUniformLocation(this.fillProgram, "part"), 0, 0, 1, 1);
+    [colours, depths].forEach(({ texture }, unit) => {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.bindSampler(unit, null);
+    });
+    // The bits of a depth can't be mixed with those of its neighbour.
+    // 深度のビットを、隣の深度のビットと混ぜてはならない。
+    for (const which of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.texParameteri(gl.TEXTURE_2D, which, gl.NEAREST);
+    gl.bindVertexArray(this.nothing);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /** Between two pictures. What is on the screen stays there.
+   *  画像と画像の間に呼ぶ。スクリーンの内容はそのまま残る。 */
+  setLook({ antialias, flickerFilter, filter, width, height }: Look): void {
+    const { gl, canvas, scale, samples } = this;
+    if (antialias !== (samples !== null)) {
+      this.keepShown();
+      if (samples) {
+        this.resolve(0, 0, WIDTH, HEIGHT, true);
+        this.samples = null;
+        gl.deleteFramebuffer(samples.target);
+        for (const b of samples.buffers) gl.deleteRenderbuffer(b);
+      } else {
+        const depths = this.depthImage();
+        const target = gl.createFramebuffer();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+        const buffers = [[gl.RGBA8, gl.COLOR_ATTACHMENT0], [gl.DEPTH_COMPONENT24, gl.DEPTH_ATTACHMENT]].map(([format, place]) => {
+          const buffer = gl.createRenderbuffer();
+          gl.bindRenderbuffer(gl.RENDERBUFFER, buffer);
+          gl.renderbufferStorageMultisample(gl.RENDERBUFFER, SAMPLES, format, WIDTH * scale, HEIGHT * scale);
+          gl.framebufferRenderbuffer(gl.FRAMEBUFFER, place, gl.RENDERBUFFER, buffer);
+          return buffer;
+        });
+        this.samples = { target, buffers };
+        this.fillScreen(this.screen, depths);
+        this.discard(depths);
+      }
+    }
+    this.flickerFilter = flickerFilter;
+    this.filter = "off";
+    if (filter !== "off" && width && height) {
+      try {
+        (this.filters ??= FilterRenderer.within(gl)).prepare(filter);
+        this.filter = filter;
+      } catch (error) {
+        this.problems.add(String(error));
+      }
+    }
+    const [w, h] = this.filter === "off" ? [WIDTH, SHOWN_HEIGHT] : [width, height];
+    if (canvas.width !== w || canvas.height !== h) [canvas.width, canvas.height] = [w, h]; // empties it / 中身は消える
+    this.present();
+  }
+
+  private discard({ texture, target }: Image): void {
+    this.gl.deleteTexture(texture);
+    if (target) this.gl.deleteFramebuffer(target);
+  }
+
+  /**
+   * For a save state: everything that exists only here. The game made these images from its
+   * screen, and never sees them itself, so the console's part of the state doesn't have them.
+   *
+   *   the images with these numbers (PictureMaker.images)
+   *   what the canvas shows
+   *   the screen, colours and depths, as the last picture left it
+   *
+   * Each has its width and height in front, 0 if there is none. Reading from the graphics
+   * chip means to wait until it's done with everything, which takes some milliseconds.
+   *
+   * ステートセーブのために、ここにしかないものをすべて返す。これらはゲームがスクリーンから
+   * 作ったもので、ゲーム自身が見ることはなく、ステートの本体側の部分には含まれていない。
+   *
+   *   指定された番号の画像（PictureMaker.images）
+   *   キャンバスに表示中の画像
+   *   最後の画像を描き終えた時点での、スクリーンの色と深度
+   *
+   * それぞれの前に幅と高さが付く。画像がなければ 0。グラフィックスチップから読むには、
+   * チップがすべてを終えるのを待つ必要があり、数ミリ秒かかる。
+   */
+  save(images: readonly number[]): Uint8Array<ArrayBuffer> {
+    const { gl } = this;
+    // Phones may take the graphics chip away from a page that nobody sees. Then there's
+    // nothing left to save, and nothing works before the page is loaded anew.
+    // スマートフォンは、見えていないページからグラフィックスチップを取り上げることがある。
+    // そうなると保存できるものは残っておらず、ページを開き直すまで何も動かない。
+    if (gl.isContextLost()) return new Uint8Array(0);
+    this.keepShown();
+    const w = new StateWriter(1 << 23);
+    const write = (image: Image | undefined): void => {
+      const { width, height, target } = image?.target ? image : { width: 0, height: 0, target: null };
+      w.u32(width);
+      w.u32(height);
+      if (!width) return;
+      const pixels = new Uint8Array(4 * width * height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target);
+      gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      w.bytes(pixels);
+    };
+    w.u32(images.length);
+    for (const id of images) write(this.images.get(id));
+    write(this.images.get(SHOWN));
+    this.resolve(0, 0, WIDTH, HEIGHT, true);
+    write(this.screen);
+    const depths = this.depthImage();
+    write(depths);
+    this.discard(depths);
+    return w.finish();
+  }
+
+  /** The other way round. The images may have other numbers now, but in the same order. All
+   *  textures from before are gone. Without data, it's as if just switched on.
+   *  その逆を行う。画像の番号は変わっているかもしれないが、順序は同じ。それまでのテクス
+   *  チャはすべて消える。データが空なら、電源を入れた直後の状態になる。 */
+  load(data: Uint8Array, images: readonly number[]): void {
+    const { gl } = this;
+    for (const id of [...this.images.keys()]) this.remove(id);
+    [this.gone, this.shown, this.uncleared] = [[], null, false];
+    if (!data.length) {
+      this.toScreen();
+      gl.scissor(0, 0, WIDTH * this.scale, HEIGHT * this.scale);
+      gl.colorMask(true, true, true, true);
+      gl.depthMask(true);
+      gl.clearColor(0, 0, 0, 0);
+      gl.clearDepth(1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      return;
+    }
+    const r = new StateReader(data);
+    const read = (): Image | null => {
+      const [width, height] = [r.u32(), r.u32()];
+      if (!width) return null;
+      const pixels = new Uint8Array(4 * width * height);
+      r.bytes(pixels);
+      const image = this.newTarget(width, height);
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+      return image;
+    };
+    for (let i = 0, n = r.u32(); i < n; i++) {
+      const image = read();
+      if (image && i < images.length) this.images.set(images[i], image);
+    }
+    const [shown, colours, depths] = [read(), read()!, read()!];
+    this.fillScreen(colours, depths);
+    this.discard(colours);
+    this.discard(depths);
+    if (!shown) return;
+    this.showLater(shown);
+    this.present();
   }
 }

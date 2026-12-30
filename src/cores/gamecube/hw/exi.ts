@@ -27,6 +27,7 @@
  * デバイスは card.ts と settings.ts にある。
  */
 
+import type { Serializable, StateReader, StateWriter } from "../../shared/serialize";
 import { MemoryCard } from "./card";
 import { cardId } from "../card-files";
 import { CLOCK, type Device, Event, Irq, type Machine } from "./machine";
@@ -67,7 +68,7 @@ const SELECT = 0x380;
 /** There is a card in the slot. / スロットにカードがある。 */
 const PRESENT = 0x1000;
 
-export class ExternalInterface implements Device {
+export class ExternalInterface implements Device, Serializable {
   readonly width = 4;
   private readonly regs = new Uint32Array(15);
   readonly settings: SettingsChip;
@@ -88,11 +89,14 @@ export class ExternalInterface implements Device {
    *  カードを挿す、または抜く。本体の電源が切れている間だけ。抜き差しを知らせる
    *  割り込みはない。`data` はコピーせずに、そのまま使う。 */
   insert(slot: 0 | 1, data: Uint8Array | null): void {
+    this.place(slot, data);
+    if (data) this.settings.setCardId(slot, cardId(data));
+  }
+  private place(slot: 0 | 1, data: Uint8Array | null): void {
     this.cards[slot] = data && new MemoryCard(data, (cycles) => {
       this.works[slot] = this.m.now + cycles;
       this.schedule();
     });
-    if (data) this.settings.setCardId(slot, cardId(data));
   }
 
   read(reg: number): number {
@@ -210,5 +214,28 @@ export class ExternalInterface implements Device {
       on ||= (s & (s << 1) & HAPPENED) !== 0;
     }
     this.m.irq(Irq.Exi, on);
+  }
+
+  saveState(w: StateWriter): void {
+    w.array(this.regs);
+    for (const time of [...this.transfers, ...this.works]) w.f64(time);
+    this.settings.saveState(w);
+    for (const card of this.cards) {
+      w.u32(card?.data.length ?? 0);
+      card?.saveState(w);
+    }
+  }
+  loadState(r: StateReader): void {
+    r.array(this.regs);
+    for (let i = 0; i < 3; i++) this.transfers[i] = r.f64();
+    for (let i = 0; i < 2; i++) this.works[i] = r.f64();
+    this.settings.loadState(r);
+    for (const slot of [0, 1] as const) {
+      // The state decides which cards there are.
+      // どのカードが挿さっているかは、ステートのほうで決まる。
+      const bytes = r.u32();
+      if (bytes !== (this.cards[slot]?.data.length ?? 0)) this.place(slot, bytes ? new Uint8Array(bytes) : null);
+      this.cards[slot]?.loadState(r);
+    }
   }
 }

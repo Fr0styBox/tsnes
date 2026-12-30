@@ -71,11 +71,11 @@
 import type { Meters } from "../../cores/machine";
 import { buffersOf, type Buffers, type Picture } from "../../cores/gamecube/gx/records";
 import { recall, remember } from "./remember";
-import { Renderer } from "./renderer";
+import { type Look, Renderer } from "./renderer";
 
-/** The page's only message. A canvas that was given away ("offscreen") can be
+/** The page's first message. A canvas that was given away ("offscreen") can be
  *  drawn on by a worker, without the page having to do anything.
- *  ページから届く唯一のメッセージ。所有権を渡されたキャンバス（"offscreen"）に
+ *  ページから最初に届くメッセージ。所有権を渡されたキャンバス（"offscreen"）に
  *  は、ページが何もしなくても、ワーカーが描ける。 */
 export interface Start {
   canvas: OffscreenCanvas;
@@ -84,6 +84,14 @@ export interface Start {
   /** Pixels to draw for each of the console's, in both directions.
    *  本体の 1 ピクセルに対して描くピクセル数。縦横とも同じ。 */
   scale: number;
+  look: Look;
+}
+/** All later ones: the player has chosen something else, or the canvas has another size on
+ *  the page.
+ *  2 つ目以降のメッセージはすべてこれ。プレイヤーが設定を変えたか、ページ上でのキャンバスの
+ *  大きさが変わった。 */
+export interface NewLook {
+  look: Look;
 }
 /** What comes from the game's worker. First of all, which game it is. The
  *  answer to that is "ready", when all programs are compiled that it used the
@@ -108,6 +116,24 @@ export interface Sent {
   /** Its arrays are copies: they aren't needed back.
    *  配列がコピーなので、返さなくてよい。 */
   small: boolean;
+}
+/** Also from the game's worker, for save states: what these images look like (see
+ *  Renderer.save()). The answer is Saved.
+ *  これもゲーム側のワーカーから、ステートセーブのために届く。これらの画像の内容を尋ねる
+ *  もの（Renderer.save()を参照）。返事は Saved。 */
+export interface Save {
+  save: readonly number[];
+}
+export interface Saved {
+  saved: Uint8Array<ArrayBuffer>;
+}
+/** A state was loaded. This is what was Saved with it, or nothing after switching the console
+ *  on anew, and which numbers the images have now.
+ *  ステートが読み込まれた。そのステートと一緒に保存した内容（電源を入れ直した場合は空）と、
+ *  画像の今の番号。 */
+export interface Load {
+  load: Uint8Array;
+  images: readonly number[];
 }
 /** "drawing": how it goes now. "minute": a line for the report. `meters` is for
  *  the performance monitor: pictures drawn so far, the milliseconds that this
@@ -205,14 +231,16 @@ class Pace {
 /** Everything begins with the page's message.
  *  すべてはページからのメッセージで始まる。 */
 onmessage = (e: MessageEvent<Start>) => {
-  const { canvas, pictures, scale } = e.data;
+  const { canvas, pictures, scale, look } = e.data;
   let renderer: Renderer;
   try {
     renderer = new Renderer(canvas, scale);
+    renderer.setLook(look);
   } catch (error) {
     send({ type: "failed", text: error instanceof Error ? error.message : String(error) });
     return;
   }
+  onmessage = (m: MessageEvent<NewLook>) => renderer.setLook(m.data.look);
   let [second, minute] = [new Pace(), new Pace()];
   const all = new Pace();
   const totals = { drawn: 0, drawing: 0, late: 0 };
@@ -342,9 +370,30 @@ onmessage = (e: MessageEvent<Start>) => {
     }
   };
   requestAnimationFrame(tick);
-  pictures.onmessage = (m: MessageEvent<Hello | Sent>) => {
+  /** Draw everything at once: a save state begins or ends here. This doesn't wait for a
+   *  refresh of the screen, as there are none while the page is hidden.
+   *  待っている画像をすべて、すぐに描く。ステートのセーブやロードは、ここが区切りに
+   *  なる。画面の更新は待たない。ページが隠れている間は、更新がないため。 */
+  const catchUp = (): void => {
+    for (const { picture, small } of waiting.splice(0)) draw(picture, 0, small);
+  };
+  pictures.onmessage = (m: MessageEvent<Hello | Sent | Save | Load>) => {
     if ("game" in m.data) {
       void compileAhead(m.data);
+      return;
+    }
+    if ("save" in m.data) {
+      catchUp();
+      const answer: Saved = { saved: renderer.save(m.data.save) };
+      pictures.postMessage(answer, [answer.saved.buffer]);
+      return;
+    }
+    if ("load" in m.data) {
+      catchUp();
+      renderer.load(m.data.load, m.data.images);
+      // The next picture is from another time. / 次の画像は、別の時点のもの。
+      zero = NaN;
+      last = { at: NaN, field: 0 };
       return;
     }
     // A picture. Find out when it's due, by moving `zero`.

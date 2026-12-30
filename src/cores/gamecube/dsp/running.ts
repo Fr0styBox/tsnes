@@ -44,6 +44,7 @@
  * （`Host`）。
  */
 
+import type { StateReader, StateWriter } from "../../shared/serialize";
 import type { GameCubeMemory } from "../memory";
 import { makeFilters } from "../sound/filters";
 import type { Program, Voice } from "../sound/program";
@@ -51,7 +52,7 @@ import { DspJit } from "./compiler";
 import { DspInterpreter, Exception } from "./interpreter";
 import { copyIn, DspPorts } from "./ports";
 import { Entry, mixing } from "./rom";
-import { At, R, ROM, Signal, TABLE } from "./state";
+import { At, R, RAM_WORDS, ROM, Signal, TABLE } from "./state";
 
 /** Where a program is in RAM, where it goes, and how it begins. The first is what
  *  the ROM is told in mails, or in registers. Lengths are in bytes.
@@ -224,5 +225,29 @@ export class RunningProgram implements Program {
     if (dsp.pc !== Entry.Start) host.unknown(`routine ${dsp.pc.toString(16)} in the DSP's ROM`);
     host.restart();
     return 0;
+  }
+
+  /** Data and instructions, registers and all else that is behind them in the DSP's
+   *  memory (state.ts). The table between data and instructions never changes.
+   *  データと命令、そして DSP のメモリでその後ろにあるレジスタなどすべて（state.ts）。
+   *  データと命令の間にある表は変わらない。 */
+  private get parts(): Uint8Array[] {
+    const { buffer } = this.dsp.memory;
+    return [new Uint8Array(buffer, At.Data, 2 * RAM_WORDS), new Uint8Array(buffer, At.Code, At.Ports + 0x200 - At.Code)];
+  }
+  saveState(w: StateWriter): void {
+    for (const part of this.parts) w.bytes(part);
+    w.u32(this.dsp.pc);
+    w.bool(this.dsp.halted);
+    w.bool(this.asleep);
+    this.ports.saveState(w);
+  }
+  loadState(r: StateReader): void {
+    for (const part of this.parts) r.bytes(part);
+    this.dsp.pc = r.u32();
+    this.dsp.halted = r.bool();
+    this.asleep = r.bool();
+    this.ports.loadState(r);
+    this.jit.changed();
   }
 }

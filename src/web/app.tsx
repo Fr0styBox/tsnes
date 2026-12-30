@@ -14,7 +14,7 @@ import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
 import { ExportPanel } from "./export/export-view";
 import { filtersFor } from "./filters";
-import { recognize } from "./gamecube/discs";
+import { openProgram, recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { InputViewer } from "./input-viewer";
@@ -22,10 +22,8 @@ import { isPhone, MobileUI } from "./mobile";
 import { MonitorChoice, MonitorView } from "./monitor-view";
 import { PluginManager } from "./plugins/manager";
 
-/** What cheat codes look like on each console. The GameCube has none yet (see
- *  Machine.lacks).
- *  ゲーム機ごとの、チートコードの書き方。ゲームキューブはまだ対応していない
- *  （Machine.lacks を参照）。 */
+/** What cheat codes look like on each console.
+ *  ゲーム機ごとの、チートコードの書き方。 */
 const CHEATS: Record<SystemId, { example: string; hint: string }> = {
   nes: {
     example: "GOSSIP or 04A7:09",
@@ -39,7 +37,10 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
     example: "8011A5D9 00FF",
     hint: "GameShark: one code, or several that belong together, one after the other",
   },
-  gamecube: { example: "", hint: "" },
+  gamecube: {
+    example: "0445BF28 000003E7\n(one line or more)",
+    hint: "All lines of a Gecko code, or of an Action Replay code (XXXX-XXXX-XXXXX). If that is already decrypted, write AR in front of it.",
+  },
   gameboy: {
     example: "010963DA or DA63:09",
     hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
@@ -54,6 +55,14 @@ const PHONE = isPhone();
 /** No ROM is bigger. Discs are, but those are opened in another way.
  *  これより大きい ROM はない。ディスクはもっと大きいが、別の方法で開く。 */
 const LARGEST_ROM = 0x1000_0000;
+
+/** A long cheat in short: its first code, and how many lines there are.
+ *  長いチートを短く表す。最初のコードと、行数。 */
+function firstLine(source: string): string {
+  const lines = source.split("\n").filter((line) => line.trim() && !/^\s*[$*#]/.test(line)); // no names, no notes
+                                                                                           // 名前と説明の行を除く
+  return lines.length > 1 ? `${lines[0]} ... (${lines.length} lines)` : (lines[0] ?? "");
+}
 
 /**
  * The page. It renders again whenever something visible changed, but the
@@ -206,6 +215,12 @@ export function App() {
   /** Returns whether that went well. / うまくいったかどうかを返す。 */
   const loadFile = async (file: File): Promise<boolean> => {
     try {
+      const program = await openProgram(file);
+      if (program) {
+        setError("");
+        await hostRef.current!.loadDisc(program.source, program.info);
+        return true;
+      }
       const disc = await recognize(file);
       if (disc) {
         setPicked({ file, info: disc }); // the rest is up to DiscSheet / 続きは DiscSheet が受け持つ
@@ -405,7 +420,7 @@ export function App() {
               class="btn"
               disabled={!host?.can("movies")}
               onClick={() => movieFileRef.current?.click()}
-              title="Play an .fm2 movie"
+              title="Play an .fm2 or .tsm movie"
             >
               ▶ Movie…
             </button>
@@ -541,6 +556,21 @@ export function App() {
                 </button>
               ))}
             </div>
+            {host.input.system === "gamecube" && (
+              <>
+                <label class="flex items-center gap-2" title="Smoother edges. More work for the graphics chip.">
+                  <input type="checkbox" checked={host.antialias} onChange={(e) => host.setLook({ antialias: e.currentTarget.checked })} />
+                  <span class="text-ink-dim">anti-aliasing</span>
+                </label>
+                <label
+                  class="flex items-center gap-2"
+                  title="Mix each row with its neighbours, as the console did against flickering on old TVs. The picture is softer."
+                >
+                  <input type="checkbox" checked={host.flickerFilter} onChange={(e) => host.setLook({ flickerFilter: e.currentTarget.checked })} />
+                  <span class="text-ink-dim">flicker filter</span>
+                </label>
+              </>
+            )}
             <div class="flex flex-wrap items-center gap-2" title="Frames per second, time per frame and more, over the game">
               <span class="text-ink-dim">performance monitor</span>
               <MonitorChoice host={host} button="btn text-sm" />
@@ -619,12 +649,25 @@ export function App() {
       {showCheats && host?.machine && host.can("cheats") && (
         <div class="bg-panel-2 flex flex-col gap-2 border-b border-black px-3 py-2">
           <div class="flex flex-wrap items-center gap-2">
-            <input
-              class="btn w-44"
-              placeholder={CHEATS[host.machine.system].example}
-              value={cheatInput}
-              onInput={(e) => setCheatInput(e.currentTarget.value)}
-            />
+            {host.machine.system === "gamecube" ? (
+              // These have up to hundreds of lines.
+              // ゲームキューブのコードは、何百行にもなることがある。
+              <textarea
+                class="btn w-60 cursor-text"
+                rows={4}
+                spellcheck={false}
+                placeholder={CHEATS.gamecube.example}
+                value={cheatInput}
+                onInput={(e) => setCheatInput(e.currentTarget.value)}
+              />
+            ) : (
+              <input
+                class="btn w-44"
+                placeholder={CHEATS[host.machine.system].example}
+                value={cheatInput}
+                onInput={(e) => setCheatInput(e.currentTarget.value)}
+              />
+            )}
             <input
               class="btn w-44"
               placeholder="label (optional)"
@@ -649,7 +692,7 @@ export function App() {
             >
               Add
             </button>
-            <span class="text-ink-dim text-sm">{CHEATS[host.machine.system].hint}</span>
+            <span class="text-ink-dim max-w-md text-sm">{CHEATS[host.machine.system].hint}</span>
           </div>
           {host.machine.cheats.cheats.map((c, i) => (
             <label class="flex items-center gap-2 text-sm">
@@ -663,7 +706,9 @@ export function App() {
               />
               <span class="text-ink">{c.label}</span>
               <span class="text-ink-dim">
-                {host.machine!.system === "n64" || host.machine!.system === "gba" ? (
+                {host.machine!.system === "gamecube" ? (
+                  firstLine(c.source)
+                ) : host.machine!.system === "n64" || host.machine!.system === "gba" ? (
                   c.source // says more than one address and value could
                            // アドレスと値を 1 組示すより、元のコードのほうが情報が多い
                 ) : (
@@ -709,7 +754,7 @@ export function App() {
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
               <div class="text-ink text-xl">
-                Drop a .nes / .sfc / .z64 / .gb / .gba ROM or a GameCube disc (.iso / .ciso) here
+                Drop a .nes / .sfc / .z64 / .gb / .gba ROM, or a GameCube disc (.iso / .ciso) or program (.dol) here
               </div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab

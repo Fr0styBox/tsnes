@@ -11,12 +11,14 @@
  */
 
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { makeRom } from "./gameboy_helpers";
 
 const stored = new Map<string, Uint8Array>();
 const states = new Map<string, Uint8Array>();
 const settings = new Map<string, unknown>();
 
 vi.mock("../src/web/storage", () => ({
+  GBA_BIOS: "gbaBios",
   // Test cartridges carry a number in a byte that is never used.
   // テスト用のカートリッジには、使われることのないバイトに番号を入れてある。
   sha256Hex: async (rom: Uint8Array) => (rom[100] ? `hash${rom[100]}` : "hash"),
@@ -48,10 +50,17 @@ vi.mock("../src/web/audio", () => ({
 const screen = { onPresent: () => {} };
 vi.mock("../src/web/video", () => ({
   Video: class {
+    filter = "off";
+    lcdGap = 0;
+    foreignSize = [0, 0];
     configure(): void {}
+    createForeign = () => ({ remove() {} });
     showForeign(): void {}
     present(): void {
       screen.onPresent();
+    }
+    setFilter(filter: string): void {
+      this.filter = filter;
     }
   },
 }));
@@ -60,7 +69,10 @@ const { EmuHost } = await import("../src/web/emu-host");
 const { Movie } = await import("../src/cores/shared/movie");
 const { createPluginApi } = await import("../src/web/plugins/api");
 const { N64Server } = await import("../src/web/n64-server");
+const { RemoteGameCube } = await import("../src/web/gamecube/remote-gamecube");
+type GameBoy = import("../src/cores/gameboy/gameboy").GameBoy;
 type N64 = import("../src/cores/n64/n64").N64;
+type Gba = import("../src/cores/gba/gba").Gba;
 
 /** A cartridge with 8KB of battery RAM whose program is an endless loop.
  *  バッテリーバックアップ付き RAM が 8KB あり、プログラムは無限ループだけの
@@ -319,6 +331,192 @@ it("N64: movies are played with the hardware they were recorded with", async () 
   expect(console64().hardware.save).toBe("eeprom4k");
 });
 
+/** A Game Boy game that does nothing. Without `clock`, an old one with a save;
+ *  with it, one that has a clock, too.
+ *  何もしないゲームボーイのゲーム。`clock` がなければセーブのある古いゲーム、
+ *  あれば時計も付いたゲーム。 */
+async function gameBoyPlaying(clock = false): Promise<{ host: InstanceType<typeof EmuHost>; console: () => GameBoy }> {
+  const input = { setSystem() {}, poll: () => 0, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(makeRom({ type: clock ? 0x10 : 0x03, ramSize: 2 }), "game.gb");
+  return { host, console: () => host.machine as GameBoy };
+}
+
+it("Game Boy: runs on the console that the player chose, with the same save", async () => {
+  const { host, console } = await gameBoyPlaying();
+  expect(console().model).toBe("gameboy");
+  console().pokeRam(0xa000, 5);
+  await host.setHardware({ model: "color" });
+  expect(console().model).toBe("color");
+  expect(console().batteryRam()![0]).toBe(5);
+  expect(settings.get("hardware:hash")).toEqual({ model: "color" });
+  await host.setHardware({});
+  expect(console().model).toBe("gameboy");
+});
+
+it("Game Boy: other shades don't restart the game, and are remembered", async () => {
+  const { host, console } = await gameBoyPlaying();
+  const green = console().lcdGap;
+  const before = console();
+  before.runFrame();
+  host.togglePause();
+  host.setShades("grey");
+  expect(console()).toBe(before);
+  expect(console().lcdGap).toBe(0xffffffff);
+  // Also the picture that is there: a trademark sign, black on white.
+  // 今出ている画像も変わる。白地に黒の、商標の記号。
+  expect([...new Set(console().framebuffer)]).toEqual([0xffffffff, 0xff000000]);
+  await host.loadRom(makeRom({ type: 0x03, ramSize: 2 }), "game.gb");
+  expect(console().lcdGap).toBe(0xffffffff);
+  expect(green).not.toBe(0xffffffff);
+});
+
+it("Game Boy: movies say which console they are for", async () => {
+  const { host, console } = await gameBoyPlaying();
+  host.setShades("grey");
+  host.startRecording();
+  expect(host.movieSession.movie.meta.hardware).toBe("model=gameboy");
+  host.stopMovie();
+  const movie = new Movie();
+  movie.meta.hardware = "model=color";
+  host.playMovie(movie);
+  expect(console().model).toBe("color");
+  host.playMovie(new Movie()); // one that doesn't say / どの本体か書かれていないもの
+  expect(console().model).toBe("gameboy");
+  expect(console().lcdGap).toBe(0xffffffff); // the looks are the player's
+                                             // 見た目はプレイヤーの設定
+});
+
+it("Game Boy: the clock in a cartridge goes on during a pause, but not in a movie", async () => {
+  const { host, console } = await gameBoyPlaying(true);
+  const seconds = (): number => {
+    const { bus } = console();
+    for (const [address, value] of [[0x0000, 0x0a], [0x6000, 0], [0x6000, 1], [0x4000, 8]]) bus.write(address, value);
+    const s = bus.read(0xa000);
+    bus.write(0x4000, 9);
+    return s + 60 * bus.read(0xa000);
+  };
+  host.togglePause();
+  await vi.advanceTimersByTimeAsync(100_000);
+  expect(seconds()).toBe(100);
+
+  await host.saveStateSlot(1);
+  await vi.advanceTimersByTimeAsync(20_000);
+  await host.loadStateSlot(1); // it knows what time it was then / そのときの時刻も入っている
+  expect(seconds()).toBe(120);
+
+  await vi.advanceTimersByTimeAsync(3_000);
+  await host.loadRom(makeRom({ type: 0x10, ramSize: 2 }), "game.gb"); // off and on again
+                                                                      // 電源を入れ直す
+  expect(seconds()).toBe(123);
+
+  host.startRecording();
+  await vi.advanceTimersByTimeAsync(50_000);
+  expect(seconds()).toBe(0);
+});
+
+it("remembers one picture filter for TV sets and one for handhelds", async () => {
+  const { host } = await gameBoyPlaying();
+  expect(host.screen).toBe("lcd");
+  host.setFilter("lcd");
+  await host.loadRom(batteryRom(2), "other.nes");
+  expect([host.screen, host.video.filter]).toEqual(["tv", "off"]);
+  host.setFilter("crt");
+  await host.loadRom(makeRom(), "game.gb");
+  expect(host.video.filter).toBe("lcd");
+  expect(settings.get("prefs")).toMatchObject({ filter: "crt", lcdFilter: "lcd" });
+  await host.loadRom(new Uint8Array(0x400), "game.gba");
+  expect([host.screen, host.video.filter]).toEqual(["lcd", "lcd"]);
+});
+
+/** A Game Boy Advance game that does nothing, with these parts of the library.
+ *  何もしないゲームボーイアドバンスのゲーム。ライブラリのこの部分が入っている。 */
+async function gbaPlaying(...names: string[]): Promise<{ host: InstanceType<typeof EmuHost>; gba: () => Gba }> {
+  const rom = new Uint8Array(0x400);
+  rom.set([0xfe, 0xff, 0xff, 0xea]); // b .
+  names.forEach((name, i) => rom.set(new TextEncoder().encode(name), 0x200 + 32 * i));
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(rom, "game.gba");
+  return { host, gba: () => host.machine as Gba };
+}
+
+it("GBA: save memory that the player chose has a place of its own", async () => {
+  const { host, gba } = await gbaPlaying("SRAM_V113");
+  gba().batteryRam()![0] = 1;
+  await host.setHardware({ saveType: "eeprom" });
+  expect(gba().batteryRam()).toHaveLength(0x2000);
+  gba().batteryRam()![0] = 2;
+  await vi.advanceTimersByTimeAsync(6000);
+  expect([first(), stored.get("hash:eeprom")![0]]).toEqual([1, 2]);
+  await host.setHardware({});
+  expect([gba().hardware.saveType, gba().batteryRam()![0]]).toEqual(["sram", 1]);
+});
+
+it("GBA: the clock follows the one on the wall, but a movie's begins in 2000", async () => {
+  const wall = () => {
+    const now = new Date();
+    return (Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), now.getMinutes(), now.getSeconds())
+      - Date.UTC(2000, 0, 1)) / 1000;
+  };
+  const { host, gba } = await gbaPlaying("SIIRTC_V001", "FLASH1M_V103");
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(3);
+  await host.saveStateSlot(1);
+  host.togglePause();
+  await vi.advanceTimersByTimeAsync(3_600_000); // an hour's break / 1 時間の休憩
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(8); // it is told every five seconds / 5 秒ごとに伝わる
+  await host.loadStateSlot(1);
+  expect(Math.abs(gba().cart.rtc!.now - wall())).toBeLessThan(3);
+
+  host.startRecording();
+  await vi.advanceTimersByTimeAsync(6000);
+  expect(gba().cart.rtc!.now).toBeLessThan(10);
+  host.stopMovie();
+});
+
+it("tells a Game Boy cartridge how late it is in UTC, and a Game Boy Advance's in local time", async () => {
+  const zone = vi.spyOn(Date.prototype, "getTimezoneOffset").mockReturnValue(-9 * 60); // Japan / 日本
+  try {
+    const { console } = await gameBoyPlaying(true);
+    const saved = console().batteryRam()!;
+    const stamp = Number(new DataView(saved.buffer, saved.byteOffset + saved.length - 8).getBigUint64(0, true));
+    expect(Math.abs(stamp - Date.now() / 1000)).toBeLessThan(3);
+
+    const { gba } = await gbaPlaying("SIIRTC_V001", "FLASH1M_V103");
+    const since2000 = (Date.now() - Date.UTC(2000, 0, 1)) / 1000;
+    expect(Math.abs(gba().cart.rtc!.now - since2000 - 9 * 3600)).toBeLessThan(3);
+  } finally {
+    zone.mockRestore();
+  }
+});
+
+it("GBA: Nintendo's BIOS is kept for all games, and movies say which one they need", async () => {
+  const { host, gba } = await gbaPlaying("SRAM_V113");
+  await host.setGbaBios(new Uint8Array(0x4000)); // the right size, but not the right sum / 大きさは正しいが、合計が違う
+  expect([host.notice, gba().hardware.bios]).toEqual(["this is not the BIOS of a Game Boy Advance", "own"]);
+  const bios = new Uint8Array(0x4000);
+  bios.set([0xfe, 0xff, 0xff, 0xea]); // b .
+  new DataView(bios.buffer).setUint32(4, (0xbaae187f - 0xeafffffe) >>> 0, true);
+  gba().batteryRam()![0] = 7;
+  await host.setGbaBios(bios);
+  expect([gba().hardware.bios, gba().batteryRam()![0], host.gbaBios]).toEqual(["original", 7, bios]);
+  host.startRecording();
+  const { movie } = host.movieSession;
+  expect(movie.meta.hardware).toBe("saves=sram bios=original");
+  host.stopMovie();
+  const ours = new Movie();
+  ours.meta.hardware = "saves=sram bios=own";
+  host.playMovie(ours);
+  expect(gba().hardware.bios).toBe("own");
+  host.stopMovie();
+
+  await host.setGbaBios(null);
+  expect([gba().hardware.bios, settings.get("gbaBios")]).toEqual(["own", null]);
+  host.playMovie(movie);
+  expect(host.movieSession.mode).toBe("idle");
+  expect(host.notice).toContain("needs Nintendo's BIOS");
+});
+
 /** What the host tells plugins and shows, in order.
  *  ホストがプラグインに伝えることと、表示するものを、順番どおりに記録する。 */
 function listen(host: InstanceType<typeof EmuHost>): string[] {
@@ -439,6 +637,21 @@ it("the performance monitor is remembered, and follows the game", async () => {
   expect(lines()).toEqual(["game", "lag frames", "console", "drawing", "sound"]);
   await next.loadRom(batteryRom(2), "other.nes");
   expect(lines()).toEqual([]);
+});
+
+it("GameCube: starts with the filter for TV sets, even right after a handheld", async () => {
+  const { host } = await gameBoyPlaying();
+  host.setFilter("lcd");
+  await host.loadRom(batteryRom(), "game.nes");
+  host.setFilter("crt");
+  await host.loadRom(makeRom({ type: 0x03, ramSize: 2 }), "game.gb");
+  expect(host.video.filter).toBe("lcd");
+  // What it is told before it takes the Game Boy's place is all that matters here.
+  // ここで調べるのは、ゲームボーイと入れ替わる前に何が伝えられるかだけ。
+  const start = vi.spyOn(RemoteGameCube, "start").mockRejectedValue(new Error("no workers here"));
+  await expect(host.loadDisc("disc" as never, {} as never)).rejects.toThrow("no workers here");
+  expect(start.mock.calls[0][2]).toMatchObject({ filter: "crt", antialias: false });
+  start.mockRestore();
 });
 
 it("a console in a worker is only measured if everything is to be shown", async () => {

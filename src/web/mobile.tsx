@@ -18,8 +18,9 @@
 import type { ComponentChildren, RefObject } from "preact";
 import { useEffect, useState } from "preact/hooks";
 import { KeptDiscs } from "./discs";
-import { FILTERS } from "./filters";
+import { filtersFor } from "./filters";
 import type { EmuHost } from "./emu-host";
+import { gameName } from "../cores/factory";
 import { HardwareControls } from "./hardware";
 import { MonitorChoice, MonitorView } from "./monitor-view";
 import type { PluginManager } from "./plugins/manager";
@@ -298,7 +299,7 @@ export function MobileUI(props: {
                     autoFullscreen();
                   }}
                 >
-                  Continue {last.replace(/\.\w+$/, "")}
+                  Continue {gameName(last)}
                 </button>
               )}
               <label class={`phone-btn ${last ? "" : "phone-primary"}`}>
@@ -404,7 +405,7 @@ export function MobileUI(props: {
 
             {host.can("filters") && <div class="phone-row">
               <span class="phone-label">Filter</span>
-              {FILTERS.map(({ id, label }) => (
+              {filtersFor(host.screen).map(({ id, label }) => (
                 <button
                   class={`phone-btn ${host.video.filter === id ? "btn-active" : ""}`}
                   onClick={() => host.setFilter(id)}

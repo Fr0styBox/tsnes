@@ -72,12 +72,12 @@ export interface Hardware {
  *  null isn't.
  *  hardwareFor()の結果から、プレイヤーが変えたいもの。パックが null なら変え
  *  ない。 */
-export interface HardwareChoice {
+export interface N64Choice {
   readonly save?: SaveType;
   readonly paks?: readonly (PakType | null)[];
 }
 
-export function chooseHardware(soldWith: Hardware, choice: HardwareChoice): Hardware {
+export function chooseHardware(soldWith: Hardware, choice: N64Choice): Hardware {
   return {
     save: choice.save ?? soldWith.save,
     paks: soldWith.paks.map((pak, i) => choice.paks?.[i] ?? pak),

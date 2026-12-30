@@ -75,7 +75,7 @@
  * remote-n64.ts。
  */
 
-import type { HardwareChoice } from "../cores/n64/library";
+import type { N64Choice } from "../cores/n64/library";
 import { N64 } from "../cores/n64/n64";
 import { SPMEM_BASE } from "../cores/n64/memory";
 import type { Meters } from "../cores/machine";
@@ -94,7 +94,7 @@ export type Request =
    *  ゲームが想定するゲーム機と変えたい部分。 */
   | {
       type: "start"; id: number; rom: Uint8Array | null; battery: Uint8Array | null; shared: boolean;
-      hardware: HardwareChoice;
+      hardware: N64Choice;
     }
   | RunRequest
   | { type: "reset" }

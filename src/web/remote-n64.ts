@@ -21,7 +21,7 @@
 
 import type { GfxView, MachineHandle, Meters } from "../cores/machine";
 import { parseN64Cheat } from "../cores/n64/cheats";
-import { chooseHardware, type Hardware, type HardwareChoice, hardwareFor } from "../cores/n64/library";
+import { chooseHardware, describeHardware, type Hardware, hardwareFor, type N64Choice } from "../cores/n64/library";
 import { RDRAM_SIZE, SPMEM_BASE } from "../cores/n64/memory";
 import { N64Button } from "../cores/n64/n64";
 import { type N64Rom, parseN64Rom } from "../cores/n64/rom";
@@ -127,7 +127,7 @@ export class RemoteN64 implements MachineHandle {
     rom: Uint8Array,
     battery: Uint8Array | null,
     shared: boolean,
-    hardware: HardwareChoice = {},
+    hardware: N64Choice = {},
   ): Promise<RemoteN64> {
     try {
       const n64 = new RemoteN64(worker, rom, shared);
@@ -144,7 +144,7 @@ export class RemoteN64 implements MachineHandle {
   async powerOn(
     battery: Uint8Array | null = null,
     rom: Uint8Array | null = null,
-    hardware: HardwareChoice = {},
+    hardware: N64Choice = {},
   ): Promise<void> {
     this.hardware = chooseHardware(this.soldWith, hardware);
     this.adopt(await this.ask<Condition>({ type: "start", id: 0, rom, battery, shared: this.shared, hardware }));
@@ -396,6 +396,10 @@ export class RemoteN64 implements MachineHandle {
 
   measureSpeed(skip: number): Promise<string> {
     return this.ask<string>({ type: "measure", id: 0, skip });
+  }
+
+  get hardwareText(): string {
+    return describeHardware(this.hardware);
   }
 
   batteryRam(): Uint8Array | null {

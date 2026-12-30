@@ -109,10 +109,12 @@ const onPage = (d: Difference): Result[] => [
   ["drawing", ms(d.perFrame("drawing"))],
 ];
 
-/** The 8 and 16 bit consoles: nearly no computer is too slow for them. What is
- *  interesting is whether the game itself was, on the real console.
- *  8 ビットと 16 ビットのゲーム機。速さが足りないコンピューターはほとんどない。興
- *  味深いのは、実機の上でゲーム自身の処理が間に合っていたかどうか。 */
+/** The 8 and 16 bit consoles and the Game Boy Advance: few computers are too slow
+ *  for them. What is interesting is whether the game itself was, on the real
+ *  console.
+ *  8 ビットと 16 ビットのゲーム機と、ゲームボーイアドバンス。速さが足りない
+ *  コンピューターは少ない。興味深いのは、実機の上でゲーム自身の処理が間に合って
+ *  いたかどうか。 */
 const oldConsole = (d: Difference): Result[] => [
   ["game", `${Math.round(d.perSecond("updates"))} updates/s`],
   ["lag frames", `${d.without("updates")}`],
@@ -128,6 +130,8 @@ const oldConsole = (d: Difference): Result[] => [
 const LINES: Readonly<Record<SystemId, (d: Difference) => Result[]>> = {
   nes: oldConsole,
   snes: oldConsole,
+  gameboy: oldConsole,
+  gba: oldConsole,
   n64: (d) => {
     const [rsp, rdp, video] = [d.perFrame("rsp"), d.perFrame("rdp"), d.perFrame("video")];
     return [

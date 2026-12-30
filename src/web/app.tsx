@@ -8,16 +8,46 @@
 
 import { useEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
-import { type Player, PLAYERS, PORTS } from "../cores/machine";
+import { ROM_FILES } from "../cores/factory";
+import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
 import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
-import { FILTERS } from "./filters";
+import { filtersFor } from "./filters";
 import { openProgram, recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
 import { MonitorChoice, MonitorView } from "./monitor-view";
 import { PluginManager } from "./plugins/manager";
+
+/** What cheat codes look like on each console.
+ *  ゲーム機ごとの、チートコードの書き方。 */
+const CHEATS: Record<SystemId, { example: string; hint: string }> = {
+  nes: {
+    example: "GOSSIP or 04A7:09",
+    hint: "Game Genie (6/8 letters) or hex addr:value / addr?compare:value",
+  },
+  snes: {
+    example: "DD62-6D07 or 7E0DBE:09",
+    hint: "Game Genie (4-4 digits), Pro Action Replay (8 digits) or hex addr:value / addr?compare:value",
+  },
+  n64: {
+    example: "8011A5D9 00FF",
+    hint: "GameShark: one code, or several that belong together, one after the other",
+  },
+  gamecube: {
+    example: "0445BF28 000003E7\n(one line or more)",
+    hint: "All lines of a Gecko code, or of an Action Replay code (XXXX-XXXX-XXXXX). If that is already decrypted, write AR in front of it.",
+  },
+  gameboy: {
+    example: "010963DA or DA63:09",
+    hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
+  },
+  gba: {
+    example: "82025BC4 FFFF",
+    hint: "CodeBreaker, GameShark or Action Replay: one code, or several that belong together, one after the other. Or hex addr:value",
+  },
+};
 
 const PHONE = isPhone();
 /** No ROM is bigger. Discs are, but those are opened in another way.
@@ -326,7 +356,7 @@ export function App() {
         <input
           ref={fileRef}
           type="file"
-          accept=".nes,.sfc,.smc,.z64,.n64,.v64,.iso,.gcm,.ciso,.dol"
+          accept={ROM_FILES}
           class="hidden"
           onChange={(e) => {
             const f = e.currentTarget.files?.[0];
@@ -483,7 +513,7 @@ export function App() {
             </label>
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-ink-dim">filter</span>
-              {FILTERS.map(({ id, label, hint }) => (
+              {filtersFor(host.screen).map(({ id, label, hint }) => (
                 <button
                   class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
                   title={hint}
@@ -594,14 +624,14 @@ export function App() {
                 class="btn w-60 cursor-text"
                 rows={4}
                 spellcheck={false}
-                placeholder={"0445BF28 000003E7\n(one line or more)"}
+                placeholder={CHEATS.gamecube.example}
                 value={cheatInput}
                 onInput={(e) => setCheatInput(e.currentTarget.value)}
               />
             ) : (
               <input
                 class="btn w-44"
-                placeholder={host.machine.system === "n64" ? "8011A5D9 00FF" : "GOSSIP or 04A7:09"}
+                placeholder={CHEATS[host.machine.system].example}
                 value={cheatInput}
                 onInput={(e) => setCheatInput(e.currentTarget.value)}
               />
@@ -630,13 +660,7 @@ export function App() {
             >
               Add
             </button>
-            <span class="text-ink-dim max-w-md text-sm">
-              {host.machine.system === "n64"
-                ? "GameShark: one code, or several that belong together, one after the other"
-                : host.machine.system === "gamecube"
-                ? "All lines of a Gecko code, or of an Action Replay code (XXXX-XXXX-XXXXX). If that is already decrypted, write AR in front of it."
-                : "Game Genie (6/8 letters) or hex addr:value / addr?compare:value"}
-            </span>
+            <span class="text-ink-dim max-w-md text-sm">{CHEATS[host.machine.system].hint}</span>
           </div>
           {host.machine.cheats.cheats.map((c, i) => (
             <label class="flex items-center gap-2 text-sm">
@@ -652,7 +676,7 @@ export function App() {
               <span class="text-ink-dim">
                 {host.machine!.system === "gamecube" ? (
                   firstLine(c.source)
-                ) : host.machine!.system === "n64" ? (
+                ) : host.machine!.system === "n64" || host.machine!.system === "gba" ? (
                   c.source // says more than one address and value could
                            // アドレスと値を 1 組示すより、元のコードのほうが情報が多い
                 ) : (
@@ -690,13 +714,15 @@ export function App() {
           {host && <MonitorView host={host} />}
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM, or a GameCube disc (.iso / .ciso) or program (.dol) here</div>
+              <div class="text-ink text-xl">
+                Drop a .nes / .sfc / .z64 / .gb / .gba ROM, or a GameCube disc (.iso / .ciso) or program (.dol) here
+              </div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
-                save · F5-F8 load · on the N64: arrows are the stick,
+                save · F5-F8 load · Q and W are L and R · on the N64: arrows are the stick,
                 LShift walks, C=Z, IJKL = C buttons · on the GameCube the
-                same, with C=X, S=Y, D=Z, Q and W = L and R
+                same, with C=X, S=Y, D=Z
               </div>
               {host && !host.starting && <KeptDiscs host={host} onError={setError} />}
             </div>

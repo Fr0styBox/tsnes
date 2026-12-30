@@ -383,3 +383,18 @@ describe.each(consoles)("codes with instructions, %s", (_, make) => {
     expect(at(other, 0x4018)).toBe(LOOP[6]);
   });
 });
+
+describe("switching off and on, as for a movie", () => {
+  it("keeps the cheats, and starts them anew", async () => {
+    const session = await Session.start({ program: PROGRAM }, null);
+    const { gc } = session;
+    const count = (): number => gc.mem.readPhysical(0x10030);
+    gc.cheats.add(parseGameCubeCheat("86000001 00000001\n84200001 80010030")); // counts fields / フィールドを数える
+    for (let i = 0; i < 4; i++) gc.runField();
+    expect(count()).toBe(4);
+    session.powerOn(() => {});
+    expect(gc.cheats.cheats).toHaveLength(1);
+    for (let i = 0; i < 2; i++) gc.runField();
+    expect(count()).toBe(2);
+  });
+});

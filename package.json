@@ -16,7 +16,9 @@
     "download-spc700": "bash scripts/download-spc700-tests.sh",
     "download-snes-tests": "bash scripts/download-snes-tests.sh",
     "download-n64-tests": "bash scripts/download-n64-tests.sh",
-    "download-gameboy-tests": "bash scripts/download-gameboy-tests.sh"
+    "download-gameboy-tests": "bash scripts/download-gameboy-tests.sh",
+    "download-arm7tdmi": "bash scripts/download-arm7tdmi-tests.sh",
+    "download-gba-tests": "bash scripts/download-gba-tests.sh"
   },
   "dependencies": {
     "preact": "^10.24.0"

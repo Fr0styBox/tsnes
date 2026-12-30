@@ -139,12 +139,12 @@ export interface PluginHooks {
   onDraw?(g: CanvasRenderingContext2D, width: number, height: number): void;
 }
 
-export type System = "nes" | "snes" | "n64" | "gamecube" | "gameboy";
+export type System = "nes" | "snes" | "n64" | "gamecube" | "gameboy" | "gba";
 
 /** Which controller, counted from 0. The N64 and GameCube have four, the NES and
- *  SNES two, the Game Boy one.
+ *  SNES two, the Game Boy and the Game Boy Advance one.
  *  何番目のコントローラーか。0 から数える。N64 とゲームキューブは 4 つ、NES と
- *  SNES は 2 つ、ゲームボーイは 1 つ。 */
+ *  SNES は 2 つ、ゲームボーイとゲームボーイアドバンスは 1 つ。 */
 export type Player = 0 | 1 | 2 | 3;
 
 /** The names of all buttons, of all consoles. (GameShark is the button on the
@@ -227,19 +227,20 @@ export interface PluginApi {
   mem: {
     /** Read a byte from the CPU's bus, without side effects (NES: 16-bit
      *  address; SNES: 24-bit, e.g. 0x7E0010 = WRAM; N64: 32-bit; Game Boy:
-     *  16-bit, with a bank in front if you like, e.g. 0x3D123). 0 before a ROM
-     *  loads.
+     *  16-bit, with a bank in front if you like, e.g. 0x3D123; Game Boy
+     *  Advance: 32-bit, e.g. 0x03000000 = fast RAM). 0 before a ROM loads.
      *  CPU のバスから 1 バイト読む。副作用はない（NES は 16 ビットのアドレス。
      *  SNES は 24 ビットで、たとえば 0x7E0010 は WRAM。N64 は 32 ビット。ゲーム
-     *  ボーイは 16 ビットで、0x3D123 のように前にバンク番号を付けてもよい）。ROM
-     *  が読み込まれる前は 0 を返す。 */
+     *  ボーイは 16 ビットで、0x3D123 のように前にバンク番号を付けてもよい。
+     *  ゲームボーイアドバンスは 32 ビットで、たとえば 0x03000000 は速いほうの
+     *  RAM）。ROM が読み込まれる前は 0 を返す。 */
     read(addr: number): number;
     /** Two bytes as one number, unsigned, in the byte order of the console's
-     *  CPU: the low byte comes first on the NES, SNES and Game Boy, and the high
-     *  byte on the N64 and GameCube.
+     *  CPU: the high byte comes first on the N64 and GameCube, and the low byte
+     *  on all others.
      *  2 バイトを 1 つの符号なしの数として読む。バイトの順序は、そのゲーム機の
-     *  CPU と同じ。NES、SNES、ゲームボーイでは下位バイトが先、N64 とゲーム
-     *  キューブでは上位バイトが先。 */
+     *  CPU と同じ。N64 とゲームキューブでは上位バイトが先、ほかの機種では下位
+     *  バイトが先。 */
     read16(addr: number): number;
     /** The same with four bytes. / 同じことを 4 バイトで行う。 */
     read32(addr: number): number;
@@ -298,11 +299,13 @@ export interface PluginApi {
 
   cheats: {
     /** Game Genie code or hex "AAAA:VV" / "AAAA?CC:VV"; on the N64, GameShark
-     *  codes; on the Game Boy, all of these. Returns its index. Throws if it
-     *  can't be read.
+     *  codes; on the Game Boy, all of these; on the Game Boy Advance, codes for
+     *  CodeBreaker, GameShark or Action Replay, or "AAAAAAAA:VV". Returns its
+     *  index. Throws if it can't be read.
      *  Game Genie のコード、または 16 進数の"AAAA:VV"か"AAAA?CC:VV"。N64 では
-     *  GameShark のコード。ゲームボーイでは、そのどれでもよい。番号を返す。読み
-     *  取れなければ例外を投げる。 */
+     *  GameShark のコード。ゲームボーイでは、そのどれでもよい。ゲームボーイ
+     *  アドバンスでは CodeBreaker、GameShark、Action Replay のコードか
+     *  "AAAAAAAA:VV"。番号を返す。読み取れなければ例外を投げる。 */
     add(code: string, label?: string): number;
     removeAt(index: number): void;
     toggle(index: number, enabled: boolean): void;

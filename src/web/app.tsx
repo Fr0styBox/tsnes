@@ -42,6 +42,10 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
     example: "010963DA or DA63:09",
     hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
   },
+  gba: {
+    example: "82025BC4 FFFF",
+    hint: "CodeBreaker, GameShark or Action Replay: one code, or several that belong together, one after the other. Or hex addr:value",
+  },
 };
 
 const PHONE = isPhone();
@@ -627,7 +631,7 @@ export function App() {
               />
               <span class="text-ink">{c.label}</span>
               <span class="text-ink-dim">
-                {host.machine!.system === "n64" ? (
+                {host.machine!.system === "n64" || host.machine!.system === "gba" ? (
                   c.source // says more than one address and value could
                            // アドレスと値を 1 組示すより、元のコードのほうが情報が多い
                 ) : (
@@ -665,13 +669,15 @@ export function App() {
           {host && <MonitorView host={host} />}
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM or a GameCube disc (.iso / .ciso) here</div>
+              <div class="text-ink text-xl">
+                Drop a .nes / .sfc / .z64 / .gb / .gba ROM or a GameCube disc (.iso / .ciso) here
+              </div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4
-                save · F5-F8 load · on the N64: arrows are the stick,
+                save · F5-F8 load · Q and W are L and R · on the N64: arrows are the stick,
                 LShift walks, C=Z, IJKL = C buttons · on the GameCube the
-                same, with C=X, S=Y, D=Z, Q and W = L and R
+                same, with C=X, S=Y, D=Z
               </div>
               {host && !host.starting && <KeptDiscs host={host} onError={setError} />}
             </div>

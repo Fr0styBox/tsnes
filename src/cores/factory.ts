@@ -11,6 +11,9 @@ import { looksLikeGameBoy } from "./gameboy/cart/header";
 import { GameBoy } from "./gameboy/gameboy";
 import { parseGameBoyHardware } from "./gameboy/model";
 import { looksLikeDisc } from "./gamecube/disc";
+import { looksLikeGba } from "./gba/cart/cart";
+import { Gba } from "./gba/gba";
+import { parseGbaHardware } from "./gba/hardware";
 import type { HardwareChoice, Machine, SystemId } from "./machine";
 import { parseHardware as parseN64Hardware } from "./n64/library";
 import { N64 } from "./n64/n64";
@@ -27,6 +30,7 @@ const EXTENSIONS: Readonly<Record<SystemId, readonly string[]>> = {
   n64: ["z64", "n64", "v64"],
   gamecube: ["iso", "gcm", "ciso"],
   gameboy: ["gb", "gbc"],
+  gba: ["gba", "agb"],
 };
 
 /** All of them, as a file picker wants them: ".nes,.sfc,..."
@@ -75,19 +79,36 @@ export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null 
   if (sniffN64(bytes) !== null || hasExtension(fileName, "n64")) return "n64";
 
   if (hasExtension(fileName, "snes")) return "snes";
+  // The names first: they are more certain than what follows.
+  // 先に名前を調べる。このあとの方法より確実だからだ。
+  if (hasExtension(fileName, "gba")) return "gba";
+  if (hasExtension(fileName, "gameboy")) return "gameboy";
 
+  if (looksLikeGba(bytes)) return "gba";
   // A Game Boy header has only a checksum of one byte, which other files can
-  // have by chance. So the name comes first, and this last.
+  // have by chance. So this comes last.
   // ゲームボーイのヘッダにあるのは 1 バイトのチェックサムだけで、ほかのファイル
-  // でも偶然一致することがある。そのため、名前を先に調べ、これは最後にする。
-  if (hasExtension(fileName, "gameboy") || looksLikeGameBoy(bytes)) return "gameboy";
+  // でも偶然一致することがある。そのため、これは最後にする。
+  if (looksLikeGameBoy(bytes)) return "gameboy";
   return null;
+}
+
+/** What a console needs besides the game, and only the player can supply.
+ *  ゲームのほかに必要で、プレイヤーにしか用意できないもの。 */
+export interface SystemFiles {
+  /** Nintendo's BIOS for the Game Boy Advance. We have our own, so it is
+   *  optional.
+   *  ゲームボーイアドバンス用の任天堂の BIOS。自作のものがあるので、なくても
+   *  よい。 */
+  gbaBios?: Uint8Array | null;
 }
 
 /** `hardware`: if the game should get something else than what it was sold
  *  with.
  *  `hardware`: 販売時とは違う構成で動かしたいときに渡す。 */
-export function createMachine(bytes: Uint8Array, fileName: string, hardware: HardwareChoice = {}): Machine {
+export function createMachine(
+  bytes: Uint8Array, fileName: string, hardware: HardwareChoice = {}, files: SystemFiles = {},
+): Machine {
   switch (romSystem(bytes, fileName)) {
     case "nes":
       return new Nes(parseInes(bytes));
@@ -99,6 +120,11 @@ export function createMachine(bytes: Uint8Array, fileName: string, hardware: Har
       const machine = new GameBoy(bytes, hardware.model);
       if (hardware.shades) machine.setShades(hardware.shades);
       return machine;
+    }
+    case "gba": {
+      if (hardware.bios === "original" && !files.gbaBios) throw new Error("this needs Nintendo's BIOS (see Settings)");
+      const bios = hardware.bios === "own" ? undefined : (files.gbaBios ?? undefined);
+      return new Gba(bytes, { saveType: hardware.saveType, bios });
     }
     case "gamecube": // 1.4 GB: never in one piece (src/web/discs.ts)
                      // 1.4 GB あるので、一度に全部は読まない（src/web/discs.ts）
@@ -113,5 +139,5 @@ export function createMachine(bytes: Uint8Array, fileName: string, hardware: Har
  *  Machine.hardwareText を読み戻す。書き方はゲーム機ごとに違うので、どのゲーム
  *  機のものかを指定する必要はない。 */
 export function parseHardware(text: string): HardwareChoice | null {
-  return parseN64Hardware(text) ?? parseGameBoyHardware(text);
+  return parseN64Hardware(text) ?? parseGameBoyHardware(text) ?? parseGbaHardware(text);
 }

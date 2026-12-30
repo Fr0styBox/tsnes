@@ -6,8 +6,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GameBoyButton } from "../src/cores/gameboy/joypad";
 import * as Gc from "../src/cores/gamecube/pad";
-import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
+import { GbaButton } from "../src/cores/gba/keypad";
 import type { SystemId } from "../src/cores/machine";
+import { N64Button, packPad, padStickX, padStickY } from "../src/cores/n64/n64";
 import { type AllBindings, DEFAULT_BINDINGS, GcKey, Input, restoreBindings, StickKey } from "../src/web/input";
 import { Rumble } from "../src/web/rumble";
 
@@ -101,6 +102,38 @@ it("the keyboard has the Game Boy's buttons, also with settings from before ther
   release("KeyX");
   press("Enter");
   expect(input.poll(0)).toBe(GameBoyButton.Start);
+});
+
+describe("the Game Boy Advance", () => {
+  it("has the SNES's keys, as far as it goes", () => {
+    const { input, press, release } = keyboard("gba");
+    for (const code of ["ArrowUp", "KeyX", "KeyQ", "ShiftRight"]) press(code);
+    expect(input.poll(0)).toBe(GbaButton.Up | GbaButton.A | GbaButton.L | GbaButton.Select);
+    for (const code of ["ArrowUp", "KeyX", "KeyQ", "ShiftRight"]) release(code);
+    for (const code of ["ArrowLeft", "KeyZ", "KeyW", "Enter"]) press(code);
+    expect(input.poll(0)).toBe(GbaButton.Left | GbaButton.B | GbaButton.R | GbaButton.Start);
+  });
+
+  it("takes one gamepad: two buttons on each side of the right hand, and all four shoulders", () => {
+    const { input } = keyboard("gba");
+    const held = (...buttons: number[]): number => {
+      gamepads({ buttons }, { buttons: [0] });
+      input.pollGamepads();
+      return input.poll(0);
+    };
+    expect([held(0), held(1), held(2), held(3)]).toEqual([GbaButton.A, GbaButton.A, GbaButton.B, GbaButton.B]);
+    expect([held(4), held(5), held(6), held(7)]).toEqual([GbaButton.L, GbaButton.R, GbaButton.L, GbaButton.R]);
+    expect(held(8, 9, 13, 15)).toBe(GbaButton.Select | GbaButton.Start | GbaButton.Down | GbaButton.Right);
+    expect(input.poll(1)).toBe(0);
+    gamepads({ axes: [-1, 0.2, 0, 0] }); // the stick is a second D-pad / スティックはもう 1 つの十字ボタン
+    input.pollGamepads();
+    expect(input.poll(0)).toBe(GbaButton.Left);
+  });
+
+  it("gets its keys when the settings are from before it was there", () => {
+    const { nes, snes } = structuredClone(DEFAULT_BINDINGS);
+    expect(restoreBindings({ nes, snes }).gba).toEqual(DEFAULT_BINDINGS.gba);
+  });
 });
 
 describe("gamepads", () => {

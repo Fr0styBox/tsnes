@@ -208,3 +208,33 @@ describe("gameboy, $FF00: frames in which the game looks at the buttons", () => 
   it("in none", () => expect(updates([])).toBe(0));
   it("reading without a row of buttons selected doesn't count", () => expect(updates(look(0x30))).toBe(0));
 });
+
+describe("gba: frames in which the game reads the buttons", () => {
+  const read = 0xe5940130; // ldr r0, [r4, #0x130]
+  /** A program that does `work` each time the picture has reached line 160.
+   *  画面が 160 ラインに達するたびに `work` を行うプログラム。 */
+  const updates = (...work: number[]): number => {
+    const rom = new Uint8Array(0x400);
+    new Uint32Array(rom.buffer).set([
+      0xe3a04301, // mov r4, #0x04000000: the registers / レジスタ
+      0xe3a05000, // mov r5, #0
+      0xe1d400b6, 0xe35000a0, 0x1afffffc, // ldrh r0, [r4, #6]; cmp r0, #160; bne: wait for it / 待つ
+      ...work,
+      0xe1d400b6, 0xe35000a0, 0x0afffffc, // and until it is over / 過ぎるまで待つ
+      0xea000000 | ((-8 - work.length) & 0xffffff), // b: to the first ldrh / 最初の ldrh へ
+    ]);
+    const machine = createMachine(rom, "game.gba");
+    for (let i = 0; i < 5; i++) machine.runFrame();
+    const before = machine.meters().updates;
+    for (let i = 0; i < 60; i++) {
+      machine.runFrame();
+      machine.peek(0x04000130); // a plugin looks, too / プラグインも見ている
+    }
+    return machine.meters().updates - before;
+  };
+
+  it("in every one", () => expect(updates(read)).toBe(60));
+  // eors r5, r5, #1; ldrne r0, [r4, #0x130]
+  it("in every second one", () => expect(updates(0xe2355001, 0x15940130)).toBe(30));
+  it("in none", () => expect(updates()).toBe(0));
+});

@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-ブラウザで動く、NES（ファミコン）、SNES（スーパーファミコン）、N64、ゲームキューブ、ゲームボーイ、ゲームボーイカラーのエミュレーターです。TypeScript で書かれていて、**読んでもらうこと**を目的にしています。ソースコードでは、ハードウェアの各部分を実装しているその場所で、ゲーム機がどう動くのかを説明しています。その内容が正しいことは、テスト ROM で確かめています。コメントと文書は、英語と日本語の両方で書かれています。
+ブラウザで動く、NES（ファミコン）、SNES（スーパーファミコン）、N64、ゲームキューブ、ゲームボーイ、ゲームボーイカラー、ゲームボーイアドバンスのエミュレーターです。TypeScript で書かれていて、**読んでもらうこと**を目的にしています。ソースコードでは、ハードウェアの各部分を実装しているその場所で、ゲーム機がどう動くのかを説明しています。その内容が正しいことは、テスト ROM で確かめています。コメントと文書は、英語と日本語の両方で書かれています。
 
 手持ちの ROM があれば、パソコンでもスマートフォンでも**[ここで試せます](https://jake-middleton.github.io/tsnes/)**。アップロードされるものは何もなく、エミュレーターはすべて手元の機器の中で動きます。
 
@@ -13,6 +13,7 @@
 | [N64](src/cores/n64/README.ja.md) | ローレベル。実行しながら WebAssembly にコンパイル | 標準的なカートリッジのゲームすべてを、ゲームごとの特別な処理なしで動かすことを目標にしている。命令のタイミングは近似。 |
 | [ゲームキューブ](src/cores/gamecube/README.ja.md) | プロセッサは WebAssembly にコンパイル、画面はグラフィックスチップで描画 | **実験段階。** 「大乱闘スマッシュブラザーズ DX」と、「ゼルダの伝説 風のタクト」の序盤が、スマートフォンでも本来の速さで遊べる。ほかのゲームはまだ試していない。 |
 | [ゲームボーイ、ゲームボーイカラー](src/cores/gameboy/README.ja.md) | サイクル単位で正確 | SM83 のテストベクタすべてと、blargg、Mooneye のテストに合格。よく使われる 4 種類のカートリッジのチップに対応し、時計と振動も使える。通信ケーブルとスーパーゲームボーイには未対応。 |
+| [ゲームボーイアドバンス](src/cores/gba/README.ja.md) | サイクル単位で正確。BIOS は自作 | **新しいコア。** プロセッサ、時間、画面について、ここで使っているテスト ROM のほとんどに合格。「ポケットモンスター エメラルド」「黄金の太陽 失われし時代」「メトロイドフュージョン」の序盤が、パソコンでは本来の速さで動く。ほかのゲームはまだ試していない。 |
 
 対応している範囲、対応していないもの、テストの方法は、各コアの README に書いてあります。
 
@@ -28,7 +29,7 @@ Node 22 以降が必要です。
 
 ```sh
 npm install
-npm run dev    # 起動したら、.nes、.sfc、.z64、.gb、.gbc、ゲームキューブの.isoファイルをページにドロップ
+npm run dev    # 起動したら、.nes、.sfc、.z64、.gb、.gbc、.gba、ゲームキューブの.isoファイルをページにドロップ
 ```
 
 テストを実行するには、先にテスト ROM をダウンロードします。ROM はリポジトリに含まれていません。ファイルがないテストは飛ばされます。
@@ -40,20 +41,22 @@ npm run download-spc700         # SNESの音源CPUのテストベクタ
 npm run download-snes-tests     # SNESのテストROM
 npm run download-n64-tests      # N64のテストROM（約300 MB）
 npm run download-gameboy-tests  # ゲームボーイのテストROMとCPUのテストベクタ（約170 MB）
-npm test                        # 約3,500個のテスト。ブラウザは不要
+npm run download-arm7tdmi       # ゲームボーイアドバンスのCPUのテストベクタ（約400 MB）
+npm run download-gba-tests      # ゲームボーイアドバンスのテストROM
+npm test                        # 約3,800個のテスト。ブラウザは不要
 ```
 
 ゲームキューブのテストには、ダウンロードは必要ありません。
 
 ## 機能
 
-これらは共通の [`Machine`](src/cores/machine.ts) インターフェースの上に作られているので、NES、SNES、N64、ゲームボーイのすべてで使えます。ゲームキューブは新しいコアで、今のところ使えるのは、ゲーム内のセーブ、コントローラー、パフォーマンスモニターだけです。
+これらは共通の [`Machine`](src/cores/machine.ts) インターフェースの上に作られているので、NES、SNES、N64、ゲームボーイ、ゲームボーイアドバンスのすべてで使えます。ゲームキューブは新しいコアで、今のところ使えるのは、ゲーム内のセーブ、コントローラー、パフォーマンスモニターだけです。
 
 - **ステートセーブ**: ブラウザ内に 4 つのスロットがあり、ファイルにも書き出せます。ゲーム内のセーブも保存されます。
 - **TAS ツール**: ムービーの記録と再生、コマ送り、ステートセーブからの録り直し。コアは決定的に動作するので、ムービーは 1 ビットも違わずに再生されます。NES のムービーは FM2 形式（FCEUX）で読み書きできます。ほかのゲーム機では、独自のテキスト形式 `.tsm` を使います。
-- **チート**: NES と SNES では Game Genie のコードとアドレスの直接指定（SNES ではプロアクションリプレイのコードも可）、N64 では GameShark のコード、ゲームボーイでは Game Genie と GameShark のコード、アドレスの直接指定が使えます。
-- **コントローラー**: キーボードとゲームパッドに対応し、割り当てはすべて変更できます。NES と SNES は 2 人まで、N64 とゲームキューブは 4 人まで、ゲームボーイは 1 人で遊べます。本体かカートリッジに振動機能があれば、振動もします。
-- **画面フィルタ**: smooth と soft はどのゲーム機でも、scanlines と CRT はテレビにつなぐゲーム機、LCD はゲームボーイで使えます。初期設定ではオフです。
+- **チート**: NES と SNES では Game Genie のコードとアドレスの直接指定（SNES ではプロアクションリプレイのコードも可）、N64 では GameShark のコード、ゲームボーイでは Game Genie と GameShark のコード、アドレスの直接指定、ゲームボーイアドバンスでは CodeBreaker、GameShark、Action Replay のコードが使えます。
+- **コントローラー**: キーボードとゲームパッドに対応し、割り当てはすべて変更できます。NES と SNES は 2 人まで、N64 とゲームキューブは 4 人まで、携帯機は 1 人で遊べます。本体かカートリッジに振動機能があれば、振動もします（ゲームボーイアドバンスを除く）。
+- **画面フィルタ**: smooth と soft はどのゲーム機でも、scanlines と CRT はテレビにつなぐゲーム機、LCD は携帯機で使えます。初期設定ではオフです。
 - **パフォーマンスモニター**: 毎秒のフレーム数、1 フレームにかかった時間とそのグラフ、本体の各部分にかかった時間を、画面の隅に表示します。初期設定ではオフです。設定画面かスマートフォンのメニューで、*small* か *full* を選びます。
 - **プラグイン**: TypeScript で書く小さなプログラムです。ゲームのメモリを読み、ボタンを押し、ゲームの上に描き、画面の横にパネルを表示できます。「神々のトライフォース」ランダマイザー用のオートトラッカーなど、4 つの例が付属しています。[プラグインの書き方](docs/PLUGINS.ja.md)
 
@@ -61,20 +64,20 @@ npm test                        # 約3,500個のテスト。ブラウザは不�
 
 初期設定は次のとおりです。設定画面で変更できます。
 
-| | NES、ゲームボーイ | SNES | N64 | ゲームキューブ |
-|---|---|---|---|---|
-| 矢印キー | 十字ボタン | 十字ボタン | 3D スティック（左 Shift を押しながらで歩く） | スティック（左 Shift を押しながらで歩く） |
-| X / Z | A / B | A / B | A / B | A / B |
-| S | | X | | Y |
-| A | | Y | | |
-| Q / W | | L / R | L / R | L / R |
-| C | | | Z | X |
-| D | | | | Z |
-| I J K L | | | C ボタン | C スティック |
-| T F G H | | | 十字ボタン | 十字ボタン |
-| B | | | GameShark のボタン | |
-| Enter | スタート | スタート | スタート | スタート |
-| 右 Shift | セレクト | セレクト | | |
+| | NES、ゲームボーイ | SNES | N64 | ゲームキューブ | ゲームボーイアドバンス |
+|---|---|---|---|---|---|
+| 矢印キー | 十字ボタン | 十字ボタン | 3D スティック（左 Shift を押しながらで歩く） | スティック（左 Shift を押しながらで歩く） | 十字ボタン |
+| X / Z | A / B | A / B | A / B | A / B | A / B |
+| S | | X | | Y | |
+| A | | Y | | | |
+| Q / W | | L / R | L / R | L / R | L / R |
+| C | | | Z | X | |
+| D | | | | Z | |
+| I J K L | | | C ボタン | C スティック | |
+| T F G H | | | 十字ボタン | 十字ボタン | |
+| B | | | GameShark のボタン | | |
+| Enter | スタート | スタート | スタート | スタート | スタート |
+| 右 Shift | セレクト | セレクト | | | セレクト |
 
 どのゲーム機でも、`P` で一時停止、`\` でコマ送り、`Tab` を押している間は早送りです。`F1`〜`F4` でステートセーブ、`F5`〜`F8` でロードします（ゲームキューブを除く）。
 
@@ -98,7 +101,8 @@ Continue を押すと、途中でページが閉じられていても、続き�
 
 - 最初に読むなら [docs/ARCHITECTURE.ja.md](docs/ARCHITECTURE.ja.md) です。NES をコードが動く順に見ていき、その後にフロントエンドを説明します。
 - [docs/GAMEBOY.ja.md](docs/GAMEBOY.ja.md) は、ゲームボーイ版の案内です。NES との違いを中心に説明します。試しに動かせる小さなプログラムもあります。
-- 各コアの README には、どこから読み始めればよいかが書いてあります: [NES](src/cores/nes/README.ja.md)、[SNES](src/cores/snes/README.ja.md)、[N64](src/cores/n64/README.ja.md)、[ゲームキューブ](src/cores/gamecube/README.ja.md)、[ゲームボーイ](src/cores/gameboy/README.ja.md)。
+- [docs/GBA.ja.md](docs/GBA.ja.md) は、ゲームボーイアドバンスのゲームの 1 フレームをたどる案内です。
+- 各コアの README には、どこから読み始めればよいかが書いてあります: [NES](src/cores/nes/README.ja.md)、[SNES](src/cores/snes/README.ja.md)、[N64](src/cores/n64/README.ja.md)、[ゲームキューブ](src/cores/gamecube/README.ja.md)、[ゲームボーイ](src/cores/gameboy/README.ja.md)、[ゲームボーイアドバンス](src/cores/gba/README.ja.md)。
 - [docs/WEBASSEMBLY.ja.md](docs/WEBASSEMBLY.ja.md) では、WebAssembly が何に役立つのか、N64 のコアがゲームの実行中にどうやってそれを生成するのかを説明しています。ゲームキューブのコアも同じように動きます。
 - [docs/PLUGINS.ja.md](docs/PLUGINS.ja.md) はプラグイン API の説明です。
 - [AGENTS.ja.md](AGENTS.ja.md) には、コードを変更するときの規則があります。AI エージェント向けに書かれていますが、人間にも当てはまります。
@@ -111,8 +115,8 @@ Continue を押すと、途中でページが閉じられていても、続き�
 
 tsnes は、多くの人たちの成果に支えられています。
 
-- **資料**: [NESDev wiki](https://www.nesdev.org/wiki/)、nocash 氏の fullsnes、[N64brew](https://n64brew.dev/) コミュニティ、[Pan Docs](https://gbdev.io/pandocs/)、Gekkio 氏の [Game Boy: Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf)。
-- **テスト**: kevtris 氏の nestest、[nes-test-roms](https://github.com/christopherpow/nes-test-roms) に集められた blargg 氏らのテスト、[AccuracyCoin](https://github.com/100thCoin/AccuracyCoin)、[SingleStepTests](https://github.com/SingleStepTests)、PeterLemon 氏の [SNES](https://github.com/PeterLemon/SNES) 用と [N64](https://github.com/PeterLemon/N64) 用の ROM、[nemu64-test](https://github.com/thelemmy/nemu64-test)。ゲームボーイでは、[c-sp 氏が集めたテスト ROM](https://github.com/c-sp/game-boy-test-roms)。作者は、blargg、Gekkio（Mooneye）、Wilbert Pol、Matt Currie（Mealybug Tearoom と acid テスト）、Austin Appleby（GBMicrotest）、Lior Halphon（SameSuite）、Christoph Sprenger（AGE）、sinamas（Gambatte）の各氏ほか。
+- **資料**: [NESDev wiki](https://www.nesdev.org/wiki/)、nocash 氏の fullsnes と [GBATEK](https://problemkaputt.de/gbatek.htm)、[N64brew](https://n64brew.dev/) コミュニティ、[Pan Docs](https://gbdev.io/pandocs/)、Gekkio 氏の [Game Boy: Complete Technical Reference](https://gekkio.fi/files/gb-docs/gbctr.pdf)、ゲームボーイアドバンスの画面用チップを測定した [hw-docs](https://github.com/nba-emu/hw-docs)。
+- **テスト**: kevtris 氏の nestest、[nes-test-roms](https://github.com/christopherpow/nes-test-roms) に集められた blargg 氏らのテスト、[AccuracyCoin](https://github.com/100thCoin/AccuracyCoin)、[SingleStepTests](https://github.com/SingleStepTests)、PeterLemon 氏の [SNES](https://github.com/PeterLemon/SNES) 用と [N64](https://github.com/PeterLemon/N64) 用の ROM、[nemu64-test](https://github.com/thelemmy/nemu64-test)。ゲームボーイでは、[c-sp 氏が集めたテスト ROM](https://github.com/c-sp/game-boy-test-roms)。作者は、blargg、Gekkio（Mooneye）、Wilbert Pol、Matt Currie（Mealybug Tearoom と acid テスト）、Austin Appleby（GBMicrotest）、Lior Halphon（SameSuite）、Christoph Sprenger（AGE）、sinamas（Gambatte）の各氏ほか。ゲームボーイアドバンスでは、[mGBA のテスト集](https://github.com/mgba-emu/suite)、NanoBoyAdvance の作者による hw-test、[FuzzARM](https://github.com/DenSinH/FuzzARM)、[jsmolka](https://github.com/jsmolka/gba-tests) 氏と [alyosha](https://github.com/alyosha-tas/gba-tests) 氏のテスト。
 - **参考にしたエミュレーター**: ares、angrylion 氏の RDP、parallel-rdp、snes9x、bsnes、blargg 氏の snes_spc、ゲームキューブでは [Dolphin](https://dolphin-emu.org/)、ゲームボーイでは [SameBoy](https://sameboy.github.io/)。表や一覧を引用した場合は、そのファイルに出典を書いてあります。
 
 ゲームは含まれていません。手持ちのものを使ってください。

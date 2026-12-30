@@ -2,16 +2,16 @@
 
 English | [日本語](AGENTS.ja.md)
 
-tsnes emulates the NES, SNES, N64, GameCube, Game Boy and Game Boy Color in the
-browser. TypeScript, Preact, Vite and Tailwind v4; the cores have no
-dependencies. The code doubles as a guide to how these consoles work, so being
-readable counts as much as being correct.
+tsnes emulates the NES, SNES, N64, GameCube, Game Boy, Game Boy Color and Game
+Boy Advance in the browser. TypeScript, Preact, Vite and Tailwind v4; the cores
+have no dependencies. The code doubles as a guide to how these consoles work, so
+being readable counts as much as being correct.
 
 ## Where things are
 
-- `src/cores/{nes,snes,n64,gamecube,gameboy}/`: one folder per core, each with a
-  README on scope, design, tests and known gaps. Both Game Boys share one.
-  **Read the core's README before changing it.**
+- `src/cores/{nes,snes,n64,gamecube,gameboy,gba}/`: one folder per core, each
+  with a README on scope, design, tests and known gaps. The Game Boy and the Game
+  Boy Color share one. **Read the core's README before changing it.**
 - `src/cores/machine.ts`: the interface all cores implement. Savestates, TAS,
   cheats, plugins and the page only know this.
 - `src/cores/shared/`: serialization, movies, the cheat engine.
@@ -21,8 +21,8 @@ readable counts as much as being correct.
 - `plugins/`: the example plugins, and `tsnes.ts`, the types of their API.
   `docs/PLUGINS.md` explains it.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.
-  `docs/GAMEBOY.md`: the same for the Game Boy. `docs/WEBASSEMBLY.md`: how the
-  N64's compilers work.
+  `docs/GAMEBOY.md` and `docs/GBA.md`: the same for the Game Boy and the Game Boy
+  Advance. `docs/WEBASSEMBLY.md`: how the N64's compilers work.
 - `tests/`: runs in node, without a browser.
 - `roms/`: downloaded test ROMs and the user's own games. Gitignored.
 
@@ -38,7 +38,8 @@ npx vitest run tests/n64     # only the files whose path contains this
 
 The tests need downloads: `npm run download-roms` (NES), `download-65816`,
 `download-spc700` and `download-snes-tests` (SNES), `download-n64-tests` (N64),
-`download-gameboy-tests` (Game Boy). The GameCube's need none. **Tests skip
+`download-gameboy-tests` (Game Boy), `download-arm7tdmi` and
+`download-gba-tests` (Game Boy Advance). The GameCube's need none. **Tests skip
 themselves if their files are missing**, so a green run with skipped suites
 proves nothing about those.
 
@@ -72,9 +73,9 @@ npx vite-node scripts/test-gx.ts
 - **Savestates contain everything.** A new field that changes while running
   has to be in `saveState()` and `loadState()`, in the same order. Then raise
   the version: `NES_STATE_FORMAT` in `nes.ts`, `N64_STATE_FORMAT` in `n64.ts`,
-  `GAMEBOY_STATE_FORMAT` in `gameboy.ts`, or `STATE_VERSION` in
-  `shared/serialize.ts` for the SNES and shared parts (this one invalidates the
-  states of all consoles). The GameCube has no savestates yet.
+  `GAMEBOY_STATE_FORMAT` in `gameboy.ts`, `GBA_STATE_FORMAT` in `gba.ts`, or
+  `STATE_VERSION` in `shared/serialize.ts` for the SNES and shared parts (this one
+  invalidates the states of all consoles). The GameCube has no savestates yet.
 - **`peek()` has no side effects.** Plugins and debuggers call it all the
   time.
 - **No allocation in hot loops**: CPU step, PPU dot, pixel, sound sample.
@@ -103,6 +104,10 @@ How time works is different in each core:
   defines what the compiled code has to do. The graphics chip only receives
   commands, and the game never sees the picture. Nothing that the page or the
   renderer does may change what the game sees.
+- **Game Boy Advance**: as on the SNES, memory accesses take time, and the bus
+  decides how much (`bus.ts`). Instructions have no cost of their own. The picture
+  and the sound catch up when something changes that they depend on: whoever adds
+  such a thing has to let them catch up first (`ppu.ts`, `apu.ts`).
 
 ## Accuracy
 
@@ -114,6 +119,9 @@ How time works is different in each core:
   the ROM explains the failure codes.
 - `UPDATE_GOLDEN=1` records new reference pictures for the RDP. Only use it if
   you know why they changed.
+- What fails in the Game Boy Advance's test ROMs is listed by name, with the
+  reason, in `gba-roms.spec.ts` and `gba-alyosha.spec.ts`. The tests also fail when
+  something on a list begins to work: take it off then.
 - Reference results for the GameCube come from Dolphin
   (`scripts/record-{gekko,dsp,ax,zelda}-golden.ts`), not from our own core.
 - Report what you ran and what came out. If something is untested or was

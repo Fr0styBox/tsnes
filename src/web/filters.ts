@@ -17,9 +17,9 @@
  * 決める。だから、ゲーム機のピクセルより細かい曲線や走査線を描ける。
  */
 
-/** What a console's games were made to be seen on. A Game Boy never had
+/** What a console's games were made to be seen on. A handheld never had
  *  scanlines, and a TV set has no dots with gaps between them.
- *  ゲームが、どんな画面で見る前提で作られているか。ゲームボーイに走査線はなく、
+ *  ゲームが、どんな画面で見る前提で作られているか。携帯機に走査線はなく、
  *  テレビには、隙間のあるドットはない。 */
 export type Screen = "tv" | "lcd";
 
@@ -292,7 +292,7 @@ vec3 shade(vec2 uv) {
    * and the lines are always open. So they are as light as the lightest shade,
    * and only show next to darker dots. That changed with the Color. Each of its
    * dots is made of a red, a green and a blue one, and the space around them is
-   * covered in black.
+   * covered in black. The Game Boy Advance has the same kind of screen.
    *
    * 携帯機の画面。ドットどうしは接しておらず、間に細い線がある。配線が通って
    * いる部分。
@@ -300,7 +300,8 @@ vec3 shade(vec2 uv) {
    * 初代ゲームボーイでは、ドットは緑がかった鏡の前にあるシャッターで、線の部分
    * はいつも開いている。だから、線は最も明るい色と同じ明るさになり、暗いドット
    * の隣でだけ見える。カラーでは変わった。1 つのドットが赤、緑、青の 3 つででき
-   * ていて、その周りの隙間は黒で覆われている。
+   * ていて、その周りの隙間は黒で覆われている。ゲームボーイアドバンスの画面も、
+   * これと同じ種類。
    */
   lcd: `
 const float LINE = 0.16; // width of a line, in dots / 線の幅（ドット単位）
@@ -326,13 +327,15 @@ float line(float at, float size) {
 
 // The Color's filters weren't pure. Its red lets some green through, and so on
 // with every pair, so that nothing on it is as colourful as the numbers say.
-// Games were painted with that in mind and look garish without it. (One
+// Games were painted with that in mind and look garish without it. The same goes
+// for the first Game Boy Advance, whose screen has no light of its own. (One
 // column each for red, green and blue. All rows add up to 1, or white would
 // have a tint.)
 // カラーのカラーフィルタは、純粋な色ではなかった。赤は緑も少し通し、ほかの組み合
 // わせも同様なので、画面の色はどれも、数値が示すほど鮮やかではない。ゲームの絵は
-// それを前提に描かれていて、この処理がないとけばけばしく見える。（赤、緑、青に
-// 1 列ずつ。どの行も合計は 1 になる。そうでないと、白に色が付いてしまう。）
+// それを前提に描かれていて、この処理がないとけばけばしく見える。自前の明かりを
+// 持たない、初代のゲームボーイアドバンスの画面も同様。（赤、緑、青に 1 列ずつ。
+// どの行も合計は 1 になる。そうでないと、白に色が付いてしまう。）
 const mat3 IMPURE = mat3(
   0.80, 0.09, 0.07,
   0.15, 0.74, 0.15,

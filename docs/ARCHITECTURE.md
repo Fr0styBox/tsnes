@@ -140,7 +140,8 @@ the scanline counter on A12).
   [remote-n64.ts](../src/web/remote-n64.ts): the N64 on a thread of its own,
   and its stand-in on the page. The page orders frames and the worker
   delivers them. Each order carries its input, so movies stay exact. The NES,
-  SNES and Game Boy need so little time that they run on the page.
+  SNES, Game Boy and Game Boy Advance need so little time that they run on the
+  page.
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): the same for
   the GameCube, which needs two threads: one runs the console, the other draws
   its pictures with the graphics chip, on a canvas that belongs to it. The
@@ -149,7 +150,7 @@ the scanline counter on A12).
   in memory like ImageData, so showing it takes one copy.
 - [filters.ts](../src/web/filters.ts): optional picture filters as
   WebGL2 shaders over the finished frame: Smooth and Soft for all, Scanlines
-  and CRT for consoles on a TV set, LCD for the Game Boys. Off by default, and
+  and CRT for consoles on a TV set, LCD for the handhelds. Off by default, and
   chosen in Settings or the phone menu.
 - [monitor.ts](../src/web/monitor.ts) and
   [monitor-view.tsx](../src/web/monitor-view.tsx): the performance monitor over
@@ -194,8 +195,9 @@ comments, break the code they describe, and see which tests fail and how.
 
 This tour covers the NES core. The [SNES core](../src/cores/snes/README.md), the
 [N64 core](../src/cores/n64/README.md), the
-[GameCube core](../src/cores/gamecube/README.md) and the
-[Game Boy core](../src/cores/gameboy/README.md) follow the same principles:
+[GameCube core](../src/cores/gamecube/README.md), the
+[Game Boy core](../src/cores/gameboy/README.md) and the
+[Game Boy Advance core](../src/cores/gba/README.md) follow the same principles:
 they are deterministic, don't use the DOM, and have the explanations where the
 hardware is implemented. What to know before reading them:
 
@@ -218,3 +220,7 @@ hardware is implemented. What to know before reading them:
 - **Game Boy**: the closest relative of the NES core, and as exact. The unit of
   time is a machine cycle of the CPU, with or without a memory access.
   [GAMEBOY.md](GAMEBOY.md) is a tour like this one.
+- **Game Boy Advance**: exact to the cycle again. As on the SNES, an access to
+  memory takes as long as its address demands, but the other chips aren't moved on
+  with each of them. They have alarm clocks for what others can notice, and do the
+  rest later, all at once. It has a tour of its own: [GBA.md](GBA.md).

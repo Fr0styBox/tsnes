@@ -30,10 +30,11 @@
 
 import type { GameBoyChoice } from "./gameboy/model";
 import type { Shades } from "./gameboy/ppu/palette";
+import type { GbaChoice } from "./gba/hardware";
 import type { N64Choice } from "./n64/library";
 import type { Cheat, CheatEngine } from "./shared/cheats";
 
-export type SystemId = "nes" | "snes" | "n64" | "gamecube" | "gameboy";
+export type SystemId = "nes" | "snes" | "n64" | "gamecube" | "gameboy" | "gba";
 
 /** Which controller, counted from 0. / 何番目のコントローラーか。0 から数える。 */
 export type Player = 0 | 1 | 2 | 3;
@@ -42,28 +43,31 @@ export const PLAYERS: readonly Player[] = [0, 1, 2, 3];
  *  more, which aren't emulated.
  *  つなげるコントローラーの数。NES（ファミコン）と SNES（スーパーファミコン）に
  *  は、数を増やすアダプタもあったが、エミュレートしていない。 */
-export const PORTS: Readonly<Record<SystemId, number>> = { nes: 2, snes: 2, n64: 4, gamecube: 4, gameboy: 1 };
+export const PORTS: Readonly<Record<SystemId, number>> = {
+  nes: 2, snes: 2, n64: 4, gamecube: 4, gameboy: 1, gba: 1,
+};
 
 /**
- * What the player can choose for a single game: how an N64 cartridge saves and
- * what is in the controllers, or which Game Boy a game runs on. Each console
- * reads only its own part, and leaves what isn't chosen as the game had it.
+ * What the player can choose for a single game: how its cartridge saves, what
+ * is in an N64's controllers, which Game Boy it runs on, or which BIOS a Game
+ * Boy Advance has. Each console reads only its own part, and leaves what isn't
+ * chosen as the game had it.
  *
- * ゲームごとにプレイヤーが選べるもの。N64 なら、カートリッジのセーブ方法と
- * コントローラーに挿すもの。ゲームボーイなら、どちらの本体で動かすか。それぞれ
- * のゲーム機は自分に関係する部分だけを読み、選ばれていないものは、ゲームが想定
- * するとおりにする。
+ * ゲームごとにプレイヤーが選べるもの。カートリッジのセーブ方法、N64 の
+ * コントローラーに挿すもの、ゲームボーイのどちらの本体で動かすか、ゲームボーイ
+ * アドバンスの BIOS。それぞれのゲーム機は自分に関係する部分だけを読み、選ばれて
+ * いないものは、ゲームが想定するとおりにする。
  */
-export interface HardwareChoice extends N64Choice, GameBoyChoice {}
+export interface HardwareChoice extends N64Choice, GameBoyChoice, GbaChoice {}
 
 /** Which byte of a bigger number comes first in memory: the low one ("little")
- *  or the high one ("big"). The 6502, 65816 and SM83 are little-endian, the
- *  VR4300 and Gekko big-endian.
+ *  or the high one ("big"). The 6502, 65816, SM83 and ARM7TDMI are
+ *  little-endian, the VR4300 and Gekko big-endian.
  *  複数バイトの数で、メモリの先頭に来るのがどちらのバイトか。下位なら"little"、
- *  上位なら"big"。6502、65816、SM83 はリトルエンディアン、
- *  VR4300 と Gekko はビッグエンディアン。 */
+ *  上位なら"big"。6502、65816、SM83、ARM7TDMI はリトルエンディアン、VR4300 と
+ *  Gekko はビッグエンディアン。 */
 export const BYTE_ORDER: Readonly<Record<SystemId, "little" | "big">> = {
-  nes: "little", snes: "little", n64: "big", gamecube: "big", gameboy: "little",
+  nes: "little", snes: "little", n64: "big", gamecube: "big", gameboy: "little", gba: "little",
 };
 
 /** What the page offers, but not every console has (yet): savestates, recording
@@ -275,10 +279,21 @@ export interface Machine extends MachineHandle {
    *  since 1970. The clock then catches up with that. A core never asks for
    *  the time by itself, and nobody tells it during a movie, so that those play
    *  back exactly.
+   *
+   *  `now` is the same everywhere in the world. `ahead`: how many seconds the
+   *  clocks on the walls here are ahead of it, which depends on the time zone.
+   *  A Game Boy cartridge only counts how much time has passed, so it needs no
+   *  more than `now`. The one of the Game Boy Advance shows date and time.
+   *
    *  時計のあるカートリッジ用。実際の時刻を、1970 年からの秒数で渡す。時計は
    *  そこまで追いつく。コアが自分から時刻を尋ねることはない。ムービーの間は誰も
-   *  伝えないので、正確に再生できる。 */
-  setWallClock?(now: number): void;
+   *  伝えないので、正確に再生できる。
+   *
+   *  `now` は世界中どこでも同じ値。`ahead` は、この土地の壁の時計がそれより何秒
+   *  進んでいるかで、時間帯によって決まる。ゲームボーイのカートリッジは、経過し
+   *  た時間を数えるだけなので、`now` だけで足りる。ゲームボーイアドバンスのもの
+   *  は、日付と時刻を示す。 */
+  setWallClock?(now: number, ahead: number): void;
 
   /** The first Game Boy only: how its four shades look. The game can't tell.
    *  初代ゲームボーイだけ。4 段階の濃さをどんな色で表示するか。ゲームからはわ

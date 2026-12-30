@@ -80,23 +80,25 @@ export interface MovieMeta {
   rerecordCount: number;
   author: string;
   /** The console it was recorded on, as Machine.hardwareText puts it, where
-   *  there is more than one: the N64's save memory and paks, or which Game Boy.
-   *  A game behaves differently on another one.
+   *  there is more than one: the N64's save memory and paks, which Game Boy, or
+   *  the Game Boy Advance's save memory and BIOS. A game behaves differently on
+   *  another one.
    *  記録したときのゲーム機の構成。Machine.hardwareText の形で入れる。構成が 1
    *  つではない機種にだけある。N64 ではセーブメモリとパック、ゲームボーイでは
-   *  どちらの本体か。構成が違うと、ゲームの動作も変わる。 */
+   *  どちらの本体か、ゲームボーイアドバンスではセーブメモリと BIOS。構成が違う
+   *  と、ゲームの動作も変わる。 */
   hardware?: string;
 }
 
 export class Movie {
   /** Per-frame pad words, exactly as setButtons takes them: 8 bits on the
-   *  NES and Game Boy, 12 on the SNES, 32 on the N64 (buttons + analog
-   *  stick). One list for each of four players; on most consoles two or three
-   *  stay at 0.
+   *  NES and Game Boy, 10 on the Game Boy Advance, 12 on the SNES, 32 on the
+   *  N64 (buttons + analog stick). One list for each of four players; on most
+   *  consoles two or three stay at 0.
    *  フレームごとのパッドの値。setButtons に渡すものと同じで、NES とゲーム
-   *  ボーイは 8 ビット、SNES（スーパーファミコン）は 12 ビット、N64 は 32 ビット
-   *  （ボタンと 3D スティック）。4 人分のリストがあり、ほとんどの機種では 2 つか
-   *  3 つが 0 のまま。 */
+   *  ボーイは 8 ビット、ゲームボーイアドバンスは 10 ビット、SNES（スーパー
+   *  ファミコン）は 12 ビット、N64 は 32 ビット（ボタンと 3D スティック）。4 人分
+   *  のリストがあり、ほとんどの機種では 2 つか 3 つが 0 のまま。 */
   readonly pads: readonly number[][] = [[], [], [], []];
   /** Sparse frame → command map (resets mid-movie).
    *  フレーム → 操作。操作のあるフレームだけが入る（途中のリセットなど）。 */
@@ -335,10 +337,12 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // One line per frame: |commands|p1hex|p2hex|, and |p3hex|p4hex| behind that if
-// anybody used the third or fourth controller. N64 movies also have a line
-// about the hardware, unless they are from before there was a choice:
+// anybody used the third or fourth controller. N64 and Game Boy Advance movies
+// also have a line about the hardware, unless they are from before there was a
+// choice:
 //
 //   hardware save=sram paks=rumble,none,none,none
+//   hardware saves=flash128 bios=own
 //
 // FM2 は、NES のムービーをほかのプログラムとやり取りするためのもの。ほかの機種
 // では（また、それだけで内容がわかる保存用の形式としても）、パッドの値を 16
@@ -351,10 +355,12 @@ export class MovieSession {
 //   |0|0080|0000|
 //
 // 1 フレームが 1 行: |commands|p1hex|p2hex|。3 つ目か 4 つ目のコントローラーが
-// 使われていれば、その後に|p3hex|p4hex|が続く。N64 のムービーには、ハードウェア
-// の構成を表す行もある（構成を選べなかった頃のものにはない）。
+// 使われていれば、その後に|p3hex|p4hex|が続く。N64 とゲームボーイアドバンスの
+// ムービーには、ハードウェアの構成を表す行もある（構成を選べなかった頃のものには
+// ない）。
 //
 //   hardware save=sram paks=rumble,none,none,none
+//   hardware saves=flash128 bios=own
 
 export function exportTsm(movie: Movie, system: string): string {
   const m = movie.meta;

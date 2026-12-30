@@ -20,6 +20,8 @@ roms/
 *.ciso
 *.gcm
 *.rvz
+*.gba
+*.agb
 
 # Editor/OS noise
 # エディタや OS が作るファイル

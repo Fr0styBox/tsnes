@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { GameBoyButton } from "../src/cores/gameboy/joypad";
 import { Button as NesButton } from "../src/cores/nes/controller";
 import * as Gc from "../src/cores/gamecube/pad";
+import { GbaButton } from "../src/cores/gba/keypad";
 import { N64Button, packPad } from "../src/cores/n64/n64";
 import { SnesButton } from "../src/cores/snes/snes";
 import { Input } from "../src/web/input";
@@ -32,6 +33,9 @@ describe("on-screen controls", () => {
     input.setSystem("gameboy");
     input.setTouch(GameBoyButton.B, 0, 1);
     expect(input.poll(0)).toBe(GameBoyButton.B | GameBoyButton.Down);
+    input.setSystem("gba");
+    input.setTouch(GbaButton.L | GbaButton.B, 0.7, 0.7);
+    expect(input.poll(0)).toBe(GbaButton.L | GbaButton.B | GbaButton.Down | GbaButton.Right);
   });
 
   it("drives the N64's analog stick", () => {

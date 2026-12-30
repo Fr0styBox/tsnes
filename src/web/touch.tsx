@@ -42,6 +42,7 @@ const TWO_BUTTONS: Layout = {
 const LAYOUT: Record<SystemId, Layout> = {
   nes: TWO_BUTTONS,
   gameboy: TWO_BUTTONS,
+  gba: { ...TWO_BUTTONS, shoulders: true },
   snes: {
     face: [["X", 50, 18, 35], ["Y", 18, 50, 35], ["A", 82, 50, 35], ["B", 50, 82, 35]],
     shoulders: true,

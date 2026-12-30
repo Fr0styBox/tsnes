@@ -1,21 +1,24 @@
 /**
  * Input: turns the keyboard and the Gamepad API into controller words for the
  * active machine. The bit layout depends on the system (NES and Game Boy: 8
- * buttons in a byte; SNES: 12 buttons in the $4218 word); see each core's button
- * table. This module tracks held keys, polls gamepads once per display tick, and
- * ORs those with the phone's on-screen buttons. The host samples the result once
- * per frame, right before it, which is also what TAS recording needs.
+ * buttons in a byte; SNES: 12 buttons in the $4218 word; Game Boy Advance: 10
+ * buttons as in its KEYINPUT register); see each core's button table. This
+ * module tracks held keys, polls gamepads once per display tick, and ORs those
+ * with the phone's on-screen buttons. The host samples the result once per
+ * frame, right before it, which is also what TAS recording needs.
  *
  * 入力。キーボードと Gamepad API の状態を、動いているゲーム機のコントローラーの
  * 値（ワード）に変換する。ビットの並びはゲーム機ごとに違う（NES とゲームボーイは
- * 1 バイトに 8 個のボタン、SNES は $4218 のワードに 12 個のボタン）。各コアの
- * ボタンの表を参照。このモジュールは、押されているキーを記録し、画面の更新ごとに
- * 1 回ゲームパッドを調べ、スマートフォンの画面上のボタンと OR でまとめる。ホスト
- * はその結果をフレームごとに、フレームの直前に 1 回読み取る。TAS の記録に必要な
- * のも、この読み方。
+ * 1 バイトに 8 個のボタン、SNES は $4218 のワードに 12 個のボタン、ゲームボーイ
+ * アドバンスは KEYINPUT レジスタと同じ並びの 10 個のボタン）。各コアのボタンの表
+ * を参照。このモジュールは、押されているキーを記録し、画面の更新ごとに 1 回ゲーム
+ * パッドを調べ、スマートフォンの画面上のボタンと OR でまとめる。ホストはその結果
+ * をフレームごとに、フレームの直前に 1 回読み取る。TAS の記録に必要なのも、この
+ * 読み方。
  */
 
 import { GameBoyButton } from "../cores/gameboy/joypad";
+import { GbaButton } from "../cores/gba/keypad";
 import { Button as NesButton } from "../cores/nes/controller";
 import * as Gc from "../cores/gamecube/pad";
 import { N64Button, packPad, padStickX, padStickY } from "../cores/n64/n64";
@@ -27,7 +30,7 @@ export type AllBindings = Record<SystemId, KeyBindings>;
 
 /** The buttons of the consoles that have a D-pad and no stick.
  *  十字ボタンがあり、スティックのないゲーム機のボタン。 */
-const BUTTONS = { nes: NesButton, snes: SnesButton, gameboy: GameBoyButton } as const;
+const BUTTONS = { nes: NesButton, snes: SnesButton, gameboy: GameBoyButton, gba: GbaButton } as const;
 
 /**
  * Keys that stand for the N64's analog stick. The game gets the stick as two
@@ -263,6 +266,20 @@ export const DEFAULT_BINDINGS: AllBindings = {
     ShiftRight: { player: 0, button: GameBoyButton.Select },
     Enter: { player: 0, button: GameBoyButton.Start },
   },
+  // The same keys as on the SNES, without the two buttons it doesn't have.
+  // SNES と同じキー。ない 2 つのボタンの分だけ少ない。
+  gba: {
+    ArrowUp: { player: 0, button: GbaButton.Up },
+    ArrowDown: { player: 0, button: GbaButton.Down },
+    ArrowLeft: { player: 0, button: GbaButton.Left },
+    ArrowRight: { player: 0, button: GbaButton.Right },
+    KeyZ: { player: 0, button: GbaButton.B },
+    KeyX: { player: 0, button: GbaButton.A },
+    KeyQ: { player: 0, button: GbaButton.L },
+    KeyW: { player: 0, button: GbaButton.R },
+    ShiftRight: { player: 0, button: GbaButton.Select },
+    Enter: { player: 0, button: GbaButton.Start },
+  },
 };
 
 /**
@@ -370,6 +387,18 @@ export const BUTTON_ORDER: Record<SystemId, { name: string; button: number }[]> 
     { name: "Select", button: GameBoyButton.Select },
     { name: "Start", button: GameBoyButton.Start },
   ],
+  gba: [
+    { name: "Up", button: GbaButton.Up },
+    { name: "Down", button: GbaButton.Down },
+    { name: "Left", button: GbaButton.Left },
+    { name: "Right", button: GbaButton.Right },
+    { name: "B", button: GbaButton.B },
+    { name: "A", button: GbaButton.A },
+    { name: "L", button: GbaButton.L },
+    { name: "R", button: GbaButton.R },
+    { name: "Select", button: GbaButton.Select },
+    { name: "Start", button: GbaButton.Start },
+  ],
 };
 
 export class Input {
@@ -476,13 +505,14 @@ export class Input {
    * Poll connected gamepads. The API gives a snapshot, so this is done once per
    * display tick. Pad 0 → player 1, pad 1 → player 2, and so on. The "standard"
    * layout maps 1:1 onto a SNES pad (bottom/right/left/top = B/A/Y/X, shoulders
-   * = L/R). On the NES and Game Boy, both right-hand columns act as B/A.
+   * = L/R). On the NES, Game Boy and Game Boy Advance, both right-hand columns
+   * act as B/A.
    *
    * 接続されているゲームパッドの状態を調べる。この API は呼び出した時点の状態を
    * 返すので、画面の更新ごとに 1 回呼ぶ。パッド 0 がプレイヤー 1、パッド 1 が
    * プレイヤー 2 というように対応する。「standard」配列は SNES のコントローラー
    * と 1 対 1 で対応する（下/右/左/上が B/A/Y/X、肩のボタンが L/R）。NES と
-   * ゲームボーイでは、右側のボタンが 2 列とも B/A になる。
+   * ゲームボーイ、ゲームボーイアドバンスでは、右側のボタンが 2 列とも B/A になる。
    */
   pollGamepads(): void {
     this.padState.fill(0);
@@ -563,6 +593,10 @@ export class Input {
         const { A, B } = BUTTONS[this.system];
         if (pressed(0) || pressed(1)) b |= A;
         if (pressed(2) || pressed(3)) b |= B;
+        if (this.system === "gba") {
+          if (pressed(4) || pressed(6)) b |= GbaButton.L;
+          if (pressed(5) || pressed(7)) b |= GbaButton.R;
+        }
       }
       // The rest is the same everywhere, only the bits differ. The stick
       // works as a second D-pad.

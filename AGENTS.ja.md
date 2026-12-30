@@ -9,7 +9,7 @@ tsnes は、NES（ファミコン）、SNES（スーパーファミコン）、N
 - `src/cores/{nes,snes,n64,gamecube,gameboy,gba}/`: コアごとに 1 つのフォルダ。それぞれの README に、対応範囲、設計、テスト、足りない部分が書いてあります。ゲームボーイとゲームボーイカラーは、1 つのコアを共用します。**コアを変更する前に、その README を読んでください。**
 - `src/cores/machine.ts`: すべてのコアが実装するインターフェース。ステートセーブ、TAS、チート、プラグイン、ページは、これだけを通してコアを使います。
 - `src/cores/shared/`: シリアライズ、ムービー、チートエンジン。
-- `src/web/`: ページ、スマートフォン用のレイアウト、音、映像、入力、N64 のワーカー。`src/web/gamecube/` には、ゲームキューブのワーカーとレンダラー、それらを測定するためのページがあります。
+- `src/web/`: ページ、スマートフォン用のレイアウト、音、映像、入力、N64 のワーカー。`src/web/gamecube/` には、ゲームキューブのワーカーとレンダラー、それらを測定するためのページがあります。`src/web/export/` は、ムービーから動画ファイルを作る部分です。
 - `plugins/`: プラグインの例と、API の型を書いた `tsnes.ts`。説明は `docs/PLUGINS.ja.md` にあります。
 - `docs/ARCHITECTURE.ja.md`: NES のコアとフロントエンドの案内。`docs/GAMEBOY.ja.md` と `docs/GBA.ja.md`: ゲームボーイ版とゲームボーイアドバンス版の案内。`docs/WEBASSEMBLY.ja.md`: N64 のコンパイラのしくみ。
 - `tests/`: ブラウザを使わず、node で動きます。

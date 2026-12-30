@@ -17,7 +17,7 @@ being readable counts as much as being correct.
 - `src/cores/shared/`: serialization, movies, the cheat engine.
 - `src/web/`: the page, the phone layout, audio, video, input, and the N64's
   worker. `src/web/gamecube/`: the GameCube's workers, its renderer, and pages
-  for measuring it.
+  for measuring it. `src/web/export/`: video files from movies.
 - `plugins/`: the example plugins, and `tsnes.ts`, the types of their API.
   `docs/PLUGINS.md` explains it.
 - `docs/ARCHITECTURE.md`: a tour of the NES core and the frontend.

@@ -49,10 +49,14 @@ vi.mock("../src/web/audio", () => ({
 }));
 const screen = { onPresent: () => {} };
 vi.mock("../src/web/video", () => ({
+  cropRows: () => 8,
   Video: class {
     filter = "off";
     lcdGap = 0;
     foreignSize = [0, 0];
+    overscan = true;
+    setOverscan(): void {}
+    pictureBox = () => ({ left: 0, top: 0, width: 512, height: 448, crop: 8 });
     configure(): void {}
     createForeign = () => ({ remove() {} });
     showForeign(): void {}
@@ -672,4 +676,92 @@ it("a console in a worker is only measured if everything is to be shown", async 
   host.setMonitor("full");
   expect(await asked()).toEqual(new Set([true]));
   expect(host.machine!.meters()).toHaveProperty("rsp");
+});
+
+it("shows the inputs of whoever plays: the player, or a movie", async () => {
+  const words = [0, 0];
+  const input = { setSystem() {}, poll: (player: number) => words[player], pollMore: () => 0, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(batteryRom(), "game.nes");
+  expect(host.shownInputs).toBeNull(); // off by default / 初期設定ではオフ
+  host.showInputs(true);
+  expect(settings.get("prefs")).toMatchObject({ inputs: true });
+
+  words[0] = 0x81;
+  host.frameAdvance();
+  expect(host.shownInputs).toMatchObject({ system: "nes", players: [0], pads: [{ word: 0x81 }, { word: 0 }] });
+  words[1] = 0x10;
+  host.frameAdvance();
+  words[1] = 0;
+  host.frameAdvance();
+  expect(host.shownInputs!.players).toEqual([0, 1]); // stays, once it's there / 一度出たら、そのまま残る
+
+  // A movie says from the start who takes part. What the player holds doesn't count.
+  // ムービーでは、誰が参加するかが最初からわかる。プレイヤーが押しているものは関係ない。
+  const movie = new Movie();
+  for (let f = 0; f < 5; f++) movie.setFrame(f, [0x02, 0]);
+  host.playMovie(movie);
+  expect(host.shownInputs!.players).toEqual([0]);
+  host.frameAdvance();
+  expect(host.shownInputs!.pads[0].word).toBe(0x02);
+
+  const again = new EmuHost({} as HTMLCanvasElement, input as never);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(again.inputsShown).toBe(true);
+});
+
+it("a movie also decides the second number of each controller, the GameCube's C stick", async () => {
+  const input = { setSystem() {}, poll: () => 0, pollMore: () => 0x7777, pollGamepads() {} };
+  const host = new EmuHost({} as HTMLCanvasElement, input as never);
+  await host.loadRom(batteryRom(), "game.nes");
+  host.showInputs(true);
+  host.frameAdvance();
+  expect(host.shownInputs!.pads[0]).toEqual({ word: 0, more: 0x7777 });
+
+  const movie = new Movie();
+  movie.setFrame(0, [0x02, 0], 0, [0x1234, 0]);
+  host.playMovie(movie);
+  const pressed = vi.spyOn(host.machine!, "setButtons");
+  host.frameAdvance();
+  expect(pressed).toHaveBeenCalledWith(0, 0x02, 0x1234);
+  expect(host.shownInputs!.pads[0]).toEqual({ word: 0x02, more: 0x1234 });
+});
+
+it("makes a video of the last movie, but not of another game's", async () => {
+  const jobs: Record<string, unknown>[] = [];
+  let answer: (reply: unknown) => void = () => {};
+  let stopped = 0;
+  vi.stubGlobal("Worker", class {
+    set onmessage(f: (e: { data: unknown }) => void) {
+      answer = (data) => f({ data });
+    }
+    postMessage(job: Record<string, unknown>): void {
+      jobs.push(job);
+    }
+    terminate(): void {
+      stopped++;
+    }
+  });
+  const host = await playing();
+  expect(host.canExportVideo).toBe(false);
+  host.exportVideo();
+  expect(jobs).toEqual([]);
+
+  host.startRecording();
+  for (let i = 0; i < 3; i++) host.frameAdvance();
+  host.stopMovie();
+  expect(host.canExportVideo).toBe(true); // also after the end / 終わった後も同じ
+  host.exporter.scale = 2;
+  host.exportVideo();
+  expect(jobs[0]).toMatchObject({ romName: "game.nes", width: 512, height: 448, filter: "off", showInputs: false, extraSeconds: 10 });
+  expect((jobs[0].movie as { pads: number[][] }).pads[0]).toEqual([0, 0, 0]);
+
+  answer({ type: "progress", done: 0.5 });
+  expect(host.exporter.progress).toBe(0.5);
+  answer({ type: "failed", message: "no reason" });
+  expect([host.exporter.progress, stopped]).toEqual([null, 1]);
+  expect(host.notice).toContain("no reason");
+
+  await host.loadRom(batteryRom(1), "other.nes");
+  expect(host.canExportVideo).toBe(false);
 });

@@ -244,6 +244,8 @@ Two pages measure this on any device: `gekko.html` (the processor alone) and
 ## What is missing
 
 - Plugins can't read the game's memory.
+- **Videos**: a movie can't be made into a video file, because the pictures stay on the
+  graphics chip and never reach the page as pixels.
 - **Sound**: music that the disc drive plays by itself, and routines in the sound
   processor's ROM that are only used for talking to a Game Boy Advance.
 - **Graphics**: the mode in which a game asks for smoothed edges, with three samples

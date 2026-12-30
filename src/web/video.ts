@@ -55,6 +55,18 @@ function pixelsOf(canvas: HTMLCanvasElement): [number, number] {
   return [Math.round(box.width * devicePixelRatio), Math.round(box.height * devicePixelRatio)];
 }
 
+/** Rows to leave out at the top, and again at the bottom.
+ *  上端で省く行数。下端でも同じ数だけ省く。 */
+export function cropRows(overscan: boolean, width: number, height: number): number {
+  // Cropping imitates NTSC TVs, which didn't show all of the NES's 240 lines.
+  // The other systems fit already: the SNES outputs 224, and the N64's
+  // 320x240 games are composed for the full raster.
+  // 切り取りは、NES の 240 行すべては映らなかった NTSC テレビの表示に合わせた
+  // もの。ほかのゲーム機は最初から収まっている。SNES の出力は 224 行で、N64
+  // の 320x240 のゲームは画面全体が見える前提で作られている。
+  return overscan && width === 256 && height === 240 ? 8 : 0;
+}
+
 export class Video {
   private ctx: CanvasRenderingContext2D;
   private image: ImageData | null = null;
@@ -112,13 +124,7 @@ export class Video {
   }
 
   private cropRows(): number {
-    // Cropping imitates NTSC TVs, which didn't show all of the NES's 240 lines.
-    // The other systems fit already: the SNES outputs 224, and the N64's
-    // 320x240 games are composed for the full raster.
-    // 切り取りは、NES の 240 行すべては映らなかった NTSC テレビの表示に合わせた
-    // もの。ほかのゲーム機は最初から収まっている。SNES の出力は 224 行で、N64
-    // の 320x240 のゲームは画面全体が見える前提で作られている。
-    return this.overscan && this.width === 256 && this.height === 240 ? 8 : 0;
+    return cropRows(this.overscan, this.width, this.height);
   }
 
   private applySize(): void {

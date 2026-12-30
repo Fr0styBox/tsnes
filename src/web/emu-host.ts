@@ -92,14 +92,17 @@ import {
 import { AudioPlayer } from "./audio";
 import { describeSpeed, measureSpeed } from "./benchmark";
 import { download } from "./download";
+import { VideoExporter, videoSize } from "./export/exporter";
 import { isMonitorMode, Monitor, type MonitorMode } from "./monitor";
 import { DEFAULT_BINDINGS, Input, restoreBindings, type AllBindings } from "./input";
+import { isUsed, type PadState, playersIn, type ShownInputs } from "./input-viewer";
 import type { FrameReply } from "./n64-server";
 import type { DiscInfo } from "./gamecube/discs";
 import { RemoteGameCube } from "./gamecube/remote-gamecube";
 import type { Look } from "./gamecube/renderer";
 import type { GameSource } from "./gamecube/session";
 import { InputOverrides, type PluginHostBridge } from "./plugins/api";
+import type { PictureArea } from "./plugins/overlay";
 import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
 import { GAMECUBE_SETTINGS, GBA_BIOS, sha256Hex, Storage } from "./storage";
@@ -236,6 +239,21 @@ export class EmuHost {
 
   /** TAS recording/playback state. / TAS の記録と再生の状態。 */
   readonly movieSession = new MovieSession();
+  /** Makes videos from movies, in the background.
+   *  ムービーから、バックグラウンドで動画を作る。 */
+  readonly exporter = new VideoExporter();
+
+  /** Show the controllers over the game (input-viewer.ts)?
+   *  ゲームの上にコントローラーを表示するか（input-viewer.ts）。 */
+  inputsShown = false;
+  /** What each controller said in the last frame, whoever pressed the buttons:
+   *  the player, a plugin or a movie.
+   *  直前のフレームでの、各コントローラーの値。押したのがプレイヤーでも、プラグイン
+   *  でも、ムービーでもよい。 */
+  private pads: PadState[] = [];
+  /** Players to show: the first, and those who have pressed something.
+   *  表示するプレイヤー。1 人目と、何か押したことのあるプレイヤー。 */
+  private players: readonly number[] = [0];
 
   /** Plugin integration: one-shot input overrides, and what the PluginManager
    *  is told. It is only called while the console stands still, so that plugins
@@ -359,6 +377,12 @@ export class EmuHost {
       if (this.state !== "running") this.onPluginDraw();
     };
     this.video.onForeignSize = () => this.applyLook();
+    this.exporter.onChange = () => {
+      // The panel that also says this may be closed by now.
+      // 同じことを表示するパネルは、もう閉じられているかもしれない。
+      if (this.exporter.failed) this.setNotice(this.exporter.result, 15_000);
+      else this.onChange();
+    };
     this.loop = this.loop.bind(this);
     // Don't lose battery saves to a closed tab.
     // タブを閉じたときに、バッテリーバックアップのセーブデータを失わないように
@@ -391,6 +415,7 @@ export class EmuHost {
       monitor?: string;
       antialias?: boolean;
       flickerFilter?: boolean;
+      inputs?: boolean;
     }>("prefs");
     if (!s) return;
     if (s.bindings) {
@@ -421,6 +446,7 @@ export class EmuHost {
     this.antialias = s.antialias ?? false;
     this.flickerFilter = s.flickerFilter ?? false;
     if (isMonitorMode(s.monitor)) this.applyMonitor(s.monitor);
+    this.inputsShown = s.inputs ?? false;
     this.onChange();
   }
 
@@ -438,7 +464,14 @@ export class EmuHost {
       monitor: this.monitor.mode,
       antialias: this.antialias,
       flickerFilter: this.flickerFilter,
+      inputs: this.inputsShown,
     });
+  }
+
+  showInputs(on: boolean): void {
+    this.inputsShown = on;
+    this.persistSettings();
+    this.onChange();
   }
 
   setFastMode(on: boolean): void {
@@ -729,6 +762,8 @@ export class EmuHost {
     this.soundGaps = this.soundSeconds = 0;
     this.notice = "";
     this.movieSession.stop();
+    this.movieSession.movie = new Movie(); // the last one was for another game / 前のムービーは別のゲームのもの
+    this.forgetInputs();
     this.tasSlots.clear();
 
     // Flush battery RAM on a timer + when the tab goes to background.
@@ -783,11 +818,28 @@ export class EmuHost {
       tasPlayFm2: (text) => this.importMovie(text),
       tasExportFm2: () => exportFm2(this.movieSession.movie),
       overrides: this.pluginOverrides,
-      picture: () => {
-        const { machine } = this;
-        return machine && { ...this.video.pictureBox(), columns: machine.screenWidth, rows: machine.screenHeight };
-      },
+      picture: () => this.pictureArea(),
     };
+  }
+
+  private pictureArea(): PictureArea | null {
+    const { machine } = this;
+    return machine && { ...this.video.pictureBox(), columns: machine.screenWidth, rows: machine.screenHeight };
+  }
+
+  /** What the input viewer has to draw, if it is on. (Pictures of an N64 may
+   *  come up to two frames after the buttons that belong to them. In a video they
+   *  are exact.)
+   *  入力ビューアーがオンのとき、描くべきもの。（N64 の画像は、対応するボタンより最大
+   *  で 2 フレーム遅れて表示されることがある。動画では正確に一致する。） */
+  get shownInputs(): ShownInputs | null {
+    const picture = this.inputsShown ? this.pictureArea() : null;
+    return picture && { system: this.machine!.system, pads: this.pads, players: this.players, picture };
+  }
+
+  private forgetInputs(players: readonly number[] = [0]): void {
+    this.pads = [];
+    this.players = players;
   }
 
   /** Some cartridges for the Game Boy and the Game Boy Advance have a clock,
@@ -1227,7 +1279,11 @@ export class EmuHost {
       }
     }
 
-    pads.forEach((word, player) => machine.setButtons(player, word, more[player]));
+    pads.forEach((word, player) => {
+      machine.setButtons(player, word, more[player]);
+      this.pads[player] = { word, more: more[player] };
+      if (isUsed(word) && !this.players.includes(player)) this.players = [...this.players, player].sort();
+    });
   }
 
   /**
@@ -1413,6 +1469,7 @@ export class EmuHost {
   startRecording(): void {
     if (!this.romBytes && !this.disc) return;
     this.powerCycle(this.hardware);
+    this.forgetInputs();
     this.tasSlots.clear();
     this.movieSession.startRecording({
       romFilename: this.romName,
@@ -1467,16 +1524,62 @@ export class EmuHost {
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes && !this.disc) return;
-    const hardware = { ...this.hardware, ...parseHardware(movie.meta.hardware ?? "") };
-    if (hardware.bios === "original" && !this.gbaBios) {
-      this.setNotice("this movie needs Nintendo's BIOS: open it under Settings", 6000);
-      return;
-    }
+    const hardware = this.hardwareFor(movie);
+    if (!hardware) return;
     this.powerCycle(hardware);
+    this.forgetInputs(playersIn(movie));
     this.tasSlots.clear();
     this.movieSession.startPlayback(movie);
     this.state = "running";
     this.setNotice(`playing movie (${movie.length} frames)`);
+  }
+
+  /** The console that a movie was made on. Null, with a notice, if we can't have
+   *  that one.
+   *  ムービーが作られたときと同じ構成。用意できなければ、お知らせを出して null を返
+   *  す。 */
+  private hardwareFor(movie: Movie): HardwareChoice | null {
+    const hardware = { ...this.hardware, ...parseHardware(movie.meta.hardware ?? "") };
+    if (hardware.bios !== "original" || this.gbaBios) return hardware;
+    this.setNotice("this movie needs Nintendo's BIOS: open it under Settings", 6000);
+    return null;
+  }
+
+  /** Is there something to make a video from? A movie stays here after it was
+   *  recorded or played, until another game is opened. And the pictures have to
+   *  come to the page as pixels, which the GameCube's don't.
+   *  動画にするものがあるか。ムービーは、記録や再生が終わった後も、別のゲームを開くま
+   *  でここに残る。また、画像がピクセルとしてページに届く必要がある。ゲームキューブの
+   *  画像は届かない。 */
+  get canExportVideo(): boolean {
+    return this.can("movies") && !!this.machine!.framebuffer && this.movieSession.movie.length > 0;
+  }
+
+  /** Make a video of that movie, from power-on to the end. It is played on another
+   *  console, so whatever goes on here isn't disturbed.
+   *  そのムービーの動画を、電源投入から最後まで作る。別のゲーム機で再生するので、こ
+   *  こで動いているものには影響しない。 */
+  exportVideo(): void {
+    if (!this.romBytes || !this.canExportVideo) return;
+    const { exporter, video } = this;
+    const { movie } = this.movieSession;
+    const hardware = this.hardwareFor(movie);
+    if (!hardware) return;
+    exporter.start(
+      {
+        rom: this.romBytes,
+        romName: this.romName,
+        hardware,
+        files: this.files,
+        movie: { pads: movie.pads, commands: movie.commands },
+        extraSeconds: exporter.extraSeconds,
+        ...videoSize(this.machine!, video.overscan, exporter.scale),
+        overscan: video.overscan,
+        filter: video.filter,
+        showInputs: this.inputsShown,
+      },
+      `${gameName(this.romName)}.mp4`,
+    );
   }
 
   stopMovie(): void {

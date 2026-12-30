@@ -372,8 +372,11 @@ export class FilterRenderer {
 
   /** Null when the browser has no (working) WebGL2.
    *  ブラウザで WebGL2 が使えない（または正しく動かない）場合は null。 */
-  static create(canvas: HTMLCanvasElement): FilterRenderer | null {
-    const gl = canvas.getContext("webgl2", {
+  static create(canvas: HTMLCanvasElement | OffscreenCanvas): FilterRenderer | null {
+    // (Both have this method, but TypeScript can't call it on "one of the two".)
+    // （どちらにもこのメソッドがあるが、TypeScript は「どちらか」のままでは呼び出せ
+    // ない。）
+    const gl = (canvas as HTMLCanvasElement).getContext("webgl2", {
       alpha: false,
       antialias: false,
       depth: false,

@@ -20,13 +20,14 @@
  *
  * == Two kinds of console ==
  *
- * The NES, SNES and Game Boy Advance run right here, inside the display tick. The
- * N64 runs in a worker (n64-server.ts says why and how), so for it the loop only
- * orders frames, and they come back when they are done. The pacing is the same;
- * frames on order count as audio that is already there. Two may be on order at a
- * time, so that the worker can go straight on to the next one after a slow
- * frame. With plugins it is one: they expect the console to stand still while
- * they look at it, and their input to be in the very next frame.
+ * The NES, SNES, Game Boy and Game Boy Advance run right here, inside the
+ * display tick. The N64 runs in a worker (n64-server.ts says why and how), so for
+ * it the loop only orders frames, and they come back when they are done. The
+ * pacing is the same; frames on order count as audio that is already there. Two
+ * may be on order at a time, so that the worker can go straight on to the next
+ * one after a slow frame. With plugins it is one: they expect the console to
+ * stand still while they look at it, and their input to be in the very next
+ * frame.
  *
  * The GameCube also runs in a worker, but draws in another one, straight to the
  * screen (gamecube/remote-gamecube.ts). So its frames have no reason to wait
@@ -56,14 +57,14 @@
  *
  * == 2 種類のゲーム機 ==
  *
- * NES、SNES、ゲームボーイアドバンスは、画面の更新の処理の中で、このスレッドで
- * 直接動く。N64 はワーカーで動く（理由と仕組みは n64-server.ts を参照）ので、
- * ループはフレームを依頼するだけで、できあがると結果が返ってくる。速度の決め方
- * は同じで、依頼中のフレームは、すでに音があるものとして数える。同時に依頼でき
- * るのは 2 フレームまで。遅いフレームの後でも、ワーカーが待たずに次へ進めるよ
- * うにするためだ。プラグインが動いているときは 1 フレームだけにする。プラグイ
- * ンは、調べている間はゲーム機が止まっていて、自分の入力がすぐ次のフレームに反
- * 映されることを前提にしているからだ。
+ * NES、SNES、ゲームボーイ、ゲームボーイアドバンスは、画面の更新の処理の中で、
+ * このスレッドで直接動く。N64 はワーカーで動く（理由と仕組みは n64-server.ts を
+ * 参照）ので、ループはフレームを依頼するだけで、できあがると結果が返ってくる。
+ * 速度の決め方は同じで、依頼中のフレームは、すでに音があるものとして数える。同時
+ * に依頼できるのは 2 フレームまで。遅いフレームの後でも、ワーカーが待たずに次へ
+ * 進めるようにするためだ。プラグインが動いているときは 1 フレームだけにする。
+ * プラグインは、調べている間はゲーム機が止まっていて、自分の入力がすぐ次の
+ * フレームに反映されることを前提にしているからだ。
  *
  * ゲームキューブもワーカーで動くが、描画はさらに別のワーカーが画面に直接行う
  * （gamecube/remote-gamecube.ts）。そのため、フレームを画面の更新に合わせて待つ
@@ -73,6 +74,7 @@
  */
 
 import { createMachine, gameName, parseHardware, romSystem, type SystemFiles } from "../cores/factory";
+import type { Shades } from "../cores/gameboy/ppu/palette";
 import { isOriginalBios } from "../cores/gba/hardware";
 import {
   type Feature, type HardwareChoice, type Machine, type MachineHandle, type Player, PLAYERS, PORTS,
@@ -101,14 +103,14 @@ import { RemoteN64, WorkerFailure } from "./remote-n64";
 import { Rumble } from "./rumble";
 import { GAMECUBE_SETTINGS, GBA_BIOS, sha256Hex, Storage } from "./storage";
 import { Video } from "./video";
-import { type FilterId, isFilterId } from "./filters";
+import { type FilterId, isFilterFor, type Screen } from "./filters";
 
 // Frame rate comes from the machine (Machine.nominalFps): 60.0988 for
-// NES/SNES, 60 or in European games 50 for the N64, 59.73 for the Game Boy
-// Advance.
+// NES/SNES, 60 or in European games 50 for the N64, 59.73 for the Game Boy and
+// the Game Boy Advance.
 // フレームレートはゲーム機から得る（Machine.nominalFps）。NES と SNES は
-// 60.0988、N64 は 60、ヨーロッパ版のゲームでは 50、ゲームボーイアドバンスは
-// 59.73。
+// 60.0988、N64 は 60、ヨーロッパ版のゲームでは 50、ゲームボーイとゲームボーイ
+// アドバンスは 59.73。
 
 /**
  * Hysteresis band for the audio buffer, in seconds. While the buffer level is
@@ -173,15 +175,13 @@ function batteryKey(romHash: string, { save, saveType }: HardwareChoice): string
   return chosen ? `${romHash}:${chosen}` : romHash;
 }
 
-/** The time in seconds since 1970, as a clock on the wall shows it: a computer
- *  counts from the same moment everywhere in the world, so the time zone has to
- *  be added. (getTimezoneOffset is in minutes, and positive to the west.)
- *  1970 年からの秒数で表した、壁の時計が指す時刻。コンピューターは世界中で同じ
- *  瞬間から数えているので、時差を足す必要がある。（getTimezoneOffset の単位は分
- *  で、西側が正の値になる） */
-function wallClock(): number {
+/** Tells a cartridge what time it is. (getTimezoneOffset is in minutes, and
+ *  positive to the west, where the clocks are behind.)
+ *  カートリッジに現在の時刻を伝える。（getTimezoneOffset の単位は分で、時計が
+ *  遅れている西側が正の値になる） */
+function setWallClock(machine: Machine): void {
   const now = new Date();
-  return now.getTime() / 1000 - now.getTimezoneOffset() * 60;
+  machine.setWallClock?.(now.getTime() / 1000, -now.getTimezoneOffset() * 60);
 }
 
 export class EmuHost {
@@ -223,6 +223,11 @@ export class EmuHost {
   /** What the player chose for this game (hardware.tsx).
    *  このゲームに対してプレイヤーが選んだ設定（hardware.tsx）。 */
   hardware: HardwareChoice = {};
+  /** The picture filter for each kind of screen. What makes a TV game look
+   *  right is wrong for a handheld.
+   *  画面の種類ごとの映像フィルタ。テレビのゲームに合うものは、携帯機には合わ
+   *  ない。 */
+  private readonly filters: Record<Screen, FilterId> = { tv: "off", lcd: "off" };
   /** What belongs to a console, for all of its games.
    *  ゲーム機の側に属し、そのすべてのゲームに共通のもの。 */
   private files: SystemFiles = {};
@@ -372,6 +377,7 @@ export class EmuHost {
       muted?: boolean;
       overscan?: boolean;
       filter?: string;
+      lcdFilter?: string;
       fastMode?: boolean;
       monitor?: string;
     }>("prefs");
@@ -397,7 +403,9 @@ export class EmuHost {
     if (s.volume !== undefined) this.audio.setVolume(s.volume);
     if (s.muted !== undefined) this.audio.setMuted(s.muted);
     if (s.overscan !== undefined) this.video.setOverscan(s.overscan);
-    if (isFilterId(s.filter)) this.applyFilter(s.filter);
+    if (isFilterFor("tv", s.filter)) this.filters.tv = s.filter;
+    if (isFilterFor("lcd", s.lcdFilter)) this.filters.lcd = s.lcdFilter;
+    this.applyFilter();
     this.fastMode = s.fastMode ?? false;
     if (isMonitorMode(s.monitor)) this.applyMonitor(s.monitor);
     this.onChange();
@@ -411,7 +419,8 @@ export class EmuHost {
       volume: this.audio.volume,
       muted: this.audio.muted,
       overscan: this.video.overscan,
-      filter: this.video.filter,
+      filter: this.filters.tv,
+      lcdFilter: this.filters.lcd,
       fastMode: this.fastMode,
       monitor: this.monitor.mode,
     });
@@ -421,6 +430,12 @@ export class EmuHost {
     this.fastMode = on;
     this.persistSettings();
     this.onChange();
+  }
+
+  /** What the running game was made to be seen on.
+   *  今のゲームが、どんな画面で見る前提で作られているか。 */
+  get screen(): Screen {
+    return this.machine?.lcdGap === undefined ? "tv" : "lcd";
   }
 
   setMonitor(mode: MonitorMode): void {
@@ -441,15 +456,19 @@ export class EmuHost {
   }
 
   setFilter(filter: FilterId): void {
-    this.applyFilter(filter);
+    this.filters[this.screen] = filter;
+    this.applyFilter();
     this.persistSettings();
     this.onChange();
   }
 
-  private applyFilter(filter: FilterId): void {
+  private applyFilter(): void {
+    const filter = this.filters[this.screen];
+    if (this.video.filter === filter) return;
     try {
       this.video.setFilter(filter);
     } catch (e) {
+      this.filters[this.screen] = "off";
       console.warn(e);
       this.setNotice("this browser can't show picture filters");
     }
@@ -494,7 +513,7 @@ export class EmuHost {
     // バッテリーバックアップのあるゲームは、起動した時点でセーブ用 RAM にデータ
     // があることを前提にしている。
     if (battery) machine.loadBattery(battery);
-    machine.setWallClock?.(wallClock());
+    setWallClock(machine);
     return machine;
   }
 
@@ -657,6 +676,7 @@ export class EmuHost {
     this.input.setSystem(machine.system);
     this.video.showForeign(canvas, machine.displayAspect);
     if (!canvas) this.video.configure(machine.screenWidth, machine.screenHeight, machine.displayAspect);
+    this.applyFilter();
     this.romName = name;
     this.romHash = hash;
     this.hardware = hardware;
@@ -729,17 +749,18 @@ export class EmuHost {
     };
   }
 
-  /** Some Game Boy Advance cartridges have a clock, which stands still while the
-   *  game is paused or the page is hidden, and is wrong after loading an old
-   *  savestate. This sets it right. Not during and after movies: those begin at a
-   *  fixed time, as with everything else in the cartridge.
-   *  ゲームボーイアドバンスのカートリッジには、時計が付いたものがある。一時停止
-   *  中やページが隠れている間は止まっていて、古いステートを読み込んだ後は時刻が
-   *  合わない。ここで正しい時刻にする。ムービーの間と、その後には行わない。
-   *  ムービーは、カートリッジのほかの部分と同じように、時計も決まった時刻から
-   *  始まる。 */
+  /** Some cartridges for the Game Boy and the Game Boy Advance have a clock,
+   *  which stands still while the game is paused or the page is hidden, and is
+   *  wrong after loading an old savestate. This sets it right. Not during and
+   *  after movies: those begin at a fixed time, as with everything else in the
+   *  cartridge.
+   *  ゲームボーイとゲームボーイアドバンスのカートリッジには、時計が付いたものが
+   *  ある。一時停止中やページが隠れている間は止まっていて、古いステートを読み込ん
+   *  だ後は時刻が合わない。ここで正しい時刻にする。ムービーの間と、その後には行わ
+   *  ない。ムービーは、カートリッジのほかの部分と同じように、時計も決まった時刻
+   *  から始まる。 */
   private tellTime(): void {
-    if (this.savesKept) this.local?.setWallClock?.(wallClock());
+    if (this.savesKept && this.local) setWallClock(this.local);
   }
 
   async flushBattery(): Promise<void> {
@@ -781,10 +802,12 @@ export class EmuHost {
     await this.loadDisc(disc.source, disc.info);
   }
 
-  /** Give this game other save hardware or paks from now on, and start it
-   *  anew: games look only once, when they start, at what there is.
-   *  以後、このゲームに別のセーブ用ハードウェアやパックを使い、ゲームを最初から
-   *  始める。ゲームが接続されているものを調べるのは、起動時の 1 回だけなので。 */
+  /** Give this game other save hardware or paks from now on, or another Game
+   *  Boy, and start it anew: games look only once, when they start, at what
+   *  there is.
+   *  以後、このゲームに別のセーブ用ハードウェアやパック、またはもう一方のゲーム
+   *  ボーイを使い、ゲームを最初から始める。ゲームが接続されているものを調べるの
+   *  は、起動時の 1 回だけなので。 */
   async setHardware(hardware: HardwareChoice): Promise<void> {
     if (!this.romBytes || this.movieSession.mode !== "idle") return;
     // Before the setting changes, for the old kind of save memory.
@@ -792,6 +815,18 @@ export class EmuHost {
     await this.flushBattery();
     await Storage.saveSetting(`hardware:${this.romHash}`, hardware);
     await this.loadRom(this.romBytes, this.romName);
+  }
+
+  /** How the first Game Boy's screen looks, for this game. The game doesn't
+   *  notice, so it just goes on.
+   *  このゲームでの、初代ゲームボーイの画面の色。ゲームは気づかないので、その
+   *  まま続く。 */
+  setShades(shades: Shades): void {
+    this.hardware = { ...this.hardware, shades };
+    void Storage.saveSetting(`hardware:${this.romHash}`, this.hardware);
+    this.local?.setShades?.(shades);
+    this.present();
+    this.onChange();
   }
 
   /** Nintendo's BIOS for the Game Boy Advance, if the player has opened one.
@@ -1341,13 +1376,13 @@ export class EmuHost {
   /**
    * Replay from power-on: a fresh console, given the same input frame by
    * frame, does the same thing again. It has to be the same console: with the
-   * same save memory, and on the N64 the same paks, on the Game Boy Advance the
-   * same BIOS. The movie says which.
+   * same save memory, on the N64 the same paks, for Game Boy games the right one
+   * of the two, and on the Game Boy Advance the same BIOS. The movie says which.
    *
    * 電源投入から再生する。新しいゲーム機に、フレームごとに同じ入力を与えれば、
    * 同じ動作を繰り返す。ゲーム機の構成も同じでなければならない。セーブ用メモリ、
-   * それに N64 ではパック、ゲームボーイアドバンスでは BIOS。どれを使うかは
-   * ムービーに書いてある。
+   * それに N64 ではパック、ゲームボーイのゲームでは 2 つの本体のどちらか、ゲーム
+   * ボーイアドバンスでは BIOS。どれを使うかはムービーに書いてある。
    */
   playMovie(movie: Movie): void {
     if (!this.romBytes) return;
@@ -1416,6 +1451,7 @@ export class EmuHost {
     // ゲーム機によっては、動作中に出力の大きさが変わる（N64 の VI モードの
     // 切り替え）。大きさが同じなら、configure()は何もしない。
     this.video.configure(this.machine.screenWidth, this.machine.screenHeight, this.machine.displayAspect);
+    this.video.lcdGap = this.machine.lcdGap ?? 0;
     this.video.present(framebuffer);
     if (this.local) this.onPluginDraw(); // for a worker, see frameDone() / ワーカーの場合は frameDone()を参照
   }

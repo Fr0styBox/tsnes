@@ -45,6 +45,10 @@ export class Video {
    *  画面だけが対象。 */
   overscan = true;
 
+  /** For handhelds: the colour between the dots, see Machine.lcdGap.
+   *  携帯機用。ドットの間の色。Machine.lcdGap を参照。 */
+  lcdGap = 0;
+
   private aspect = 0;
   /** The active filter; "off" is the plain 2D path.
    *  使用中のフィルタ。"off"なら通常の 2D 描画。 */
@@ -274,7 +278,7 @@ export class Video {
     const crop = this.cropRows();
     if (this.filter !== "off" && this.filtering) {
       const rows = this.height - 2 * crop;
-      this.renderer!.draw(this.filter, this.image.data, this.width, crop, rows);
+      this.renderer!.draw(this.filter, this.image.data, this.width, crop, rows, this.lcdGap);
     } else {
       this.ctx.putImageData(this.image, 0, -crop);
     }

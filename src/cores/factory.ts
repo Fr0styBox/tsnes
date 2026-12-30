@@ -7,6 +7,9 @@
  * は Machine インターフェースだけを使い、何を読み込んだかを知る必要はない。
  */
 
+import { looksLikeGameBoy } from "./gameboy/cart/header";
+import { GameBoy } from "./gameboy/gameboy";
+import { parseGameBoyHardware } from "./gameboy/model";
 import { looksLikeDisc } from "./gamecube/disc";
 import { looksLikeGba } from "./gba/cart/cart";
 import { Gba } from "./gba/gba";
@@ -26,6 +29,7 @@ const EXTENSIONS: Readonly<Record<SystemId, readonly string[]>> = {
   snes: ["sfc", "smc"],
   n64: ["z64", "n64", "v64"],
   gamecube: ["iso", "gcm", "ciso"],
+  gameboy: ["gb", "gbc"],
   gba: ["gba", "agb"],
 };
 
@@ -48,9 +52,10 @@ export function gameName(fileName: string): string {
 }
 
 /** Which console a ROM is for, or null if it doesn't look like one. The first
- *  200 bytes are enough.
- *  ROM がどのゲーム機のものかを返す。どれにも見えなければ null。先頭の 200
- *  バイトがあれば足りる。 */
+ *  few dozen bytes are enough, except for a Game Boy game with an unusual name.
+ *  ROM がどのゲーム機のものかを返す。どれにも見えなければ null。先頭の数十
+ *  バイトがあれば足りる。ただし、拡張子が違うゲームボーイのゲームを見分けるには
+ *  全体が必要。 */
 export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null {
   // iNES magic: "NES<EOF>".
   // iNES のマジックナンバー: "NES<EOF>"。
@@ -74,7 +79,17 @@ export function romSystem(bytes: Uint8Array, fileName: string): SystemId | null 
   if (sniffN64(bytes) !== null || hasExtension(fileName, "n64")) return "n64";
 
   if (hasExtension(fileName, "snes")) return "snes";
-  if (hasExtension(fileName, "gba") || looksLikeGba(bytes)) return "gba";
+  // The names first: they are more certain than what follows.
+  // 先に名前を調べる。このあとの方法より確実だからだ。
+  if (hasExtension(fileName, "gba")) return "gba";
+  if (hasExtension(fileName, "gameboy")) return "gameboy";
+
+  if (looksLikeGba(bytes)) return "gba";
+  // A Game Boy header has only a checksum of one byte, which other files can
+  // have by chance. So this comes last.
+  // ゲームボーイのヘッダにあるのは 1 バイトのチェックサムだけで、ほかのファイル
+  // でも偶然一致することがある。そのため、これは最後にする。
+  if (looksLikeGameBoy(bytes)) return "gameboy";
   return null;
 }
 
@@ -101,6 +116,11 @@ export function createMachine(
       return new Snes(bytes);
     case "n64":
       return new N64(bytes, false, hardware);
+    case "gameboy": {
+      const machine = new GameBoy(bytes, hardware.model);
+      if (hardware.shades) machine.setShades(hardware.shades);
+      return machine;
+    }
     case "gba": {
       if (hardware.bios === "original" && !files.gbaBios) throw new Error("this needs Nintendo's BIOS (see Settings)");
       const bios = hardware.bios === "own" ? undefined : (files.gbaBios ?? undefined);
@@ -119,5 +139,5 @@ export function createMachine(
  *  Machine.hardwareText を読み戻す。書き方はゲーム機ごとに違うので、どのゲーム
  *  機のものかを指定する必要はない。 */
 export function parseHardware(text: string): HardwareChoice | null {
-  return parseN64Hardware(text) ?? parseGbaHardware(text);
+  return parseN64Hardware(text) ?? parseGameBoyHardware(text) ?? parseGbaHardware(text);
 }

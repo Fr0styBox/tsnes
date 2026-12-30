@@ -12,7 +12,7 @@ import { ROM_FILES } from "../cores/factory";
 import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
 import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
-import { FILTERS } from "./filters";
+import { filtersFor } from "./filters";
 import { recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
@@ -20,9 +20,9 @@ import { isPhone, MobileUI } from "./mobile";
 import { MonitorChoice, MonitorView } from "./monitor-view";
 import { PluginManager } from "./plugins/manager";
 
-/** What cheat codes look like on each console. Where it is empty, there are none
- *  yet (see Machine.lacks).
- *  ゲーム機ごとの、チートコードの書き方。空のものはまだ対応していない
+/** What cheat codes look like on each console. The GameCube has none yet (see
+ *  Machine.lacks).
+ *  ゲーム機ごとの、チートコードの書き方。ゲームキューブはまだ対応していない
  *  （Machine.lacks を参照）。 */
 const CHEATS: Record<SystemId, { example: string; hint: string }> = {
   nes: {
@@ -38,6 +38,10 @@ const CHEATS: Record<SystemId, { example: string; hint: string }> = {
     hint: "GameShark: one code, or several that belong together, one after the other",
   },
   gamecube: { example: "", hint: "" },
+  gameboy: {
+    example: "010963DA or DA63:09",
+    hint: "Game Genie (3-3-3 digits), GameShark (8 digits) or hex addr:value / addr?compare:value",
+  },
   gba: {
     example: "82025BC4 FFFF",
     hint: "CodeBreaker, GameShark or Action Replay: one code, or several that belong together, one after the other. Or hex addr:value",
@@ -494,7 +498,7 @@ export function App() {
             </label>
             <div class="flex flex-wrap items-center gap-2">
               <span class="text-ink-dim">filter</span>
-              {FILTERS.map(({ id, label, hint }) => (
+              {filtersFor(host.screen).map(({ id, label, hint }) => (
                 <button
                   class={`btn text-sm ${host.video.filter === id ? "btn-active" : ""}`}
                   title={hint}
@@ -665,7 +669,9 @@ export function App() {
           {host && <MonitorView host={host} />}
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gba ROM or a GameCube disc (.iso / .ciso) here</div>
+              <div class="text-ink text-xl">
+                Drop a .nes / .sfc / .z64 / .gb / .gba ROM or a GameCube disc (.iso / .ciso) here
+              </div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4

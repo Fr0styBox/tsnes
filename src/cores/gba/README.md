@@ -114,7 +114,8 @@ its own as the N64 does.
   follows the clock of your device.
 - Writing to flash memory takes no time.
 - Colors are shown as the program asks for them. The first model's screen was dark, and
-  games used brighter colors to make up for that.
+  games used brighter colors to make up for that. The picture filter "LCD" makes them
+  paler, as they were on that screen.
 
 ## What is missing or untested
 
@@ -123,6 +124,7 @@ its own as the N64 does.
 - Link cable and wireless adapter. The socket behaves as if nothing was plugged in.
 - Sensors in the cartridge (tilt, rotation, sunlight), rumble, and the e-Reader.
 - Game Boy and Game Boy Color games. The real console has a second processor for them.
+  Here, they run in [a core of their own](../gameboy/README.md).
 - The music player in the BIOS. Hardly any game uses it; they bring their own.
 - The clock's alarms.
 - In cheats: codes for the button on the device, for a changed key (DEADFACE), and for

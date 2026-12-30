@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "An emulator for the NES, SNES, N64 and GameCube in TypeScript, written as a way to learn how these consoles work",
+  "description": "An emulator for the NES, SNES, N64, GameCube and Game Boy in TypeScript, written as a way to learn how these consoles work",
   "scripts": {
     "dev": "vite",
     "build": "tsc -p tsconfig.build.json && vite build",
@@ -16,6 +16,7 @@
     "download-spc700": "bash scripts/download-spc700-tests.sh",
     "download-snes-tests": "bash scripts/download-snes-tests.sh",
     "download-n64-tests": "bash scripts/download-n64-tests.sh",
+    "download-gameboy-tests": "bash scripts/download-gameboy-tests.sh",
     "download-arm7tdmi": "bash scripts/download-arm7tdmi-tests.sh",
     "download-gba-tests": "bash scripts/download-gba-tests.sh"
   },

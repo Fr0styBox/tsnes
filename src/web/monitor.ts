@@ -130,6 +130,7 @@ const oldConsole = (d: Difference): Result[] => [
 const LINES: Readonly<Record<SystemId, (d: Difference) => Result[]>> = {
   nes: oldConsole,
   snes: oldConsole,
+  gameboy: oldConsole,
   gba: oldConsole,
   n64: (d) => {
     const [rsp, rdp, video] = [d.perFrame("rsp"), d.perFrame("rdp"), d.perFrame("video")];

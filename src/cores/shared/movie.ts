@@ -80,23 +80,25 @@ export interface MovieMeta {
   rerecordCount: number;
   author: string;
   /** The console it was recorded on, as Machine.hardwareText puts it, where
-   *  there is more than one: the N64's save memory and paks, or the Game Boy
-   *  Advance's save memory and BIOS. A game behaves differently on another one.
+   *  there is more than one: the N64's save memory and paks, which Game Boy, or
+   *  the Game Boy Advance's save memory and BIOS. A game behaves differently on
+   *  another one.
    *  記録したときのゲーム機の構成。Machine.hardwareText の形で入れる。構成が 1
-   *  つではない機種にだけある。N64 ではセーブメモリとパック、ゲームボーイ
-   *  アドバンスではセーブメモリと BIOS。構成が違うと、ゲームの動作も変わる。 */
+   *  つではない機種にだけある。N64 ではセーブメモリとパック、ゲームボーイでは
+   *  どちらの本体か、ゲームボーイアドバンスではセーブメモリと BIOS。構成が違う
+   *  と、ゲームの動作も変わる。 */
   hardware?: string;
 }
 
 export class Movie {
-  /** Per-frame pad words, exactly as setButtons takes them: 8 bits on
-   *  the NES, 10 on the Game Boy Advance, 12 on the SNES, 32 on the N64
-   *  (buttons + analog stick). One list for each of four players; on most
+  /** Per-frame pad words, exactly as setButtons takes them: 8 bits on the
+   *  NES and Game Boy, 10 on the Game Boy Advance, 12 on the SNES, 32 on the
+   *  N64 (buttons + analog stick). One list for each of four players; on most
    *  consoles two or three stay at 0.
-   *  フレームごとのパッドの値。setButtons に渡すものと同じで、NES は 8 ビット、
-   *  ゲームボーイアドバンスは 10 ビット、SNES（スーパーファミコン）は 12 ビット、
-   *  N64 は 32 ビット（ボタンと 3D スティック）。4 人分のリストがあり、ほとんどの
-   *  機種では 2 つか 3 つが 0 のまま。 */
+   *  フレームごとのパッドの値。setButtons に渡すものと同じで、NES とゲーム
+   *  ボーイは 8 ビット、ゲームボーイアドバンスは 10 ビット、SNES（スーパー
+   *  ファミコン）は 12 ビット、N64 は 32 ビット（ボタンと 3D スティック）。4 人分
+   *  のリストがあり、ほとんどの機種では 2 つか 3 つが 0 のまま。 */
   readonly pads: readonly number[][] = [[], [], [], []];
   /** Sparse frame → command map (resets mid-movie).
    *  フレーム → 操作。操作のあるフレームだけが入る（途中のリセットなど）。 */

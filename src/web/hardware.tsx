@@ -5,8 +5,12 @@
  * The emulator has a list (cores/n64/library.ts), so this is only for games
  * that aren't on it, changed ones, and for choosing another pak.
  *
- * On the Game Boy Advance, it is also how the cartridge saves. The ROM usually
- * says which way (cores/gba/cart/cart.ts), so this is only for those that say
+ * With the Game Boy, it is which of the two. The cartridge says what it was
+ * made for (cores/gameboy/model.ts), but the Color runs the old games, too, and
+ * many of the new ones run on an old Game Boy.
+ *
+ * On the Game Boy Advance, it is how the cartridge saves. The ROM usually says
+ * which way (cores/gba/cart/cart.ts), so this is only for those that say
  * nothing or something wrong. And there is the BIOS, which is the same for all
  * games.
  *
@@ -16,12 +20,17 @@
  * 一覧（cores/n64/library.ts）を持っているので、これが必要になるのは、一覧にない
  * ゲーム、改造されたゲーム、別のパックを使いたい場合だけ。
  *
- * ゲームボーイアドバンスでも、カートリッジのセーブ方式を選べる。方式はたいてい
- * ROM に書いてある（cores/gba/cart/cart.ts）ので、必要になるのは、何も書いて
- * いないか、違うことが書いてあるゲームだけ。もう 1 つは BIOS で、これはすべての
- * ゲームに共通。
+ * ゲームボーイでは、2 つの本体のどちらで動かすか。どちら向けに作られたかは
+ * カートリッジに書いてある（cores/gameboy/model.ts）。ただ、カラーでは古い
+ * ゲームも動くし、新しいゲームの多くは古いゲームボーイでも動く。
+ *
+ * ゲームボーイアドバンスでは、カートリッジのセーブ方式。たいていは ROM に書いて
+ * ある（cores/gba/cart/cart.ts）ので、必要になるのは、何も書いていないか、違う
+ * ことが書いてあるゲームだけ。もう 1 つは BIOS で、これはすべてのゲームに共通。
  */
 
+import type { Model } from "../cores/gameboy/model";
+import type { Shades } from "../cores/gameboy/ppu/palette";
 import type { SaveType as GbaSaveType } from "../cores/gba/cart/cart";
 import type { Hardware, PakType, SaveType } from "../cores/n64/library";
 import type { EmuHost } from "./emu-host";
@@ -40,6 +49,14 @@ const PAKS: Record<PakType, string> = {
   controller: "Controller Pak",
   rumble: "Rumble Pak",
 };
+const MODELS: Record<Model, string> = {
+  gameboy: "Game Boy",
+  color: "Game Boy Color",
+};
+const SHADES: Record<Shades, string> = {
+  green: "green",
+  grey: "grey",
+};
 const GBA_SAVES: Record<GbaSaveType, string> = {
   none: "nothing",
   sram: "SRAM",
@@ -56,6 +73,7 @@ interface Props {
 export function HardwareControls(props: Props) {
   switch (props.host.machine?.system) {
     case "n64": return <N64Controls {...props} />;
+    case "gameboy": return <GameBoyControls {...props} />;
     case "gba": return <GbaControls {...props} />;
     default: return null;
   }
@@ -132,6 +150,36 @@ function N64Controls({ host, phone }: Props) {
         </>
       ))}
       <span class="text-ink-dim self-center text-sm">restarts the game</span>
+    </div>
+  );
+}
+
+function GameBoyControls({ host, phone }: Props) {
+  const { hardware, soldWith } = host.machine!;
+  const { model, shades } = host.hardware;
+  return (
+    <div class={rowClass(phone)} title="For this game only.">
+      <span class={labelClass(phone)}>Runs on</span>
+      <Choice
+        phone={phone}
+        names={MODELS}
+        automatic={soldWith!.model}
+        chosen={model}
+        disabled={host.movieSession.mode !== "idle"}
+        choose={(v) => void host.setHardware({ model: v, shades })}
+      />
+      <span class="text-ink-dim self-center text-sm">restarts the game</span>
+      {hardware!.model === "gameboy" && (
+        <>
+          <span class={labelClass(phone)}>Screen</span>
+          <Choice
+            phone={phone}
+            names={SHADES}
+            chosen={shades ?? "green"}
+            choose={(v) => v && host.setShades(v)}
+          />
+        </>
+      )}
     </div>
   );
 }

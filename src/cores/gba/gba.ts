@@ -193,6 +193,11 @@ export class Gba implements Machine {
     return this.ppu.framebuffer;
   }
 
+  /** The space between the screen's dots is covered in black, as on the Game
+   *  Boy Color.
+   *  画面のドットの隙間は、ゲームボーイカラーと同じように、黒で覆われている。 */
+  readonly lcdGap = 0xff000000;
+
   frameCount(): number {
     return this.ppu.frame;
   }
@@ -328,8 +333,8 @@ export class Gba implements Machine {
     this.cart.loadBattery(saved);
   }
 
-  setWallClock(now: number): void {
-    this.cart.rtc?.setTime(now - UNTIL_2000);
+  setWallClock(now: number, ahead = 0): void {
+    this.cart.rtc?.setTime(now + ahead - UNTIL_2000);
   }
 
   // ---- sound / 音声 ----------------------------------------------------------------

@@ -164,6 +164,16 @@ the scanline counter on A12).
 - [movie.ts](../src/cores/shared/movie.ts): a TAS recording is one number per
   controller per frame. NES movies import and export as FM2, for FCEUX. The
   other consoles use `.tsm`.
+- [input-viewer.ts](../src/web/input-viewer.ts): draws the controllers over the
+  game. Each is a list of buttons and sticks with their places. The page and the
+  videos use the same function.
+- [export/](../src/web/export/): makes a video file from a movie. A worker runs
+  the movie again on a console of its own ([film.ts](../src/web/export/film.ts)),
+  has the browser compress each frame
+  ([export-worker.ts](../src/web/export/export-worker.ts)), and writes the MP4
+  file itself ([mp4.ts](../src/web/export/mp4.ts), which explains the format). The
+  time of each frame comes from the console, not from a clock. So none is
+  missing, however fast or slow the computer is.
 - [input.ts](../src/web/input.ts) and [rumble.ts](../src/web/rumble.ts):
   keyboard, gamepads and touch become one pad word per player, and the N64's
   Rumble Pak or a Game Boy cartridge with a motor shakes whatever can shake.

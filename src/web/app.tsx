@@ -6,16 +6,18 @@
  * 読み込み。エミュレーター本体は EmuHost にある。
  */
 
-import { useEffect, useRef, useState } from "preact/hooks";
+import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks";
 import { EmuHost } from "./emu-host";
 import { ROM_FILES } from "../cores/factory";
 import { type Player, PLAYERS, PORTS, type SystemId } from "../cores/machine";
 import { CardSheet } from "./cards";
 import { DiscSheet, KeptDiscs, type Picked } from "./discs";
+import { ExportPanel } from "./export/export-view";
 import { filtersFor } from "./filters";
 import { recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
+import { InputViewer } from "./input-viewer";
 import { isPhone, MobileUI } from "./mobile";
 import { MonitorChoice, MonitorView } from "./monitor-view";
 import { PluginManager } from "./plugins/manager";
@@ -86,9 +88,11 @@ export function App() {
   /** Whose keys the settings show. / 設定画面にどのプレイヤーのキーを表示するか。 */
   const [keysOf, setKeysOf] = useState<Player>(0);
   const [showPlugins, setShowPlugins] = useState(false);
+  const [showExport, setShowExport] = useState(false);
   const [picked, setPicked] = useState<Picked | null>(null);
   const [showCard, setShowCard] = useState(false);
   const pluginsRef = useRef<PluginManager | null>(null);
+  const viewerRef = useRef<InputViewer | null>(null);
   const pluginColRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const pluginFileRef = useRef<HTMLInputElement>(null);
@@ -148,7 +152,12 @@ export function App() {
     host.onPluginFrame = () => plugins.dispatchFrame();
     host.onPluginRomLoad = () => plugins.dispatchRomLoad();
     host.onPluginStateLoad = () => plugins.dispatchStateLoad();
-    host.onPluginDraw = () => plugins.dispatchDraw();
+    const viewer = new InputViewer(overlayRef.current!, () => host.shownInputs);
+    viewerRef.current = viewer;
+    host.onPluginDraw = () => {
+      plugins.dispatchDraw();
+      viewer.draw();
+    };
     host.pluginsActive = () => plugins.anyActive;
     plugins.attachOverlay(overlayRef.current!);
     pluginsRef.current = plugins;
@@ -156,6 +165,12 @@ export function App() {
       if (plugins.plugins.length > 0) setShowPlugins(true);
     });
   }, []);
+
+  // The page renders when the viewer is switched on or off, and when something
+  // beside the picture may have moved it.
+  // ページが再描画されるのは、ビューアーのオンとオフを切り替えたときや、横にあるもの
+  // のせいで画像が動いたかもしれないとき。
+  useLayoutEffect(() => viewerRef.current?.draw());
 
   // Hand the column's element to the manager whenever Preact has made a new
   // one.
@@ -213,6 +228,8 @@ export function App() {
   // そのため。
   const host = hostRef.current;
   const session = host?.movieSession;
+  /** How far the video is that is being made. / 作っている動画の進み具合。 */
+  const exporting = host?.exporter.progress ?? null;
   /** Plugins that load with one click. / クリック 1 回で読み込めるプラグイン。 */
   const examples = pluginsRef.current?.bundled.names ?? [];
   const sheetDone = (problem = ""): void => {
@@ -413,6 +430,21 @@ export function App() {
             </button>
           </>
         )}
+        <button
+          class={`btn ${host?.inputsShown ? "btn-active" : ""}`}
+          onClick={() => host?.showInputs(!host.inputsShown)}
+          title="Show the controllers over the game, with the buttons that are pressed"
+        >
+          Inputs
+        </button>
+        <button
+          class={`btn ${showExport ? "btn-active" : ""}`}
+          disabled={!showExport && !host?.canExportVideo && exporting === null}
+          onClick={() => setShowExport((s) => !s)}
+          title="Make a video file from the movie that was recorded or played last"
+        >
+          Video…{exporting === null ? "" : ` ${Math.floor(100 * exporting)}%`}
+        </button>
 
         {/* Hidden file pickers: browsers only open one from a real
             <input>, so the buttons above click these.
@@ -655,6 +687,13 @@ export function App() {
               </button>
             </label>
           ))}
+        </div>
+      )}
+
+      {/* ---- make a video from a movie ---- / ムービーから動画を作る */}
+      {showExport && host && (
+        <div class="bg-panel-2 flex flex-wrap items-center gap-3 border-b border-black px-3 py-2">
+          <ExportPanel host={host} />
         </div>
       )}
 

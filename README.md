@@ -68,8 +68,8 @@ The GameCube's tests need no downloads.
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
 the NES, SNES, N64, Game Boy and Game Boy Advance have all of them. The GameCube
-is new, and so far has only its in-game saves, the controllers and the
-performance monitor.
+is new, and so far has only its in-game saves, the controllers, the input viewer
+and the performance monitor.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -77,6 +77,13 @@ performance monitor.
   re-record from a savestate. The cores are deterministic, so a movie plays
   back bit for bit. NES movies import and export as FM2 (FCEUX); the other
   consoles use a text format of their own, `.tsm`.
+- **Input viewer**: the controllers over the game, with the buttons lit that are
+  pressed, whether by you, a plugin or a movie. Switch it on with *Inputs*.
+- **Videos of movies**: *Video…* makes an MP4 file from the movie that was
+  recorded or played last, right in the browser. It has every frame, with the
+  sound in step, and the picture filter and the inputs if they are on. It usually
+  takes less time than the movie lasts, and the game can go on meanwhile. Needs a
+  browser with WebCodecs, such as a current Chrome or Safari.
 - **Cheats**: Game Genie and raw addresses on the NES and SNES (there also as
   Pro Action Replay codes), GameShark on the N64, Game Genie, GameShark and raw
   addresses on the Game Boy, and CodeBreaker, GameShark and Action Replay on the

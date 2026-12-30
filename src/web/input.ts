@@ -58,7 +58,7 @@ export const StickKey = {
  *  スティックは八角形の穴の中で動くので、斜めでは縦横それぞれ約 70 までになる。
  *  ゲームはこの範囲を前提に作られている（マリオが走るのは、端の近くまで倒した
  *  ときだけ）。 */
-const STICK_EDGE = 84;
+export const STICK_EDGE = 84;
 const STICK_CORNER = 70;
 const WALK = 0.45;
 /** Sticks don't come back to the exact centre.
@@ -125,7 +125,7 @@ export const GcKey = {
 
 /** Its sticks go about this far, also in an eight-sided hole.
  *  スティックが動くのはおよそこの範囲まで。これも八角形の穴の中で動く。 */
-const GC_EDGE = 100;
+export const GC_EDGE = 100;
 const GC_CORNER = 72;
 /** Shoulder buttons that are pressed further than this click.
  *  L・R ボタンは、これより深く押すとカチッと鳴る。 */

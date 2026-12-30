@@ -39,7 +39,8 @@ export interface CheatMemory {
    *  ない。値のうち、入りきらないビットは無視する。 */
   read(address: number, size: Size): number;
   write(address: number, size: Size, value: number): void;
-  /** Run a function that is in memory. / メモリにある関数を実行する。 */
+  /** Run a function that is in memory. Throws if it doesn't return, or can't be executed.
+   *  メモリにある関数を実行する。戻ってこないか、実行できなければ例外を投げる。 */
   call(address: number): void;
 }
 
@@ -129,6 +130,8 @@ export class GameCubeCheats extends CheatEngine {
   private changed = false;
   /** Texts that were taken apart before. / 一度解釈した文字列。 */
   private readonly known = new Map<string, Codes>();
+  /** A cheat went wrong and was switched off. / チートが失敗し、オフにされた。 */
+  onFailure: (cheat: Cheat, reason: string) => void = () => {};
 
   constructor(private readonly memory: CheatMemory) {
     super();
@@ -151,13 +154,23 @@ export class GameCubeCheats extends CheatEngine {
     if (this.changed) this.settle();
     for (const cheat of this.cheats) {
       if (!cheat.enabled) continue;
-      const codes = this.codes(cheat);
-      if (codes.kind === "action-replay") runActionReplay(codes.words, this.memory);
-      else {
-        const at = this.placed.get(cheat.source);
-        if (at !== undefined) this.gecko.run(at, at + bytesOf(codes));
+      try {
+        this.execute(cheat);
+      } catch (e) {
+        // Codes contain programs, and those can have mistakes. The game goes on without.
+        // コードにはプログラムが含まれ、間違いもありうる。ゲームは、そのチートなしで続ける。
+        cheat.enabled = false;
+        this.refresh();
+        this.onFailure(cheat, e instanceof Error ? e.message : String(e));
       }
     }
+  }
+
+  private execute(cheat: Cheat): void {
+    const codes = this.codes(cheat);
+    if (codes.kind === "action-replay") return runActionReplay(codes.words, this.memory);
+    const at = this.placed.get(cheat.source);
+    if (at !== undefined) this.gecko.run(at, at + bytesOf(codes));
   }
 
   /** Bring memory in line with the list. / メモリを一覧に合わせる。 */
@@ -168,8 +181,10 @@ export class GameCubeCheats extends CheatEngine {
       if (!wanted.has(source)) this.gecko.undo(at, at + bytesOf(this.known.get(source) ?? parse(source)));
     }
     if (this.place(wanted)) return;
-    // It's full of old ones. Then these have to go.
-    // 古いものでいっぱいになった。そこで、それらを片付ける。
+    // It's full of old ones. Then these have to go, even though the game might just be in
+    // one of them. There is no other room.
+    // 古いものでいっぱいになった。ゲームがちょうどその中を実行しているおそれはあるが、
+    // ほかに場所がないので片付ける。
     this.gecko.undo(ROOM, ROOM_END);
     this.placed.clear();
     this.place(wanted);

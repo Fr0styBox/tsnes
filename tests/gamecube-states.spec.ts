@@ -28,6 +28,7 @@ import * as A from "../src/cores/gamecube/bench/asm";
 import { bootProgram, looksLikeProgram, prepareForMovie } from "../src/cores/gamecube/boot";
 import { Disc } from "../src/cores/gamecube/disc";
 import { GameCube } from "../src/cores/gamecube/gamecube";
+import { PictureMaker } from "../src/cores/gamecube/gx/picture";
 import { GcButton } from "../src/cores/gamecube/pad";
 import { exportTsm, importTsm, Movie, MovieSession } from "../src/cores/shared/movie";
 import { pack, unpack } from "../src/web/gamecube/pack";
@@ -119,6 +120,22 @@ describe("save states", () => {
     expect(play(gc, 5)).not.toEqual(after);
     session.load(state);
     expect(play(gc, 5)).toEqual(after);
+  });
+
+  it("don't bring along pixels that were still waiting", async () => {
+    // What the processor writes to the chip's screen is collected first (gx/pokes.ts).
+    // プロセッサがチップの画面に書き込んだものは、まずためられる（gx/pokes.ts）。
+    const gc = new GameCube(Disc.none());
+    bootProgram(gc, PROGRAM);
+    gc.parser.drawing = new PictureMaker(gc.mem, gc.parser);
+    gc.write(0xcc001002, 2, 0x18); // write colour and alpha / 色とアルファを書く
+    gc.write(0xcc001006, 2, 7 << 8);
+    const state = gc.saveState();
+    gc.write(0xc8000000, 4, 0xff112233);
+    gc.loadState(state);
+    expect(gc.read(0xc8000000, 4) & 0xffffff).toBe(0);
+    gc.write(0xc8000000, 4, 0xff112233);
+    expect(gc.read(0xc8000000, 4) & 0xffffff).toBe(0x112233);
   });
 
   it("are refused by another game, which goes on undisturbed", async () => {

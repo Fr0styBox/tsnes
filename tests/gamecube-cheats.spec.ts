@@ -233,8 +233,22 @@ describe("Gecko codes", () => {
     expect(pressed).toEqual([0, 1, 1, 1, 1, 0, 0, 1]);
   });
 
-  it("can't stop the console", () => {
-    expect(after("66200000 00000000\n6620FFFE 00000000\n04001000 00000001").at(0x1000)).toBe("00000000");
+  it("are switched off if they don't end", () => {
+    // The first one jumps to itself. The second one writes 32,768 values each time round.
+    // 1 つ目は自分自身にジャンプする。2 つ目は、1 周ごとに 32,768 個の値を書き込む。
+    for (const code of ["6620FFFF 00000000", "00003000 7FFF0000\n6620FFFE 00000000"]) {
+      const memory = new Memory();
+      const cheats = new GameCubeCheats(memory);
+      const failed: string[] = [];
+      cheats.onFailure = (cheat, reason) => void failed.push(`${cheat.label}: ${reason}`);
+      cheats.add(parseGameCubeCheat(code, "endless"));
+      cheats.add(parseGameCubeCheat("04001000 00000001"));
+      cheats.run();
+      cheats.run();
+      expect(failed).toEqual(["endless: it doesn't come to an end"]);
+      expect(cheats.cheats.map((c) => c.enabled)).toEqual([false, true]);
+      expect(memory.at(0x1000)).toBe("00000001"); // the others go on / ほかのチートは続く
+    }
   });
 
   it("are refused if something is wrong", () => {
@@ -351,13 +365,35 @@ describe.each(consoles)("codes with instructions, %s", (_, make) => {
     expect(gc.now).toBe(other.now);
   });
 
-  it("C0: may not come back", async () => {
+  it("C2: two at the same place, and then none", async () => {
     const gc = await make();
-    gc.cheats.add(parseGameCubeCheat(`C0000000 00000001\n${word(A.b(0))} 00000000`));
+    const other = INSERT.replace(word(A.li(8, 0x77)), word(A.li(8, 0x88)));
+    gc.cheats.add(parseGameCubeCheat(INSERT));
+    gc.cheats.add(parseGameCubeCheat(other));
+    for (let i = 0; i < 3; i++) gc.runField();
+    expect(at(gc, 0x10010)).toBe(0x88); // the later one wins / 後のほうが有効になる
+    gc.cheats.remove(1);
+    for (let i = 0; i < 2; i++) gc.runField();
+    expect(at(gc, 0x10010)).toBe(0x77);
+    gc.cheats.remove(0);
     gc.runField();
-    const count = at(gc, 0x10000);
-    gc.runField();
-    expect(at(gc, 0x10000)).toBeGreaterThan(count);
+    expect(at(gc, 0x4018)).toBe(LOOP[6]);
+  });
+
+  it.each([
+    ["don't come back", word(A.b(0)), "come to an end"],
+    ["have no end", word(A.li(6, 5)), "unknown instruction"], // what follows is 0 / 続きは 0
+  ])("C0: are switched off if they %s", async (_, instruction, reason) => {
+    const [gc, other] = [await make(), await make()];
+    const failed: string[] = [];
+    gc.cheats.onFailure = (_, why) => void failed.push(why);
+    gc.cheats.add(parseGameCubeCheat(`C0000000 00000001\n${instruction} 00000000`));
+    for (const console of [gc, other]) for (let i = 0; i < 3; i++) console.runField();
+    expect(failed).toHaveLength(1);
+    expect(failed[0]).toContain(reason);
+    // And the game hasn't noticed. / そして、ゲームは気づいていない。
+    expect(at(gc, 0x10000)).toBe(at(other, 0x10000));
+    expect(gc.now).toBe(other.now);
   });
 
   it("are a part of save states", async () => {

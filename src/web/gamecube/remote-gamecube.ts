@@ -41,7 +41,7 @@ import { parseGameCubeCheat } from "../../cores/gamecube/cheats/cheats";
 import type { Cheat } from "../../cores/shared/cheats";
 import type { AudioRing } from "../audio-ring";
 import { RemoteCheats, WorkerFailure } from "../remote-n64";
-import type { Condition, FieldReply, Now, Reply, Request } from "./gamecube-server";
+import type { Condition, FieldReply, Now, Reply, Request, Saves } from "./gamecube-server";
 import { Packer } from "./pack";
 import type { NewLook, RenderMessage, Start } from "./render-worker";
 import type { Look } from "./renderer";
@@ -60,7 +60,12 @@ export class RemoteGameCube implements MachineHandle {
   readonly screenWidth = WIDTH;
   readonly screenHeight = HEIGHT;
   readonly framebuffer = null;
-  readonly cheats = new RemoteCheats((cheats) => this.post({ type: "cheats", cheats }));
+  readonly cheats = new RemoteCheats((cheats) => {
+    this.cheatChanges++;
+    this.post({ type: "cheats", cheats });
+  });
+  /** How often the player has changed the list. / プレイヤーが一覧を変えた回数。 */
+  private cheatChanges = 0;
   /** Fields are ordered one by one, each at the moment when it should start.
    *  (The N64's are ordered when the display ticks. Its pictures come to the
    *  page and are shown at the next tick, so that is early enough.)
@@ -74,6 +79,8 @@ export class RemoteGameCube implements MachineHandle {
   /** The game has saved: batteryRam() is new.
    *  ゲームがセーブし、batteryRam()の内容が新しくなった。 */
   onSaved: () => void = () => {};
+  /** A cheat went wrong, and is off now. / チートが失敗し、オフになった。 */
+  onCheatFailed: (message: string) => void = () => {};
   /** A field or a whole worker failed. / フィールドの処理か、ワーカー全体が失敗した。 */
   onCrash: (message: string) => void = () => {};
 
@@ -194,11 +201,14 @@ export class RemoteGameCube implements MachineHandle {
   }
 
   /** Off and on again, for a movie: with an empty memory card, and a clock that always starts
-   *  at the same time.
+   *  at the same time. Returns what the game had saved until then, if onSaved hasn't told yet.
    *  電源を入れ直す。ムービーのためのもので、メモリーカードは空になり、時計はいつも同じ時刻
-   *  から始まる。 */
-  async powerOn(): Promise<void> {
-    this.adopt(await this.ask<Now>({ type: "powerOn", id: 0 }));
+   *  から始まる。それまでにゲームがセーブした内容を、onSaved でまだ知らせていなければ返す。 */
+  async powerOn(): Promise<Saves | null> {
+    const { cheatChanges } = this;
+    const { saves, ...now } = await this.ask<Now & { saves: Saves | null }>({ type: "powerOn", id: 0 });
+    this.adopt(now, cheatChanges);
+    return saves;
   }
 
   get hash(): string {
@@ -283,13 +293,17 @@ export class RemoteGameCube implements MachineHandle {
     });
   }
 
-  /** The console has jumped to another time. / 本体が別の時点に移った。 */
-  private adopt({ count, fps, card, cheats }: Now): void {
+  /** The console has jumped to another time. `cheatChanges` is from when that was ordered.
+   *  本体が別の時点に移った。`cheatChanges` は、それを依頼したときの値。 */
+  private adopt({ count, fps, card, cheats }: Now, cheatChanges: number): void {
     this.count = count;
     this.fps = fps;
     this.condition.card = card;
-    this.cheats.cheats = cheats; // not refresh(): this came from there
-                                 // refresh()はしない。向こうから来たものなので
+    // Unless the player has changed the list in the meantime: that arrived there afterwards,
+    // so it's what counts. (Not refresh(): this came from there.)
+    // ただし、その間にプレイヤーが一覧を変えていれば、それは後から向こうに届いているので、
+    // そちらが有効。（refresh()はしない。向こうから来たものなので。）
+    if (cheatChanges === this.cheatChanges) this.cheats.cheats = cheats;
     this.rumble = 0;
   }
 
@@ -315,6 +329,12 @@ export class RemoteGameCube implements MachineHandle {
         this.saved = true;
         this.onSaved();
         return;
+      case "cheatFailed": {
+        const cheat = this.cheats.cheats.find((c) => c.source === reply.source);
+        if (cheat) cheat.enabled = false;
+        this.onCheatFailed(`the cheat "${cheat?.label ?? reply.source}" was switched off: ${reply.reason}`);
+        return;
+      }
       case "progress":
         this.progress(reply.text);
         return;
@@ -396,7 +416,8 @@ export class RemoteGameCube implements MachineHandle {
   async loadState(data: Uint8Array | Promise<Uint8Array>): Promise<void> {
     const state = Promise.resolve(data).then((file) => this.packer.unpack(file));
     const nothing = new Uint8Array(0);
-    this.adopt(await this.ask<Now>({ type: "load", id: 0, state: { core: nothing, images: nothing } }, [], state));
+    const { cheatChanges } = this;
+    this.adopt(await this.ask<Now>({ type: "load", id: 0, state: { core: nothing, images: nothing } }, [], state), cheatChanges);
   }
 
   parseCheatInput(input: string, label?: string): Cheat {

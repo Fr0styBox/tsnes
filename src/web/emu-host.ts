@@ -525,7 +525,10 @@ export class EmuHost {
       this.remote = machine;
       machine.onFrame = (frame: FrameDone) => this.frameDone(frame);
       machine.onCrash = (message) => this.crashed(message);
-      if (machine instanceof RemoteGameCube) machine.onSaved = () => void this.saved(machine);
+      if (machine instanceof RemoteGameCube) {
+        machine.onSaved = () => void this.saved(machine);
+        machine.onCheatFailed = (message) => this.setNotice(message, 10_000);
+      }
     } else {
       this.local = machine;
     }
@@ -859,8 +862,13 @@ export class EmuHost {
       return;
     }
     const { romHash } = this;
-    await Storage.saveState(romHash, slot, await this.machine.saveState());
-    this.setNotice(`state ${slot} saved`);
+    try {
+      await Storage.saveState(romHash, slot, await this.machine.saveState());
+      this.setNotice(`state ${slot} saved`);
+    } catch (e) {
+      // For example, no space left. / たとえば、空き容量がない場合。
+      this.setNotice(`state ${slot} couldn't be saved: ${e instanceof Error ? e.message : String(e)}`, 10_000);
+    }
   }
 
   async loadStateSlot(slot: number): Promise<void> {
@@ -896,8 +904,13 @@ export class EmuHost {
       this.setNotice(`state ${slot} is empty`);
       return;
     }
-    await this.enterState(data);
-    this.setNotice(`state ${slot} loaded`);
+    try {
+      await this.enterState(data);
+      this.setNotice(`state ${slot} loaded`);
+    } catch (e) {
+      // It may be from an older version. / 古いバージョンのものかもしれない。
+      this.setNotice(`state ${slot} couldn't be loaded: ${e instanceof Error ? e.message : String(e)}`, 10_000);
+    }
   }
 
   private async enterState(data: Uint8Array): Promise<void> {
@@ -1326,12 +1339,21 @@ export class EmuHost {
     // 直前の数秒分は、まだ保存されていないかもしれない。（セーブ用メモリの
     // 読み取りはその場で済み、時間がかかるのは書き込みだけ。）
     void this.flushBattery();
+    const { savesKept } = this;
+    const key = batteryKey(this.romHash, this.hardware);
     this.savesKept = false;
     this.restartPacing();
     if (this.remote instanceof RemoteN64) {
       void this.remote.powerOn(null, null, hardware).catch((e) => this.crashed(String(e)));
     } else if (this.remote) {
-      void this.remote.powerOn().catch((e) => this.crashed(String(e)));
+      void this.remote.powerOn().then(async (saves) => {
+        // From before the movie, so this is the player's, unless another movie was running.
+        // ムービーより前のものなので、プレイヤーのデータ。ただし、別のムービーの途中だった場合
+        // は違う。
+        if (!saves || !savesKept) return;
+        await Storage.saveBattery(key, saves.card);
+        await Storage.saveSetting(GAMECUBE_SETTINGS, saves.settings);
+      }).catch((e) => this.crashed(String(e)));
     } else {
       this.local = createMachine(this.romBytes!, this.romName, hardware);
       this.connectAudio();

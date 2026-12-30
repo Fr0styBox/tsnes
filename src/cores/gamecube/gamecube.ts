@@ -107,9 +107,9 @@ const USUAL_BYTES = RAM_SIZE + 0x1400000;
 /** For call(): where functions return to. No program is there.
  *  call()用。関数の戻り先。ここにプログラムはない。 */
 const NOWHERE = 0x80000000;
-/** And when to give up, if one doesn't: after so many jumps.
- *  戻ってこない関数を諦めるまでのジャンプの回数。 */
-const MOST_BLOCKS = 1 << 17;
+/** And when to give up, if one doesn't: after so many instructions.
+ *  戻ってこない関数を諦めるまでの命令数。 */
+const MOST_INSTRUCTIONS = 1_000_000;
 /** MSR: addresses are translated, for instructions and for data.
  *  MSR のビット。命令とデータのアドレス変換を有効にする。 */
 const MSR_TRANSLATE = 0x30;
@@ -360,12 +360,18 @@ export class GameCube implements Machine, Hardware {
     const before = u8.slice(0, RESERVED);
     i32[MSR >> 2] = (i32[MSR >> 2] & ~MSR_EE) | MSR_FP | MSR_TRANSLATE;
     i32[LR >> 2] = NOWHERE;
+    i32[LEFT >> 2] = MOST_INSTRUCTIONS;
     this.cpu.pc = address;
-    for (let blocks = 0; this.cpu.pc !== NOWHERE && blocks < MOST_BLOCKS; blocks++) {
-      i32[LEFT >> 2] = 1 << 20;
-      this.cpu.runBlock(1 << 16);
+    try {
+      while (this.cpu.pc !== NOWHERE) {
+        // Waiting makes no sense, as no time passes. A loop that does it sets LEFT to 0.
+        // 時間が進まないので、待っても意味がない。待つだけのループは LEFT を 0 にする。
+        if (i32[LEFT >> 2] <= 0) throw new Error("its instructions don't come to an end");
+        this.cpu.runBlock(1 << 16);
+      }
+    } finally {
+      u8.set(before);
     }
-    u8.set(before);
   }
 
   /** Fields until the reset button is released again.
@@ -697,6 +703,7 @@ export class GameCube implements Machine, Hardware {
     r.bytes(u8.subarray(RAM, RAM + RAM_SIZE));
     r.bytes(u8.subarray(LOCKED_CACHE, LOCKED_CACHE + LOCKED_CACHE_SIZE));
     r.bytes(u8.subarray(PIPE, PIPE + u32[PIPE_COUNT >> 2]));
+    this.pokes.clear();
     this.turnStart = r.f64();
     this.resetFields = r.u32();
     this.timeLow = r.u32();

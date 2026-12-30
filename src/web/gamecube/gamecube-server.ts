@@ -52,8 +52,10 @@ export type Request =
   /** Switch on. `pictures`: the end of the channel to who draws.
    *  電源を入れる。`pictures` は、描画側につながるチャンネルの端。 */
   | { type: "start"; id: number; source: GameSource; pictures: MessagePort | null }
-  /** Off and on again, as at the beginning of a movie. The answer is Now, as for "load".
-   *  電源を入れ直す。ムービーの始まりに使う。返事は、"load"と同じく Now。 */
+  /** Off and on again, as at the beginning of a movie. The answer is Now, as for "load",
+   *  and with it Saves, if the player's haven't been sent yet.
+   *  電源を入れ直す。ムービーの始まりに使う。返事は、"load"と同じく Now。プレイヤーの
+   *  セーブデータがまだ送られていなければ、Saves も付く。 */
   | { type: "powerOn"; id: number }
   | RunRequest
   /** The answer is a SavedState. The next fields don't wait for it.
@@ -134,6 +136,13 @@ export interface Condition extends Now {
   warning: string | null;
 }
 
+/** What a console keeps when it's off: the memory card, and the settings.
+ *  電源を切っても本体に残るもの。メモリーカードと設定。 */
+export interface Saves {
+  card: Uint8Array;
+  settings: Uint8Array;
+}
+
 export type Reply =
   | FieldReply
   | { type: "done"; id: number; value: unknown }
@@ -143,7 +152,10 @@ export type Reply =
    *  settings, which some games change.
    *  ゲームがセーブした。メモリーカードと本体の設定のコピー。設定を書き換える
    *  ゲームもある。 */
-  | { type: "saved"; card: Uint8Array; settings: Uint8Array }
+  | ({ type: "saved" } & Saves)
+  /** A cheat went wrong, and is off now. `source` says which one.
+   *  チートが失敗し、オフになった。どのチートかは `source` でわかる。 */
+  | { type: "cheatFailed"; source: string; reason: string }
   /** What it's doing before it can start.
    *  始められるようになるまでに、いま何をしているか。 */
   | { type: "progress"; text: string };
@@ -156,6 +168,9 @@ const CARD_BYTES = 0x200000;
 /** Milliseconds without a change after which a save is complete.
  *  変更がこの時間（ミリ秒）なければ、セーブは終わったとみなす。 */
 const QUIET = 500;
+/** How long finishSaving() waits at most: 10 seconds.
+ *  finishSaving()が待つ最大の時間。10 秒。 */
+const MOST_FIELDS = 600;
 
 /** The time where the player is, in seconds since 2000: the console's clock
  *  has no time zones. (getTimezoneOffset() is in minutes, and positive to
@@ -233,11 +248,39 @@ export class GameCubeServer {
         );
         return;
       }
-      case "load": session.load(r.state); break;
-      case "powerOn": session.powerOn(prepareForMovie);
+      case "load":
+        session.load(r.state);
+        this.send({ type: "done", id: r.id, value: this.now(session) }, []);
+        break;
+      case "powerOn": {
+        const saves = await this.finishSaving(session);
+        session.powerOn(prepareForMovie);
+        this.send({ type: "done", id: r.id, value: { ...this.now(session), saves } }, []);
+      }
     }
-    this.send({ type: "done", id: r.id, value: this.now(session) }, []);
     this.noticeChanges(session.gc);
+  }
+
+  /** Before the console is switched off: is the game just saving? Then let it finish, as half
+   *  a save is worse than none. It runs on until nothing has changed for half a second. Returns
+   *  what the page doesn't have yet, or null.
+   *  電源を切る前に呼ぶ。ゲームがちょうどセーブ中なら、最後までさせる。途中までのセーブデータ
+   *  は、ないよりも悪いからだ。0.5 秒の間変化がなくなるまで、そのまま実行を続ける。ページがま
+   *  だ持っていない内容を返す。なければ null。 */
+  private async finishSaving(session: Session): Promise<Saves | null> {
+    if (this.saving === undefined) return null;
+    clearTimeout(this.saving);
+    this.saving = undefined;
+    const { exi } = session.gc;
+    const changes = (): number => exi.cards[0]!.changes + exi.settings.changes;
+    if (this.out) this.out.on = false;
+    for (let quiet = 0, last = changes(), fields = 0; quiet < 30 && fields < MOST_FIELDS; fields++) {
+      await session.ready();
+      session.gc.runField();
+      quiet = changes() === last ? quiet + 1 : 0;
+      last = changes();
+    }
+    return { card: exi.cards[0]!.data.slice(), settings: exi.settings.sram.slice() };
   }
 
   private now({ gc }: Session): Now {
@@ -265,6 +308,7 @@ export class GameCubeServer {
     });
     const { gc, drawing } = session;
     const { disc } = gc;
+    gc.cheats.onFailure = ({ source }, reason) => this.send({ type: "cheatFailed", source, reason }, []);
     await session.compileAhead(() => gc.runField(), progress);
     progress("getting ready: shaders");
     await drawing?.prepared;
@@ -309,6 +353,7 @@ export class GameCubeServer {
     this.changes = changes;
     clearTimeout(this.saving);
     this.saving = setTimeout(() => {
+      this.saving = undefined;
       const [data, settings] = [card.data.slice(), exi.settings.sram.slice()];
       this.send({ type: "saved", card: data, settings }, [data.buffer, settings.buffer]);
     }, QUIET);

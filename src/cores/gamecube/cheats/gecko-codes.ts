@@ -147,9 +147,11 @@ export function checkGecko(words: readonly number[]): number[] {
  *  あるアドレスから別のアドレスへジャンプする命令。b（オペコード 18）で、距離を含む。 */
 const jump = (from: number, to: number): number => (0x48000000 | ((to - from) & 0x03fffffc)) >>> 0;
 
-/** More steps than any list needs. One that never ends must not stop the console.
- *  どの一覧にも十分なステップ数。終わらない一覧があっても、本体を止めてはならない。 */
-const MOST_STEPS = 200_000;
+/** More steps than any list needs. One that never ends must not stop the console. A line
+ *  is a step, and so is every value that it writes.
+ *  どの一覧にも十分なステップ数。終わらない一覧があっても、本体を止めてはならない。1 行
+ *  を 1 ステップと数え、行が書き込む値も 1 つずつ数える。 */
+const MOST_STEPS = 1_000_000;
 
 /** An instruction of the game that was replaced by a jump.
  *  ジャンプに置き換えられた、ゲームの命令。 */
@@ -165,11 +167,17 @@ export class GeckoHandler {
    *  16 個の戻り先。それぞれアドレスとカウンタからなる。 */
   private readonly places = new Uint32Array(32);
   private replaced: Replaced[] = [];
+  /** Those of the current run. / 今回の実行でのステップ数。 */
+  private steps = 0;
 
   constructor(private readonly memory: CheatMemory) {}
 
-  /** Go through the lines between two addresses, once.
-   *  2 つのアドレスの間にある行を、1 回実行する。 */
+  private count(steps: number): void {
+    if ((this.steps += steps) > MOST_STEPS) throw new Error("it doesn't come to an end");
+  }
+
+  /** Go through the lines between two addresses, once. Throws if that takes too long.
+   *  2 つのアドレスの間にある行を、1 回実行する。時間がかかりすぎれば例外を投げる。 */
   run(start: number, end: number): void {
     const { memory, registers, places } = this;
     let base = 0x80000000;
@@ -186,7 +194,9 @@ export class GeckoHandler {
     const endOne = (): void => void (status >>>= 1);
 
     let at = start;
-    for (let steps = 0; at >= start && at < end && steps < MOST_STEPS; steps++) {
+    this.steps = 0;
+    while (at >= start && at < end) {
+      this.count(1);
       const first = memory.read(at, 4);
       const second = memory.read(at + 4, 4);
       const line = at;
@@ -310,11 +320,13 @@ export class GeckoHandler {
       case Type.Write8:
       case Type.Write16: {
         const size = type === Type.Write8 ? 1 : 2;
+        this.count(second >>> 16);
         for (let i = 0; i <= second >>> 16; i++) memory.write(address + i * size, size, second);
         return;
       }
       case Type.Write32: return memory.write(address, 4, second);
       case Type.Text:
+        this.count(second);
         for (let i = 0; i < second; i++) memory.write(address + i, 1, memory.read(data + i, 1));
         return;
       case Type.Row: {
@@ -322,6 +334,7 @@ export class GeckoHandler {
         // 2 行目は、大きさ、追加の個数、間隔、足していく値。
         const how = memory.read(data, 4);
         const size = sizeOf(how >>> 28);
+        this.count((how >>> 16) & 0xfff);
         for (let i = 0; i <= ((how >>> 16) & 0xfff); i++) {
           memory.write(address + i * (how & 0xffff), size, second + Math.imul(i, memory.read(data + 4, 4)));
         }
@@ -340,6 +353,7 @@ export class GeckoHandler {
       case Type.SetRegister: registers[n] = address + (t ? registers[n] : 0); return;
       case Type.Load: registers[n] = memory.read(address, sizeOf(t)); return;
       case Type.Store:
+        this.count((first >>> 4) & 0xfff);
         for (let i = 0; i <= ((first >>> 4) & 0xfff); i++) memory.write(address + i * sizeOf(t), sizeOf(t), registers[n]);
         return;
       case Type.Calculate:
@@ -367,6 +381,7 @@ export class GeckoHandler {
         const plus = (which: number): number => second + (which === 15 ? origin : registers[which]);
         const source = type === Type.CopyTo ? registers[from] : plus(from);
         const target = type === Type.CopyTo ? plus(n) : registers[n];
+        this.count((first >>> 8) & 0xffff);
         for (let i = 0; i < ((first >>> 8) & 0xffff); i++) memory.write((target + i) >>> 0, 1, memory.read((source + i) >>> 0, 1));
       }
     }
@@ -375,11 +390,17 @@ export class GeckoHandler {
   /** Put a jump where the game has another instruction.
    *  ゲームの命令があるところに、ジャンプを置く。 */
   private replace(address: number, jump: number): void {
-    const was = this.memory.read(address, 4);
+    let was = this.memory.read(address, 4);
     if (was === jump) return;
-    // Some games load parts of their program again and again, and overwrite it.
-    // プログラムの一部を何度も読み込むゲームでは、これが上書きされることもある。
-    this.replaced = this.replaced.filter((r) => r.address !== address);
+    // If two codes want the same place, there is a jump already, and the game's instruction
+    // is what that one has replaced. But it may also be a new one: some games load parts of
+    // their program again and again.
+    // 2 つのコードが同じ場所を使うときは、すでにジャンプがある。ゲームの命令は、そのジャンプ
+    // が置き換えたもののほうになる。ただし、新しい命令が入っていることもある。プログラムの
+    // 一部を何度も読み込むゲームがあるため。
+    const before = this.replaced.find((r) => r.address === address);
+    if (before?.jump === was) was = before.was;
+    this.replaced = this.replaced.filter((r) => r !== before);
     this.replaced.push({ address, was, jump });
     this.memory.write(address, 4, jump);
   }

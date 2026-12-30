@@ -296,9 +296,11 @@ export interface PluginApi {
 
   cheats: {
     /** Game Genie code or hex "AAAA:VV" / "AAAA?CC:VV"; on the N64, GameShark
-     *  codes. Returns its index. Throws if it can't be read.
+     *  codes; on the GameCube, all lines of a Gecko or Action Replay code.
+     *  Returns its index. Throws if it can't be read.
      *  Game Genie のコード、または 16 進数の"AAAA:VV"か"AAAA?CC:VV"。N64 では
-     *  GameShark のコード。番号を返す。読み取れなければ例外を投げる。 */
+     *  GameShark のコード、ゲームキューブでは Gecko コードか Action Replay の
+     *  コードのすべての行。番号を返す。読み取れなければ例外を投げる。 */
     add(code: string, label?: string): number;
     removeAt(index: number): void;
     toggle(index: number, enabled: boolean): void;

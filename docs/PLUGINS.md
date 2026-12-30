@@ -100,9 +100,9 @@ and get `api` as the argument of each. They still work. To move one to version 2
 - On the N64, `mem.read16` now has the console's byte order (see below).
 
 **On the GameCube**, plugins can't read the game's memory yet: `mem.read`
-returns 0. `mem.write`, `gfx`, `tas`, `state` and `cheats` don't work either.
-Counting frames, pressing buttons, drawing over the game and controlling the
-emulator do.
+returns 0. `mem.write` and `gfx` don't work either. Everything else does. As on
+the N64, `cheats`, `emu.reset` and `state.load` take effect just before the next
+frame.
 
 ## The API (v2)
 
@@ -210,6 +210,7 @@ a state.
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie or "AAAA:VV" / "AAAA?CC:VV"
 api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark, one code or several
+api.cheats.add("0445BF28 000003E7");           // GameCube: Gecko, or Action Replay
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

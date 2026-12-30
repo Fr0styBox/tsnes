@@ -192,8 +192,8 @@ export function createPluginApi(
       load(handle) {
         const m = machine();
         if (!m) throw new Error("no ROM loaded");
-        // The N64 does this before its next frame, not right now.
-        // N64 ではすぐにではなく、次のフレームの前に読み込まれる。
+        // The N64 and GameCube do this before their next frame, not right now.
+        // N64 とゲームキューブではすぐにではなく、次のフレームの前に読み込まれる。
         const done = m.loadState(handle.data);
         done?.catch((e) => console.error(`plugin "${pluginName}": state.load:`, e));
         const session = bridge.movieSession();

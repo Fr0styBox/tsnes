@@ -42,7 +42,7 @@ Needs Node 22 or newer.
 
 ```sh
 npm install
-npm run dev    # then drop a .nes, .sfc, .z64 or GameCube .iso file onto the page
+npm run dev    # then drop a .nes, .sfc, .z64 or GameCube .iso or .dol file onto the page
 ```
 
 To run the tests, download the test ROMs first. They are not in the
@@ -54,7 +54,7 @@ npm run download-65816       # SNES CPU test vectors (about 600 MB)
 npm run download-spc700      # SNES sound CPU test vectors
 npm run download-snes-tests  # SNES test ROMs
 npm run download-n64-tests   # N64 test ROMs (about 300 MB)
-npm test                     # about 1,700 tests, no browser needed
+npm test                     # about 1,900 tests, no browser needed
 ```
 
 The GameCube's tests need no downloads.
@@ -62,8 +62,8 @@ The GameCube's tests need no downloads.
 ## Features
 
 These sit above the common [`Machine`](src/cores/machine.ts) interface, so
-the NES, SNES and N64 have all of them. The GameCube is new, and so far has
-only its in-game saves, the controllers and the performance monitor.
+all consoles have them. Only plugins can do less on the GameCube: they can't
+read the game's memory yet.
 
 - **Savestates**: four slots in the browser, plus export to a file. In-game
   saves are kept too.
@@ -72,10 +72,13 @@ only its in-game saves, the controllers and the performance monitor.
   back bit for bit. NES movies import and export as FM2 (FCEUX); the other
   consoles use a text format of their own, `.tsm`.
 - **Cheats**: Game Genie and raw addresses on the NES and SNES (there also as
-  Pro Action Replay codes), GameShark on the N64.
+  Pro Action Replay codes), GameShark on the N64, Gecko and Action Replay codes
+  on the GameCube.
 - **Controllers**: keyboard and gamepads, all remappable. Two players, four on
   the N64 and GameCube, with rumble.
-- **Picture filters**: smooth, soft, scanlines and CRT. Off by default.
+- **Picture filters**: smooth, soft, scanlines and CRT. The GameCube also has
+  anti-aliasing, and the filter against flickering that the console had for old
+  televisions. All are off by default.
 - **Performance monitor**: frames per second, time per frame with a graph, and
   what each part of the console takes, in the corner of the picture. Off by
   default. Choose *small* or *full* in Settings or the phone menu.
@@ -105,7 +108,7 @@ These are the defaults. Change them in Settings.
 | Right Shift | Select | Select | | |
 
 For every console: `P` pauses, `\` advances one frame, and holding `Tab` fast
-forwards. `F1`-`F4` save a state and `F5`-`F8` load it, except on the GameCube.
+forwards. `F1`-`F4` save a state and `F5`-`F8` load it.
 
 ## GameCube discs
 
@@ -113,7 +116,8 @@ A disc has 1.4 GB, so it isn't loaded as a whole. Open an `.iso`, `.gcm` or
 `.ciso` file, and tick **Keep on this device** if there is space: the browser
 then stores a copy, which it reads much faster than the file. Next time, you can
 start the game without choosing the file. Without the tick, the game is played
-from the file, and nothing is copied.
+from the file, and nothing is copied. Programs that people write for the
+GameCube at home are single `.dol` files, and open in the same way.
 
 The first minute stutters, because the game is being translated for your device.
 That is remembered, so later starts are smoother. If a game is slow all the

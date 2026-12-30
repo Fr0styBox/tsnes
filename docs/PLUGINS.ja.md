@@ -74,7 +74,7 @@ npm run build-plugin -- plugins/my-tracker.ts
 - `onUnload` でしていたことは、`api.onCleanup(() => ...)` に入れます。パネルは自動的に空になります。
 - N64 の `mem.read16` は、本体のバイト順で読むようになりました（後の説明を参照）。
 
-**ゲームキューブ**では、まだプラグインからゲームのメモリを読めません。`mem.read` は 0 を返します。`mem.write`、`gfx`、`tas`、`state`、`cheats` も使えません。フレームを数えること、ボタンを押すこと、ゲームの上に描くこと、エミュレーターを操作することはできます。
+**ゲームキューブ**では、まだプラグインからゲームのメモリを読めません。`mem.read` は 0 を返します。`mem.write` と `gfx` も使えません。それ以外はすべて使えます。N64 と同じく、`cheats`、`emu.reset`、`state.load` は、次のフレームの直前に反映されます。
 
 ## API（v2）
 
@@ -147,6 +147,7 @@ api.state.load(h);            // 元に戻す。記録中なら録り直しに�
 ```js
 const i = api.cheats.add("GOSSIP", "label");   // Game Genie、または "AAAA:VV"、"AAAA?CC:VV"
 api.cheats.add("D0339EA8 0020 8133B176 4240"); // N64: GameShark。1つでも複数でもよい
+api.cheats.add("0445BF28 000003E7");           // ゲームキューブ: Gecko コードか Action Replay
 api.cheats.toggle(i, false); api.cheats.removeAt(i); api.cheats.list()
 ```
 

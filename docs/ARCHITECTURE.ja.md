@@ -61,12 +61,12 @@ DMC チャンネルが DMA でサンプルを読むときは、バスを通じ�
 - [n64-server.ts](../src/web/n64-server.ts) と [remote-n64.ts](../src/web/remote-n64.ts): 専用のスレッドで動く N64 と、ページ側でその代わりを務めるもの。ページがフレームを注文し、ワーカーが届けます。注文にはそのフレームの入力が含まれているので、ムービーも正確に再生されます。NES と SNES は処理が軽いので、ページのスレッドで動きます。
 - [remote-gamecube.ts](../src/web/gamecube/remote-gamecube.ts): ゲームキューブ用の同じ仕組み。こちらはスレッドが 2 つ必要です。1 つは本体を動かし、もう 1 つはグラフィックスチップを使って、専用のキャンバスに絵を描きます。そのピクセルがページに渡ることはありません。
 - [video.ts](../src/web/video.ts): PPU のフレームバッファ（ABGR）は、メモリ上の並びが ImageData と同じなので、1 回コピーするだけで表示できます。
-- [filters.ts](../src/web/filters.ts): 完成したフレームにかける画面フィルタ（Smooth、Soft、Scanlines、CRT）。WebGL2 のシェーダーで、初期設定ではオフです。設定画面かスマートフォンのメニューで選びます。
+- [filters.ts](../src/web/filters.ts): 完成したフレームにかける画面フィルタ（Smooth、Soft、Scanlines、CRT）。WebGL2 のシェーダーで、初期設定ではオフです。設定画面かスマートフォンのメニューで選びます。ゲームキューブの描画用のワーカーも、同じシェーダーを使います。
 - [monitor.ts](../src/web/monitor.ts) と [monitor-view.tsx](../src/web/monitor-view.tsx): ゲームの上に表示するパフォーマンスモニター。それぞれのコアは、ゲームがコントローラーを読んだフレームの数などの累計を持っています（[machine.ts](../src/cores/machine.ts) の `meters()`）。モニターは 1 秒に 1 回、それがどれだけ増えたかを調べます。コアは時計を持たないので、時間を計るときは外から時計を渡します。渡すのは、モニターが表示されている間だけです。
 - [touch.tsx](../src/web/touch.tsx): スマートフォンの画面に出る操作ボタン。キーボードやゲームパッドと同じ、フレームごとのコントローラーの値になります。
-- [movie.ts](../src/cores/shared/movie.ts): TAS の記録は、コントローラーごと、フレームごとに数値 1 つです。NES のムービーは、FCEUX で使える FM2 形式で読み書きします。ほかのゲーム機では `.tsm` を使います。
+- [movie.ts](../src/cores/shared/movie.ts): TAS の記録は、コントローラーごと、フレームごとに数値 1 つです（アナログ入力の多いゲームキューブでは 2 つ）。NES のムービーは、FCEUX で使える FM2 形式で読み書きします。ほかのゲーム機では `.tsm` を使います。
 - [input.ts](../src/web/input.ts) と [rumble.ts](../src/web/rumble.ts): キーボード、ゲームパッド、タッチの入力を、プレイヤーごとに 1 つの値にまとめます。N64 の振動パックは、振動できる機器があればそれを震わせます。
-- [cheats.ts](../src/cores/nes/cheats.ts): Game Genie のコードがどのように文字に並べ替えられているか、CPU が読む値をどう置き換えるか。RAM の値を固定するコードも扱います。
+- [cheats.ts](../src/cores/nes/cheats.ts): Game Genie のコードがどのように文字に並べ替えられているか、CPU が読む値をどう置き換えるか。RAM の値を固定するコードも扱います。コードの種類はコアごとに違い、ゲームキューブの [Gecko コード](../src/cores/gamecube/cheats/gecko-codes.ts)は小さなプログラミング言語になっています。
 
 ## 正しさの確かめ方
 

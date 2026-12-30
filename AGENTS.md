@@ -65,9 +65,9 @@ npx vite-node scripts/test-gx.ts
 - **Savestates contain everything.** A new field that changes while running
   has to be in `saveState()` and `loadState()`, in the same order. Then raise
   the version: `NES_STATE_FORMAT` in `nes.ts`, `N64_STATE_FORMAT` in `n64.ts`,
-  or `STATE_VERSION` in `shared/serialize.ts` for the SNES and shared parts
-  (this one invalidates the states of all consoles). The GameCube has no
-  savestates yet.
+  `GAMECUBE_STATE_FORMAT` in `gamecube.ts`, or `STATE_VERSION` in
+  `shared/serialize.ts` for the SNES and shared parts (this one invalidates the
+  states of all consoles).
 - **`peek()` has no side effects.** Plugins and debuggers call it all the
   time.
 - **No allocation in hot loops**: CPU step, PPU dot, pixel, sound sample.

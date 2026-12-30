@@ -690,7 +690,7 @@ export function App() {
           {host && <MonitorView host={host} />}
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
-              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM or a GameCube disc (.iso / .ciso) here</div>
+              <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 ROM, or a GameCube disc (.iso / .ciso) or program (.dol) here</div>
               <div>
                 arrows move · Z=B · X=A · Enter=Start · RShift=Select · Tab
                 holds fast-forward · P pauses · \ steps a frame · F1-F4

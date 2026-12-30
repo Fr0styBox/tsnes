@@ -56,10 +56,10 @@ const start = (shared: boolean, worker = new FakeWorker()): Promise<RemoteN64> =
   RemoteN64.start(worker, rom(), null, shared);
 
 /** Order a frame and wait for it. / 1 フレームを注文し、届くまで待つ。 */
-function frame(m: RemoteN64): Promise<FrameReply> {
+function frame(m: RemoteN64, meters = false): Promise<FrameReply> {
   return new Promise((resolve) => {
     m.onFrame = resolve;
-    m.order({ sound: true, picture: true, skip: 0, watched: true });
+    m.order({ sound: true, picture: true, skip: 0, watched: true, meters });
   });
 }
 
@@ -99,6 +99,25 @@ describe.skipIf(!haveN64Rom(ROM)).each([
       expect(there.peek(0x10000000 + (a & 0xffff))).toBe(here.peek(0x10000000 + (a & 0xffff)));
     }
     for (let a = 0; a < 0x2000; a += 7) expect(there.peek(0xa4000000 + a)).toBe(here.peek(0xa4000000 + a));
+  });
+
+  it("being measured changes nothing, and the parts fit into the whole", async () => {
+    const [plain, measured] = [await start(shared), await start(shared)];
+    let [whole, parts, last] = [0, 0, 0];
+    for (let f = 0; f < 30; f++) {
+      expect((await frame(plain)).meters).toBeNull();
+      const { ms, meters } = await frame(measured, true);
+      whole += ms;
+      parts = meters!.rsp + meters!.rdp + meters!.video;
+      expect(parts).toBeGreaterThanOrEqual(last); // they only go up / 増える一方
+      last = parts;
+    }
+    expect(parts).toBeGreaterThan(0);
+    expect(parts).toBeLessThanOrEqual(whole);
+    expect(measured.meters().rdp).toBeGreaterThan(0);
+    // This one draws a new picture whenever it can. / この ROM は、できしだい次の画像を描く。
+    expect(measured.meters().pictures).toBeGreaterThan(0);
+    expectSame(await measured.saveState(), await plain.saveState());
   });
 
   it("keeps the order of frames, resets and states, however many are on order", async () => {

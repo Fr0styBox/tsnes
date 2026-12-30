@@ -97,6 +97,23 @@ export interface GfxView {
 }
 
 /**
+ * Totals for the performance monitor (src/web/monitor.ts), by name. They only
+ * go up, so that whoever wants to know what happened in some second or frame
+ * reads them before and after, and subtracts.
+ *
+ * They describe the emulator at work, not the console. So nothing in a core may
+ * depend on them, and they don't belong in savestates.
+ *
+ * パフォーマンスモニター（src/web/monitor.ts）のための累計。名前で引く。値は増え
+ * る一方なので、ある 1 秒間や 1 フレームの間のことを知りたければ、前と後に読ん
+ * で引き算をする。
+ *
+ * これらが表すのはエミュレーターの働きぶりで、ゲーム機の状態ではない。そのため、
+ * コアの動作がこの値に左右されてはならず、ステートセーブにも含めない。
+ */
+export type Meters = Readonly<Record<string, number>>;
+
+/**
  * What the page and plugins can do with a console, whichever thread it runs
  * on. Consoles on the page are Machines (below); the N64 and the GameCube run
  * in a worker, and something on the page stands in for them with just this
@@ -220,6 +237,12 @@ export interface MachineHandle {
   /** Short status-bar text ("mapper 4", "LoROM + SRAM"...).
    *  ステータスバーに出す短い文字列（"mapper 4"、"LoROM + SRAM"など）。 */
   statusText(): string;
+
+  /** What there is to say about the work so far. Which names there are is up
+   *  to the console: see each core.
+   *  これまでの処理についての累計。どんな名前があるかは機種によって違うので、
+   *  それぞれのコアを参照。 */
+  meters(): Meters;
 }
 
 /** The console itself. / ゲーム機そのもの。 */
@@ -261,6 +284,14 @@ export interface Machine extends MachineHandle {
    *  初代ゲームボーイだけ。4 段階の濃さをどんな色で表示するか。ゲームからはわ
    *  からない。 */
   setShades?(shades: Shades): void;
+
+  /** For consoles whose meters() include times, in milliseconds. A core must
+   *  not look at a clock, so whoever wants times has to give it one. It is only
+   *  used for measuring. null, the default: the times stand still.
+   *  meters()に時間（ミリ秒）が含まれる機種用。コアは時計を見てはならないので、
+   *  時間を知りたい側が時計を渡す。使うのは計測だけ。標準の null なら、時間の値
+   *  は変わらない。 */
+  stopwatch?: (() => number) | null;
 
   /** Fast mode, for consoles that have one: how many pictures in a row may
    *  be left out to save time. 0, the default, is exact.

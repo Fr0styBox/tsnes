@@ -14,7 +14,7 @@
  */
 
 import { CheatEngine, type Cheat } from "../shared/cheats";
-import type { Machine } from "../machine";
+import type { Machine, Meters } from "../machine";
 import {
   readEnvelope,
   StateReader,
@@ -57,6 +57,13 @@ export class Snes implements Machine {
   readonly screenHeight = 224;
   readonly framebuffer: Uint32Array;
   readonly cheats = new CheatEngine();
+  /** Frames in which the game read a controller. Most games do that once each
+   *  time they have worked out what happens next. A frame without it is one
+   *  that the game needed more time for: a "lag frame".
+   *  ゲームがコントローラーを読んだフレームの数。たいていのゲームは、次の動きを
+   *  計算し終えるたびに 1 回読む。読まなかったフレームは、ゲームの処理が間に合
+   *  わなかったフレームで、「ラグフレーム」と呼ばれる。 */
+  private updates = 0;
 
   readonly cart: SnesCart;
   readonly bus: SBus;
@@ -132,6 +139,10 @@ export class Snes implements Machine {
     return this.bus.frame;
   }
 
+  meters(): Meters {
+    return { updates: this.updates };
+  }
+
   /** Same 21.477272 MHz master grid as the NES: 1364x262 clocks/frame.
    *  NES と同じ 21.477272 MHz のマスタークロックで、1 フレームは 1364x262
    *  クロック。 */
@@ -149,10 +160,11 @@ export class Snes implements Machine {
    * 次のフレームに数える。
    */
   runFrame(): void {
-    const frame = this.bus.frame;
+    const { frame, padReads } = this.bus;
     while (this.bus.frame === frame) {
       if (!this.cpu.serviceInterrupts()) this.cpu.step();
     }
+    if (this.bus.padReads !== padReads) this.updates++;
     this.cheats.applyRamFreezes((addr, value) => this.pokeRam(addr, value));
   }
 

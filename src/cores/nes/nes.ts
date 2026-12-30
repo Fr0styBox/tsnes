@@ -27,7 +27,7 @@ import type { RomImage } from "./cart/ines";
 import type { Clock, Mapper } from "./cart/mapper";
 import { Button, Controller } from "./controller";
 import { Cpu } from "./cpu/cpu";
-import type { Machine } from "../machine";
+import type { Machine, Meters } from "../machine";
 import { Ppu } from "./ppu/ppu";
 import {
   readEnvelope,
@@ -56,6 +56,13 @@ export class Nes implements Machine {
   readonly bus: Bus;
   readonly cpu: Cpu;
   readonly cheats = new CheatEngine();
+  /** Frames in which the game read a controller. Most games do that once each
+   *  time they have worked out what happens next. A frame without it is one
+   *  that the game needed more time for: a "lag frame".
+   *  ゲームがコントローラーを読んだフレームの数。たいていのゲームは、次の動きを
+   *  計算し終えるたびに 1 回読む。読まなかったフレームは、ゲームの処理が間に合
+   *  わなかったフレームで、「ラグフレーム」と呼ばれる。 */
+  private updates = 0;
 
   constructor(
     readonly rom: RomImage,
@@ -105,9 +112,11 @@ export class Nes implements Machine {
    *  PPU が今のフレームを描き終わるまで実行する。 */
   runFrame(): void {
     const frame = this.ppu.frame;
+    const { padReads } = this.bus;
     while (this.ppu.frame === frame) {
       this.cpu.step();
     }
+    if (this.bus.padReads !== padReads) this.updates++;
     // RAM freezes, in the style of the Pro Action Replay (PAR), write their
     // bytes again once per frame.
     // プロアクションリプレイ（PAR）方式の RAM 固定は、フレームごとに 1 回、値を
@@ -158,6 +167,10 @@ export class Nes implements Machine {
 
   frameCount(): number {
     return this.ppu.frame;
+  }
+
+  meters(): Meters {
+    return { updates: this.updates };
   }
 
   peek(addr: number): number {

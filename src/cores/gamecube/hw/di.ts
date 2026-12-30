@@ -43,9 +43,12 @@ const CONTROL = 0x1c;
 const ANSWER = 0x20;
 
 /** Status: pairs of "allowed" and "has happened", for three interrupts: an
- *  error, "done", and "interrupted as you wanted". Only the second comes here.
+ *  error, "done", and "interrupted as you wanted". The last never comes here, and
+ *  an error only if there is no disc.
  *  ステータス。「許可」と「発生した」のビットの組が、エラー、完了、要求どおりの
- *  中断という 3 種類の割り込みについてある。ここで起きるのは 2 番目だけ。 */
+ *  中断という 3 種類の割り込みについてある。3 番目はここでは起きず、エラーが起きる
+ *  のはディスクがないときだけ。 */
+const FAILED = 0x04;
 const DONE = 0x10;
 const HAPPENED = 0x54;
 
@@ -114,6 +117,11 @@ const BUFFER = 0x100000;
 const AHEAD = 0x80000;
 /** From the buffer to RAM. An estimate. / バッファから RAM へ。推定値。 */
 const BUFFER_BYTES_PER_SECOND = 15_000_000;
+/** What the drive answers when it's asked for the error: it has no disc (03), and
+ *  the error's number, which is one of those that CD drives for PCs use.
+ *  エラーの内容を尋ねられたときの、ドライブの答え。ディスクがないこと（03）と、エ
+ *  ラーの番号。番号は、パソコンの CD ドライブと同じもの。 */
+const NO_DISC = 0x03023a00;
 /** Commands that don't read. / 読み込み以外のコマンド。 */
 const SHORT = CLOCK * 0.0002;
 
@@ -151,7 +159,9 @@ export class DiscInterface implements Device {
       this.update();
     } else if (reg === COVER) regs[i] = (v & 2) | (regs[i] & 4 & ~v);
     else {
-      regs[i] = v;
+      // DMA goes to RAM only, in lines of 32 bytes: there are no other bits.
+      // DMA の相手は RAM だけで、単位は 32 バイトのライン。ほかのビットは存在しない。
+      regs[i] = reg === ADDRESS || reg === LENGTH ? v & 0x3ffffe0 : v;
       if (reg === CONTROL && v & 1) this.start();
     }
   }
@@ -165,7 +175,7 @@ export class DiscInterface implements Device {
     const reads = regs[COMMAND >> 2] >>> 24 === 0xa8;
     const bytes = regs[LENGTH >> 2];
     let time = SHORT;
-    if (reads) {
+    if (reads && this.disc.present) {
       const offset = this.offset();
       this.disc.prepare(offset, bytes);
       time = this.timeFor(offset, bytes);
@@ -214,8 +224,15 @@ export class DiscInterface implements Device {
   private finish(): void {
     const { regs } = this;
     const { mem } = this.m;
-    const command = regs[COMMAND >> 2];
-    switch (command >>> 24) {
+    const command = regs[COMMAND >> 2] >>> 24;
+    regs[CONTROL >> 2] &= ~1; // not busy any more / もう処理中ではない
+    // Reading and seeking need a disc. / 読み込みとシークには、ディスクが要る。
+    if (!this.disc.present && (command === 0xa8 || command === 0xab)) {
+      regs[STATUS >> 2] |= FAILED;
+      this.update();
+      return;
+    }
+    switch (command) {
       case 0x12: { // identify: the drive's type and date / 識別: ドライブの種類と日付
         mem.store(regs[ADDRESS >> 2], new Uint8Array(32));
         mem.writePhysical(regs[ADDRESS >> 2] + 4, 0x20020402);
@@ -229,14 +246,16 @@ export class DiscInterface implements Device {
         this.due = Infinity;
         break;
       }
-      // Seek, error (none), and playing music straight from the disc, which
-      // is always at its end here.
-      // シーク、エラー（なし）、ディスクから直接流す音楽。音楽は、ここでは
-      // いつも終わりまで来ていることにする。
+      case 0xe0: // what was the error? / エラーの内容は？
+        regs[ANSWER >> 2] = this.disc.present ? 0 : NO_DISC;
+        break;
+      // Seek, and playing music straight from the disc, which is always at its end
+      // here.
+      // シークと、ディスクから直接流す音楽。音楽は、ここではいつも終わりまで来て
+      // いることにする。
       default: regs[ANSWER >> 2] = 0;
     }
     regs[LENGTH >> 2] = 0; // it counts down to nothing / 0 まで減っていく
-    regs[CONTROL >> 2] &= ~1; // not busy any more / もう処理中ではない
     regs[STATUS >> 2] |= DONE;
     this.update();
   }

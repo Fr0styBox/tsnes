@@ -73,9 +73,9 @@
 import {
   C, COLOUR_WORDS, COPY, DRAW, MATRIX_FLOATS, type Picture, PIXELS_BYTES, PIXELS_BYTES_INDIRECT, type ProgramKey, R, RECORD, SHOW,
 } from "../../cores/gamecube/gx/records";
-import { mapsOf, pixelShader, vertexShader } from "../../cores/gamecube/gx/shader";
+import { mapsOf, pixelShader, readsScreen, vertexShader } from "../../cores/gamecube/gx/shader";
 import { decodeTexture, levelSize, textureBytes } from "../../cores/gamecube/gx/texture";
-import { VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
+import { EXTRA_WORDS, VERTEX_WORDS } from "../../cores/gamecube/gx/vertices";
 
 const WIDTH = 640;
 const HEIGHT = 528;
@@ -110,6 +110,8 @@ interface Program {
    *  値。-1: なし。 */
   alphaPlace: WebGLUniformLocation | null;
   alpha: number;
+  /** It needs to know what is on the screen. / 画面に今ある色を必要とする。 */
+  behind: boolean;
   /** When it was given to the compiler. / コンパイラに渡した時刻。 */
   since: number;
 }
@@ -146,18 +148,28 @@ void main() {
 }`;
 /** Which parts of the screen's colour go where, by format. 16 is added for
  *  brightness, 32 for depth, and 64 if the screen has alpha: see copy() in
- *  gx/picture.ts. Of the formats for depth, only 6 and 11 are known from games.
- *  Brightness goes from 16 to 235, as on television, not from 0 to 255.
+ *  gx/picture.ts. For depth, not all of them exist.
+ *  Brightness goes from 16 to 235, as on television, not from 0 to 255. It takes the
+ *  place of red. In those of green and blue are the "colour differences" (Cb and Cr), as on
+ *  television as well: how blue and how red it is, where 128 means not at all.
+ *  `light` is what to multiply colours with, in 64ths, and then to raise them to the power
+ *  of. The chip calculates with whole numbers; how it rounds is known from Dolphin's hardware
+ *  tests gxtest/copyfilter and gxtest/intensity.
  *  スクリーンの色のどの成分をどこに入れるかを、フォーマットごとに決める。輝度
  *  なら 16、深度なら 32、スクリーンにアルファがあれば 64 が加わる。
- *  gx/picture.ts の copy()を参照。深度のフォーマットのうち、ゲームで使われて
- *  いるのが確認できているのは 6 と 11 だけ。輝度の範囲は 0〜255 ではなく、テレビと
- *  同じ 16〜235。 */
+ *  gx/picture.ts の copy()を参照。深度には、一部のフォーマットしかない。輝度の
+ *  範囲は 0〜255 ではなく、テレビと同じ 16〜235 で、赤の場所に入る。緑と青の場所には、
+ *  これもテレビと同じ「色差」（Cb と Cr）が入る。青みと赤みの強さを表し、128 なら
+ *  どちらでもない。`light` は、色に掛ける値（64 分の 1 単位）と、その後のべき乗の指数。
+ *  チップは整数で計算する。丸め方は、Dolphin のハードウェアテスト gxtest/copyfilter と
+ *  gxtest/intensity でわかっている。 */
 const COPY_PIXEL = `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
-uniform sampler2D screen, far; uniform int format; in vec2 at; out vec4 result;
+uniform sampler2D screen, far; uniform int format; uniform vec2 light; in vec2 at; out vec4 result;
+// What remains of a colour in so many bits. / 決まったビット数に減らしたあとの色。
+vec4 only(vec4 c, vec4 bits) { return floor(floor(c * 255.0 + 0.5) / exp2(8.0 - bits)) / (exp2(bits) - 1.0); }
 void main() {
   int f = format & 15;
   if ((format & 32) != 0) {
@@ -167,15 +179,30 @@ void main() {
     // 24 ビットなので、最も遠い深度が 1 つ増え、ここでは 0 になってしまう。）
     int z = int(round(texture(far, at).r * 16777215.0));
     vec4 c = vec4(ivec4(z >> 16, z >> 8, z, 255) & 255) / 255.0;
-    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 3 ? c.gggr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.bbbg : c;
+    result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : c;
+    if (f == 0) result = only(result, vec4(4));
     return;
   }
   vec4 c = texture(screen, at);
   if ((format & 64) == 0) c.a = 1.0;
-  if ((format & 16) != 0) c.rgb = vec3(dot(c.rgb, vec3(0.257, 0.504, 0.098)) + 16.0 / 255.0);
+  ivec3 rgb = min(((ivec3(c.rgb * 255.0 + 0.5) * int(light.x)) >> 6) & 511, 255);
+  if (light.y != 1.0) rgb = ivec3(pow(vec3(rgb) / 255.0, vec3(light.y)) * 255.0 + 0.5);
+  if ((format & 16) != 0) {
+    ivec3 sums = rgb.r * ivec3(66, -38, 112) + rgb.g * ivec3(129, -74, -94) + rgb.b * ivec3(25, 112, -18);
+    rgb = ((sums + 128) >> 8) + ivec3(16, 128, 128);
+  }
+  c.rgb = vec3(rgb) / 255.0;
   result = f == 0 || f == 1 || f == 8 ? c.rrrr : f == 2 || f == 3 ? c.rrra : f == 7 ? c.aaaa :
     f == 9 ? c.gggg : f == 10 ? c.bbbb : f == 11 ? c.rrrg : f == 12 ? c.gggb : f == 4 ? vec4(c.rgb, 1) : c;
+  if (f == 0 || f == 2) result = only(result, vec4(4));
+  else if (f == 4) result = only(result, vec4(5, 6, 5, 1));
+  else if (f == 5) result = result.a >= 224.0 / 255.0 ? only(result, vec4(5, 5, 5, 1)) : only(result, vec4(4, 4, 4, 3));
 }`;
+
+/** By how much to brighten a copy, by the two bits for it. They stand for the
+ *  differences between kinds of televisions.
+ *  コピーを明るくする強さ。2 ビットの値で選ぶ。テレビの種類による違いに対応する。 */
+const GAMMA = [1, 1.7, 2.2, 2.2];
 
 export class Renderer {
   /** For measurements. `blocked`: milliseconds in which everything waited for
@@ -205,15 +232,20 @@ export class Renderer {
    *  belong together, and what is where in a vertex.
    *  画像ごとに 1 組を使う。TURNS を参照。「頂点配列」（vertex array）は、どの
    *  バッファが組になっているかと、頂点のどこに何があるかを覚えておく。 */
-  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table }[];
+  private readonly turns: { array: WebGLVertexArrayObject; vertices: WebGLBuffer; indices: WebGLBuffer; blocks: WebGLBuffer; sizes: number[]; matrices: Table; colours: Table; extras: Table }[];
   private turn = 0;
   private readonly screen: Image;
   /** How far away everything on it is. A texture, so that it can be copied.
    *  スクリーン上の各点の遠さ（深度）。コピーできるように、テクスチャにして
    *  ある。 */
   private readonly far: WebGLTexture;
+  /** A copy of the screen, for programs that need to know what is there. Few games do
+   *  that, so it's only made when the first one asks.
+   *  スクリーンのコピー。そこにある色を必要とするプログラムが使う。そうするゲームは
+   *  少ないので、最初に必要になったときに作る。 */
+  private behind: WebGLTexture | null = null;
   private readonly copyProgram: WebGLProgram;
-  private readonly copyPlaces: { part: WebGLUniformLocation | null; format: WebGLUniformLocation | null };
+  private readonly copyPlaces: Record<"part" | "format" | "light", WebGLUniformLocation | null>;
   /** For drawing without vertices from a buffer.
    *  バッファの頂点を使わずに描くためのもの。 */
   private readonly nothing: WebGLVertexArrayObject;
@@ -252,9 +284,10 @@ export class Renderer {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
 
     this.copyProgram = this.link(COPY_VERTEX, COPY_PIXEL).program;
-    this.copyPlaces = { part: gl.getUniformLocation(this.copyProgram, "part"), format: gl.getUniformLocation(this.copyProgram, "format") };
+    const place = (name: string): WebGLUniformLocation | null => gl.getUniformLocation(this.copyProgram, name);
+    this.copyPlaces = { part: place("part"), format: place("format"), light: place("light") };
     gl.useProgram(this.copyProgram);
-    gl.uniform1i(gl.getUniformLocation(this.copyProgram, "far"), 1);
+    gl.uniform1i(place("far"), 1);
 
     // Vertices, see gx/vertices.ts. For each part: how many numbers of which
     // type, if whole numbers become 0 to 1 (or -1 to 1), bytes per vertex, and
@@ -278,7 +311,8 @@ export class Renderer {
       gl.vertexAttribIPointer(4, 1, gl.UNSIGNED_INT, size, 28);
       gl.vertexAttribPointer(5, 2, gl.FLOAT, false, size, 32);
       gl.vertexAttribPointer(6, 2, gl.FLOAT, false, size, 40);
-      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: { texture: gl.createTexture(), rows: 0 }, colours: { texture: gl.createTexture(), rows: 0 } };
+      const table = (): Table => ({ texture: gl.createTexture(), rows: 0 });
+      return { array, vertices, indices, blocks, sizes: [0, 0, 0], matrices: table(), colours: table(), extras: table() };
     });
     // For what is the same in a whole triangle, one of its corners decides, by
     // default the last. Metal and Vulkan take the first, so the browser would
@@ -329,10 +363,11 @@ export class Renderer {
     const program: Program = {
       ...this.link(vertexShader(key), pixelShader(key)), ready: false, maps: mapsOf(key),
       transform: 64 + 96 * Math.max(key.coordinates.length, 1), pixels: key.indirect ? PIXELS_BYTES_INDIRECT : PIXELS_BYTES,
-      alphaPlace: null, alpha: -1, since: performance.now(),
+      alphaPlace: null, alpha: -1, behind: readsScreen(key), since: performance.now(),
     };
     this.known.set(settings, program);
     this.pending.push(program);
+    if (program.behind) this.behind ??= this.newTexture(WIDTH * this.scale, HEIGHT * this.scale);
   }
 
   /** The settings of all programs, for the next time (remember.ts).
@@ -424,6 +459,8 @@ export class Renderer {
     for (const map of p.maps) gl.uniform1i(gl.getUniformLocation(p.program, `map${map}`), map);
     gl.uniform1i(gl.getUniformLocation(p.program, "matrices"), 8);
     gl.uniform1i(gl.getUniformLocation(p.program, "colours"), 9);
+    gl.uniform1i(gl.getUniformLocation(p.program, "extras"), 10);
+    gl.uniform1i(gl.getUniformLocation(p.program, "behind"), 11);
     gl.uniform1f(gl.getUniformLocation(p.program, "zoom"), this.scale);
     p.alphaPlace = gl.getUniformLocation(p.program, "constantAlpha");
     gl.uniform1f(p.alphaPlace, p.alpha);
@@ -578,6 +615,7 @@ export class Renderer {
     this.fill(2, 0, p.blocks, p.blockBytes);
     this.fillTable(8, turn.matrices, p.matrices, p.matrixCount, MATRIX_FLOATS, true);
     this.fillTable(9, turn.colours, p.colours, p.colourCount, COLOUR_WORDS, false);
+    if (p.extraCount) this.fillTable(10, turn.extras, p.extras, p.extraCount, EXTRA_WORDS, false);
 
     // And now the list.
     // 次に、リストを処理する。
@@ -660,7 +698,7 @@ export class Renderer {
    *  DRAW を 1 つ処理する。レコードの各ワードの説明は records.ts にある。704 は、
    *  ブロック"Lights"の大きさ。 */
   private drawTriangles(r: Int32Array, at: number, blocks: WebGLBuffer): void {
-    const { gl, last } = this;
+    const { gl, last, scale } = this;
     if (!r[at + R.count]) return;
     const program = this.programs.get(r[at + R.program])!;
     if (!program.ready) {
@@ -689,10 +727,19 @@ export class Renderer {
       }
       if (last.samplers[map] !== sampler) gl.bindSampler(map, this.sampler((last.samplers[map] = sampler)));
     }
+    // What is there now, for logic operations. Triangles of this draw don't see each
+    // other: where they overlap, only the last one counts.
+    // 論理演算のための、今の画面の色。この DRAW の三角形どうしは互いに見えないので、
+    // 重なったところでは最後のものだけが効く。
+    if (program.behind) {
+      gl.activeTexture(gl.TEXTURE0 + 11);
+      gl.bindTexture(gl.TEXTURE_2D, this.behind);
+      gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, WIDTH * scale, HEIGHT * scale);
+    }
     const draw = (depth: number, blend: number, alpha: number): void => {
       if (alpha !== program.alpha) gl.uniform1f(program.alphaPlace, (program.alpha = alpha));
       if (!this.setState(r, at, depth, blend, alpha >= 0)) return;
-      gl.drawElements(r[at + R.points] ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
+      gl.drawElements(r[at + R.points] === 1 ? gl.POINTS : gl.TRIANGLES, r[at + R.count], gl.UNSIGNED_INT, 4 * r[at + R.first]);
       this.stats.draws++;
     };
     const [depth, blend] = [r[at + R.depth], r[at + R.blend]];
@@ -785,11 +832,19 @@ export class Renderer {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, image.target);
     gl.viewport(0, 0, width, height);
+    this.paint(r, at, r[at + C.format], false);
+  }
+  /** The triangle for that. `turned`: with the first row at the bottom.
+   *  そのための三角形を描く。`turned`: 先頭の行を一番下にする。 */
+  private paint(r: Int32Array, at: number, format: number, turned: boolean): void {
+    const { gl } = this;
     for (const x of [gl.SCISSOR_TEST, gl.BLEND, gl.DEPTH_TEST, gl.CULL_FACE]) gl.disable(x);
     gl.colorMask(true, true, true, true);
     gl.useProgram(this.copyProgram);
-    gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, r[at + C.y] / HEIGHT, r[at + C.width] / WIDTH, r[at + C.height] / HEIGHT);
-    gl.uniform1i(this.copyPlaces.format, r[at + C.format]);
+    const [top, height] = [r[at + C.y] / HEIGHT, r[at + C.height] / HEIGHT];
+    gl.uniform4f(this.copyPlaces.part, r[at + C.x] / WIDTH, turned ? top + height : top, r[at + C.width] / WIDTH, turned ? -height : height);
+    gl.uniform1i(this.copyPlaces.format, format);
+    gl.uniform2f(this.copyPlaces.light, r[at + C.sum], 1 / GAMMA[r[at + C.gamma]]);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.screen.texture);
     gl.bindSampler(0, null);
@@ -807,6 +862,13 @@ export class Renderer {
    *  切っておく。 */
   private show(r: Int32Array, at: number): void {
     const { gl, scale, canvas } = this;
+    if (r[at + C.texture] >= 0) return this.showImage(r[at + C.texture]);
+    if (r[at + C.sum] !== 64 || r[at + C.gamma]) { // not as it is: format 6 is all colours
+                                                   // 明るさが変わる場合。形式 6 はすべての色
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      return this.paint(r, at, 6, true);
+    }
     gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.screen.target);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
@@ -815,6 +877,21 @@ export class Renderer {
       x, y, x + r[at + C.width] * scale, y + r[at + C.height] * scale, 0, canvas.height, canvas.width, 0,
       gl.COLOR_BUFFER_BIT, gl.LINEAR,
     );
+  }
+
+  /** The same with a texture: a picture that the processor has written. To be read by
+   *  a blit, it has to belong to a framebuffer.
+   *  テクスチャを同じように表示する。プロセッサが書いた画像の場合。ブリットで読むに
+   *  は、フレームバッファに取り付ける必要がある。 */
+  private showImage(id: number): void {
+    const { gl, canvas } = this;
+    const image = this.images.get(id)!;
+    image.target ??= gl.createFramebuffer();
+    gl.disable(gl.SCISSOR_TEST);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, image.target);
+    gl.framebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, image.texture, 0);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
+    gl.blitFramebuffer(0, 0, image.width, image.height, 0, canvas.height, canvas.width, 0, gl.COLOR_BUFFER_BIT, gl.LINEAR);
   }
 
   /** After a copy, the part of the screen that was copied can be cleared for the

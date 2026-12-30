@@ -60,6 +60,12 @@ export class Joypad {
     this.change(() => (this.held = buttons & 0xff));
   }
 
+  /** Without a row, there are no buttons to be seen in P1.
+   *  行が選ばれていなければ、P1 を読んでもボタンの状態は見えない。 */
+  get rowSelected(): boolean {
+    return this.selected !== 0x30;
+  }
+
   /** The four wires: 0 where something is pressed in a selected row.
    *  4 本の線。選ばれた行で押されているところが 0。 */
   wires(): number {

@@ -17,6 +17,7 @@ import { recognize } from "./gamecube/discs";
 import { HardwareControls } from "./hardware";
 import { BUTTON_ORDER, Input } from "./input";
 import { isPhone, MobileUI } from "./mobile";
+import { MonitorChoice, MonitorView } from "./monitor-view";
 import { PluginManager } from "./plugins/manager";
 
 /** What cheat codes look like on each console. The GameCube has none yet (see
@@ -504,6 +505,10 @@ export function App() {
                 </button>
               ))}
             </div>
+            <div class="flex flex-wrap items-center gap-2" title="Frames per second, time per frame and more, over the game">
+              <span class="text-ink-dim">performance monitor</span>
+              <MonitorChoice host={host} button="btn text-sm" />
+            </div>
           </div>
           <div class="flex flex-wrap items-center gap-2">
             <span class="text-ink-dim">keys ({host.input.system}) for</span>
@@ -657,6 +662,7 @@ export function App() {
             class="screen bg-black outline outline-black"
           />
           <div ref={overlayRef} class="plugin-overlay" />
+          {host && <MonitorView host={host} />}
           {!host?.machine && (
             <div class="text-ink-dim pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
               <div class="text-ink text-xl">Drop a .nes / .sfc / .z64 / .gb ROM or a GameCube disc (.iso / .ciso) here</div>

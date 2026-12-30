@@ -82,6 +82,11 @@ export class Talk {
     this.code.push(A.lwz(ARG, offset, r));
     this.send();
   }
+  /** Mail what is in register `r`. / レジスタ `r` の値を送る。 */
+  mailRegister(r: number): void {
+    this.code.push(A.or(ARG, r, r));
+    this.send();
+  }
   /** Mail, and interrupt the DSP because of it. It has to be done with the interrupt
    *  before: while it's busy with one, Dolphin forgets the next. So wait for some
    *  thousand cycles first.
@@ -115,11 +120,13 @@ export class Talk {
 
   /** Start the DSP with its ROM. It asks for a program. The mails say, in pairs:
    *  where it is in RAM, where to put it, how long it is, that there are no data to
-   *  load, and at which of its instructions to begin.
+   *  load, and at which of its instructions to begin. `greets`: the program then says
+   *  that it runs, as those of games do.
    *  DSP を、その ROM から起動する。DSP はプログラムを要求してくる。メールは 2
    *  通で 1 組で、順に、プログラムの RAM 上の場所、置く場所、長さ、読み込む
-   *  データがないこと、どの命令から始めるかを伝える。 */
-  boot(program: number, length: number, entry: number): void {
+   *  データがないこと、どの命令から始めるかを伝える。`greets`: ゲームのプログラム
+   *  と同じように、起動したことを知らせてくる。 */
+  boot(program: number, length: number, entry: number, greets = true): void {
     this.set(0x0a, 0x0801);
     this.wait(0x0a, 0x0001, false);
     this.set(0x0a, 0x0800);
@@ -129,7 +136,7 @@ export class Talk {
       this.mail(what);
       this.mail(v);
     }
-    this.hear();
+    if (greets) this.hear();
   }
 
   /** Do `what` so many times. / `what` を指定した回数だけ行う。 */

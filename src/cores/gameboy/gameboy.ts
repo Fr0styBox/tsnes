@@ -23,7 +23,7 @@
  * わったときの状態を用意する。
  */
 
-import type { Machine } from "../machine";
+import type { Machine, Meters } from "../machine";
 import { type Cheat, CheatEngine } from "../shared/cheats";
 import { readEnvelope, StateReader, StateWriter, writeEnvelope } from "../shared/serialize";
 import { Apu } from "./apu/apu";
@@ -72,6 +72,18 @@ export class GameBoy implements Machine {
   readonly bus: Bus;
   readonly cpu: Cpu;
 
+  /** Frames in which the game looked at the buttons. Most games do that once
+   *  each time they have worked out what happens next. A frame without it is one
+   *  that the game needed more time for: a "lag frame". (Some look in the handler
+   *  of the VBlank interrupt, which comes no matter how far they are; Pokémon
+   *  does. Then lag doesn't show here.)
+   *  ゲームがボタンの状態を見たフレームの数。たいていのゲームは、次の動きを計算し
+   *  終えるたびに 1 回見る。見なかったフレームは、ゲームの処理が間に合わなかった
+   *  フレームで、「ラグフレーム」と呼ばれる。（「ポケットモンスター」のように、
+   *  VBlank 割り込みのハンドラで見るゲームもある。この割り込みは処理の進み具合に
+   *  関係なく来るので、ラグはここに現れない。） */
+  private updates = 0;
+
   /** `model`: which console, if not the one the game was made for.
    *  `model`: ゲームが想定するものと違う本体で動かすとき、その本体。 */
   constructor(bytes: Uint8Array, model?: Model) {
@@ -108,7 +120,9 @@ export class GameBoy implements Machine {
    *  参照。） */
   runFrame(): void {
     const { frame } = this.ppu;
+    const { padReads } = this.bus;
     while (this.ppu.frame === frame) this.step();
+    if (this.bus.padReads !== padReads) this.updates++;
     this.cheats.applyRamFreezes((addr, value) => this.pokeRam(addr, value));
   }
 
@@ -122,6 +136,10 @@ export class GameBoy implements Machine {
 
   frameCount(): number {
     return this.ppu.frame;
+  }
+
+  meters(): Meters {
+    return { updates: this.updates };
   }
 
   /** The Game Boy has no reset button. Switch it off and on again, with what

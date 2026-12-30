@@ -8,7 +8,7 @@
  * してある。どの数が何を表すかを、このファイルで決めている。
  */
 
-import { VERTEX_WORDS } from "./vertices";
+import { EXTRA_WORDS, VERTEX_WORDS } from "./vertices";
 
 /** Floats per entry in the table of matrices: 3 rows of 4 for positions, and
  *  the same for normals, where the fourth of each row isn't used.
@@ -29,8 +29,8 @@ export const COLOUR_WORDS = 20;
 export const BLOCK = 256;
 /** Bytes of the block "Pixels", and with what indirect textures need.
  *  ブロック"Pixels"のバイト数と、インダイレクトテクスチャの分も入れたとき。 */
-export const PIXELS_BYTES = 128;
-export const PIXELS_BYTES_INDIRECT = 288;
+export const PIXELS_BYTES = 240;
+export const PIXELS_BYTES_INDIRECT = 336;
 
 /** What to do, in RECORD words each. The first word is one of these. A list of
  *  numbers and not of objects, since it can be handed to another thread
@@ -53,7 +53,8 @@ export const RECORD = 32;
  *   cull                       leave out triangles that show us their back (1),
  *                              their front (2), or both (3)
  *   x, y, width, height        nothing is drawn outside of this ("scissor")
- *   points                     1 if it's points, 0 for triangles
+ *   points                     1 if it's points, 0 for triangles; 2 for triangles that
+ *                              stand for lines or points (see expand() there)
  *   alpha                      write this alpha to the screen, plus 1, instead of
  *                              the pixel's own; 0: no, its own
  *   texture                    8 words: which texture for each of the 8 maps, or
@@ -72,7 +73,8 @@ export const RECORD = 32;
  *   cull                       描かない三角形。裏を向けたもの（1）、表を
  *                              向けたもの（2）、両方（3）
  *   x, y, width, height        この範囲の外には何も描かない（シザー）
- *   points                     点なら 1、三角形なら 0
+ *   points                     点なら 1、三角形なら 0。線や点の代わりの三角形
+ *                              なら 2（同じく expand()を参照）
  *   alpha                      ピクセル自身のものの代わりに画面に書くアルファ
  *                              に、1 を足した値。0: 自身のものを書く
  *   texture                    8 ワード。8 つのマップがそれぞれどの
@@ -90,14 +92,19 @@ export const R = {
  *  `format`, see copy() in picture.ts. `half`: make it half as wide and high.
  *  `clear`: clear this part of the screen afterwards, to `colour` and
  *  `depthValue`; and `depth` and `blend` are registers 40 and 41 again, because
- *  their bits "write depth" and "write colour" count for clearing, too.
+ *  their bits "write depth" and "write colour" count for clearing, too. `gamma`
+ *  and `sum` make it brighter or darker, see copy() as well; without change, they
+ *  are 0 and 64. `texture`: which one is made; for SHOW -1, or a picture to show
+ *  instead of the screen, see field().
  *  COPY（画面からテクスチャへのコピー）と、SHOW（画像の終わり）の各ワード。
  *  `format` については picture.ts の copy()を参照。`half`: 縦横を半分にする。`clear`: コピー
  *  の後、画面のその部分を `colour` と `depthValue` で消去する。`depth` と
  *  `blend` はここでもレジスタ 40 と 41。「深度を書く」「色を書く」のビットが
- *  消去にも効くため、必要になる。 */
+ *  消去にも効くため、必要になる。`gamma` と `sum` は絵を明るくしたり暗くしたり
+ *  する。これも copy()を参照。変えない場合の値は 0 と 64。`texture`: できるテクス
+ *  チャ。SHOW では -1 か、画面の代わりに表示する画像（field()を参照）。 */
 export const C = {
-  texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12,
+  texture: 1, x: 2, y: 3, width: 4, height: 5, format: 6, half: 7, clear: 8, colour: 9, depthValue: 10, depth: 11, blend: 12, gamma: 13, sum: 14,
 } as const;
 
 /** The settings that a shader program is made of (shader.ts, which explains
@@ -130,8 +137,10 @@ export interface ProgramKey {
    *  どのピクセルを描かないかをアルファで決める。2 つの比較と、その組み合わせ方
    *  （f3）。 */
   alphaTest: number;
-  /** Bit 0: no perspective; then the kind of fog (f1). 0: none.
-   *  ビット 0: 遠近感なし。その上がフォグの種類（f1）。0: フォグなし。 */
+  /** Bit 0: no perspective; bits 1-3 the kind of fog (f1); bit 4: with a table of
+   *  factors (e8). 0: none.
+   *  ビット 0: 遠近感なし。ビット 1-3: フォグの種類（f1）。ビット 4: 倍率の表を使う
+   *  （e8）。0: フォグなし。 */
   fog: number;
   /** Depth from a texture: bits 0-1 are its size (8, 16 or 24 bits), bits 2-3
    *  say whether it's added to the triangle's depth (1) or replaces it (2).
@@ -155,6 +164,26 @@ export interface ProgramKey {
    *  と座標（レジスタ 27）、座標をどれだけ小さくするか（25 と 26）、その後に
    *  ステージごとの使い方（10〜1f）が続く。どのステージも使わなければ省略する。 */
   indirect?: number[];
+  /** The logic operation (bits 12-15 of register 41), plus 1. Missing if there is none.
+   *  論理演算（レジスタ 41 のビット 12-15）に 1 を足した値。なければ省略する。 */
+  logic?: number;
+  /** What only few draws have. Bit 0: each vertex has its own matrices for texture
+   *  coordinates. Bit 1: lines, bit 2: points, both as rectangles. Bits 8-15: which
+   *  texture coordinates change across those. Missing if it's 0.
+   *  一部の DRAW だけが持つもの。ビット 0: テクスチャ座標用の行列を、頂点ごとに
+   *  持つ。ビット 1: 線、ビット 2: 点。どちらも長方形にしたもの。ビット 8-15: その
+   *  線や点の中で変化するテクスチャ座標。0 なら省略する。 */
+  extra?: number;
+}
+/** Does the texture coordinate that is made like this (register 1040 to 1047) need the
+ *  second table of vertices (EXTRA_WORDS in vertices.ts)? If it's for bumps, or if its
+ *  input is a tangent (3, 4) or one of the coordinates that only the table has (from 7).
+ *  この方法（レジスタ 1040〜1047）で作るテクスチャ座標に、頂点の 2 つ目の表
+ *  （vertices.ts の EXTRA_WORDS）が必要か。バンプ用の場合と、入力が接線（3 と 4）
+ *  か、その表にしかない座標（7 以上）の場合に必要になる。 */
+export function readsExtras(how: number): boolean {
+  const [type, input] = [(how >> 4) & 7, (how >> 7) & 31];
+  return type === 1 || (type === 0 && (input === 3 || input === 4 || input > 6));
 }
 
 /** A texture as it is in RAM, with its palette, if it has one. The side that
@@ -179,6 +208,10 @@ export interface TextureData {
 export interface Picture {
   vertices: ArrayBuffer;
   vertexCount: number;
+  /** The second table, for vertices that need it: see EXTRA_WORDS in vertices.ts.
+   *  2 つ目の表。必要な頂点の分だけ入る。vertices.ts の EXTRA_WORDS を参照。 */
+  extras: ArrayBuffer;
+  extraCount: number;
   indices: ArrayBuffer;
   indexCount: number;
   matrices: ArrayBuffer;
@@ -199,8 +232,8 @@ export interface Picture {
 }
 
 /** The big arrays, for using them again. / 使い回すための、大きな配列。 */
-export type Buffers = Pick<Picture, "vertices" | "indices" | "matrices" | "colours" | "blocks" | "records">;
-export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, p.matrices, p.colours, p.blocks, p.records];
+export type Buffers = Pick<Picture, "vertices" | "extras" | "indices" | "matrices" | "colours" | "blocks" | "records">;
+export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.extras, p.indices, p.matrices, p.colours, p.blocks, p.records];
 
 /** The same picture in arrays that are just big enough: a third of the memory,
  *  but they have to be copied.
@@ -209,6 +242,7 @@ export const buffersOf = (p: Buffers): ArrayBuffer[] => [p.vertices, p.indices, 
 export const trimmed = (p: Picture): Picture => ({
   ...p,
   vertices: p.vertices.slice(0, 4 * VERTEX_WORDS * p.vertexCount),
+  extras: p.extras.slice(0, 4 * EXTRA_WORDS * p.extraCount),
   indices: p.indices.slice(0, 4 * p.indexCount),
   matrices: p.matrices.slice(0, 4 * MATRIX_FLOATS * p.matrixCount),
   colours: p.colours.slice(0, 4 * COLOUR_WORDS * p.colourCount),

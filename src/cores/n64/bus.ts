@@ -69,6 +69,7 @@ import { VI_CURRENT, VI_H_START, VI_H_SYNC, VI_INTR, VI_STATUS, VI_V_SYNC } from
 import { RdpJit } from "./jit/rdp";
 import { RspJit, simdSupported } from "./jit/rsp";
 import { Rsp } from "./rsp";
+import { Times } from "./times";
 
 // MI interrupt bits (MI_INTR / MI_MASK).
 // MI の割り込みビット（MI_INTR と MI_MASK）。
@@ -246,6 +247,8 @@ export class N64Bus {
   /** The RDP consumes DPC command buffers and draws into RDRAM.
    *  RDP は DPC のコマンドバッファを読み取り、RDRAM に描画する。 */
   readonly rdp: Rdp;
+  /** For measuring. / 計測用。 */
+  readonly times = new Times();
 
   /** Pages of RDRAM with compiled code made from them (jit/cpu.ts). A
    *  write to one has to be reported.
@@ -292,6 +295,7 @@ export class N64Bus {
     if (simdSupported()) {
       this.rsp.jit = new RspJit(this.rsp, this.mem);
       this.rdp.jit = new RdpJit(this.mem, this.rdp.modes);
+      this.rsp.jit.times = this.rdp.jit.times = this.times;
     }
     const speed = rom.data; // the header's first word, 80371240 for all games
                             // ヘッダの最初のワード。どのゲームでも 80371240
@@ -342,8 +346,15 @@ export class N64Bus {
     return this.rdp.regRead(reg);
   }
 
+  /** The RDP does its work in here: when a write says that there are new
+   *  commands, it draws them all before returning.
+   *  RDP の処理はすべてこの中で行われる。新しいコマンドがあることを知らせる書き
+   *  込みが来ると、全部を描き終えてから戻る。 */
   dpcWrite(reg: number, v: number): void {
+    const { times } = this;
+    const start = times.now();
     this.rdp.regWrite(reg, v);
+    times.rdp += times.now() - start;
   }
 
   // ---- the event loop / イベントループ ------------------------------------------
@@ -632,7 +643,10 @@ export class N64Bus {
       this.rspCycle = Infinity;
       return;
     }
+    const { times } = this;
+    const [start, drawing] = [times.now(), times.rdp];
     const n = rsp.run(N64Bus.RSP_SLICE);
+    times.rsp += times.now() - start - (times.rdp - drawing);
     // One instruction per 62.5 MHz RCP clock = 1.5 PCLK. A BREAK in this
     // slice takes effect when that time has passed.
     // 62.5 MHz の RCP クロック 1 つにつき 1 命令、つまり 1.5 PCLK。このスライス

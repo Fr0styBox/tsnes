@@ -217,7 +217,7 @@ export const CODE = LOCKED_CACHE + 0x10000;
  *  グラフィックスコマンド用。コマンドを分解する場所と、その結果を置く場所
  *  （gx/vertices.ts）。 */
 export const GRAPHICS = CODE + RAM_WINDOW;
-export const GRAPHICS_SIZE = 0xb00000;
+export const GRAPHICS_SIZE = 0x1080000;
 
 /** WebAssembly counts memory in pages of 64 KB.
  *  WebAssembly はメモリを 64 KB のページ単位で数える。 */

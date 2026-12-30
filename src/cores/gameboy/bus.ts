@@ -217,6 +217,9 @@ export class Bus implements CpuBus {
   /** M-cycles until the new speed is reached.
    *  新しい速度になるまでの M サイクル数。 */
   private switching = 0;
+  /** Times the game has looked at the buttons, for GameBoy.meters().
+   *  ゲームがボタンの状態を見た回数。GameBoy.meters()で使う。 */
+  padReads = 0;
 
   constructor(
     private readonly clock: Clock,
@@ -647,6 +650,7 @@ export class Bus implements CpuBus {
     if (addr < 0xc000) return this.mapper.readRam(addr - 0xa000);
     if (addr < 0xfe00) return this.wram[this.wramAddress(this.mixUp(addr))];
     if (addr < 0xff00) return this.loadOam(addr);
+    if (addr === 0xff00 && this.joypad.rowSelected) this.padReads++;
     return this.loadRegister(addr);
   }
 

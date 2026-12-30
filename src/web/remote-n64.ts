@@ -19,7 +19,7 @@
  * その前に依頼したフレームと後に依頼したフレームの間で反映される。
  */
 
-import type { GfxView, MachineHandle } from "../cores/machine";
+import type { GfxView, MachineHandle, Meters } from "../cores/machine";
 import { parseN64Cheat } from "../cores/n64/cheats";
 import { chooseHardware, describeHardware, type Hardware, hardwareFor, type N64Choice } from "../cores/n64/library";
 import { RDRAM_SIZE, SPMEM_BASE } from "../cores/n64/memory";
@@ -82,6 +82,9 @@ export class RemoteN64 implements MachineHandle {
   private count = 0;
   private fps = 60;
   private battery: Uint8Array | null = null;
+  /** As of the last frame that came with them.
+   *  累計。これが付いてきた最後のフレームの時点での値。 */
+  private totals: Meters = {};
   /** RDRAM, then SP memory, in host-order words (cores/n64/memory.ts).
    *  RDRAM、続いて SP のメモリ。ワード内のバイト順はホストのもの
    *  （cores/n64/memory.ts）。 */
@@ -161,7 +164,7 @@ export class RemoteN64 implements MachineHandle {
 
   /** Have a frame emulated, with the buttons as they are now.
    *  今のボタンの状態で、1 フレームのエミュレーションを依頼する。 */
-  order(what: Pick<RunRequest, "sound" | "picture" | "skip"> & { watched: boolean }): void {
+  order(what: Pick<RunRequest, "sound" | "picture" | "skip"> & { watched: boolean; meters?: boolean }): void {
     this.ordered.push(performance.now());
     const { spare } = this;
     this.spare = [];
@@ -173,6 +176,7 @@ export class RemoteN64 implements MachineHandle {
         picture: what.picture,
         skip: what.skip,
         ram: what.watched && !this.shared,
+        meters: what.meters === true,
         spare,
       },
       spare,
@@ -266,6 +270,7 @@ export class RemoteN64 implements MachineHandle {
       this.rumble = reply.rumble;
       if (reply.picture) this.pictures.push(reply.picture);
       if (reply.battery) this.battery = reply.battery;
+      if (reply.meters) this.totals = reply.meters;
       if (reply.ram) {
         this.spare.push(this.ram.buffer as ArrayBuffer);
         this.ram = reply.ram;
@@ -403,6 +408,10 @@ export class RemoteN64 implements MachineHandle {
 
   parseCheatInput(input: string, label?: string): Cheat {
     return parseN64Cheat(input, label);
+  }
+
+  meters(): Meters {
+    return this.totals;
   }
 
   statusText(): string {

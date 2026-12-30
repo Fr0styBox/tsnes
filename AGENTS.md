@@ -56,9 +56,11 @@ npx vite-node scripts/accuracycoin-page.ts -- <suite>
 # or those with this in their path
 npx vite-node scripts/gambatte.ts
 npx vite-node scripts/gambatte.ts -- <part of the path>
-# GameCube: draw the same graphics commands here and in Dolphin, and compare.
-# Needs Dolphin and a disc; the head of the file has the arguments.
+# GameCube: draw the same graphics commands here and in Dolphin, and compare: those of
+# a game or free program, or a test of every setting. Both need Dolphin; the heads of
+# the files have the arguments.
 npx vite-node scripts/compare-gx.ts
+npx vite-node scripts/test-gx.ts
 ```
 
 ## Rules for the cores
@@ -113,7 +115,7 @@ How time works is different in each core:
 - `UPDATE_GOLDEN=1` records new reference pictures for the RDP. Only use it if
   you know why they changed.
 - Reference results for the GameCube come from Dolphin
-  (`scripts/record-{gekko,ax,zelda}-golden.ts`), not from our own core.
+  (`scripts/record-{gekko,dsp,ax,zelda}-golden.ts`), not from our own core.
 - Report what you ran and what came out. If something is untested or was
   skipped, say so.
 

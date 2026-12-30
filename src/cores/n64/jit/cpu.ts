@@ -102,6 +102,7 @@ import {
   type N64Memory,
   RDRAM_SIZE,
 } from "../memory";
+import { Times } from "../times";
 import { BAIL_SLOT, compileRegion, IDLE, IMPORTS, oddTest, type Region } from "./cpu-code";
 import { buildModule, F32, F64, Func, I32, Mem, Op } from "./wasm";
 
@@ -142,6 +143,9 @@ export class CpuJit {
    *  ブロックをこの回数インタプリタで実行したら、コンパイルする。 */
   hot = 60;
   readonly stats = { regions: 0, instructions: 0, dropped: 0, modules: 0 };
+  /** Shared by all of the console, once it has one: see bus.ts.
+   *  本体に組み込まれると、全体で 1 つのものを共有する。bus.ts を参照。 */
+  times = new Times();
 
   /**
    * A Table is an array of functions that Wasm code can call by number, with
@@ -285,6 +289,7 @@ export class CpuJit {
   // ---- compiling / コンパイル ----------------------------------------------------
 
   private compileQueue(): void {
+    const start = this.times.now();
     if (this.tables.size === CODE_TABLE_COUNT) this.clear();
     const batch: Region[] = [];
     const roots: Set<number>[] = [];
@@ -330,6 +335,7 @@ export class CpuJit {
     const { exports } = new WebAssembly.Instance(module, { env: this.imports });
     this.stats.modules++;
     batch.forEach((r, i) => this.install(r, exports[`f${i}`] as () => number, roots[i]));
+    this.times.moduleDone(start);
   }
 
   /** How to read instructions at and around `pc`. Mapped code stays on

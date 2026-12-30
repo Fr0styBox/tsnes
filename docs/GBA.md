@@ -175,6 +175,12 @@ with two AA batteries. So it calls the BIOS, with the instruction SWI
 arrives. For the emulator this is a gift: with nothing to execute, it can go from one alarm
 clock to the next.
 
+Not every game is so considerate. Many do wait in a loop, and look at a variable until the
+interrupt handler has changed it. That would be the most expensive way of doing nothing. But
+if one pass through the loop has changed nothing at all, neither will the next, until an alarm
+rings. So those passes can be skipped as well, without a difference of even one cycle
+([waiting.ts](../src/cores/gba/waiting.ts)).
+
 And with the next V-blank, everything begins again.
 
 ## The BIOS, written anew

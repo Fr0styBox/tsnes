@@ -556,12 +556,10 @@ function transferBlock(cpu: Arm7tdmi, instruction: number): void {
  *  R14 に残すので、呼び出しになる。 */
 function branch(cpu: Arm7tdmi, instruction: number): void {
   const { r } = cpu;
+  if (instruction & (1 << 24)) r[LR] = r[PC] - 4;
   // 24 bits with a sign, times 4
   // 符号付きの 24 ビットに 4 をかける
-  const offset = (instruction << 8) >> 6;
-  const target = r[PC] + offset;
-  if (instruction & (1 << 24)) r[LR] = r[PC] - 4;
-  cpu.jump(target);
+  cpu.branch((instruction << 8) >> 6);
 }
 
 /** BX: jump to an address in a register. Its lowest bit isn't part of the

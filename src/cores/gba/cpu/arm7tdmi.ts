@@ -281,6 +281,12 @@ export class Arm7tdmi {
    */
   onTrap: ((instruction: number) => boolean) | null = null;
 
+  /** Called after each jump backwards by a B, as at the end of a loop.
+   *  (../waiting.ts)
+   *  B で後ろへジャンプするたびに呼ばれる。ループの終わりにあるもの。
+   *  （../waiting.ts） */
+  onLoop: (() => void) | null = null;
+
   constructor(readonly bus: BusArm7) {}
 
   // ---- running / 実行 --------------------------------------------------------------
@@ -332,6 +338,12 @@ export class Arm7tdmi {
       r[15] = address + 8;
     }
     this.nextFetch = Access.Sequential;
+  }
+
+  /** B: jump by a distance. / B: 距離を指定したジャンプ。 */
+  branch(distance: number): void {
+    this.jump(this.r[15] + distance);
+    if (distance < 0 && this.onLoop !== null) this.onLoop();
   }
 
   /** Execute the current instruction once more, after a possible interrupt.
@@ -591,6 +603,21 @@ export class Arm7tdmi {
   }
 
   // ---- savestates / ステートセーブ -------------------------------------------------
+
+  /** For waiting.ts: write down everything on which the next instructions depend,
+   *  between two of them. Returns the position behind it.
+   *  waiting.ts 用。命令と命令の間で、次の命令を決めるものをすべて書き出す。
+   *  戻り値は、その次の位置。 */
+  describe(into: Float64Array, i: number): number {
+    for (let n = 0; n < 16; n++) into[i++] = this.r[n];
+    into[i++] = this.cpsr;
+    into[i++] = this.pipeline[0];
+    into[i++] = this.pipeline[1];
+    into[i++] = this.nextFetch;
+    for (let n = 0; n < this.banks.length; n++) into[i++] = this.banks[n];
+    for (let n = 0; n < this.spsr.length; n++) into[i++] = this.spsr[n];
+    return i;
+  }
 
   saveState(w: StateWriter): void {
     w.i32s(this.r);

@@ -345,12 +345,12 @@ function storeBlock(cpu: Arm7tdmi, list: number, address: number): void {
 /** BEQ, BNE and so on, within 256 bytes.
  *  BEQ、BNE など。前後 256 バイトまで。 */
 function branchIf(cpu: Arm7tdmi, instruction: number): void {
-  if (cpu.condition((instruction >>> 8) & 0xf)) cpu.jump(cpu.r[PC] + ((instruction << 24) >> 23));
+  if (cpu.condition((instruction >>> 8) & 0xf)) cpu.branch((instruction << 24) >> 23);
 }
 
 /** B, within 2 KB. / B。前後 2 KB まで。 */
 function branch(cpu: Arm7tdmi, instruction: number): void {
-  cpu.jump(cpu.r[PC] + ((instruction << 21) >> 20));
+  cpu.branch((instruction << 21) >> 20);
 }
 
 /**

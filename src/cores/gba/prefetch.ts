@@ -193,6 +193,33 @@ export class Prefetch {
     this.arrives += next % BLOCK === 0 ? this.first : this.following;
   }
 
+  /**
+   * For waiting.ts: write down everything on which the next fetch depends, as
+   * seen from the moment `now`. Returns the position behind it.
+   *
+   * waiting.ts 用。次の命令の読み込みを決めるものを、時刻 `now` から見た形で
+   * すべて書き出す。戻り値は、その次の位置。
+   */
+  describe(into: Float64Array, i: number, now: number): number {
+    // If nobody has asked for a while, more has arrived than we have counted.
+    // しばらく誰も求めていなければ、数えたよりも多く届いている。
+    this.catchUp(now);
+    into[i++] = this.active ? 1 : 0;
+    into[i++] = this.active ? this.head : 0;
+    into[i++] = this.active ? this.count : 0;
+    into[i++] = this.active ? this.arrives - now : 0;
+    into[i++] = this.active && this.inStep ? 1 : 0;
+    into[i++] = this.active ? this.first : 0;
+    into[i++] = this.active ? this.following : 0;
+    return i;
+  }
+
+  /** The same goes on for this many cycles. (waiting.ts)
+   *  同じことが、このサイクル数だけ続く。（waiting.ts） */
+  repeat(cycles: number): void {
+    if (this.active) this.arrives += cycles;
+  }
+
   saveState(w: StateWriter): void {
     w.bool(this.enabled);
     w.bool(this.active);

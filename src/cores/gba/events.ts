@@ -82,9 +82,11 @@ export class Timeline {
   /** How long the latest access took. (irq.ts)
    *  直前のアクセスにかかった時間。（irq.ts） */
   latest = 1;
-  /** When the next event is due, or earlier.
-   *  次のイベントの時刻。それより早いこともある。 */
-  private next = Infinity;
+  /** When the next event is due, or earlier. If this is the same as before, no
+   *  event has happened in between. (waiting.ts)
+   *  次のイベントの時刻。それより早いこともある。前と同じ値なら、その間に
+   *  イベントは起きていない。（waiting.ts） */
+  next = Infinity;
   /** For each event, when it is due. Infinity: not at all.
    *  イベントごとの時刻。Infinity は予定なし。 */
   private readonly due = new Float64Array(Event.Count).fill(Infinity);

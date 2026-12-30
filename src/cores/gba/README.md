@@ -5,8 +5,10 @@ English | [日本語](README.ja.md)
 A Game Boy Advance that is right to the cycle, as far as public tests can tell:
 the processor, the memory, the timers and the picture chip.
 
-**No commercial game has been run on it yet.** Everything below is about test ROMs
-and programs of our own. Expect surprises, and please report them.
+**Only three commercial games have been run on it so far**, and only their first
+minutes: Pokémon Emerald, Golden Sun: The Lost Age and Metroid Fusion, in their
+English versions. Everything looked right. Nobody has compared the sound with a real
+console. Expect surprises in other games, and please report them.
 
 [docs/GBA.md](../../../docs/GBA.md) is a tour of the console that follows one frame
 through this code. Begin there if you want to learn how it works.
@@ -25,6 +27,12 @@ notice is put off: the picture and the sound are computed when something changes
 they depend on. The result is the same as doing it in every cycle, for a fraction of
 the work. A test compares the two.
 
+**Waiting is skipped.** Many games wait for the next picture by looking at a variable
+until it changes. In Pokémon Emerald, that is half of all instructions. Once a pass
+through such a loop has changed nothing at all, the clock is moved on by as many passes
+as fit in before the next alarm ([waiting.ts](waiting.ts)). The result is the same to the
+cycle, and that is tested, too.
+
 **The BIOS is our own**, so no file is needed. Each of its functions is a commented
 piece of TypeScript, and a small program in ARM code fills the places to which the
 hardware jumps. A copy of Nintendo's BIOS can be opened in the settings. Then that is
@@ -37,6 +45,7 @@ executed instead, with the logo at the start.
 | [gba.ts](gba.ts) | The console: connects the chips, runs frames, saves states |
 | [bus.ts](bus.ts), [prefetch.ts](prefetch.ts) | Memory map, access times, what an empty address gives, reading ahead in the cartridge. **Start here.** |
 | [events.ts](events.ts), [irq.ts](irq.ts), [dma.ts](dma.ts), [timers.ts](timers.ts) | What happens when: alarm clocks, interrupts, copying, counting |
+| [waiting.ts](waiting.ts) | Loops that only wait, and how to skip them without anybody noticing |
 | [keypad.ts](keypad.ts), [serial.ts](serial.ts), [io.ts](io.ts) | Buttons, the socket for the link cable, and the addresses of all registers |
 | [cpu/](cpu/) | The ARM7TDMI: registers, modes and pipeline ([arm7tdmi.ts](cpu/arm7tdmi.ts)), the two instruction sets, shifter and multiplier |
 | [ppu/](ppu/) | The picture: timing ([ppu.ts](ppu/ppu.ts)), backgrounds, sprites, and how they are put together ([compose.ts](ppu/compose.ts)) |
@@ -91,7 +100,9 @@ Milliseconds per frame, where 16.7 is full speed. Measured in December 2026.
 
 | | Average | Slowest 5% |
 |---|---|---|
-| A program of ours that keeps the CPU as busy as a game, on the page, Apple M4 | 3.0 | 3.5 |
+| Pokémon Emerald, the opening, on the page, Apple M4 | 3.2 | 4.1 |
+| Golden Sun: The Lost Age, entering the name | 4.4 | 4.9 |
+| Metroid Fusion, the opening | 2.1 | 2.4 |
 
 It hasn't been measured on a phone. The core runs on the page itself, not on a thread of
 its own as the N64 does.

@@ -172,6 +172,13 @@ export class Bus implements BusArm7, BusDma {
    *  参照。 */
   private fetched = false;
 
+  /** Since somebody set this to false, something was written, or read from where
+   *  another value might be, or another waiting time, a moment later.
+   *  (waiting.ts)
+   *  これが false にされてから、何かが書き込まれた。または、少し後には値や待ち
+   *  時間が変わるかもしれない場所が読まれた。（waiting.ts） */
+  disturbed = false;
+
   private cpu!: Arm7tdmi;
 
   constructor(
@@ -279,6 +286,7 @@ export class Bus implements BusArm7, BusDma {
   private waitForPicture(address: number, units: number): void {
     const { time } = this;
     const began = time.now;
+    this.disturbed = true;
     for (; units > 0; units--) {
       while (this.ppu.busy(address)) time.advance(1);
       time.advance(1);
@@ -578,6 +586,7 @@ export class Bus implements BusArm7, BusDma {
   // ---- what is where: reading / どこに何があるか: 読み込み -------------------------
 
   private get32(address: number, access: Access): number {
+    if (address >>> 24 > Region.FastRam) this.noticeRead(address);
     switch (address >>> 24) {
       case Region.Bios: return this.readBios(address);
       case Region.LargeRam: return this.largeRam32[(address & 0x3ffff) >>> 2];
@@ -598,6 +607,7 @@ export class Bus implements BusArm7, BusDma {
   }
 
   private get16(address: number, access: Access): number {
+    if (address >>> 24 > Region.FastRam) this.noticeRead(address);
     switch (address >>> 24) {
       case Region.Bios: return (this.readBios(address) >>> (8 * (address & 2))) & 0xffff;
       case Region.LargeRam: return this.largeRam16[(address & 0x3ffff) >>> 1];
@@ -614,12 +624,23 @@ export class Bus implements BusArm7, BusDma {
     }
   }
 
+  /** A read from outside of RAM. ROM is always the same, except at the addresses
+   *  at which a clock or an EEPROM answers.
+   *  RAM の外からの読み込み。ROM の中身はいつも同じ。ただし、時計や EEPROM が
+   *  応答するアドレスは別。 */
+  private noticeRead(address: number): void {
+    const region = address >>> 24;
+    if (region < Region.Rom || region > 0xc || (address & 0x01ffff00) === 0) this.disturbed = true;
+  }
+
   private get8(address: number, access: Access): number {
     switch (address >>> 24) {
       case Region.LargeRam: return this.largeRam[address & 0x3ffff];
       case Region.FastRam: return this.fastRam[address & 0x7fff];
       case Region.Save:
-      case Region.SaveMirror: return this.cart.save.read(address);
+      case Region.SaveMirror:
+        this.disturbed = true;
+        return this.cart.save.read(address);
       default: return (this.get16(address, access) >>> (8 * (address & 1))) & 0xff;
     }
   }
@@ -663,6 +684,7 @@ export class Bus implements BusArm7, BusDma {
   // ---- what is where: writing / どこに何があるか: 書き込み -------------------------
 
   private put32(address: number, value: number, access: Access): void {
+    this.disturbed = true;
     switch (address >>> 24) {
       case Region.LargeRam: this.largeRam32[(address & 0x3ffff) >>> 2] = value; break;
       case Region.FastRam: this.fastRam32[(address & 0x7fff) >>> 2] = this.ramLines32[0] = value; break;
@@ -684,6 +706,7 @@ export class Bus implements BusArm7, BusDma {
   }
 
   private put16(address: number, value: number, access: Access): void {
+    this.disturbed = true;
     switch (address >>> 24) {
       case Region.LargeRam: this.largeRam16[(address & 0x3ffff) >>> 1] = value; break;
       case Region.FastRam: this.fastRam16[(address & 0x7fff) >>> 1] = this.ramLines16[(address >>> 1) & 1] = value; break;
@@ -700,6 +723,7 @@ export class Bus implements BusArm7, BusDma {
   }
 
   private put8(address: number, value: number, access: Access): void {
+    this.disturbed = true;
     switch (address >>> 24) {
       case Region.LargeRam: this.largeRam[address & 0x3ffff] = value; break;
       case Region.FastRam: this.fastRam[address & 0x7fff] = value; break;
@@ -753,6 +777,34 @@ export class Bus implements BusArm7, BusDma {
     if (size === 1) this.put8(address, value, Access.NonSequential);
     else if (size === 2) this.put16(address, value, Access.NonSequential);
     else this.put32(address, value, Access.NonSequential);
+  }
+
+  // ---- for waiting.ts / waiting.ts 用 -----------------------------------------------
+
+  /** Write down everything on which the next access depends, apart from what is
+   *  in memory. Returns the position behind it.
+   *  メモリの中身のほかに、次のアクセスを決めるものをすべて書き出す。戻り値は、
+   *  その次の位置。 */
+  describe(into: Float64Array, i: number): number {
+    into[i++] = this.time.latest;
+    into[i++] = this.dma.ready;
+    into[i++] = this.lines32[0];
+    into[i++] = this.ramLines32[0];
+    into[i++] = this.biosLines;
+    into[i++] = this.idled ? 1 : 0;
+    into[i++] = this.afterDma ? 1 : 0;
+    into[i++] = this.headStart;
+    into[i++] = this.fetched ? 1 : 0;
+    return this.prefetch.describe(into, i, this.time.now);
+  }
+
+  /** The CPU goes on doing what it did, for this many cycles. No alarm may ring in
+   *  that time.
+   *  CPU が、このサイクル数だけ同じことを続ける。その間に目覚ましが鳴っては
+   *  ならない。 */
+  repeat(cycles: number): void {
+    this.time.now += cycles;
+    this.prefetch.repeat(cycles);
   }
 
   // ---- savestates / ステートセーブ -------------------------------------------------

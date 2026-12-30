@@ -61,6 +61,7 @@ import { CYCLES_PER_FRAME, Ppu } from "./ppu/ppu";
 import { SCREEN_HEIGHT, SCREEN_WIDTH } from "./ppu/registers";
 import { Serial } from "./serial";
 import { Timers } from "./timers";
+import { WaitingLoops } from "./waiting";
 
 /** 2^24 cycles per second. / 1 秒に 2^24 サイクル。 */
 export const CLOCK = 16_777_216;
@@ -132,6 +133,7 @@ export class Gba implements Machine {
   readonly cart: Cart;
   readonly bus: Bus;
   readonly cpu: Arm7tdmi;
+  private readonly waiting: WaitingLoops;
   /** Which BIOS this is: the sum of its words, or 0 for ours. A program may be in
    *  the middle of it when a savestate is made, so the state only fits the same
    *  one.
@@ -167,6 +169,8 @@ export class Gba implements Machine {
     this.bus = new Bus(this.time, this.irq, this.dma, this.io, this.ppu, this.cart, options.bios ?? buildBios());
     this.cpu = new Arm7tdmi(this.bus);
     this.bus.connect(this.cpu);
+    this.waiting = new WaitingLoops(this.cpu, this.bus, this.time, this.irq);
+    this.cpu.onLoop = () => this.waiting.jumpedBack();
     this.dma.connect(this.bus);
     this.io.connect(this.bus);
     this.timers.onOverflow = (timer) => this.apu.timerOverflow(timer);
@@ -380,6 +384,7 @@ export class Gba implements Machine {
     this.cpu.loadState(r);
     this.cheats.loadState(r);
     r.expectEnd();
+    this.waiting.forget();
     this.cheatDevice.patchRom(this.cheats.cheats);
   }
 }

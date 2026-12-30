@@ -308,8 +308,10 @@ export class GameCube implements Machine, Hardware {
   /** Run to the end of the current field: a 60th of a second.
    *  現在のフィールドの終わりまで実行する。1 フィールドは 60 分の 1 秒。 */
   runField(): void {
+    const { now } = this;
     const before = this.vi.fields;
     while (this.vi.fields === before) this.run(100_000);
+    this.dsp.fillWithSilence(now);
     this.cheats.run();
   }
 

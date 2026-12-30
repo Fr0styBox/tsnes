@@ -418,10 +418,13 @@ export class Dsp implements Device, Serializable {
     this.m.events.at(Event.Aram, this.m.now + length * 6 + 100); // about 80 MB/s / 約 80 MB/s
   }
 
+  /** Samples per second. / 1 秒あたりのサンプル数。 */
+  private get dmaRate(): number {
+    return this.ai.control & DMA_SLOW ? 32000 : 48000;
+  }
   /** How long the speakers play 32 bytes. / スピーカーが 32 バイトを再生する時間。 */
   private get cyclesPerBlock(): number {
-    return (CLOCK / (this.ai.control & DMA_SLOW ? 32000 : 48000)) * 8; // 4 bytes per sample
-                                                                       // 1 サンプルは 4 バイト
+    return (CLOCK / this.dmaRate) * 8; // 4 bytes per sample / 1 サンプルは 4 バイト
   }
 
   /** The DMA takes the next address and length, and interrupts, so that the
@@ -456,7 +459,28 @@ export class Dsp implements Device, Serializable {
       heard[2 * i] = v; // the lower half: left / 下位半分が左
       heard[2 * i + 1] = v >>> 16;
     }
-    tell(heard, count, this.ai.control & DMA_SLOW ? 32000 : 48000);
+    tell(heard, count, this.dmaRate);
+  }
+
+  /** The speakers never stop. While no DMA runs, they get zeros, which is silence. So
+   *  whoever listens is told about that, too: the page goes by the sound to run a game at
+   *  the right speed, and a program without any would run as fast as the computer can.
+   *  This is called at the end of a field, with the time when that began.
+   *  スピーカーは止まらない。DMA が動いていない間は 0、つまり無音が送られる。そのため、音を
+   *  受け取る側には無音も渡す。ページは音を基準にしてゲームを正しい速さで動かすので、これが
+   *  ないと、音を出さないプログラムはコンピューターの限界の速さで動いてしまう。フィールドの
+   *  終わりに、そのフィールドが始まった時刻を渡して呼ぶ。 */
+  fillWithSilence(fieldBegan: number): void {
+    const { now, events } = this.m;
+    if (!this.onSound || events.waiting(Event.AudioDma)) return;
+    // The last piece may have ended in the middle of this field.
+    // 最後の区間が、このフィールドの途中で終わっていることもある。
+    const since = Math.max(fieldBegan, this.playingSince + this.playing * this.cyclesPerBlock);
+    const count = Math.round(((now - since) / this.cyclesPerBlock) * 8);
+    if (count <= 0) return;
+    if (this.heard.length < 2 * count) this.heard = new Int16Array(2 * count);
+    this.heard.fill(0, 0, 2 * count);
+    this.onSound(this.heard, count, this.dmaRate);
   }
 
   /** Interrupt if something has happened that is allowed to.
